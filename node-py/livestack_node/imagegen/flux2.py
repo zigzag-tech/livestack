@@ -15,6 +15,16 @@ from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL,
                       validate_depth_variant, validate_image)
 
 
+def stored_bytes(tensor) -> int:
+    """Bytes a tensor occupies. A tensor subclass (torchao's int8 weights) reports its logical dtype,
+    bf16, and accelerate sizes it by that: the INT8 FLUX.2 transformer counted as 67.7 GiB, twice
+    what it holds, so a placement=gpu grant of two 24 GB cards looked 30 GiB short (2026-11-29)."""
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        return sum(stored_bytes(getattr(tensor, name)) for name in names)
+    return tensor.numel() * tensor.element_size()
+
+
 def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
     """Run ``module`` on ``device`` while its weights stay in host RAM: each block
     small enough to move (`max_bytes`) is copied to the device just before its
@@ -23,14 +33,27 @@ def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
     instead of the forward on a few CPU threads (about 18 minutes on node-a,
     2026-11-28), and it needs only one block of device memory, so it fits beside
     a transformer that fills the cards."""
+    import torch
+
     def size(m):
-        return sum(p.numel() * p.element_size() for p in m.parameters())
+        return sum(stored_bytes(p) for p in m.parameters())
+
+    def move(mod, target):
+        # Tensor by tensor, not `Module.to`: its in-place swap asks torchao's int8 weights for
+        # `_has_compatible_shallow_copy_type`, which they do not implement (2026-11-29).
+        for sub in mod.modules():
+            for name, param in list(sub._parameters.items()):
+                if param is not None:
+                    sub._parameters[name] = torch.nn.Parameter(param.data.to(target), requires_grad=False)
+            for name, buf in list(sub._buffers.items()):
+                if buf is not None:
+                    sub._buffers[name] = buf.to(target)
 
     def to_device(mod, _args):
-        mod.to(device)
+        move(mod, device)
 
     def to_host(mod, _args, output):
-        mod.to("cpu")
+        move(mod, "cpu")
         return output
 
     def visit(m):
@@ -74,8 +97,10 @@ class Flux2ImageRuntime:
         validate_depth_variant(model, unit, quantization)
         if not videox_fun_root:
             raise DepthConfigurationError("FLUX.2 requires a pinned videox_fun_root")
-        if not isinstance(offload, dict) or offload.get("strategy") != "auto":
-            raise DepthConfigurationError("FLUX.2 requires automatic device offload")
+        # `auto`: the configured per-card split, spilling to CPU; `granted`: the cards Harmony granted, nothing
+        # off the GPU (see below). Rejecting `granted` here left the placement=gpu unit unloadable (2026-11-29).
+        if not isinstance(offload, dict) or offload.get("strategy") not in ("auto", "granted"):
+            raise DepthConfigurationError("FLUX.2 requires automatic or granted device offload")
         import sys
         sys.path.insert(0, videox_fun_root)
         import torch
@@ -115,7 +140,18 @@ class Flux2ImageRuntime:
             transformer_additional_kwargs={"control_layers": [0, 2, 4, 6], "control_in_dim": 260},
             quantization_config=transformer_quantization)
         control_state = load_file(str(Path(depth_guide["snapshot"]) / "diffusion_pytorch_model.safetensors"))
-        missing, unexpected = transformer.load_state_dict(control_state, strict=False)
+        if quantization_backend == "torchao":
+            # torchao quantized the controller's freshly initialised Linears with the rest, and an int8
+            # weight cannot be copied into: assign the controller's bf16 weights, then quantize them the
+            # same way, so the controller is INT8 like the transformer it extends.
+            control_state = {key: value.to(torch.bfloat16) for key, value in control_state.items()}
+            missing, unexpected = transformer.load_state_dict(control_state, strict=False, assign=True)
+            from torchao.quantization import quantize_
+            control_linears = {key.rsplit(".", 1)[0] for key in control_state if key.endswith(".weight")}
+            quantize_(transformer, Int8WeightOnlyConfig(),
+                      filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and name in control_linears)
+        else:
+            missing, unexpected = transformer.load_state_dict(control_state, strict=False)
         if unexpected:
             raise DepthConfigurationError(f"FLUX.2 controller has unexpected keys: {unexpected[:8]}")
         missing_control = [key for key in missing if key.startswith("control_")
@@ -131,12 +167,20 @@ class Flux2ImageRuntime:
         self.granted = offload.get("strategy") == "granted"
         if self.granted:
             max_memory = granted_memory(offload)
+            # accelerate sizes modules by logical dtype; scale each card's room by the same factor
+            # so the map it draws fits what the weights really occupy.
+            from accelerate.utils import compute_module_sizes
+            counted = compute_module_sizes(transformer)[""]
+            held = sum(stored_bytes(t) for t in list(transformer.parameters()) + list(transformer.buffers()))
+            overcount = max(1.0, counted / held)
+            map_memory = {device: int(room * overcount) for device, room in max_memory.items()}
         else:
             budgets = offload.get("transformer_gib")
             max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
             max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
+            map_memory = max_memory
         device_map = infer_auto_device_map(
-            transformer, max_memory=max_memory,
+            transformer, max_memory=map_memory,
             no_split_module_classes=[
                 "Flux2SingleTransformerBlock", "Flux2TransformerBlock",
                 "Flux2ControlTransformerBlock",
@@ -154,7 +198,8 @@ class Flux2ImageRuntime:
                 # a placement=gpu unit must not quietly become a 75-minute one.
                 raise DepthConfigurationError(
                     f"placement=gpu refused: {len(elsewhere)} modules do not fit the granted "
-                    f"cards {max_memory} (first: {elsewhere[:4]})")
+                    f"cards {max_memory}; the transformer holds {held / 2**30:.2f} GiB "
+                    f"(first: {elsewhere[:4]})")
         self.gpu_devices = sorted({device for device in device_map.values()
                                    if isinstance(device, int)})
         if self.device not in device_map.values():

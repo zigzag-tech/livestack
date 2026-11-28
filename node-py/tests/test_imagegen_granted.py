@@ -39,6 +39,8 @@ def test_granted_takes_no_hand_written_card_sizes():
 
 def test_streaming_runs_each_block_on_the_device_and_keeps_weights_on_the_host():
     torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU to stream onto")
     from livestack_node.imagegen.flux2 import stream_through
     seen = []
 
@@ -52,23 +54,12 @@ def test_streaming_runs_each_block_on_the_device_and_keeps_weights_on_the_host()
             return self.lin(x)
 
     model = torch.nn.Sequential(Block(), Block())
-    # "meta" stands in for a GPU: the hooks must move each block there for its forward.
-    moves = []
-    original = torch.nn.Module.to
-
-    def to(self, *a, **k):
-        moves.append(str(a[0]) if a else str(k))
-        return original(self, *a, **k)
-
-    torch.nn.Module.to = to
-    try:
-        stream_through(model, torch.device("cpu"), max_bytes=100)
-        model(torch.zeros(1, 4))
-    finally:
-        torch.nn.Module.to = original
-    assert seen == ["cpu", "cpu"]
-    assert moves.count("cpu") >= 4          # each block moved in, then back out
-
+    reference = model(torch.ones(1, 4))
+    stream_through(model, torch.device("cuda:0"), max_bytes=100)
+    out = model(torch.ones(1, 4, device="cuda:0"))
+    assert seen[-2:] == ["cuda", "cuda"]
+    assert {p.device.type for p in model.parameters()} == {"cpu"}
+    assert torch.allclose(out.cpu(), reference)
 
 def test_a_grant_on_any_candidate_card_resolves_to_the_node_that_starts_there():
     from livestack_node.imagegen.contract import resolve_worker
@@ -77,3 +68,30 @@ def test_a_grant_on_any_candidate_card_resolves_to_the_node_that_starts_there():
                                        "device_candidates": ["t/a", "t/b"], "units": [unit]}]}}}
     grant = {"granted": True, "device_id": "t/b", "kind": "flux"}
     assert resolve_worker(view, grant, {"placement": "gpu"})["peer"] == "p"
+
+
+def test_the_flux2_runtime_accepts_a_granted_offload():
+    # The constructor once took only `auto`, so the placement=gpu unit could never load. Past the
+    # strategy check it imports the pinned VideoX-Fun tree, absent here.
+    from livestack_node.imagegen.flux2 import Flux2ImageRuntime
+    with pytest.raises(ImportError):
+        Flux2ImageRuntime("/nonexistent", "black-forest-labs/FLUX.2-dev", steps=1,
+                          unit="flux_2_dev_depth_int8", depth_guide={}, offload={"strategy": "granted"},
+                          videox_fun_root="/nonexistent")
+
+
+def test_a_quantized_weight_is_sized_by_what_it_stores_not_its_logical_dtype():
+    # torchao's int8 weight reports bf16; accelerate counted the INT8 FLUX.2 transformer at 67.7 GiB.
+    torch = pytest.importorskip("torch")
+    from livestack_node.imagegen.flux2 import stored_bytes
+
+    class Int8Weight:                      # what torchao's AffineQuantizedTensor looks like to it
+        def __init__(self, rows, cols):
+            self.data = torch.zeros(rows, cols, dtype=torch.int8)
+            self.scale = torch.zeros(rows, dtype=torch.bfloat16)
+
+        def __tensor_flatten__(self):
+            return ["data", "scale"], None
+
+    assert stored_bytes(Int8Weight(256, 256)) == 256 * 256 + 256 * 2
+    assert stored_bytes(torch.zeros(4, 4, dtype=torch.bfloat16)) == 32
