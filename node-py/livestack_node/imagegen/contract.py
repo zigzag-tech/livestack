@@ -160,7 +160,10 @@ def resolve_worker(view: dict, grant: dict, requirements: dict) -> dict:
     matches = []
     for host, data in view.get("hosts", {}).items():
         for node in data.get("nodes", []):
-            if node.get("device_id") != grant["device_id"] or node.get("state") != "fresh":
+            # A node that starts its worker on the cards the plan names serves a
+            # grant whose primary is any of its candidates.
+            cards = node.get("device_candidates") or [node.get("device_id")]
+            if grant["device_id"] not in cards or node.get("state") != "fresh":
                 continue
             for unit in node.get("units", []):
                 if unit["kind"] == grant["kind"] and satisfies(unit.get("attributes", {}), requirements):

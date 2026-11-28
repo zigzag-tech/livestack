@@ -7,6 +7,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 import tempfile
 import time
 
@@ -86,9 +87,52 @@ def transformer_memory(offload):
     return memory
 
 
+GIB = 1 << 30
+
+
+def granted_memory(offload, environ=None):
+    """`{logical GPU index: bytes}` the transformer may take on each card Harmony granted.
+
+    `strategy: granted` names no card and no per-card size: the process node starts the
+    worker on the planned cards (CUDA ordinal i = LIVESTACK_DEVICE_IDS[i]) and passes what
+    the plan left free on each (LIVESTACK_DEVICE_BUDGETS). A margin stays free on each card
+    for what is not the transformer: on the primary the VAE, the denoise activations and the
+    text encoder's streamed block (`primary_margin_gib`), elsewhere a CUDA context and the
+    cross-card workspace (`margin_gib`)."""
+    env = os.environ if environ is None else environ
+    try:
+        ids = json.loads(env["LIVESTACK_DEVICE_IDS"])
+        budgets = json.loads(env["LIVESTACK_DEVICE_BUDGETS"])
+    except (KeyError, ValueError) as exc:
+        raise DepthConfigurationError(
+            "offload strategy=granted needs the cards Harmony granted "
+            "(LIVESTACK_DEVICE_IDS / LIVESTACK_DEVICE_BUDGETS from the process node)") from exc
+    memory = {}
+    for index, device in enumerate(ids):
+        vram = float((budgets.get(device) or {}).get("vram_bytes") or 0)
+        margin = offload.get("primary_margin_gib" if index == 0 else "margin_gib",
+                             4 if index == 0 else 1) * GIB
+        if vram - margin <= 0:
+            raise DepthConfigurationError(f"granted card {device} has no room: {vram:.0f} bytes")
+        memory[index] = int(vram - margin)
+    return memory
+
+
 def validate_offload(offload):
     if offload is None:
         return None
+    if isinstance(offload, dict) and offload.get("strategy") == "granted":
+        # GPU-only on the cards Harmony granted; nothing on CPU or disk (flux2.py refuses
+        # a device map that puts anything there).
+        if set(offload) - {"strategy", "controlnet_device", "primary_margin_gib", "margin_gib",
+                           "trace_memory"}:
+            raise DepthConfigurationError("offload strategy=granted takes no per-card sizes")
+        for key in ("primary_margin_gib", "margin_gib"):
+            if key in offload:
+                _positive_gib(offload[key], f"offload.{key}")
+        if type(offload.get("trace_memory", False)) is not bool:
+            raise DepthConfigurationError("offload.trace_memory must be boolean")
+        return dict(offload)
     if (not isinstance(offload, dict)
             or not {"strategy", "controlnet_gib"}.issubset(offload)
             or set(offload) - {"strategy", "transformer_gib", "controlnet_gib", "controlnet", "controlnet_device", "vae", "cpu_gib", "trace_memory"}):

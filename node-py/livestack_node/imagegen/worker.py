@@ -139,6 +139,11 @@ def _verify_depth_startup(config):
 
 def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
     config = config or json.loads(Path(os.environ["HARMONY_IMAGE_CONFIG"]).read_text())
+    if os.environ.get("LIVESTACK_DEVICE_IDS"):
+        # Started by a process node on the cards Harmony granted: those are this
+        # worker's devices, whatever a config file says.
+        ids = json.loads(os.environ["LIVESTACK_DEVICE_IDS"])
+        config = {**config, "device_ids": ids, "device_id": ids[0]}
     depth = config.get("depth_guide")
     offload = validate_offload(config.get("offload"))
     device_options = config.get("exclusive_device")
@@ -184,13 +189,18 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         attrs.update(steps=config["steps"],
                      guidance_scale=config.get("guidance_scale", 7.5 if config["model"] == SDXL_IMAGE_MODEL else 4.0),
                      negative_prompt=config.get("negative_prompt", "blurry, low quality, distorted geometry" if config["model"] == SDXL_IMAGE_MODEL else ""),
-                     text_encoder="CPU FP32" if config["model"] == SDXL_IMAGE_MODEL else "CPU INT8")
+                     text_encoder="CPU FP32" if config["model"] == SDXL_IMAGE_MODEL
+                     else "GPU INT8, streamed from RAM" if (offload or {}).get("strategy") == "granted"
+                     else "CPU INT8")
     if config["model"] == FLUX2_IMAGE_MODEL:
         attrs["quantization_backend"] = config.get("quantization_backend", "bitsandbytes")
         # The FLUX.2 runtime also inpaints (flux2.py), so its unit offers both tasks and the specialist `inpaint`.
         attrs.update(task=["text_to_image", "inpaint"], inpaint=True)
     if offload is not None:
         attrs["offload"] = offload
+        # Derived, never declared: a `granted` runtime refuses to load with anything
+        # on CPU or disk (flux2.py), so only it can say placement=gpu.
+        attrs["placement"] = "gpu" if offload.get("strategy") == "granted" else "offloaded"
     if depth is not None:
         attrs.update(depth_guide=True, controlnet_model=depth["model"],
                      controlnet_revision=depth["revision"],

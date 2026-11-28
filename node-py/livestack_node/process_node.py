@@ -65,6 +65,24 @@ def host_health_hold(path):
 UNITS_PROBE_TIMEOUT_S = 30
 
 
+def gpu_inventory(machine):
+    """Every NVIDIA card on this host: `[{"id", "uuid", "capacity", "free"}]`, read with
+    nvidia-smi (no CUDA context in the facade). The id is Harmony's device id for that card,
+    `<machine>/<sha256(uuid)[:8]>` with the uuid as torch reports it (no `GPU-` prefix), so it
+    is the same id a worker pinned to the card reports for itself (facade.resolve_device_id)."""
+    out = subprocess.run(['nvidia-smi', '--query-gpu=uuid,memory.total,memory.free',
+                          '--format=csv,noheader,nounits'],
+                         capture_output=True, text=True, timeout=10, check=True).stdout
+    cards = []
+    for row in out.strip().splitlines():
+        uuid_, total, free = (v.strip() for v in row.split(','))
+        bare = uuid_[4:] if uuid_.startswith('GPU-') else uuid_
+        cards.append({'id': f"{machine}/{hashlib.sha256(bare.encode()).hexdigest()[:8]}",
+                      'uuid': uuid_, 'capacity': {'vram_bytes': int(total) * 1048576},
+                      'free': {'vram_bytes': int(free) * 1048576}})
+    return cards
+
+
 def probe_units(config):
     """`config` with its declared `units` cut to the ones the worker says can load here.
 
@@ -138,6 +156,25 @@ class ProcessNode:
         self._busy = (-10.0, None)
         self._closed = False
         self.sessions = {}
+        # A node that starts its worker on whichever of its cards the plan names
+        # (`device_candidates`: "auto" = every card nvidia-smi sees, or a list of
+        # {"id", "uuid"}). The plan, not this config, chooses the cards: no
+        # CUDA_VISIBLE_DEVICES, no device_id. A node without it is pinned to its
+        # one `device_id`, as before.
+        self.cards = None
+        if config.get('device_candidates'):
+            if 'CUDA_VISIBLE_DEVICES' in config.get('env', {}):
+                raise ValueError('process_node_device_candidates_with_pinned_cuda_devices')
+            declared = config['device_candidates']
+            self.cards = ({c['id']: c for c in gpu_inventory(config['host_id'])}
+                          if declared == 'auto' else {c['id']: dict(c) for c in declared})
+            if not self.cards:
+                raise ValueError('process_node_no_candidate_devices')
+            self.config.setdefault('device_id', next(iter(self.cards)))
+        # The cards the running worker was started on (primary first), and what
+        # the plan charged on each.
+        self.devices = (self.config.get('device_id'),)
+        self.shares = {}
 
     def session(self, ident, resume=False):
         now=time.monotonic()
@@ -172,12 +209,26 @@ class ProcessNode:
         response.raise_for_status()
         return response.json()
 
-    async def _start(self):
+    def card_env(self, devices, budgets):
+        """The worker's view of the cards the plan gave it: CUDA ordinal i is
+        devices[i] (by uuid, so PCI order and CUDA order cannot disagree), plus
+        the device ids and what it may use on each, so the worker sizes itself
+        to the grant instead of a hand-written per-card budget."""
+        if self.cards is None:
+            return {}
+        return {'CUDA_VISIBLE_DEVICES': ','.join(self.cards[d]['uuid'] for d in devices),
+                'LIVESTACK_DEVICE_ID': devices[0],
+                'LIVESTACK_DEVICE_IDS': json.dumps(list(devices)),
+                'LIVESTACK_DEVICE_BUDGETS': json.dumps(
+                    {d: dict((budgets or {}).get(d) or {}) for d in devices})}
+
+    async def _start(self, budgets=None):
         if self._alive():
             return
         if self.process is not None:
             await self._stop()
         env = {**os.environ, **self.config.get('env', {}),
+               **self.card_env(self.devices, budgets),
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
                'POLYASR_WARM_ON_START': '0', 'POLYTTS_WARM_ON_START': '0',
                'HARMONY_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
@@ -315,26 +366,39 @@ class ProcessNode:
             self.config.get('host_health_file') or os.environ.get('LIVESTACK_HOST_HEALTH_FILE')
             or '/etc/harmony/host-health.json')
 
-    async def warm(self, unit, headers=None, budget=None):
+    def owns(self, devices):
+        """Can this node start its worker on `devices`?"""
+        cards = self.cards or {self.config.get('device_id'): {}}
+        return bool(devices) and all(d in cards for d in devices) and len(set(devices)) == len(devices)
+
+    async def warm(self, unit, headers=None, budget=None, devices=None, budgets=None, shares=None):
         if (hold := self.hold()):raise HTTPException(503,hold)
         if unit not in self.rows:
             raise HTTPException(400, 'unknown managed unit')
         async with self.lock:
-            return await self._warm_locked(unit, headers, budget)
+            return await self._warm_locked(unit, headers, budget, devices, budgets, shares)
 
-    async def _warm_locked(self, unit, headers=None, budget=None):
-        """Make `unit` resident. The caller holds self.lock."""
+    async def _warm_locked(self, unit, headers=None, budget=None, devices=None, budgets=None,
+                           shares=None):
+        """Make `unit` resident, on `devices` when the plan names cards. The caller holds self.lock."""
         await self._refresh()
-        if unit in self.resident:
+        devices = tuple(devices or self.devices)
+        if not self.owns(devices):
+            raise HTTPException(409, 'wrong provider device')
+        if unit in self.resident and devices == self.devices:
             self.last_used = time.monotonic()
-            return {'resident':sorted(self.resident),'device':self.config['device_id']}
+            return {'resident':sorted(self.resident),'device':self.devices[0]}
         if self._protected():
             raise HTTPException(409, 'worker is busy; retry admission')
         if headers: self.control_headers = headers
+        if devices != self.devices and self._alive():
+            await self._stop()      # the plan moved it: a worker's cards are fixed at start
+        self.devices = devices
+        self.shares = {d: dict(b) for d, b in (shares or {}).items()} if len(devices) > 1 else {}
         try:
-            await self._start()
+            await self._start(budgets or ({devices[0]: budget} if budget else None))
             result = await self._request('POST', '/livestack/model/warm',
-                json={'unit':unit,'device':self.config['device_id'], **({'budget':budget} if budget else {})},
+                json={'unit':unit,'device':self.devices[0], **({'budget':budget} if budget else {})},
                 headers=self.control_headers, timeout=self.config.get('warm_timeout',600))
             if unit not in result.get('resident', []):
                 raise RuntimeError('worker_did_not_acknowledge_residency')
@@ -410,7 +474,7 @@ class ProcessNode:
                                         headers=self._broker_headers(), timeout=3)
                 r.raise_for_status()
                 for lease in r.json().get('device_leases', []):
-                    if (lease.get('device_id') == self.config['device_id'] and
+                    if (lease.get('device_id') in self.devices and
                             lease.get('state') in ('draining', 'exclusive', 'expired_draining')):
                         value = f"device held exclusively by {lease.get('owner','another workload')}"
                         break
@@ -444,18 +508,19 @@ class ProcessNode:
         except Exception as exc:
             log.warning('admission failed: broker request raised %s', type(exc).__name__)
             raise HTTPException(503,'Harmony admission unavailable') from None
+        granted = tuple(decision.get('devices') or (decision.get('device_id'),))
         if (decision.get('granted') is not True or decision.get('degraded') or
-                decision.get('device_id') != self.config['device_id']):
+                granted[0] != decision.get('device_id') or not self.owns(granted)):
             why = decision.get('defer_reason') or decision.get('reason')
             log.warning('admission refused: granted=%r degraded=%r device_match=%r reason=%r',
                         decision.get('granted'), decision.get('degraded'),
-                        decision.get('device_id') == self.config['device_id'], why)
+                        self.owns(granted), why)
             # The planner's own words, so a client (and the journal) can tell
             # "image job holds the GPU" from "model failed to load".
             raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),
                                 headers={'Retry-After':'30'})
         async with self.lock:
-            if not self._alive() or unit not in self.resident:
+            if not self._alive() or unit not in self.resident or granted != self.devices:
                 # The broker granted without dispatching a warm because its picture of
                 # this node said the unit was resident (it keeps a unit it stopped
                 # hearing about "resident" for `residency_grace_s`, so a worker this
@@ -464,7 +529,9 @@ class ProcessNode:
                 # counts the unit's memory as taken, so load it here under that grant
                 # rather than refuse a request the fleet said yes to.
                 log.warning('admission granted but the provider is not resident; warming it under the grant')
-                try: await self._warm_locked(unit)
+                try: await self._warm_locked(unit, None, decision.get('budget'),
+                                             granted, decision.get('budgets'),
+                                             decision.get('shares'))
                 except Exception as exc:
                     log.warning('warming under the grant failed: %s', type(exc).__name__)
                     raise HTTPException(503,'Harmony grant did not warm this provider') from None
@@ -510,9 +577,11 @@ class ProcessNode:
     async def memory(self):
         if time.monotonic()-self._memory[0]<2: return self._memory[1]
         value = None
-        if self.config.get('gpu_uuid'):
+        gpu_uuid = (self.cards[self.devices[0]].get('uuid') if self.cards
+                    else self.config.get('gpu_uuid'))
+        if gpu_uuid:
             try:
-                p = await asyncio.create_subprocess_exec('nvidia-smi','-i',self.config['gpu_uuid'],
+                p = await asyncio.create_subprocess_exec('nvidia-smi','-i',gpu_uuid,
                     '--query-gpu=memory.total,memory.free','--format=csv,noheader,nounits',
                     stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
                 out,_ = await asyncio.wait_for(p.communicate(),3)
@@ -531,6 +600,8 @@ class ProcessNode:
             row = copy.deepcopy(original)
             row.update(residency=2,resident=name in self.resident,
                        busy=bool(self._protected() or self.last_error))
+            if row['resident'] and len(self.devices) > 1:
+                row.update(devices=list(self.devices), shares=self.shares)
             rows.append(row)
         # `residence_authority: owner` -- this report comes from the process that starts
         # and stops the worker, not from a health probe against a busy server. A unit it
@@ -538,21 +609,46 @@ class ProcessNode:
         # residents, `_refresh`), so a broker may stop remembering it as resident at once.
         result = dict(host_id=self.config['host_id'],node_id=self.config['node_id'],
                       residence_authority='owner',
-                      device_id=self.config['device_id'],device_candidates=[self.config['device_id']],
+                      device_id=self.devices[0],device_candidates=self.candidates(),
                       units=rows,process_mem=self.last_child_report.get('process_mem') or
                       {'allocated_bytes':0,'reserved_bytes':0},
                       worker={'running':self._alive(),'pid':self.process.pid if self._alive() else None,
                               'last_error':self.last_error,'reclaim':'process-exit'})
         memory = await self.memory()
         if memory: result['device_mem']=memory
+        if self.cards is not None:
+            result['candidate_mem'] = await self.candidate_memory()
         return result
+
+    def candidates(self):
+        """Every card this node can start its worker on, the running primary first."""
+        if self.cards is None:
+            return [self.config.get('device_id')]
+        return [self.devices[0]] + [d for d in self.cards if d != self.devices[0]]
+
+    async def candidate_memory(self):
+        """Each candidate card's measured memory (nvidia-smi), cached 2 s."""
+        cached = getattr(self, '_cards_mem', (0, {}))
+        if time.monotonic() - cached[0] < 2:
+            return cached[1]
+        value = {}
+        if self.config.get('device_candidates') == 'auto':
+            try:
+                inventory = await asyncio.get_running_loop().run_in_executor(
+                    None, gpu_inventory, self.config['host_id'])
+                value = {c['id']: {'capacity': c['capacity'], 'free': c['free']}
+                         for c in inventory if c['id'] in self.cards}
+            except Exception:
+                value = {}
+        self._cards_mem = (time.monotonic(), value)
+        return value
 
     async def capability(self):
         report=await self.residence()
         busy=await self.device_busy()
         hold=self.hold()
         return dict(kind=self.config['kind'],host_id=self.config['host_id'],node_id=self.config['node_id'],
-                    device_id=self.config['device_id'],device_candidates=[self.config['device_id']],
+                    device_id=self.devices[0],device_candidates=self.candidates(),
                     region=self.config.get('region'),units=list(self.rows),resident=sorted(self.resident),
                     identity={'state':'present'},
                     ready=not hold and not busy,
@@ -661,9 +757,12 @@ def create_app(node):
     @app.post('/livestack/model/warm')
     async def warm(request:Request):
         headers=control(request);data=await request.json()
-        if data.get('device',data.get('device_id',node.config['device_id'])) != node.config['device_id']:
+        device=data.get('device',data.get('device_id',node.devices[0]))
+        devices=data.get('devices') or [device]
+        if devices[0] != device or not node.owns(tuple(devices)):
             raise HTTPException(409,'wrong provider device')
-        return await node.warm(data.get('unit'),headers,data.get('budget'))
+        return await node.warm(data.get('unit'),headers,data.get('budget'),
+                               devices,data.get('budgets'),data.get('shares'))
 
     @app.post('/livestack/model/evict')
     async def evict(request:Request):

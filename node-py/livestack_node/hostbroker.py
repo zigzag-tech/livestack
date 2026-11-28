@@ -186,7 +186,9 @@ def _res_max(a: Mapping[str, float], b: Mapping[str, float]) -> Dict[str, float]
 
 
 def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
-                    peer_devices: Optional[Mapping[str, str]] = None) -> Dict[str, Unit]:
+                    peer_devices: Optional[Mapping[str, str]] = None,
+                    peer_candidates: Optional[Mapping[str, Tuple[str, ...]]] = None,
+                    ) -> Dict[str, Unit]:
     """Fold `(kind, peer) -> Unit` reports down to the per-kind map the planner
     consumes.
 
@@ -219,11 +221,16 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
     # "24 GB free" is not the same as "this can run here". Empty (no peer
     # devices supplied) leaves `servable_on` empty, which constrains nothing.
     peer_devices = peer_devices or {}
+    peer_candidates = peer_candidates or {}
     serves: Dict[str, set] = {}
     for (kind, peer), _u in per_peer.items():
         did = peer_devices.get(peer)
         if did:
             serves.setdefault(kind, set()).add(did)
+        # A node that starts its worker on whichever cards the plan names
+        # serves a split unit on every card it can see.
+        if _u.max_devices > 1:
+            serves.setdefault(kind, set()).update(peer_candidates.get(peer, ()))
 
     out: Dict[str, Unit] = {}
     for (kind, _peer), unit in sorted(per_peer.items()):
@@ -261,6 +268,8 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
             engine=prev.engine or unit.engine,
             engine_rev=prev.engine_rev or unit.engine_rev,
             keep_warm_s=max(prev.keep_warm_s, unit.keep_warm_s),
+            max_devices=max(prev.max_devices, unit.max_devices),
+            per_device_min=_res_max(prev.per_device_min, unit.per_device_min),
         )
     return out
 
@@ -382,6 +391,12 @@ class HostBroker:
         # peer key -> its device id, so `aggregate_units` can say which devices
         # can actually serve each kind.
         self._peer_device: Dict[str, str] = {}
+        # peer key -> every device the node can start its worker on (a split
+        # unit's candidates); a node that does not say is its one device.
+        self._peer_candidates: Dict[str, Tuple[str, ...]] = {}
+        # (kind, device) -> (span, share) of an in-flight or remembered card of
+        # a SPLIT copy, so it is charged its share and not the whole unit.
+        self._span_of: Dict[Tuple[str, str], Tuple[Tuple[str, ...], Dict[str, float]]] = {}
         self.residency_grace_s = float(residency_grace_s)
         self.in_flight_ttl_s = float(in_flight_ttl_s)
         # Phase 8 (meshlink backbone): re-probe cadence for a peer demoted to
@@ -1223,6 +1238,8 @@ class HostBroker:
             # that actually have a node serving it (see `aggregate_units`).
             try:
                 self._peer_device[key] = p.device_id
+                self._peer_candidates[key] = tuple(
+                    getattr(p, "device_candidates", None) or (p.device_id,))
             except Exception:
                 pass
             placements.extend(peer_placements)
@@ -1254,6 +1271,18 @@ class HostBroker:
                     measured[p.device_id] = mem
             except Exception:
                 pass
+            # A node that can start its worker on several cards reports each
+            # card's memory, so a card no other node calls its own is still in
+            # the world, measured, and not a default guess.
+            try:
+                for did, mem in (p.candidate_memory() or {}).items():
+                    discovered.setdefault(did, p.host_id)
+                    if mem.get("free"):
+                        measured.setdefault(did, dict(mem["free"]))
+                    if mem.get("capacity"):
+                        measured_caps.setdefault(did, dict(mem["capacity"]))
+            except Exception:
+                pass
             try:
                 cap = p.device_capacity()
                 if cap:
@@ -1265,7 +1294,7 @@ class HostBroker:
         # "which node reported this kind" — a question the folded map cannot
         # answer.
         self.peer_units = per_peer_units
-        units = aggregate_units(per_peer_units, self._peer_device)
+        units = aggregate_units(per_peer_units, self._peer_device, self._peer_candidates)
         # Config-declared kinds (a hosted backend has no peer to report them).
         # Peers stay authoritative for the kinds they DO report.
         for kind, u in self.extra_units.items():
@@ -1355,7 +1384,9 @@ class HostBroker:
     def _peer_for(self, kind: str, device_id: str) -> Optional[Peer]:
         for p in self.peers:
             try:
-                if p.device_id == device_id and kind in p.units():
+                if ((p.device_id == device_id
+                     or device_id in (getattr(p, "device_candidates", None) or ()))
+                        and kind in p.units()):
                     return p
             except Exception:
                 # A down/erroring peer must not break dispatch of an action bound for
@@ -1392,7 +1423,9 @@ class HostBroker:
                 continue
             if key[0] not in units:
                 continue
-            out.append(Placement(key[0], key[1], loaded_at=at, loading=True))
+            span, share = self._span_of.get(key, ((), {}))
+            out.append(Placement(key[0], key[1], loaded_at=at, loading=True,
+                                 span=span, share=share))
         return out
 
     def _with_recently_resident(self, units: Mapping[str, Unit],
@@ -1427,6 +1460,9 @@ class HostBroker:
         here = {(pl.kind, pl.device_id) for pl in placements}
         for kind, did in here:
             self._resident_at[(key, kind, did)] = now
+        for pl in placements:
+            if pl.span:
+                self._span_of[(pl.kind, pl.device_id)] = (pl.span, dict(pl.share))
         out = list(placements)
         for (peer_of, kind, did), at in list(self._resident_at.items()):
             if peer_of != key:
@@ -1445,7 +1481,8 @@ class HostBroker:
             if now - at > self.residency_grace_s:
                 del self._resident_at[(peer_of, kind, did)]
                 continue
-            out.append(Placement(kind, did, loaded_at=at))
+            span, share = self._span_of.get((kind, did), ((), {}))
+            out.append(Placement(kind, did, loaded_at=at, span=span, share=share))
         return out
 
     def _remembered_peer(self, key: str) -> "Optional[dict]":
@@ -1946,11 +1983,13 @@ class HostBroker:
                 # first: an evict that raised used to skip this line, so a
                 # hung node kept a phantom in-flight placement for the full TTL
                 # (llm_general on node-a, 2026-11-01 11:51:48).
-                self._in_flight.pop((ev.kind, ev.device_id), None)
+                for did in ev.devices or (ev.device_id,):
+                    self._in_flight.pop((ev.kind, did), None)
+                    self._span_of.pop((ev.kind, did), None)
                 # An eviction we ordered is not a blink: drop the stickiness so
                 # the card reads free immediately.
                 for remembered in [k for k in self._resident_at
-                                   if k[1] == ev.kind and k[2] == ev.device_id]:
+                                   if k[1] == ev.kind and k[2] in (ev.devices or (ev.device_id,))]:
                     self._resident_at.pop(remembered, None)
                 # A raise still aborts the plan (the loads after it were planned
                 # into the room this evict was to free); if the unit is in fact
@@ -1972,16 +2011,28 @@ class HostBroker:
             # raised, this line never ran, and the next cycle — seeing no copy
             # anywhere — warmed a second one on the other card. The dispatch
             # that "failed" had started the load perfectly well.
-            self._in_flight[(ld.kind, ld.device_id)] = (
-                self._clock() if self._clock else 0.0,
-                getattr(peer, "host_id", "") or "")
+            for did in ld.devices or (ld.device_id,):
+                self._in_flight[(ld.kind, did)] = (
+                    self._clock() if self._clock else 0.0,
+                    getattr(peer, "host_id", "") or "")
+                if ld.devices:
+                    self._span_of[(ld.kind, did)] = (tuple(ld.devices), dict(ld.shares[did]))
             try:
                 # Tell the node WHICH device the plan chose. A peer that serves
                 # one card ignores it; a peer that can see several needs it, or
                 # it would pick for itself and the planner's choice would be a
                 # suggestion. Older nodes ignore the extra field.
-                peer.warm(ld.kind, device=ld.device_id,
-                          budget=dict(getattr(ld, "budget", {}) or {}))
+                if ld.devices:
+                    # A split load names every card and what it may use on each;
+                    # the node starts its worker on exactly those cards.
+                    peer.warm(ld.kind, device=ld.device_id,
+                              budget=dict(getattr(ld, "budget", {}) or {}),
+                              devices=list(ld.devices),
+                              budgets={d: dict(b) for d, b in ld.budgets.items()},
+                              shares={d: dict(b) for d, b in ld.shares.items()})
+                else:
+                    peer.warm(ld.kind, device=ld.device_id,
+                              budget=dict(getattr(ld, "budget", {}) or {}))
             except Exception as e:
                 if getattr(e, "dispatched", True) is False:
                     # The dial died BEFORE the request reached the node (relay
@@ -1991,7 +2042,8 @@ class HostBroker:
                     # `in_flight_ttl_s` against a warm that never started. Drop
                     # it so a dropped tunnel surfaces as a FAILED warm inside
                     # the warm window, not a stuck in-flight that outlives it.
-                    self._in_flight.pop((ld.kind, ld.device_id), None)
+                    for did in ld.devices or (ld.device_id,):
+                        self._in_flight.pop((ld.kind, did), None)
                     self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id} failed "
                               f"before dispatch ({type(e).__name__}: {e}) — load "
                               f"never started, not tracking it in flight")
@@ -2003,7 +2055,8 @@ class HostBroker:
                     # `in_flight_ttl_s` (900 s) against a load that had already
                     # died: node-a 2026-11-01, sdxl_depth_int8 answered
                     # 500 at 12:01:16 and blocked GPU1 until 12:16:04.
-                    self._in_flight.pop((ld.kind, ld.device_id), None)
+                    for did in ld.devices or (ld.device_id,):
+                        self._in_flight.pop((ld.kind, did), None)
                     self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id} failed "
                               f"({type(e).__name__}: {e}) — the node answered, the "
                               f"load is over; not tracking it in flight")
@@ -2018,7 +2071,8 @@ class HostBroker:
         now = self._now()
         for grant in p.of(Grant):
             if grant.request_id in requested_ids and grant.device_id:
-                self._granted_at[(grant.kind, grant.device_id)] = now
+                for did in grant.devices or (grant.device_id,):
+                    self._granted_at[(grant.kind, did)] = now
         self._record_request_grants(p, requested_ids)
         return p
 
@@ -2161,6 +2215,10 @@ class HostBroker:
                 "operation_id": row.get("operation_id"),
                 "kinds": row.get("kinds") or [],
             }
+            # Every card a node can start its worker on (a split unit's
+            # candidates), so a grant whose primary is any of them resolves here.
+            if len(self._peer_candidates.get(key, ())) > 1:
+                node["device_candidates"] = list(self._peer_candidates[key])
             if key in self.probe_ms:
                 node["probe_ms"] = round(self.probe_ms[key], 1)
             if row.get("last_error"):
@@ -2753,6 +2811,13 @@ class RestPeer:
         return self._s()["device_id"]
 
     @property
+    def device_candidates(self):
+        """Every device this node can start its worker on, for a split unit;
+        its one device when it does not say."""
+        s = self._s() or {}
+        return tuple(s.get("device_candidates") or (s["device_id"],))
+
+    @property
     def node_id(self):
         """Which PROCESS this is — hostname:port, as the node states it. None on
         a node too old to say, which simply opts out of de-duplication."""
@@ -2838,13 +2903,27 @@ class RestPeer:
                 exclusive_device=bool(u.get("exclusive_device")),
                 engine=str(u.get("engine") or ""),
                 engine_rev=str(u.get("engine_rev") or ""),
-                keep_warm_s=float(u.get("keep_warm_s") or 0.0))
+                keep_warm_s=float(u.get("keep_warm_s") or 0.0),
+                # A unit that may be split across this node's cards.
+                max_devices=int(u.get("max_devices") or 1),
+                per_device_min=dict(u.get("per_device_min") or {}))
         return out
 
     def placements(self):
         snap = self._s()
-        return [Placement(u["kind"], snap["device_id"], busy=u["busy"])
-                for u in snap["units"] if u["resident"]]
+        out = []
+        for u in snap["units"]:
+            if not u["resident"]:
+                continue
+            devices = tuple(u.get("devices") or ())
+            if len(devices) > 1:
+                # A split copy: one row per card, each charged its own share.
+                for did in devices:
+                    out.append(Placement(u["kind"], did, busy=u["busy"], span=devices,
+                                         share=dict((u.get("shares") or {}).get(did) or {})))
+            else:
+                out.append(Placement(u["kind"], snap["device_id"], busy=u["busy"]))
+        return out
 
     def authoritative_absent(self):
         """Units this node says are NOT resident, when it is the authority on it.
@@ -2875,6 +2954,11 @@ class RestPeer:
             return None
         return dict(dev["capacity"])
 
+    def candidate_memory(self):
+        """`{device_id: {"capacity": {...}, "free": {...}}}` for every card the
+        node can start its worker on, or {} when it reports none."""
+        return dict((self._s() or {}).get("candidate_mem") or {})
+
     def capability(self):
         """The node's readiness descriptor, UNCACHED.
 
@@ -2887,12 +2971,16 @@ class RestPeer:
         """
         return self._http(f"{self.base}/capability")
 
-    def warm(self, kind, device=None, budget=None):
+    def warm(self, kind, device=None, budget=None, devices=None, budgets=None, shares=None):
         body = {"unit": kind}
         if device:
             body["device"] = device
         if budget:
             body["budget"] = dict(budget)
+        if devices:
+            body["devices"] = list(devices)
+            body["budgets"] = {d: dict(b) for d, b in (budgets or {}).items()}
+            body["shares"] = {d: dict(b) for d, b in (shares or {}).items()}
         self._http(f"{self.base}/model/warm", body, timeout=180,
                    headers=self._control_headers)
 

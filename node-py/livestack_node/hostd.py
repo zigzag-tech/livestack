@@ -492,6 +492,12 @@ def build_app(broker: HostBroker):
                     # How much room the unit actually has, so the node can size the
                     # engine to it instead of an operator guessing a fraction.
                     "budget": dict(grant.budget) if grant is not None else {},
+                    # A split unit: every card it was granted (primary =
+                    # `device_id` first) and what it may use on each.
+                    **({"devices": list(grant.devices),
+                        "budgets": {d: dict(b) for d, b in grant.budgets.items()},
+                        "shares": {d: dict(b) for d, b in grant.shares.items()}}
+                       if grant is not None and grant.devices else {}),
                     "lease_id": lease_id,
                     **({} if dev is not None else
                        {"reason": "the planner could not place it on any device",
