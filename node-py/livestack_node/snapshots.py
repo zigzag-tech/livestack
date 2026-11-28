@@ -63,7 +63,8 @@ def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]
     world = WorldState(
         devices=tuple(Device(**d) for d in w["devices"]),
         units=units,
-        placements=tuple(Placement(**p) for p in w["placements"]),
+        placements=tuple(Placement(**{**p, "span": tuple(p.get("span") or ())})
+                         for p in w["placements"]),
         requests=tuple(Request(**r) for r in w["requests"]),
         now=w["now"],
         last_evicted_at=w["last_evicted_at"],
