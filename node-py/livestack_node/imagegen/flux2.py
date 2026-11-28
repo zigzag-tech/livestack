@@ -11,8 +11,44 @@ from pathlib import Path
 
 from ..freeing import free_cuda
 from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL,
-                      _decode_control_image, stop_when, validate_depth_variant,
-                      validate_image)
+                      _decode_control_image, granted_memory, stop_when,
+                      validate_depth_variant, validate_image)
+
+
+def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
+    """Run ``module`` on ``device`` while its weights stay in host RAM: each block
+    small enough to move (`max_bytes`) is copied to the device just before its
+    forward and back just after. For a model that runs ONE forward per request,
+    FLUX.2's 24B text encoder, that costs one PCIe pass over the weights (seconds)
+    instead of the forward on a few CPU threads (about 18 minutes on node-a,
+    2026-11-28), and it needs only one block of device memory, so it fits beside
+    a transformer that fills the cards."""
+    def size(m):
+        return sum(p.numel() * p.element_size() for p in m.parameters())
+
+    def to_device(mod, _args):
+        mod.to(device)
+
+    def to_host(mod, _args, output):
+        mod.to("cpu")
+        return output
+
+    def visit(m):
+        children = list(m.children())
+        if size(m) <= max_bytes or not children:
+            m.register_forward_pre_hook(to_device)
+            m.register_forward_hook(to_host)
+            return
+        # Weights a big container owns itself (not through a child) are used by its
+        # own forward; they are small, so they simply live on the device.
+        for name, param in list(m.named_parameters(recurse=False)):
+            param.data = param.data.to(device)
+        for name, buf in list(m.named_buffers(recurse=False)):
+            m._buffers[name] = buf.to(device)
+        for child in children:
+            visit(child)
+
+    visit(module)
 
 
 def offload_scratch_dir() -> str | None:
@@ -90,9 +126,15 @@ class Flux2ImageRuntime:
         meta += [name for name, value in transformer.named_buffers() if value.is_meta]
         if meta:
             raise DepthConfigurationError(f"FLUX.2 tensors were not materialized: {meta[:8]}")
-        budgets = offload.get("transformer_gib")
-        max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
-        max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
+        # `granted`: the cards Harmony chose and what it left free on each, and
+        # NOTHING on CPU or disk (placement=gpu). Otherwise the configured split.
+        self.granted = offload.get("strategy") == "granted"
+        if self.granted:
+            max_memory = granted_memory(offload)
+        else:
+            budgets = offload.get("transformer_gib")
+            max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
+            max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
         device_map = infer_auto_device_map(
             transformer, max_memory=max_memory,
             no_split_module_classes=[
@@ -104,6 +146,15 @@ class Flux2ImageRuntime:
                 device = device_map.pop(prefix)
                 for name, _child in transformer.get_submodule(prefix).named_children():
                     device_map[f"{prefix}.{name}"] = device
+        if self.granted:
+            elsewhere = sorted({name for name, device in device_map.items()
+                                if not isinstance(device, int)})
+            if elsewhere:
+                # accelerate adds "cpu"/"disk" by itself when the weights do not fit;
+                # a placement=gpu unit must not quietly become a 75-minute one.
+                raise DepthConfigurationError(
+                    f"placement=gpu refused: {len(elsewhere)} modules do not fit the granted "
+                    f"cards {max_memory} (first: {elsewhere[:4]})")
         self.gpu_devices = sorted({device for device in device_map.values()
                                    if isinstance(device, int)})
         if self.device not in device_map.values():
@@ -165,6 +216,12 @@ class Flux2ImageRuntime:
             snapshot, subfolder="text_encoder", torch_dtype=torch.bfloat16,
             quantization_config=text_quantization,
             device_map={"": "cpu"}, low_cpu_mem_usage=True)
+        # Where prompts are encoded: on the primary card with the weights streamed
+        # from RAM (`stream_through`), or on the CPU for a configured offload.
+        self.encode_device = torch.device("cuda", self.device) if self.granted else torch.device("cpu")
+        self.text_encoder_label = "GPU INT8, streamed from RAM" if self.granted else "CPU INT8"
+        if self.granted:
+            stream_through(text_encoder, self.encode_device)
         scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(snapshot, subfolder="scheduler")
         self.pipe = Flux2ControlPipeline(
             vae=vae, tokenizer=tokenizer, text_encoder=text_encoder,
@@ -193,7 +250,7 @@ class Flux2ImageRuntime:
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
-            embeds, _ = self.pipe.encode_prompt(request["prompt"], device=torch.device("cpu"))
+            embeds, _ = self.pipe.encode_prompt(request["prompt"], device=self.encode_device)
             encoded = time.monotonic()
             free_cuda()
             result = self.pipe(
@@ -209,7 +266,8 @@ class Flux2ImageRuntime:
         validate_image(result)
         return result, {
             "steps": self.steps, "quantization": self.quantization, "quantization_backend": self.quantization_backend,
-            "offload": self.offload, "offload_map": self.offload_map, "text_encoder": "CPU INT8",
+            "offload": self.offload, "offload_map": self.offload_map, "text_encoder": self.text_encoder_label,
+            "placement": "gpu" if self.granted else "offloaded",
             "inpaint": {"image_sha256": image_sha256, "mask_sha256": mask_sha256,
                         "context_scale": self.INPAINT_CONTEXT_SCALE, "controlnet_model": self.depth_guide["model"],
                         "controlnet_revision": self.depth_guide["revision"]},
@@ -217,7 +275,7 @@ class Flux2ImageRuntime:
             "generation_s": round(time.monotonic() - encoded, 3),
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
             "generation_settings": {"steps": self.steps, "guidance_scale": self.guidance_scale,
-                                    "negative_prompt": self.negative_prompt, "text_encoder": "CPU INT8",
+                                    "negative_prompt": self.negative_prompt, "text_encoder": self.text_encoder_label,
                                     "quantization_backend": self.quantization_backend},
         }
 
@@ -231,7 +289,7 @@ class Flux2ImageRuntime:
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
             embeds, _ = self.pipe.encode_prompt(
-                request["prompt"], device=torch.device("cpu"))
+                request["prompt"], device=self.encode_device)
             encoded = time.monotonic()
             free_cuda()
             image = self.pipe(
@@ -259,7 +317,8 @@ class Flux2ImageRuntime:
             "steps": self.steps, "quantization": self.quantization,
             "quantization_backend": self.quantization_backend,
             "offload": self.offload, "offload_map": self.offload_map,
-            "text_encoder": "CPU INT8", "compute_dtype": "torch.bfloat16",
+            "placement": "gpu" if self.granted else "offloaded",
+            "text_encoder": self.text_encoder_label, "compute_dtype": "torch.bfloat16",
             "vae_dtype": str(self.pipe.vae.dtype), "depth_guide": depth_metrics,
             "prompt_encoding_s": round(encoded-started, 3),
             "generation_s": round(time.monotonic()-encoded, 3),
@@ -271,7 +330,7 @@ class Flux2ImageRuntime:
             } for device in self.gpu_devices},
             "generation_settings": {
                 "steps": self.steps, "guidance_scale": self.guidance_scale,
-                "negative_prompt": self.negative_prompt, "text_encoder": "CPU INT8",
+                "negative_prompt": self.negative_prompt, "text_encoder": self.text_encoder_label,
                 "quantization_backend": self.quantization_backend,
             },
         }
