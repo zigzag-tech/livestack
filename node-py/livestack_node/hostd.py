@@ -495,7 +495,8 @@ def build_app(broker: HostBroker):
                     # A split unit: every card it was granted (primary =
                     # `device_id` first) and what it may use on each.
                     **({"devices": list(grant.devices),
-                        "budgets": {d: dict(b) for d, b in grant.budgets.items()}}
+                        "budgets": {d: dict(b) for d, b in grant.budgets.items()},
+                        "shares": {d: dict(b) for d, b in grant.shares.items()}}
                        if grant is not None and grant.devices else {}),
                     "lease_id": lease_id,
                     **({} if dev is not None else

@@ -2028,7 +2028,8 @@ class HostBroker:
                     peer.warm(ld.kind, device=ld.device_id,
                               budget=dict(getattr(ld, "budget", {}) or {}),
                               devices=list(ld.devices),
-                              budgets={d: dict(b) for d, b in ld.budgets.items()})
+                              budgets={d: dict(b) for d, b in ld.budgets.items()},
+                              shares={d: dict(b) for d, b in ld.shares.items()})
                 else:
                     peer.warm(ld.kind, device=ld.device_id,
                               budget=dict(getattr(ld, "budget", {}) or {}))
@@ -2966,7 +2967,7 @@ class RestPeer:
         """
         return self._http(f"{self.base}/capability")
 
-    def warm(self, kind, device=None, budget=None, devices=None, budgets=None):
+    def warm(self, kind, device=None, budget=None, devices=None, budgets=None, shares=None):
         body = {"unit": kind}
         if device:
             body["device"] = device
@@ -2975,6 +2976,7 @@ class RestPeer:
         if devices:
             body["devices"] = list(devices)
             body["budgets"] = {d: dict(b) for d, b in (budgets or {}).items()}
+            body["shares"] = {d: dict(b) for d, b in (shares or {}).items()}
         self._http(f"{self.base}/model/warm", body, timeout=180,
                    headers=self._control_headers)
 

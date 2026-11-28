@@ -396,6 +396,7 @@ class Grant:
     # on each. Empty for a unit on one device.
     devices: Tuple[str, ...] = ()
     budgets: Mapping[str, Res] = field(default_factory=dict)
+    shares: Mapping[str, Res] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -717,7 +718,8 @@ class _World:
 
     def grant(self, req: Request, device_id: str, reason: str = "",
               budget: Optional[Res] = None, devices: Tuple[str, ...] = (),
-              budgets: Optional[Mapping[str, Res]] = None) -> None:
+              budgets: Optional[Mapping[str, Res]] = None,
+              shares: Optional[Mapping[str, Res]] = None) -> None:
         unit = self.w.units.get(req.kind)
         if budget is None:
             budget = self.free(device_id)
@@ -734,7 +736,8 @@ class _World:
                                   owner=req.owner,
                                   owner_asserted=req.owner_asserted,
                                   devices=tuple(devices),
-                                  budgets={d: dict(b) for d, b in (budgets or {}).items()}))
+                                  budgets={d: dict(b) for d, b in (budgets or {}).items()},
+                                  shares={d: dict(b) for d, b in (shares or {}).items()}))
 
     def _host_pool_record(self, device_id: str, unit: "Optional[Unit]") -> Dict[str, object]:
         """`{need, free, reserve}` of the host pool behind a placement, for the
@@ -1642,7 +1645,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         # which is exactly what this unit may occupy.
         if opt.devices:
             W.grant(req, opt.device_id, why, budget=opt.budgets[opt.device_id],
-                    devices=opt.devices, budgets=opt.budgets)
+                    devices=opt.devices, budgets=opt.budgets, shares=opt.shares)
         else:
             W.grant(req, opt.device_id, why, budget=W.free(opt.device_id))
 

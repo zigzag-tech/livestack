@@ -21,7 +21,7 @@ class SpanPeer:
         return [Placement(self._unit.kind, d, loaded_at=0, span=devices, share=shares[d])
                 for d in devices]
 
-    def warm(self, kind, device=None, budget=None, devices=None, budgets=None):
+    def warm(self, kind, device=None, budget=None, devices=None, budgets=None, shares=None):
         self.calls.append(("warm", kind, tuple(devices or ()), dict(budgets or {})))
 
     def arrive(self, shares):
