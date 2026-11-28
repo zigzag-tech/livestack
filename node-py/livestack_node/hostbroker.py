@@ -397,6 +397,9 @@ class HostBroker:
         # (kind, device) -> (span, share) of an in-flight or remembered card of
         # a SPLIT copy, so it is charged its share and not the whole unit.
         self._span_of: Dict[Tuple[str, str], Tuple[Tuple[str, ...], Dict[str, float]]] = {}
+        # (device, host that lost the claim) already reported, so each
+        # contradiction is logged once and not every planning cycle.
+        self._host_conflicts: set = set()
         self.residency_grace_s = float(residency_grace_s)
         self.in_flight_ttl_s = float(in_flight_ttl_s)
         # Phase 8 (meshlink backbone): re-probe cadence for a peer demoted to
@@ -557,6 +560,35 @@ class HostBroker:
         key = peer_key(peer)
         rec = self.roster._records.get(key)
         return (0 if rec is not None and rec.source != "seed" else 1, key)
+
+    def _claim_host(self, discovered, device_id, host_id, peer_key, primary):
+        """File a card under the host a node says it is on.
+
+        A card belongs to one machine, and the planner trusts the host it is
+        filed under: it pools host RAM by it and never splits a unit across two
+        hosts. Nodes do not always agree. Many name their host after the
+        SERVICE ("xc-tower-ubuntu-polytts25"), a habit from when device ids
+        were "<host>/gpu0", while their device id is the card's own,
+        "<machine>/<uuid hash>". Filed by whichever node answered last, the
+        same card moved between hosts from cycle to cycle, and a unit too big
+        for one card could never be split across two (FLUX.2 on xc-tower,
+        2026-11-29). So a disagreement is settled by the device id: once any
+        node names the machine the id names, the card stays filed there, and
+        each disagreement is logged once. Otherwise a node's own card is filed under its host (the last
+        report wins, as before) and a card it only could use does not
+        displace one another node already filed."""
+        prev = discovered.get(device_id)
+        if prev is None or prev == host_id:
+            discovered[device_id] = host_id
+            return
+        machine = device_id.split("/", 1)[0] if "/" in device_id else None
+        if prev != machine and (host_id == machine or primary):
+            discovered[device_id] = host_id
+        lost = host_id if discovered[device_id] == prev else prev
+        if (device_id, lost) not in self._host_conflicts:
+            self._host_conflicts.add((device_id, lost))
+            self._log(f"[hostbroker] device {device_id} is claimed by two hosts, {prev!r} and "
+                      f"{host_id!r} (from {peer_key}); filed under {discovered[device_id]!r}")
 
     def _resolve_devices(self, discovered: dict,
                          measured_caps: Optional[Mapping[str, Mapping[str, float]]] = None) -> list:
@@ -1256,7 +1288,7 @@ class HostBroker:
                 pass                      # a Peer need not implement it
             self.peer_report[key] = rep
             try:
-                discovered[p.device_id] = p.host_id
+                self._claim_host(discovered, p.device_id, p.host_id, key, primary=True)
                 # Backfill the roster from what the peer actually reports. A
                 # registration states only where to reach the node; the device
                 # it occupies is the node's own fact, learned by asking it.
@@ -1276,7 +1308,7 @@ class HostBroker:
             # the world, measured, and not a default guess.
             try:
                 for did, mem in (p.candidate_memory() or {}).items():
-                    discovered.setdefault(did, p.host_id)
+                    self._claim_host(discovered, did, p.host_id, key, primary=False)
                     if mem.get("free"):
                         measured.setdefault(did, dict(mem["free"]))
                     if mem.get("capacity"):

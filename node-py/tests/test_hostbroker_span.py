@@ -80,3 +80,45 @@ def test_an_eviction_of_a_split_copy_frees_both_cards():
     broker.admit(Request("r1", "tts", created_at=1000))
     assert ("evict", "flux") in flux.calls
     assert ("warm", "tts", "t/b") in tts.calls or ("warm", "tts", "t/a") in tts.calls
+
+
+
+def test_a_card_claimed_by_two_hosts_is_filed_under_the_machine_its_id_names():
+    # The FLUX node's second card is also the card of a TTS node that names its
+    # host after its service: the split must still see one machine.
+    lines = []
+    flux = SpanPeer("t", ["t/a", "t/b"],
+                    Unit("flux", {"vram_bytes": 36}, priority=30, reload_cost=120, max_devices=2))
+    flux.candidate_memory = lambda: {d: {"capacity": {"vram_bytes": 24}} for d in ("t/a", "t/b")}
+    tts = Unit("tts", {"vram_bytes": 4}, priority=20)
+    for order in ((flux, OnePeer("t-tts", "t/b", tts)), (OnePeer("t-tts", "t/b", tts), flux)):
+        broker = HostBroker(None, list(order), clock=lambda: 1000.0, log=lines.append,
+                            default_capacity={"vram_bytes": 24})
+        w = broker.snapshot([])
+        assert {d.id: d.host_id for d in w.devices} == {"t/a": "t", "t/b": "t"}
+        broker.admit(Request("r1", "flux", created_at=1000))
+        assert sorted([c for c in flux.calls if c[0] == "warm"][-1][2]) == ["t/a", "t/b"]
+    assert any("claimed by two hosts" in l and "'t-tts'" in l for l in lines)
+
+
+def test_a_card_claimed_by_two_hosts_is_reported_once():
+    lines = []
+    a = OnePeer("t", "t/a", Unit("asr", {"vram": 6}, priority=10))
+    b = OnePeer("t-gpu1", "t/a", Unit("llm", {"vram": 6}, priority=10))
+    broker = HostBroker(None, [a, b], clock=lambda: 1000.0, log=lines.append)
+    broker.snapshot([])
+    broker.snapshot([])
+    [line] = [l for l in lines if "claimed by two hosts" in l]
+    assert "t/a" in line and "'t-gpu1'" in line
+    assert {d.id: d.host_id for d in broker.snapshot([]).devices} == {"t/a": "t"}
+
+
+def test_a_card_filed_under_its_machine_stays_there_whatever_answers_after():
+    lines = []
+    unit = lambda k: Unit(k, {"vram_bytes": 4}, priority=20)
+    peers = [OnePeer("t-ocr", "t/a", unit("ocr")), OnePeer("t", "t/a", unit("asr")),
+             OnePeer("t-sam", "t/a", unit("sam")), OnePeer("t-glm", "t/a", unit("glm"))]
+    broker = HostBroker(None, peers, clock=lambda: 1000.0, log=lines.append)
+    assert {d.id: d.host_id for d in broker.snapshot([]).devices} == {"t/a": "t"}
+    broker.snapshot([])
+    assert len([l for l in lines if "claimed by two hosts" in l]) == 3   # one per stray host
