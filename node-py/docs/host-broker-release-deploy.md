@@ -274,3 +274,48 @@ VideoX-Fun `Flux2ControlPipeline` its `callback_on_step_end`. Script:
 `~/.local/share/livestack-releases/deploy-image-cancel.sh [--rollback]`. It waits for no active lease and no open
 :8211/:8217 request, and restarts the FLUX facade (which also ends its worker) and then the gateway. The SDXL depth
 unit is unchanged.
+
+## Deployed: FLUX.2 split over both 3090s, GPU only (1aa91c9d, 21cda1ba), 2026-11-28/29
+
+On xc-tower (EST). The depth unit `flux_2_dev_depth_int8` no longer names a card: it declares `max_devices: 2`,
+`device_candidates: "auto"` and `offload.strategy: granted`, and Harmony picks the cards and each card's share.
+A cold load takes about 8 min (quantizing the bf16 checkpoint to INT8 on the CPU, then mapping it onto the
+cards). After that a 576x1024, 50-step picture takes about 3.5 min: about 65 s encoding the prompt (the text encoder
+streams through the GPU) and about 3 s per step. Before this, one picture took over an hour on CPU offload and never
+finished inside a 20-minute wait.
+
+Releases, each a copy of what ran with the commits applied by hand (`~/span-b3677b0c/*.py` did the patching):
+
+- hostd `span-hostd-b3677b0c-hostclaim`, fleetd `span-fleetd-b3677b0c-hostclaim` (the fleetd copy reads
+  `device_leases` with getattr, because that release's WorldState lacks it). Drop-ins:
+  `livestack-hostd.service.d/zzzz-span-placement.conf` and `livestack-fleetd.service.d/zzzzzz-span-placement.conf`.
+- Image gateway `span-gateway-b3677b0c`, drop-in `harmony-image-gateway.service.d/96-span-placement.conf`, with config
+  `~/harmony-image/gateway-span-b3677b0c.json` (FLUX removed from `exclusive_units`).
+- FLUX facade: process-node release `a5e1e9a804d5bc83`, drop-in
+  `harmony-image-flux2-depth.service.d/71-span-placement.conf`, config
+  `~/.local/share/harmony-process-node/harmony-image-flux2-depth-span.json`. Worker: `span-imagegen-b3677b0c-r2`
+  (= 21cda1ba's `flux2.py`), config `~/harmony-image/depth/flux2-depth-worker-granted.json`.
+- VideoX-Fun: the worker's `videox_fun_root` is now `~/harmony-image/VideoX-Fun-torchao-cpu`, a copy of
+  `~/harmony-image/VideoX-Fun` that changes one call. Its locally patched `Flux2Transformer2DModel.from_pretrained` passes
+  `device_map={"": "cpu"}` to `validate_environment`; diffusers then marks every weight as offloaded, and torchao
+  quantizes none of them. The "INT8" transformer had been loading as 67.7 GiB of bf16, which is why this unit spilled
+  to CPU and swap at all. The copy passes no device map for torchao. The original tree is unchanged.
+
+Faults found on the way, and fixed in 21cda1ba:
+
+- Cards filed under two hosts. harmony-llm reported host `xc-tower-ubuntu-gpu1`, and many process nodes report
+  per-service hosts (`xc-tower-ubuntu-polytts-drama3-unconditioned`, `-sam21`, `-paddleocr-v6`, …) for cards whose
+  device ids say `xc-tower-ubuntu/…`. Whichever node answered last filed the card, so FLUX's second card was "another
+  host" and the planner (rightly) never split across it: "no device can fit even with preemption". The broker now
+  files a disputed card under the machine its id names and logs `device … is claimed by two hosts`.
+  The per-service host ids are still in those configs. They also split the tower's RAM into separate pools, so
+  fixing them is worth doing when each node is next touched. harmony-llm is already fixed: drop-in
+  `harmony-llm.service.d/zzzzzzzzz-host-is-the-machine.conf`, together with `hostId` in
+  `/etc/harmony/pane-ask-runtime.json` (backup `*.before-machine-host-*`). That pane-ask runtime does not install
+  either way: its `flash_next` unit is not served by that node.
+- FLUX.2 refused `strategy: granted`. accelerate sized the INT8 weights at bf16, twice their real size
+  (`stored_bytes`). The freshly initialised controller could not take its bf16 weights into INT8 tensors. And
+  `stream_through`'s `Module.to` fails on torchao tensors.
+
+Rollback: `~/span-b3677b0c/rollback.sh` removes the four span drop-ins and restarts. The harmony-llm drop-in and the
+pane-ask `hostId` are separate; restore them from their backups.
