@@ -2215,6 +2215,10 @@ class HostBroker:
                 "operation_id": row.get("operation_id"),
                 "kinds": row.get("kinds") or [],
             }
+            # Every card a node can start its worker on (a split unit's
+            # candidates), so a grant whose primary is any of them resolves here.
+            if len(self._peer_candidates.get(key, ())) > 1:
+                node["device_candidates"] = list(self._peer_candidates[key])
             if key in self.probe_ms:
                 node["probe_ms"] = round(self.probe_ms[key], 1)
             if row.get("last_error"):

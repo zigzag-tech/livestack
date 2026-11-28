@@ -68,3 +68,12 @@ def test_streaming_runs_each_block_on_the_device_and_keeps_weights_on_the_host()
         torch.nn.Module.to = original
     assert seen == ["cpu", "cpu"]
     assert moves.count("cpu") >= 4          # each block moved in, then back out
+
+
+def test_a_grant_on_any_candidate_card_resolves_to_the_node_that_starts_there():
+    from livestack_node.imagegen.contract import resolve_worker
+    unit = {"kind": "flux", "attributes": {"class": "imagegen", "placement": "gpu"}}
+    view = {"hosts": {"t": {"nodes": [{"peer": "p", "state": "fresh", "device_id": "t/a",
+                                       "device_candidates": ["t/a", "t/b"], "units": [unit]}]}}}
+    grant = {"granted": True, "device_id": "t/b", "kind": "flux"}
+    assert resolve_worker(view, grant, {"placement": "gpu"})["peer"] == "p"
