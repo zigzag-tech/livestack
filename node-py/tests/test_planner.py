@@ -876,6 +876,32 @@ def test_a_depth_guided_image_unit_serves_only_demand_that_names_depth_guide():
     assert granted({"class": "imagegen", "depth_guide": True}) == ["flux_depth"]
 
 
+
+def test_an_unguided_capable_specialist_serves_demand_that_pins_its_model():
+    """FLUX.2 Fun Union also paints from the prompt alone. A request pinning its model is a choice of that model and
+    may use it unguided; generic demand, and a specialist that cannot paint unguided, are still kept apart."""
+    image = dict(priority=30, residency=Residency.UNPINNED, reload_cost=120,
+                 spread_group="imagegen", min_residency_s=0)
+    flux = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "params_b": 32,
+            "model": "black-forest-labs/FLUX.2-dev", "depth_guide": True, "inpaint": True}
+    units = {
+        "qwen_image": Unit("qwen_image", {"vram": 20.5}, **image,
+                           attributes={"class": "imagegen", "task": "text_to_image", "params_b": 20}),
+        "flux_union": Unit("flux_union", {"vram": 20}, **image, attributes={**flux, "unguided": True}),
+        "sdxl_depth": Unit("sdxl_depth", {"vram": 8}, **image,
+                           attributes={"class": "imagegen", "task": "text_to_image", "params_b": 3,
+                                       "model": "stabilityai/sdxl", "depth_guide": True}),
+    }
+    def granted(requires):
+        w = WorldState(devices=(gpu("gpu0"),), units=units,
+                       requests=(Request("r", "", created_at=1000, requires=requires),), now=1000)
+        g = [x for x in plan(w).of(Grant) if x.request_id == "r"]
+        return g[0].kind if g else None
+    assert granted({"class": "imagegen", "task": "text_to_image", "model": "black-forest-labs/FLUX.2-dev"}) == "flux_union"
+    assert granted({"class": "imagegen", "params_b>=": 20}) == "qwen_image", "generic demand still skips it"
+    assert granted({"class": "imagegen", "task": "text_to_image", "model": "stabilityai/sdxl"}) is None, \
+        "a depth unit that cannot paint unguided is never handed an unguided request"
+
 def test_naming_a_kind_still_means_that_kind():
     w = WorldState(devices=(gpu("gpu0"),), units=_catalogue(),
                    requests=(Request("r1", "llm_small", created_at=1000),), now=1000)

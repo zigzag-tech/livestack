@@ -196,6 +196,9 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         attrs["quantization_backend"] = config.get("quantization_backend", "bitsandbytes")
         # The FLUX.2 runtime also inpaints (flux2.py), so its unit offers both tasks and the specialist `inpaint`.
         attrs.update(task=["text_to_image", "inpaint"], inpaint=True)
+        # It also paints from the prompt alone (flux2.py, no control image), so a request pinning this model
+        # may use it without naming depth_guide or inpaint (planner._specialist_only).
+        attrs["unguided"] = True
     if offload is not None:
         attrs["offload"] = offload
         # Derived, never declared: a `granted` runtime refuses to load with anything
