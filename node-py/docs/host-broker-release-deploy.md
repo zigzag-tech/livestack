@@ -319,3 +319,19 @@ Faults found on the way, and fixed in 21cda1ba:
 
 Rollback: `~/span-b3677b0c/rollback.sh` removes the four span drop-ins and restarts. The harmony-llm drop-in and the
 pane-ask `hostId` are separate; restore them from their backups.
+
+### Same day, later: unguided FLUX.2 and a warm worker (adb796d1)
+
+- FLUX.2 paints without a control image (blank control at scale 0, no depth evidence). The unit declares
+  `unguided: true`, and the planner lets such a depth/inpaint specialist serve a request that pins its exact `model`.
+  Deployed onto `span-imagegen-b3677b0c-r2` (`flux2.py`) and `span-fleetd-b3677b0c-hostclaim` (`planner.py`); the
+  hostd release needs nothing, because there only `ocr` is specialist-only. The `"unguided": true` attribute was added
+  to `harmony-image-flux2-depth-span.json` (backup `.before-unguided`).
+- `idle_seconds: 600` in that config (backup `.before-keep-warm`). At 30 s the worker stopped between a picture and
+  the next, and every picture paid the 6-minute load. This facade release predates `keep_warm_after_use_s`, so the
+  floor itself is raised. The planner's evictions ignore it.
+- Open: the critic LLM (`inkling_mini`, priority 110, an `exclusive_device` unit) still evicts an idle FLUX.2
+  (priority 30) from card a46c4c2e. By design, priority does not shield a tenant from a whole-device claim; only
+  `min_residency_s` does. But placements a peer reports carry no `loaded_at` (0), so that floor never protects a
+  unit once its load has landed. histo works around it by painting a Short's pictures before critiquing them
+  (3d57cc2e). A broker that stamped first-seen residency would let the floor work as intended.
