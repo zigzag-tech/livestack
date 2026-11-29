@@ -328,8 +328,16 @@ class Flux2ImageRuntime:
         if request["harmony_requires"].get("task") == "inpaint":
             return self._inpaint(request, cancel)
         torch = self.torch
-        guide, image_sha256 = _decode_control_image(
-            request["control_image"], request["width"], request["height"])
+        # Unguided text_to_image (the unit advertises it): the Fun-Union pipeline always runs its control
+        # branch, so it gets a blank control at scale 0, which adds nothing to the image.
+        guided = "control_image" in request
+        if guided:
+            guide, image_sha256 = _decode_control_image(
+                request["control_image"], request["width"], request["height"])
+            scale = request["controlnet_conditioning_scale"]
+        else:
+            from PIL import Image
+            guide, image_sha256, scale = Image.new("RGB", (request["width"], request["height"])), None, 0.0
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
@@ -340,7 +348,7 @@ class Flux2ImageRuntime:
             image = self.pipe(
                 prompt=None, prompt_embeds=embeds.to(self.device, dtype=torch.bfloat16),
                 control_image=guide,
-                control_context_scale=request["controlnet_conditioning_scale"],
+                control_context_scale=scale,
                 width=request["width"], height=request["height"],
                 num_inference_steps=self.steps, guidance_scale=self.guidance_scale,
                 generator=torch.Generator(self.device).manual_seed(request["seed"]),
@@ -348,7 +356,7 @@ class Flux2ImageRuntime:
         if image.size != (request["width"], request["height"]):
             raise RuntimeError("guided image dimensions do not match the request")
         validate_image(image)
-        depth_metrics = {
+        depth_metrics = None if not guided else {
             "image_sha256": image_sha256,
             "conditioning_scale": request["controlnet_conditioning_scale"],
             "controlnet_model": self.depth_guide["model"],

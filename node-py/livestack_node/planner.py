@@ -790,8 +790,15 @@ def _specialist_only(u: Unit, requires: Mapping[str, object]) -> bool:
     """Unit declares specialist capabilities and the requirement names none of them."""
     def declared(val) -> bool:
         return val is True or (isinstance(val, str) and val.strip().lower() in ("true", "1", "yes"))
-    held = [attr for attr in _SPECIALIST_ONLY_ATTRS if declared((u.attributes or {}).get(attr))]
-    return bool(held) and not any(attr in requires for attr in held)
+    attrs = u.attributes or {}
+    held = [attr for attr in _SPECIALIST_ONLY_ATTRS if declared(attrs.get(attr))]
+    if not held or any(attr in requires for attr in held):
+        return False
+    # An image specialist that also paints from a prompt alone (`unguided`, e.g. FLUX.2 Fun Union) serves a
+    # request that pins its exact model: that is a choice of this model, not generic image demand matching it
+    # on `class` or `params_b`.
+    return not (declared(attrs.get("unguided")) and set(held) <= {"depth_guide", "inpaint"}
+                and "model" in requires and requires.get("model") == attrs.get("model"))
 
 
 def candidate_kinds(world: WorldState, req: Request) -> List[str]:
