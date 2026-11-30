@@ -335,3 +335,12 @@ pane-ask `hostId` are separate; restore them from their backups.
   `min_residency_s` does. But placements a peer reports carry no `loaded_at` (0), so that floor never protects a
   unit once its load has landed. histo works around it by painting a Short's pictures before critiquing them
   (3d57cc2e). A broker that stamped first-seen residency would let the floor work as intended.
+
+## 2026-11-30: harmony-llm `thinking_off` (b59bc7d2) on the Inkling nodes
+
+- zz-whitby and zz-leaky run `52345e0-…-saturated-selfview` plus local patches. The `engines.model_dialect` change was
+  applied as a patch to a copy, `…-saturated-selfview-thinking`. It is started by the drop-in
+  `harmony-llm.service.d/zzzzzzzz-thinking.conf`, and every Inkling-2-Mini unit in `/etc/harmony/llm-units.json` got
+  `"thinking_off": {"reasoning_effort": "none"}` (backup `.before-thinking-off-20261130`).
+- Pending: zz-tower's `inkling_mini` (the picture critic). It gets the same patch, drop-in and unit key once histo's
+  picture repaint stops using it.
