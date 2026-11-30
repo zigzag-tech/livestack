@@ -15,6 +15,7 @@ An engine is NEVER a requestable attribute: a caller states what it needs
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -154,6 +155,33 @@ class Engine:
 
     def _version_file(self, spec: dict) -> str:
         return ""
+
+
+def model_dialect(spec: Mapping, path: str, body: bytes) -> bytes:
+    """The request as THIS MODEL's chat template must receive it, whatever the
+    engine. Callers say ``chat_template_kwargs.enable_thinking: false`` (the
+    vLLM/Qwen spelling); a template that reads another switch never sees it.
+    Inkling-2-Mini reads only ``reasoning_effort`` and defaults to 0.9, so a
+    request asking for no thinking reasoned at near full effort: 3595 tokens
+    and 108 s for a 180-word story, against 617 and 18 s at "none"
+    (2026-11-30), and long prompts ran out of tokens before any answer.
+
+    A unit declares its template's spelling as ``thinking_off`` (template
+    kwargs, e.g. ``{"reasoning_effort": "none"}``); when a request turns
+    thinking off explicitly, those kwargs are added, never overriding a kwarg
+    the caller set itself. Anything else passes byte for byte."""
+    off = spec.get("thinking_off")
+    if not (isinstance(off, Mapping) and off and path.endswith("completions")):
+        return body
+    try:
+        req = json.loads(body)
+    except ValueError:
+        return body
+    kw = req.get("chat_template_kwargs") if isinstance(req, dict) else None
+    if not (isinstance(kw, dict) and kw.get("enable_thinking") is False):
+        return body
+    req["chat_template_kwargs"] = {**off, **kw}
+    return json.dumps(req).encode()
 
 
 ENGINES: "dict[str, Engine]" = {}
