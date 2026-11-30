@@ -34,3 +34,25 @@ def test_anything_else_passes_byte_for_byte():
     asked = _body(chat_template_kwargs={"enable_thinking": False})
     assert model_dialect({"name": "qwen"}, "chat/completions", asked) == asked
     assert model_dialect(INKLING, "embeddings", asked) == asked
+
+
+def test_the_server_keeps_a_units_thinking_off(tmp_path):
+    """The server rebuilds each unit spec from known keys; thinking_off must survive it."""
+    import importlib.util
+    from pathlib import Path
+    units = tmp_path / "units.json"
+    units.write_text(json.dumps([{"name": "inkling_mini", "model": "m/inkling", "port": 8192, "default": True,
+                                  "footprint_gb": 22, "engine": "llamacpp",
+                                  "thinking_off": INKLING["thinking_off"], "attributes": {"class": "llm"}}]))
+    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units), "HARMONY_DEMAND_LOG_DIR": str(tmp_path / "demand"),
+                       "HARMONY_UNIT_COSTS_FILE": str(tmp_path / "unit-costs.jsonl")})
+    here = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+    spec = importlib.util.spec_from_file_location("harmony_llm_server_thinking", here)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["harmony_llm_server_thinking"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as e:  # same guard as the other server-import tests
+        import pytest
+        pytest.skip(f"harmony-llm server not importable here: {e}")
+    assert module.SPECS["inkling_mini"]["thinking_off"] == INKLING["thinking_off"]

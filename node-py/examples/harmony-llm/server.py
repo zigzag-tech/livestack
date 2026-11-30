@@ -198,6 +198,9 @@ def _unit_specs() -> "list[dict]":
             # Strata placement knobs (root checkout, `family/size` or a direct
             # .gguf path), read by engines/strata.py and ignored elsewhere.
             "strata_root": str(spec.get("strata_root") or ""),
+            # How this unit's model spells "thinking off" (engines.model_dialect).
+            # Dropped here, the key never reached a request (2026-12-01).
+            "thinking_off": dict(spec.get("thinking_off") or {}),
             "strata_model": str(spec.get("strata_model") or ""),
             # A vLLM unit's own `vllm` executable (engines/vllm.py), for a model that
             # needs a newer vLLM than the node's venv; empty = the node's.
