@@ -401,6 +401,9 @@ its unit carries `"thinking_off": {"chat_template_kwargs": {"reasoning_effort":
 "none"}, "thinking_budget_tokens": 1024}`. llama.cpp then ends the thinking
 after 1024 tokens (the prompt answered in 45 s). A budget of 0 made the model
 loop on empty thinking blocks, so it is never 0 (2026-11-30).
+Cut off at the budget without a word, about one answer in four came back empty;
+its unit also sets `"reasoning_budget_message": "Thinking time is over. Write
+the final answer now."`, which llama.cpp injects before ending the thinking.
 
 Callers say `require:class=embed`, or nothing at all — `class=embed` is derived
 from the `/v1/embeddings` path exactly as `class=llm` is derived from
