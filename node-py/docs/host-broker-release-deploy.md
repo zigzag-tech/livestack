@@ -342,5 +342,8 @@ pane-ask `hostId` are separate; restore them from their backups.
   applied as a patch to a copy, `…-saturated-selfview-thinking`. It is started by the drop-in
   `harmony-llm.service.d/zzzzzzzz-thinking.conf`, and every Inkling-2-Mini unit in `/etc/harmony/llm-units.json` got
   `"thinking_off": {"reasoning_effort": "none"}` (backup `.before-thinking-off-20261130`).
+- Same day, after that proved too weak on long prompts: `thinking_off` became request fields, and the Inkling units
+  carry `{"chat_template_kwargs": {"reasoning_effort": "none"}, "thinking_budget_tokens": 1024}`. The patched
+  `engines/__init__.py` in the `-thinking` copies was replaced with this version.
 - Pending: zz-tower's `inkling_mini` (the picture critic). It gets the same patch, drop-in and unit key once histo's
   picture repaint stops using it.

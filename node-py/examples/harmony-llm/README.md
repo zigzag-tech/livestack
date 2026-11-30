@@ -390,16 +390,17 @@ hand-declared `"class": "llm"` beside `--task embed` is an attribute that lies:
 it matches a chat request and the unit then refuses it.
 
 Turning thinking OFF is a parameter every caller spells one way,
-`chat_template_kwargs: {"enable_thinking": false}`, but not every model's chat
-template reads that switch. A unit whose template spells it otherwise declares
-the spelling as `thinking_off`, and Harmony adds it to any request that turns
-thinking off (`engines.model_dialect`; a kwarg the caller set itself wins).
-Inkling-2-Mini reads only `reasoning_effort` and defaults to 0.9, so its unit
-carries `"thinking_off": {"reasoning_effort": "none"}`; without it a "no
-thinking" story request took a median 2382 completion tokens over five seeds
-(up to 3794), against 1463 (up to 1961) with it (2026-11-30). The effort is a
-hint, not a hard switch: the model still reasons, less and more evenly, so a
-caller still needs a token budget with room for that reasoning.
+`chat_template_kwargs: {"enable_thinking": false}`, but not every model reads
+that switch. A unit whose model spells it otherwise declares the spelling as
+`thinking_off`: request fields Harmony adds to any request that turns thinking
+off (`engines.model_dialect`). `chat_template_kwargs` in it merge into the
+caller's; other fields are set unless the caller set them; the caller wins.
+Inkling-2-Mini always reasons, and its template reads only `reasoning_effort`.
+Effort "none" alone still reasoned past 16000 tokens on a long story prompt, so
+its unit carries `"thinking_off": {"chat_template_kwargs": {"reasoning_effort":
+"none"}, "thinking_budget_tokens": 1024}`. llama.cpp then ends the thinking
+after 1024 tokens (the prompt answered in 45 s). A budget of 0 made the model
+loop on empty thinking blocks, so it is never 0 (2026-11-30).
 
 Callers say `require:class=embed`, or nothing at all — `class=embed` is derived
 from the `/v1/embeddings` path exactly as `class=llm` is derived from
