@@ -345,5 +345,7 @@ pane-ask `hostId` are separate; restore them from their backups.
 - Same day, after that proved too weak on long prompts: `thinking_off` became request fields, and the Inkling units
   carry `{"chat_template_kwargs": {"reasoning_effort": "none"}, "thinking_budget_tokens": 1024}`. The patched
   `engines/__init__.py` in the `-thinking` copies was replaced with this version.
-- Pending: zz-tower's `inkling_mini` (the picture critic). It gets the same patch, drop-in and unit key once histo's
-  picture repaint stops using it.
+- zz-tower (`facade-fa0405ce-…-saturated-selfview-thinking`, drop-in `zzzzzzzzzz-thinking.conf`) got it on 2026-12-01
+  without waiting for the repaint: requests the other nodes could not place were routed to its inkling, uncapped.
+- 31adad91 is on all three: the unit loader had dropped `thinking_off`, so nothing was translated until then. Verified
+  through whitby's Harmony on the 10k-character story prompt: 1705 tokens and 58 s (12000 tokens, no answer, before).
