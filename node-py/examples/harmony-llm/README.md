@@ -389,6 +389,16 @@ pooling answers `/v1/chat/completions` with a 400 and vice versa, so a
 hand-declared `"class": "llm"` beside `--task embed` is an attribute that lies:
 it matches a chat request and the unit then refuses it.
 
+Turning thinking OFF is a parameter every caller spells one way,
+`chat_template_kwargs: {"enable_thinking": false}`, but not every model's chat
+template reads that switch. A unit whose template spells it otherwise declares
+the spelling as `thinking_off`, and Harmony adds it to any request that turns
+thinking off (`engines.model_dialect`; a kwarg the caller set itself wins).
+Inkling-2-Mini reads only `reasoning_effort` and defaults to 0.9, so its unit
+carries `"thinking_off": {"reasoning_effort": "none"}`; without it a "no
+thinking" story request reasoned for 3595 tokens and 108 s, against 617 tokens
+and 18 s (2026-11-30).
+
 Callers say `require:class=embed`, or nothing at all — `class=embed` is derived
 from the `/v1/embeddings` path exactly as `class=llm` is derived from
 `/chat/completions`, so an ordinary OpenAI embeddings call routes correctly with

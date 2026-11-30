@@ -52,6 +52,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 from engines import engine_for as _engine_for          # noqa: E402
+from engines import model_dialect as _model_dialect      # noqa: E402
 from engines import vllm as _vllm_engine               # noqa: E402
 from selection import unit_inventory as _unit_inventory  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_nodes,  # noqa: E402
@@ -2699,6 +2700,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # (llama.cpp: structured_outputs.choice -> a wider top_logprobs). Only for our
     # own engine: a peer or fleet target translates for its own.
     if not elsewhere and not fleet_target and unit in SPECS:
+        # The model's own spelling of the request first (its template's thinking
+        # switch), then the engine's.
+        body = _model_dialect(SPECS[unit], path, body)
         body = _engine_for(SPECS[unit]).prepare_request(SPECS[unit], path, body)
 
     headers = {k: v for k, v in request.headers.items()
