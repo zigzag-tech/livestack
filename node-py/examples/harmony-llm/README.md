@@ -396,8 +396,10 @@ the spelling as `thinking_off`, and Harmony adds it to any request that turns
 thinking off (`engines.model_dialect`; a kwarg the caller set itself wins).
 Inkling-2-Mini reads only `reasoning_effort` and defaults to 0.9, so its unit
 carries `"thinking_off": {"reasoning_effort": "none"}`; without it a "no
-thinking" story request reasoned for 3595 tokens and 108 s, against 617 tokens
-and 18 s (2026-11-30).
+thinking" story request took a median 2382 completion tokens over five seeds
+(up to 3794), against 1463 (up to 1961) with it (2026-11-30). The effort is a
+hint, not a hard switch: the model still reasons, less and more evenly, so a
+caller still needs a token budget with room for that reasoning.
 
 Callers say `require:class=embed`, or nothing at all — `class=embed` is derived
 from the `/v1/embeddings` path exactly as `class=llm` is derived from

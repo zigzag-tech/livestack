@@ -162,9 +162,10 @@ def model_dialect(spec: Mapping, path: str, body: bytes) -> bytes:
     engine. Callers say ``chat_template_kwargs.enable_thinking: false`` (the
     vLLM/Qwen spelling); a template that reads another switch never sees it.
     Inkling-2-Mini reads only ``reasoning_effort`` and defaults to 0.9, so a
-    request asking for no thinking reasoned at near full effort: 3595 tokens
-    and 108 s for a 180-word story, against 617 and 18 s at "none"
-    (2026-11-30), and long prompts ran out of tokens before any answer.
+    request asking for no thinking reasoned at near full effort: over five
+    seeds a 180-word story took a median 2382 completion tokens (up to 3794)
+    against 1463 (up to 1961) at "none" (2026-11-30). The effort is a hint to
+    the model, not a hard switch: it still reasons, less and more evenly.
 
     A unit declares its template's spelling as ``thinking_off`` (template
     kwargs, e.g. ``{"reasoning_effort": "none"}``); when a request turns
