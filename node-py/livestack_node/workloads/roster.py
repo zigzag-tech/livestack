@@ -64,6 +64,9 @@ def _about(spec):
 
 def _reasons(entry, fresh_seconds):
     """Why a worker would not take a new job now; empty means it would."""
+    refusal = entry.get('policy_refusal')
+    if refusal and not entry['connected']:
+        return [f"refused_by_policy: {refusal['code']}"]
     if not entry['registered']:
         return ['never_registered']
     reasons = []
@@ -99,7 +102,12 @@ def _disagreements(entries):
     found = []
     for entry in entries:
         name = entry['id']
-        if entry['configured'] and not entry['registered']:
+        refusal = entry.get('policy_refusal')
+        if refusal and not entry['connected']:
+            found.append(dict(worker=name, kind='refused_by_policy',
+                              detail=f"its worker/report is refused {refusal['code']} (last refusal "
+                                     f"{int(refusal['age_s'])}s ago); it is alive but cannot register"))
+        elif entry['configured'] and not entry['registered']:
             found.append(dict(worker=name, kind='configured_never_registered',
                               detail='principal is configured on the authority but this worker has never reported'))
         elif entry['configured'] and not entry['connected']:
@@ -335,11 +343,39 @@ def _warnings(entries, queue, queue_bound=None):
                                   detail=f"{job['describe']}: authority verdict: {verdict}" if verdict else job['describe']))
     for worker, jobs in sorted(silent.items()):
         entry = by_id[worker]
-        found.append(dict(kind='silent_while_work_waits', worker=worker, host=entry['host'],
-                          waiting_jobs=len(jobs), waited_s=max(job['age_s'] for job in jobs),
-                          detail=f"no report for {int(entry['last_seen_age_s'] or 0)}s while {len(jobs)} queued job(s) "
-                                 f"it serves wait; its unit may still read active on the host (see its worker.log)"))
+        refusal = entry.get('policy_refusal')
+        found.append(dict(kind='refused_while_work_waits' if refusal else 'silent_while_work_waits', worker=worker,
+                          host=entry['host'], waiting_jobs=len(jobs), waited_s=max(job['age_s'] for job in jobs),
+                          detail=(f"its worker/report is refused {refusal['code']} while {len(jobs)} queued job(s) it "
+                                  "serves wait" if refusal else
+                                  f"no report for {int(entry['last_seen_age_s'] or 0)}s while {len(jobs)} queued job(s) "
+                                  f"it serves wait; its unit may still read active on the host (see its worker.log)")))
     return found
+
+
+def _policy_warnings(policy, entries):
+    """Fleet-level: the compilation policy is about to expire, or already refuses every decision.
+
+    Not tied to one worker (`worker` is None). `expiring` starts EXPIRY_WARN_SECONDS ahead so an
+    operator renews it before the 403s start; once it is unusable the warning names the refused workers."""
+    if not policy or policy['state'] == 'ok':
+        return []
+    refused = sorted(e['id'] for e in entries if e.get('policy_refusal') and not e['connected'])
+    where = f"{policy['path']} revision {policy['revision']}"
+    if policy['state'] == 'expiring':
+        hours = policy['expires_in_s'] / 3600
+        return [dict(kind='compilation_policy_expiring', worker=None, host=None, expires=policy['expires'],
+                     expires_in_s=policy['expires_in_s'],
+                     detail=f"{where} expires in {hours:.1f}h; at expiry every worker/report on a compilation host "
+                            "is refused 403 compilation_policy_expired. Renew it (livestack HARMONY.md, "
+                            "\"Compilation policy\")")]
+    state = 'compilation_policy_expired' if policy['state'] == 'expired' else policy['state']
+    since = (f" {-policy['expires_in_s'] / 3600:.1f}h ago" if policy['state'] == 'expired' else '')
+    return [dict(kind='compilation_policy_unusable', worker=None, host=None, state=policy['state'],
+                 refused_workers=refused,
+                 detail=f"{where}: {state}{since}; every compilation decision and every worker/report on a "
+                        f"compilation host is refused ({len(refused)} worker(s) refused: {', '.join(refused[:8]) or 'none yet'}"
+                        f"{' ...' if len(refused) > 8 else ''}). Renew it (livestack HARMONY.md, \"Compilation policy\")")]
 
 
 def build(store, principals):
@@ -399,6 +435,11 @@ def build(store, principals):
             cpu_signal=report.get('cpu_signal'),
             unit=report.get('unit'),
         )
+        refusal = store.policy_refusals.get(worker)
+        if refusal and (not row or refusal['at'] >= row['seen']):
+            entry['policy_refusal'] = dict(code=refusal['code'], age_s=_age(now, refusal['at']))
+            if not connected:
+                entry['state'] = 'refused'
         reasons = _reasons(entry, fresh)
         entry['eligible'] = not reasons and connected
         entry['ineligible_reasons'] = reasons
@@ -411,5 +452,8 @@ def build(store, principals):
         info = planned.get(entry['id'], {})
         entry['unit_state'] = info.get('unit_state', 'undeclared')
         entry['unit_desired'] = info.get('desired')
+    policy = store.compilation_policy.status(now) if store.compilation_policy is not None else None
     return dict(now=round(now, 3), fresh_seconds=fresh, workers=entries, disagreements=_disagreements(entries),
-                queue=queue, warnings=_warnings(entries, queue, store.limits.max_queue_age_seconds), resource_audit=store.resource_audit())
+                queue=queue, compilation_policy=policy,
+                warnings=_policy_warnings(policy, entries) + _warnings(entries, queue, store.limits.max_queue_age_seconds),
+                resource_audit=store.resource_audit())
