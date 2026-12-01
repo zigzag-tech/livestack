@@ -906,6 +906,56 @@ silent, registered but not configured, a strict-subset handler list versus a sam
 peer, `*handler_release` label skew between same-host peers, and failed handler
 activation. No token or secret leaves the authority. Code: `workloads/roster.py`.
 
+## Compilation policy: expiry, warnings and renewal
+
+The authority config key `compilation_policy` names an operator-owned JSON file (on the fleet authority host:
+`/etc/livestack/compilation-policy.json`, root-owned, mode 0644). Its shape is fixed (`workloads/compilation_policy.py`):
+`{version: 1, revision, expires, hosts: {physical host: [classes]}, enrollments: {enrolled host id: physical host}}`.
+`expires` is a Unix time and is deliberate operator control: a grant that nobody re-reads lapses on its own. The file
+is re-read on every decision and every `worker/report`, so an edit takes effect at once; **never restart the authority
+to apply it.**
+
+**What expiry stops.** From `expires` on, every decision that needs the policy is refused `403
+compilation_policy_expired`, including `worker/report` from every worker on an enrolled (non-remote) host, whatever
+handlers it serves. Those workers stop being fresh, log `worker waiting after WorkloadError: compilation_policy_expired`,
+exit 71 and are restarted by systemd. Queued work they serve waits. This happened on 2026-10-31 and again on
+2026-12-01 (about 9.5 h of branch gates stuck `queued`, attempts 0, with nothing naming the cause).
+
+**How it is surfaced (since 2026-12-01).** `CompilationPolicy.status(now)` reports `ok`, `expiring` (within
+`EXPIRY_WARN_SECONDS`, 3 days), `expired`, or the refusal code of an unreadable file, with the revision and expiry
+whenever the file parsed. The roster (`GET /v1/workloads/workers`) carries it as `compilation_policy` and adds a
+fleet-level warning (`worker: null`): `compilation_policy_expiring` with `expires_in_s`, then
+`compilation_policy_unusable` with `refused_workers`. The authority remembers each worker's last refused report (in
+memory, cleared by its next accepted one), so a refused worker reads `state: refused`, `ineligible_reasons:
+["refused_by_policy: <code>"]`, disagreement `refused_by_policy` and, while jobs it serves wait,
+`refused_while_work_waits` instead of `silent`. A queued job read back with no placement verdict says
+`not placed: no worker has claimed; compilation policy ... is expired`, and placement's "no fresh worker" reasons carry
+the same suffix. Consumers: benchday `scripts/harmony-roster.mjs` (WARNINGS) and xc-setup's fleet-drift report, which
+pushes it to the owner's phone.
+
+**Who renews it, and how.** The fleet owner (operator) renews it; an agent may renew it only when the owner has asked,
+and never changes `hosts` or `enrollments` while doing so. Renewal = a new `revision` and a later `expires`, nothing
+else. Keep the old file as a dated backup and replace atomically (same directory, so the rename never exposes a partial
+file; the authority refuses symlinks and group/world-writable files):
+
+```
+cd /etc/livestack
+sudo cp -p compilation-policy.json compilation-policy.json.bak-$(date -u +%Y%m%d)
+sudo python3 -I - <<'PY'
+import json, os, time
+p = '/etc/livestack/compilation-policy.json'
+v = json.load(open(p))
+v['expires'] = int(time.time() + 14 * 86400)                  # the renewal period the owner chose
+v['revision'] = 'benchday-compilation-%s-renew' % time.strftime('%Y%m%d', time.gmtime())
+open(p + '.new', 'w').write(json.dumps(v, indent=2) + '\n')
+os.chmod(p + '.new', 0o644)
+os.replace(p + '.new', p)
+PY
+```
+
+Verify: the roster's `compilation_policy.state` reads `ok` with the new revision, and refused workers register again
+within their retry interval (no restart). Renew when the `compilation_policy_expiring` warning appears, not after.
+
 ## Work scopes, causes and blockers (2026-10-08)
 
 A submitter that wants its jobs to die with it names a scope: schema-4 `scope: {key, lease_seconds?}` on `POST /v1/workloads/jobs`

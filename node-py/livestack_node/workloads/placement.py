@@ -325,6 +325,20 @@ def _pressure(view):
     return None
 
 
+def _policy_cause(policy, now):
+    """Why no worker is fresh, when the compilation policy is the cause: an unusable policy refuses every
+    worker/report on a compilation host (store.register), so those workers simply stop being fresh and the job
+    would otherwise wait under "no fresh worker" with nothing naming why (2026-12-01, ~9.5 h). Only read on this
+    already-failing branch."""
+    if policy is None:
+        return ''
+    status = policy.status(now)
+    if status['state'] in ('ok', 'expiring'):
+        return ''
+    return (f"; compilation policy {status['path']} is {status['state']} (revision {status['revision']}): "
+            "workers on compilation hosts are refused at report")
+
+
 def _compilation_refusal(policy, worker, spec, now):
     if policy is None or not policy.required(spec['handler']):
         return None
@@ -823,14 +837,14 @@ def place(db, now, limits, principals=None, compilation_policy=None, *, only_job
         if not grants:
             hosts = {w["id"]: w["host"] for w in workers}
             if not workers:
-                reason = "no fresh, reconciled worker"
+                reason = "no fresh, reconciled worker" + _policy_cause(compilation_policy, now)
                 blockers = [dict(code="no_workers", detail=reason)]
             elif not compatible and spec.get('handler_release'):
                 reason = (f"no fresh worker advertises release {spec['handler_release']['release_digest']} "
                           f"for handler {spec['handler']}")
                 blockers = [dict(code="release_incompatible" if handler_workers else "handler_not_advertised", detail=reason)]
             elif not compatible:
-                reason = f"no fresh worker advertises handler {spec['handler']}"
+                reason = f"no fresh worker advertises handler {spec['handler']}" + _policy_cause(compilation_policy, now)
                 blockers = [dict(code="handler_not_advertised", detail=reason)]
             elif handler_workers and not compatible:
                 reason = f"no fresh worker advertises handler {spec['handler']}"

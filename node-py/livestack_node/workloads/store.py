@@ -94,6 +94,11 @@ class WorkloadStore:
         self.limits = limits or Limits()
         self.clock = clock
         self.compilation_policy = compilation_policy
+        # worker id -> the policy refusal of its LAST worker/report (cleared by the next accepted one), so the
+        # roster says "refused by policy" instead of "silent". Keyed by the authenticated worker principal, so
+        # it is bounded by the configured worker count; in memory because a refused worker re-reports within
+        # its retry interval of an authority restart.
+        self.policy_refusals = {}
         self.execution_providers = dict(execution_providers or {})
         self.remote_hosts = dict(remote_hosts or {})
         self.environment_handlers = self.parse_environment_handlers(environment_handlers, self.handlers)
@@ -505,6 +510,13 @@ class WorkloadStore:
         if result["cause"] is None and result["state"] in TERMINAL:
             # A row ended before causes existed says so; it is not `unknown`.
             result["cause_reason"] = "predates_causes"
+        if result["state"] == "queued" and not result.get("reason") and self.compilation_policy is not None:
+            # Placement runs only when a fresh worker claims, so a job whose workers are all refused at report by
+            # an unusable compilation policy would wait with no verdict at all. Name the cause instead.
+            from .placement import _policy_cause
+            cause = _policy_cause(self.compilation_policy, self.clock())
+            if cause:
+                result["reason"] = "not placed: no worker has claimed" + cause
         result["placement"] = json.loads(result["placement"]) if result.get("placement") else None
         # What placement avoids on a retry, and what a caller creating the
         # NEXT job after this one failed carries forward. None unless the last
@@ -905,7 +917,12 @@ class WorkloadStore:
         for value, field in ((worker_id, "worker"), (host_id, "host"), (boot, "boot")):
             name(value, field)
         if self.compilation_policy is not None and host_id not in self.remote_hosts.values():
-            host_id = self.compilation_policy.physical_host(host_id, self.clock())
+            try:
+                host_id = self.compilation_policy.physical_host(host_id, self.clock())
+            except WorkloadError as error:
+                self.policy_refusals[worker_id] = dict(code=str(error), at=self.clock(), host=host_id)
+                raise
+            self.policy_refusals.pop(worker_id, None)
         if not isinstance(report, dict) or set(report) - {"capacity", "available", "labels", "handlers", "ready", "host",
                                                           "environment_profiles", "environment_replicas", "handler_inventory",
                                                           "handler_activation_failures", "handler_gc_receipts",
