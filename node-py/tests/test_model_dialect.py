@@ -56,3 +56,27 @@ def test_the_server_keeps_a_units_thinking_off(tmp_path):
         import pytest
         pytest.skip(f"harmony-llm server not importable here: {e}")
     assert module.SPECS["inkling_mini"]["thinking_off"] == INKLING["thinking_off"]
+
+
+def test_an_always_reasoning_unit_gets_its_reasoning_budget_on_top_of_the_callers_limit():
+    # zz-whitby 2026-12-02: Inkling asked for no thinking at max_tokens 40 spent all 40 on
+    # reasoning_content and returned empty `content`. Its budget now comes on top.
+    out = json.loads(model_dialect(INKLING, "chat/completions",
+                                   _body(chat_template_kwargs={"enable_thinking": False}, max_tokens=40)))
+    assert out["max_tokens"] == 40 + 1024
+    out = json.loads(model_dialect(INKLING, "chat/completions",
+                                   _body(chat_template_kwargs={"enable_thinking": False},
+                                         max_completion_tokens=40)))
+    assert out["max_completion_tokens"] == 1064
+
+
+def test_thinking_off_is_a_capability_a_request_implies():
+    from engines import can_think_off
+    from request_language import derived_requirements
+    asked = {"messages": [{"role": "user", "content": "hi"}],
+             "chat_template_kwargs": {"enable_thinking": False}}
+    assert derived_requirements("chat/completions", asked)["thinking_off"] is True
+    assert "thinking_off" not in derived_requirements("chat/completions", {"messages": []})
+    assert can_think_off(INKLING, {"thinking": True}) is False        # budget only
+    assert can_think_off({"name": "qwen"}, {"thinking": True}) is True  # the template switch
+    assert can_think_off(INKLING, {"thinking": False}) is True        # never thinks

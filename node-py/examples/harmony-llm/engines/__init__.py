@@ -173,6 +173,26 @@ class Engine:
         return ""
 
 
+# Request fields that only SHORTEN a model's reasoning. A unit whose way of turning
+# thinking off is one of these cannot turn it off: it still reasons, and a small
+# max_tokens is spent on reasoning_content (Inkling-2-Mini, `content` empty at
+# max_tokens 40 with enable_thinking false, zz-whitby 2026-12-02).
+THINKING_BUDGET_FIELDS = frozenset({"thinking_budget_tokens", "reasoning_budget",
+                                    "reasoning_budget_tokens"})
+
+
+def can_think_off(spec: Mapping, attrs: Mapping) -> bool:
+    """Can this unit answer WITHOUT reasoning when a request says
+    `enable_thinking: false`? A unit that does not think can; a thinking unit can
+    unless its declared `thinking_off` only budgets the reasoning. Derived, never
+    declared: it is the capability a request's `enable_thinking: false` implies
+    (request_language.derived_requirements), as `thinking` is for `true`."""
+    if not attrs.get("thinking"):
+        return True
+    off = spec.get("thinking_off")
+    return not (isinstance(off, Mapping) and THINKING_BUDGET_FIELDS & set(off))
+
+
 def model_dialect(spec: Mapping, path: str, body: bytes) -> bytes:
     """The request as THIS MODEL must receive it, whatever the engine. Callers
     say ``chat_template_kwargs.enable_thinking: false`` (the vLLM/Qwen
@@ -207,6 +227,15 @@ def model_dialect(spec: Mapping, path: str, body: bytes) -> bytes:
             req["chat_template_kwargs"] = {**value, **kw}
         else:
             req.setdefault(key, value)
+    # A unit that can only BUDGET its reasoning still reasons (`can_think_off`), and the
+    # reasoning comes out of the same token allowance. The caller's limit was meant for
+    # the answer: add the budget to it, so a named unit asked for no thinking still
+    # answers instead of returning empty `content` (Inkling at max_tokens 40).
+    budget = next((off[k] for k in THINKING_BUDGET_FIELDS if k in off), None)
+    if isinstance(budget, (int, float)) and budget > 0:
+        for limit in ("max_tokens", "max_completion_tokens"):
+            if isinstance(req.get(limit), int) and req[limit] > 0:
+                req[limit] = req[limit] + int(budget)
     return json.dumps(req).encode()
 
 

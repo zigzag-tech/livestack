@@ -2424,3 +2424,16 @@ revision, so editing it and redeploying the broker updates every agent.
 `HARMONY_MCP_VIEWS` merges other brokers' `/fleet` (the cn broker seeds only
 LLM/embed nodes; image, OCR and speech nodes announce to na). Code:
 `node-py/livestack_node/fleet_mcp.py`.
+
+## Thinking off is a capability too (2026-12-02)
+
+`enable_thinking: true` implies the `thinking` capability (a unit that separates its
+reasoning). `enable_thinking: false` now implies `thinking_off`: a unit that can answer
+WITHOUT reasoning. It is derived per unit (`engines.can_think_off`): a unit that does not
+think has it; a thinking unit has it unless its `thinking_off` dialect only budgets the
+reasoning (`thinking_budget_tokens`, as Inkling-2-Mini's does: it always reasons). Asked for
+no thinking at `max_tokens: 40`, Inkling spent all 40 on `reasoning_content` and returned
+empty `content` with HTTP 200 (zz-whitby). A requirement now routes such a request to a unit
+that can stop thinking, or refuses it ("nothing satisfies"); a caller that NAMES an
+always-reasoning unit still gets it, with the reasoning budget added to its `max_tokens` so
+the answer is not starved. `thinking_off` is not part of a unit's identity across nodes.
