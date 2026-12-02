@@ -83,6 +83,46 @@ def gpu_inventory(machine):
     return cards
 
 
+def gpu_process_memory():
+    """`[(pid, used_bytes, gpu_uuid)]` for every compute process on this host's NVIDIA
+    cards, from the driver's per-process accounting (nvidia-smi; no CUDA in the facade)."""
+    out = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory,gpu_uuid',
+                          '--format=csv,noheader,nounits'],
+                         capture_output=True, text=True, timeout=10, check=True).stdout
+    rows = []
+    for line in out.strip().splitlines():
+        try:
+            pid, used, uuid_ = (v.strip() for v in line.split(','))
+            rows.append((int(pid), int(used) * 1048576, uuid_))
+        except ValueError:
+            continue
+    return rows
+
+
+def process_tree(pid):
+    """``pid`` and every descendant, from /proc."""
+    seen, todo = set(), [int(pid)]
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            for task in os.listdir(f'/proc/{p}/task'):
+                try:
+                    with open(f'/proc/{p}/task/{task}/children') as fh:
+                        todo.extend(int(c) for c in fh.read().split())
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return seen
+
+
+# A measured hold this far above the footprint is news (raise it); below, noise.
+MEASURE_TOLERANCE_BYTES = 512 * 1048576
+
+
 def probe_units(config):
     """`config` with its declared `units` cut to the ones the worker says can load here.
 
@@ -187,11 +227,12 @@ def declared_vram(row):
     return int(fp or 0) if not isinstance(fp, bool) else 0
 
 
-def with_need(row, needed):
-    """`row` with its VRAM footprint raised to `needed`, labelled `worker-need`."""
+def with_need(row, needed, source='worker-need'):
+    """`row` with its VRAM footprint raised to `needed`, labelled with where it came from:
+    `worker-need` (a refused grant said so) or `measured-load` (the driver measured it)."""
     fp = row.get('footprint')
     row['footprint'] = {**(fp if isinstance(fp, dict) else {}), 'vram_bytes': int(needed)}
-    row['footprint_source'] = 'worker-need'
+    row['footprint_source'] = source
     return row
 
 
@@ -212,7 +253,8 @@ class ProcessNode:
             for kind, entry in json.loads(needs_path(self.config).read_text()).items():
                 if kind in self.rows and entry.get('declared') == declared_vram(self.rows[kind]):
                     self.needs[kind] = entry
-                    with_need(self.rows[kind], entry['vram_bytes'])
+                    with_need(self.rows[kind], entry['vram_bytes'],
+                              entry.get('source', 'worker-need'))
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
         self.process = None
@@ -499,7 +541,55 @@ class ProcessNode:
         finally:
             self.warming = None
 
-    def learn_need(self, unit, needs):
+    def measure_vram(self):
+        """{device_id: bytes} the worker's process tree holds on each card now, measured
+        by the driver; {} when it cannot be read (no worker, no cards, no nvidia-smi)."""
+        if not self._alive() or self.cards is None:
+            return {}
+        try:
+            pids = process_tree(self.process.pid)
+            by_uuid = {c['uuid']: d for d, c in self.cards.items()}
+            held = {}
+            for pid, used, uuid_ in gpu_process_memory():
+                if pid in pids and uuid_ in by_uuid:
+                    held[by_uuid[uuid_]] = held.get(by_uuid[uuid_], 0) + used
+            return held
+        except Exception:
+            return {}
+
+    def note_measured_hold(self):
+        """MEASURED FOOTPRINTS, first step (openspec harmony-fleet-units-measured-footprints-drain,
+        task 1.2/1.3): while a unit is resident, what its worker holds on each card is read from
+        the driver and kept as the per-card peak. The split's shares report that peak (never less
+        than the grant's share), and a total above the footprint raises it (`measured-load`,
+        kept like a learned need). FLUX depth declared 38 GB and held 41.5 GB across two cards
+        (2026-12-02): the 6.2 GiB it held beyond its share showed as a foreign tenant."""
+        if len(self.resident) != 1:
+            return
+        unit = next(iter(self.resident))
+        now = time.monotonic()
+        if now - getattr(self, '_measured_at', 0.0) < 10:
+            return
+        self._measured_at = now
+        held = self.measure_vram()
+        if not held:
+            return
+        peak = getattr(self, 'hold_peak', {})
+        if getattr(self, '_peak_of', None) != (unit, tuple(self.devices)):
+            peak, self._peak_of = {}, (unit, tuple(self.devices))
+        for d, b in held.items():
+            peak[d] = max(peak.get(d, 0), b)
+        self.hold_peak = peak
+        if len(self.devices) > 1:
+            self.shares = {d: {**dict(self.shares.get(d) or {}),
+                               'vram_bytes': max(float((self.shares.get(d) or {}).get('vram_bytes', 0)),
+                                                 float(peak.get(d, 0)))}
+                           for d in self.devices}
+        total = sum(peak.values())
+        if total > declared_vram(self.rows[unit]) + MEASURE_TOLERANCE_BYTES:
+            self.learn_need(unit, {'vram_bytes': total}, source='measured-load')
+
+    def learn_need(self, unit, needs, source='worker-need'):
         """The worker refused a grant as too small and said what the unit needs: raise the
         unit's footprint to it (never lower it), so the broker plans the next grant for the
         real need, and remember it across restarts. Returns whether it rose.
@@ -512,8 +602,8 @@ class ProcessNode:
         if needed <= declared_vram(row):
             return False
         declared = self.needs.get(unit, {}).get('declared', declared_vram(row))
-        with_need(row, needed)
-        self.needs[unit] = {'declared': declared, 'vram_bytes': needed}
+        with_need(row, needed, source)
+        self.needs[unit] = {'declared': declared, 'vram_bytes': needed, 'source': source}
         self.need_learned_at = time.monotonic()
         log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
                     unit, needed, declared)
@@ -753,6 +843,7 @@ class ProcessNode:
             measured = worker_host_bytes(self.process.pid)
             if measured:
                 self.host_ram_peak = max(getattr(self, 'host_ram_peak', 0), measured)
+            await asyncio.get_running_loop().run_in_executor(None, self.note_measured_hold)
         rows=[]
         for name, original in self.rows.items():
             row = copy.deepcopy(original)

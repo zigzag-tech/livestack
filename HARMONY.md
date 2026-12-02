@@ -397,6 +397,15 @@ commit on a 62 GB host with 47 GiB available and swap to spare (2026-12-02 11:00
 and the flash_next eviction made for it was wasted. Measuring host RAM properly is part of
 the measured-footprints proposal.
 
+**Measured footprints, first step.** A process node (the FLUX depth facade) reads what its
+worker's process tree holds on each card from the driver (nvidia-smi per-process) while a
+unit is resident, keeps the per-card peak, reports it as the split's `shares` (never less
+than the grant's share), and raises the unit's footprint to the total when it exceeds the
+declaration (`footprint_source: measured-load`, kept in `needs-<node>.json` while the
+declaration stands). FLUX depth declared 38 GB and held 41.5 GB; the 6.2 GiB beyond its
+share had been booked as a foreign tenant. The rest of the measured-footprints proposal
+(host RAM peak, pinned memory, shape keys) is open.
+
 ### Eviction is priced in seconds
 
 `planner._protected` weighs an eviction's cost against the deadline (wait budget) of the
