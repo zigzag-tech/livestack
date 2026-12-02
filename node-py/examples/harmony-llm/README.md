@@ -377,6 +377,30 @@ zz-whitby's and zz-leaky's host brokers got bcb4ef6f and 31acf48d the same day (
 livestack-e2bd4810-trial), and their harmony-llm the `stopped` report and the admission
 wait; a request straight after the restart no longer meets a remembered residency floor.
 
+**When to wait, and when to refuse (2026-12-02).** be51d407 offered the caller's
+`harmony_max_wait_s` to every admission, so `require:class=llm,params_b=[100000,]` hung
+120 s+ instead of a quick 503. The rules now:
+
+- **Nothing ever declared meets the need: refuse at once** (503, nothing satisfies). Admission
+  waits only for a need one of this node's own units meets (0a200438); another host's units
+  are reached by fleet routing first.
+- **A node that meets it is missing from the live fleet view** (restarting, re-announcing):
+  `fleet_route` remembers every node row for REMEMBER_S (15 min), and when only a remembered
+  node meets the need, the request waits for it within its budget, re-reading the view (647d42d6).
+- **The view says warm, the node just restarted**: its `409 route_stale/not_resident` with no
+  other target now sends it the request cold, so it may load (2b3ad041), instead of route_failed.
+- **The card filled between grant and start**: Strata raises `NoRoom` instead of starting into
+  it, and the request asks the broker for room again within its budget (6a8d8859).
+
+Verified through zz-whitby: the impossible need 503 in 0.6 s; a need waiting for room on a
+held card served after the hold ended (66 s); a request sent as zz-leaky restarted served in
+8 s. Deployed on zz-whitby, zz-leaky and xc-tower-ubuntu (xc-setup 3619b3c).
+
+**Open: GPU1 thrash on xc-tower-ubuntu.** flash_next (22 GB, exclusive) and
+drama3_unconditioned (19 GB TTS, priority 25) both have only GPU1 and both are in demand during
+a story run; the broker swaps them every minute or so (flash_next evicted 2 s after a 57 s
+load, before serving). NoRoom stops the doomed starts, but each swap is a full reload.
+
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
 `require:class=llm,family=qwen,params_b=[20,30)` and never learned a unit name;
