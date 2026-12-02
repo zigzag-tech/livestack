@@ -380,6 +380,9 @@ class HostBroker:
         # depth split whose primary was that same card. The dispatch itself stays
         # outside: a warm can take minutes, and a node it reaches may admit back.
         self._plan_lock = threading.Lock()
+        # (kind, device) of loads this broker is still committing or sending: their
+        # node has not been asked yet, so its "not loading" is not news (`settled`).
+        self._dispatching: set = set()
         # peer key -> its last successful units/placements read (see
         # `_remembered_peer`): a peer that stops answering must not read as a
         # peer that stopped holding.
@@ -1504,7 +1507,7 @@ class HostBroker:
                 del self._in_flight[key]            # the load finished
                 self.reservations.arrived(key[0], key[1], now - at)
                 continue
-            if key in settled and now - at > IN_FLIGHT_SETTLE_S:
+            if key in settled and now - at > IN_FLIGHT_SETTLE_S and key not in self._dispatching:
                 # The node that starts and stops the worker says no load is running
                 # and the unit is not there: the load ended without arriving (the
                 # warm failed after this broker stopped waiting on it). Kept, it held
@@ -2250,6 +2253,31 @@ class HostBroker:
             raise
         refused: Dict[str, str] = {}
         for ld, peer in loads:
+            if peer is not None:
+                self._dispatching.update((ld.kind, d) for d in ld.devices or (ld.device_id,))
+        try:
+            self._dispatch_loads(loads, world, refused)
+        finally:
+            for ld, _peer in loads:
+                self._dispatching.difference_update((ld.kind, d) for d in ld.devices or (ld.device_id,))
+        if refused:
+            p = Plan(tuple(
+                Defer(request_id=a.request_id,
+                      reason=f"load not committed: {refused[a.kind]}; the request may ask again")
+                if isinstance(a, Grant) and a.kind in refused else a
+                for a in p.actions))
+        now = self._now()
+        for grant in p.of(Grant):
+            if grant.request_id in requested_ids and grant.device_id:
+                for did in grant.devices or (grant.device_id,):
+                    self._granted_at[(grant.kind, did)] = now
+        self._record_request_grants(p, requested_ids)
+        return p
+
+    def _dispatch_loads(self, loads, world, refused: Dict[str, str]) -> None:
+        """Commit and send each load (see `plan_and_apply`); a refused one is named in
+        ``refused`` by kind."""
+        for ld, peer in loads:
             if peer is None:
                 continue
             # COMMIT: the cards must show the bytes this load is granted before it
@@ -2317,19 +2345,6 @@ class HostBroker:
                     self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id} did not "
                               f"confirm ({type(e).__name__}: {e}) — treating it as "
                               f"in flight")
-        if refused:
-            p = Plan(tuple(
-                Defer(request_id=a.request_id,
-                      reason=f"load not committed: {refused[a.kind]}; the request may ask again")
-                if isinstance(a, Grant) and a.kind in refused else a
-                for a in p.actions))
-        now = self._now()
-        for grant in p.of(Grant):
-            if grant.request_id in requested_ids and grant.device_id:
-                for did in grant.devices or (grant.device_id,):
-                    self._granted_at[(grant.kind, did)] = now
-        self._record_request_grants(p, requested_ids)
-        return p
 
 
     # -- distance ------------------------------------------------------------

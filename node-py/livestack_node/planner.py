@@ -496,6 +496,8 @@ class _World:
         self.w = w
         # The wait budget of the request being placed right now (`_protected`).
         self.req_budget: Optional[float] = None
+        # When the request being placed began waiting (`_protected`).
+        self.req_since: Optional[float] = None
         self.devices = {d.id: d for d in w.devices}
         # device_id -> {kind: Placement}
         self.resident: Dict[str, Dict[str, Placement]] = {d.id: {} for d in w.devices}
@@ -1011,6 +1013,18 @@ def _protected(world: "_World", p: Placement, u: Unit,
     batch = queued > 0 and now < p.loaded_at + pol.batch_window_s
     if batch:
         until = max(until, p.loaded_at + pol.batch_window_s)
+    # Renewable protection (serve grace, reload time, a queue that keeps refilling)
+    # ends one batch window after the request that wants the card began waiting: a
+    # unit served every 20 s otherwise kept a two-card painting waiting forever
+    # (flash_next critic calls vs FLUX depth, 2026-12-02 10:32). Its floor and an
+    # arriving load are not renewable and still hold.
+    since = getattr(world, "req_since", None)
+    if since is not None and not (p.loading and not p.served):
+        cap = max(since + pol.batch_window_s, p.loaded_at + u.min_residency_s)
+        if now >= cap:
+            return False
+        until = min(until, cap)
+        batch = batch and now < cap
     if until - now <= 0:
         return False
     if (p.loading and not p.served) or batch:
@@ -1530,7 +1544,16 @@ def _best_span_placement(world: _World, req: Request, unit: Unit, pol: PlannerPo
                         rows = ([world.resident[x][v.kind] for x in v.span if x in combo]
                                 if v.span else [v])
                         for r in rows:
-                            avail[r.device_id] = _add(avail[r.device_id], world.charge(r))
+                            # Never more than the card holds less its reserve: an
+                            # exclusive victim is charged the WHOLE card, and adding
+                            # that back gave a split a 25.77 GB share of a 25.77 GB
+                            # card, over budget by the reserve the moment it was
+                            # resident, and shed (xc-tower-ubuntu 2026-12-02 10:30).
+                            room = _sub(world.devices[r.device_id].capacity,
+                                        world.reserve(r.device_id, unit))
+                            back = _add(avail[r.device_id], world.charge(r))
+                            avail[r.device_id] = {k: (min(v, room[k]) if k in room else v)
+                                                  for k, v in back.items()}
                         gone.add(v.kind)
                         shares = _split_shares(need, avail, unit.per_device_min)
                         if shares is not None:
@@ -1678,6 +1701,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
     )
     for req in reqs:
         W.req_budget = req.wait_budget_s
+        W.req_since = req.created_at
         # A request may NAME a unit or merely STATE WHAT IT NEEDS. The caller
         # should not have to know which model is loaded, on which card, or
         # whether anything has to move to make room — that is the whole point of
@@ -1784,6 +1808,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         else:
             W.grant(req, opt.device_id, why, budget=W.free(opt.device_id))
     W.req_budget = None                         # later rules place no request
+    W.req_since = None
 
     # 2) HARD_PIN floor: guarantee >= min_resident warm replicas (mandatory).
     for kind, unit in world.units.items():

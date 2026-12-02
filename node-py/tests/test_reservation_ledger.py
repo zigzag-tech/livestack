@@ -253,15 +253,79 @@ def test_an_idle_unit_in_demand_is_kept_as_long_as_its_reload_takes():
     # Between the Gettysburg review rounds FLUX sat idle for a minute or two; its serve
     # grace (60 s) ended and a critic call took the card, and the next round paid a
     # nine-minute reload. Measured load 550 s: kept 550 s after its last painting, and an
-    # LLM request (300 s budget, 57 s load) does not throw that reload away.
+    # LLM request (200 s budget, 57 s load) does not throw that reload away.
     idle = Placement("flux", "gpu1", loaded_at=1000.0, served=True, last_busy_at=2000.0)
     units = {"flux": FLUXL, "llm": LLM}
     timing = {"flux": 550.0, "llm": 57.0}
 
     def ask(now, demand):
         return plan(WorldState(devices=(CARD,), units=units, placements=(idle,), now=now,
-                               requests=(Request("r", "llm", created_at=now, wait_budget_s=300.0),),
+                               requests=(Request("r", "llm", created_at=now, wait_budget_s=200.0),),
                                load_s=timing, demand=demand))
     assert not ask(2120.0, {"flux": 2.0}).of(Evict)
     assert ask(2120.0, {}).of(Evict), "no demand for it: its reload is nobody's cost"
     assert ask(2551.0, {"flux": 2.0}).of(Evict), "past its reload time it may go"
+
+
+def test_a_unit_served_every_20_s_yields_one_batch_window_after_a_request_began_waiting():
+    # 10:32: flash_next answered a critic call every 20 s, so its serve grace never
+    # ended, and a FLUX painting (budget 1800 s) waited behind it indefinitely.
+    busy_often = Placement("flash_next", "gpu1", loaded_at=1000.0, served=True,
+                           last_busy_at=1995.0)
+    units = {"flash_next": FLASH, "flux": FLUXL}
+
+    def ask(waiting_since):
+        return plan(WorldState(devices=(CARD,), units=units, placements=(busy_often,), now=2000.0,
+                               requests=(Request("r", "flux", created_at=waiting_since,
+                                                 wait_budget_s=1800.0),)),
+                    PlannerPolicy(batch_window_s=300.0))
+    assert not ask(1900.0).of(Evict), "inside one batch window: the critic stream keeps it"
+    assert [e.kind for e in ask(1699.0).of(Evict)] == ["flash_next"], "then the card switches"
+
+
+def test_a_split_after_an_exclusive_victim_is_not_given_more_than_the_card_less_its_reserve():
+    excl = Unit("excl", {"vram_bytes": 22 * GB}, priority=110, exclusive_device=True)
+    flux = Unit("flux", {"vram_bytes": 38 * GB}, priority=30, max_devices=2,
+                per_device_min={"vram_bytes": 6 * GB})
+    p = plan(WorldState(devices=(GPU0, GPU1), units={"excl": excl, "flux": flux},
+                        placements=(Placement("excl", "gpu1", loaded_at=0.0),), now=100.0,
+                        requests=(Request("r", "flux", created_at=100.0),)))
+    load = p.of(Load)[0]
+    assert all(load.shares[d]["vram_bytes"] <= CAP - 2 * GB for d in load.devices), load.shares
+    assert all(load.budgets[d]["vram_bytes"] <= CAP - 2 * GB for d in load.devices), load.budgets
+
+
+def test_a_load_still_being_committed_is_not_dropped_as_ended():
+    # 10:31:14: the FLUX load waited in its commit step while its node (not yet asked)
+    # reported it neither resident nor loading; after 15 s the broker dropped the
+    # in-flight record and gave the card back to flash_next.
+    clock = {"t": 100.0}
+    img = Node("h", "gpu1", IMG, free={"gpu1": 25.0 * GB})
+    img.settled_absent = lambda: frozenset({"img"})
+    seen = []
+    committing = {"on": False}
+
+    def refresh():
+        if not committing["on"]:
+            return
+        clock["t"] += 20.0
+        committing["on"] = False                  # this snapshot reads the real card
+        img.free["gpu1"] = 25.0 * GB
+        seen.append([p for p in broker.snapshot([]).placements if p.kind == "img"])
+        committing["on"] = len(seen) < 3
+        img.free["gpu1"] = 6.0 * GB if committing["on"] else 25.0 * GB
+    img.refresh = refresh
+    broker = HostBroker([GPU1], [img], clock=lambda: clock["t"])
+    real = broker.snapshot
+
+    def then_slow(*a, **k):
+        w = real(*a, **k)
+        if not seen:
+            committing["on"] = True                # the card is still releasing
+            img.free["gpu1"] = 6.0 * GB
+        return w
+    broker.snapshot = then_slow
+    broker.commit_wait_s, broker.commit_poll_s = 5.0, 0.0
+    broker.plan_and_apply([Request("r", "img", created_at=100.0)])
+    assert all(rows and rows[0].loading for rows in seen), "held while it commits"
+    assert [c[:2] for c in img.calls] == [("warm", "img")]
