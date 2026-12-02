@@ -266,6 +266,19 @@ def _http_json(url: str, timeout: float = 5.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def _post_json(url: str, body: dict, timeout: float = 30.0) -> dict:
+    import urllib.request
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# Fleet placement (increment 4) acts only when this is "on": until the dry-run record has
+# been checked, a fleet placement request is refused and the ranking is only reported.
+FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip().lower()
+
+
 def build_app(broker: HostBroker):
     from fastapi import FastAPI, Body, Header, HTTPException
     from fastapi.responses import HTMLResponse, JSONResponse
@@ -809,6 +822,66 @@ def build_app(broker: HostBroker):
         and a page that could preempt from a phone is a second one.
         """
         return HTMLResponse(ui_page())
+
+    @app.post("/harmony/units/{unit_id}/place")
+    def place_here(unit_id: str, payload: dict = Body(default={})):
+        """A PLACEMENT INTENT for this host (fleet placement increment 4): make catalog unit
+        ``unit_id`` resident here, decided by this host's own planner. Refused, with the
+        planner's reason, when it cannot (no room it may make, a floor, a lease) or when
+        this host does not serve the unit at all (its weights are not here; fetching them
+        is a later increment). The unit is not held: it stays resident under the usual rules."""
+        rows = {r["unit_id"]: r for r in (broker.catalog.view() if broker.catalog else [])}
+        row = rows.get(unit_id)
+        here = sorted({v["kind"] for v in (row or {}).get("served_by", {}).values()
+                       if v.get("host") == broker.host_id})
+        if row is None or not here:
+            return {"placed": False, "host": broker.host_id,
+                    "refusal": "this host does not serve the unit (its weights are not here)"}
+        owner = str(payload.get("owner") or "fleet-placement")
+        req = Request(id=f"place-{unit_id}-{int(time.monotonic() * 1000)}", kind=here[0],
+                      owner=f"placement:{owner}", created_at=time.monotonic(),
+                      wait_budget_s=float(payload.get("wait_s") or 0) or None)
+        p = broker.plan_and_apply([req], state["last_evicted_at"])
+        grant = next((g for g in p.of(Grant) if g.request_id == req.id), None)
+        if grant is None:
+            why = next((d.reason for d in p.of(Defer) if d.request_id == req.id),
+                       "the planner placed nothing")
+            print(f"[placement] {here[0]} refused here: {why}", flush=True)
+            return {"placed": False, "host": broker.host_id, "kind": here[0], "refusal": why}
+        print(f"[placement] {here[0]} placed here on {grant.devices or (grant.device_id,)}", flush=True)
+        return {"placed": True, "host": broker.host_id, "kind": here[0],
+                "devices": list(grant.devices or (grant.device_id,)),
+                "loaded": any(ld.kind == here[0] for ld in p.of(Load))}
+
+    @app.post("/harmony/placement/place")
+    def place_in_fleet(payload: dict = Body(...)):
+        """Place a catalog unit in the fleet (fleet placement increment 4): rank the hosts
+        (`/harmony/placement`), send the intent to the best, and on its refusal to the next.
+        Acts only with LIVESTACK_FLEET_PLACEMENT=on; otherwise it reports the ranking and
+        places nothing."""
+        unit_id = str(payload.get("unit_id") or "")
+        ranking = placement_dry_run(unit_id)
+        if FLEET_PLACEMENT != "on":
+            return {"placed": False, "dry_run": True, "ranked": ranking["ranked"],
+                    "refusal": "fleet placement is in dry run (LIVESTACK_FLEET_PLACEMENT)"}
+        tried = []
+        bases = {broker.host_id: None}
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            bases[named or base] = base.rstrip("/")
+        for cand in [c for c in ranking["ranked"] if c["fits"]]:
+            host = cand["host"]
+            body = {"owner": payload.get("owner"), "wait_s": payload.get("wait_s")}
+            try:
+                answer = (place_here(unit_id, body) if bases.get(host, "") is None and host == broker.host_id
+                          else _post_json(f"{bases[host]}/harmony/units/{unit_id}/place", body))
+            except Exception as e:
+                answer = {"placed": False, "host": host, "refusal": f"unreachable: {e}"[:200]}
+            tried.append(answer)
+            if answer.get("placed"):
+                return {"placed": True, "host": host, "answer": answer, "tried": tried}
+        return {"placed": False, "tried": tried,
+                "refusal": "no host took it" if tried else "no host fits it now"}
 
     @app.get("/harmony/placement")
     def placement_dry_run(unit_id: str):

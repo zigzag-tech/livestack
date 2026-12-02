@@ -2484,3 +2484,10 @@ unit as a DRY RUN: hosts that could take it now, by fetch + load + distance in s
 other host with why not (no engine, no card its broker places on, no layout with room for
 the unit's figure for that layout, not enough host RAM). It asks no host to evict and
 places nothing; placement intents and the host's own refusals come next.
+
+Placement intents (increment 4): `POST /harmony/units/<id>/place` asks THIS host's planner
+to make the unit resident; it is granted or refused with the planner's own reason, and a
+host that does not serve the unit (its weights are not there) refuses. `POST
+/harmony/placement/place {"unit_id"}` ranks the fleet and sends the intent to each fitting
+host in order until one takes it, but only with `LIVESTACK_FLEET_PLACEMENT=on`; otherwise
+(the default) it returns the ranking and places nothing.
