@@ -48,3 +48,11 @@ def test_a_hold_within_the_footprint_changes_nothing(tmp_path, monkeypatch):
     n.note_measured_hold()
     assert n.rows["flux"]["footprint"]["vram_bytes"] == 38_000_000_000
     assert "footprint_source" not in n.rows["flux"]
+
+
+def test_the_proxy_timeout_is_the_configured_one(tmp_path):
+    cfg = dict(host_id="h", node_id="h:2", kind="imagegen", device_id="h/a", port=0,
+               worker_port=1, argv=["true"], env={}, default_unit="flux", proxy_timeout_s=7200,
+               units=[{"kind": "flux", "footprint": {"vram_bytes": 1}}],
+               needs_file=str(tmp_path / "n.json"))
+    assert ProcessNode(cfg).http.timeout.read == 7200
