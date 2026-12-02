@@ -270,7 +270,12 @@ class ProcessNode:
         # estimate clients are shown while the next cold start is in progress.
         self.last_warm_s = None
         self.lock = asyncio.Lock()
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(180, connect=5), trust_env=False)
+        # `proxy_timeout_s` bounds a call proxied to the worker (default 180 s). A FLUX.2
+        # painting takes ~4 min after its load; at a fixed 180 s the facade cut it with
+        # ReadTimeout and answered 500 (xc-tower-ubuntu 2026-12-02 12:33, the config said
+        # 7200).
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(float(config.get('proxy_timeout_s', 180)),
+                                                            connect=5), trust_env=False)
         self.worker_url = f"http://127.0.0.1:{config['worker_port']}"
         self.leases = {}
         self.control_headers = {}
