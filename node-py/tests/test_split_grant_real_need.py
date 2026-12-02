@@ -230,20 +230,30 @@ def test_a_load_its_node_reports_over_stops_holding_the_card_and_is_planned_afre
     assert next(iter(broker._in_flight.values()))[0] == clock["t"], "a fresh load, a fresh clock"
 
 
-# -- the eviction rule weighs the wait the protection can still impose ----------
+# -- the eviction rule ----------------------------------------------------------
 
-def test_a_load_near_its_unserved_cap_is_weighed_by_what_is_left_of_it():
+CARD1 = Device("gpu1", "h", {"vram_bytes": 24.0})
+IMG = Unit("img", {"vram_bytes": 20.0}, priority=30, serve_grace_s=60.0)
+LLM = Unit("llm", {"vram_bytes": 22.0}, priority=10)
+
+
+def plan_llm_over(placement, now, budget):
+    return plan(WorldState(
+        devices=(CARD1,), units={"img": IMG, "llm": LLM}, placements=(placement,),
+        requests=(Request("r", "llm", created_at=now, wait_budget_s=budget),), now=now),
+        PlannerPolicy(unserved_protect_s=600.0))
+
+
+def test_a_load_still_arriving_is_not_given_up_for_an_impatient_request():
+    # 09:10:04 and 08:43:30: FLUX loads 4 and 7 min in, evicted by flash_next requests
+    # with under 60 s of budget left. Only the unserved cap ends an arriving load.
+    arriving = Placement("img", "gpu1", loaded_at=1000.0, loading=True, served=False)
+    assert not plan_llm_over(arriving, 1250.0, budget=10.0).of(Evict)
+    assert [e.kind for e in plan_llm_over(arriving, 1601.0, budget=10.0).of(Evict)] == ["img"]
+
+
+def test_a_resident_near_its_unserved_cap_is_weighed_by_what_is_left_of_it():
     # 08:11:23: 26 s left of the 600 s cap, weighed as a 60 s wait against 59.66 s.
-    card = Device("gpu1", "h", {"vram_bytes": 24.0})
-    loading = Unit("img", {"vram_bytes": 20.0}, priority=30, serve_grace_s=60.0)
-    llm = Unit("llm", {"vram_bytes": 22.0}, priority=10)
-
-    def at(now):
-        return plan(WorldState(
-            devices=(card,), units={"img": loading, "llm": llm},
-            placements=(Placement("img", "gpu1", loaded_at=1000.0, loading=True, served=False),),
-            requests=(Request("r", "llm", created_at=now, wait_budget_s=59.66),), now=now),
-            PlannerPolicy(unserved_protect_s=600.0))
-
-    assert not at(1574.0).of(Evict) and at(1574.0).of(Defer)
-    assert [e.kind for e in at(1601.0).of(Evict)] == ["img"]
+    unserved = Placement("img", "gpu1", loaded_at=1000.0, served=False)
+    assert not plan_llm_over(unserved, 1574.0, budget=59.66).of(Evict)
+    assert [e.kind for e in plan_llm_over(unserved, 1250.0, budget=30.0).of(Evict)] == ["img"]

@@ -299,14 +299,16 @@ The fix, in the engine:
   once that is older than `LIVESTACK_IN_FLIGHT_SETTLE_S` (15 s), so the next plan is fresh,
   with a fresh `loaded_at`. Nodes that do not report `loading` are unchanged.
 
-**On evicting a load that is clearly progressing.** The rules stay as 56d28cdb, 4962b634
-and 361341db set them: an arriving load is protected until it serves (cap 600 s), and a
-request whose declared wait budget cannot outlast that may still evict it. The 9.5-minute
-eviction was not a progressing load losing to that rule: it was a retry already doomed by
-the too-small grant, counted from the first attempt's dispatch. With the fixes above a
-retry is a new load with its own clock, and the cap is not crossed by a healthy FLUX load
-(~7.5 min here). An impatient LLM request can still evict a load still arriving; that is
-the owner's chosen trade, not changed here.
+**A load still arriving is not evicted for an impatient request.** 56d28cdb let a
+request evict a protected unit when the protection would outlast its own wait budget. For
+a load still in flight (dispatched, not yet resident) that traded minutes of finished work
+for nothing: the evictor still waits for its own load. On 2026-12-02 FLUX depth loads were
+evicted 4, 7 and 9.5 minutes in (09:10:04, 08:43:30, 08:11:23) by flash_next requests with
+under 60 s of budget left, each then waiting ~60 s for flash_next's own load. A `loading`,
+unserved placement is now protected until it arrives, capped by `unserved_protect_s`
+(600 s); the budget override still applies to residents (their floor and grace), which is
+what it was written for. A request that cannot wait is refused and routed elsewhere
+within its budget.
 
 **Host memory is a tenant too (2026-12-02).** A process node reports its worker's measured
 peak host memory (resident + swapped, the whole process tree) as the unit's `ram_bytes` when
