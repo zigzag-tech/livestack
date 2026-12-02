@@ -18,7 +18,7 @@
 ## 3. Fleet-level unit placement
 
 - [ ] 3.1 (increment 1, 2026-12-02: a READ-ONLY catalog built from what nodes report, per host broker, `GET /harmony/units[?scope=fleet]` merging linked host brokers; persisted in `unit-catalog-<host>.json`; `unit_catalog.py`, `test_unit_catalog.py`. Not yet: declaring units, the fleet broker's own copy, import of per-host unit files.) Catalog store and `POST/GET /harmony/units` on the fleet broker; import existing per-host unit files. Tests: `test_unit_catalog.py`. Ledger: a record per catalog change.
-- [ ] 3.2 Host capacity advertisement (cards with ledger free/foreign, RAM, weight cache, engines). Tests: `test_host_advert.py`.
+- [ ] 3.2 (increment 2, 2026-12-02: READ-ONLY `GET /harmony/capacity[?scope=fleet]` from the last plan's snapshot: per card capacity/reserved/placed/held/foreign/free/residents/lease, host RAM, engines; `test_capacity_advert.py`. Not yet: weight-cache contents.) Host capacity advertisement (cards with ledger free/foreign, RAM, weight cache, engines). Tests: `test_host_advert.py`.
 - [ ] 3.3 Fleet ranker for unit placement and the placement intent API on host brokers, with refusal and retry on the next host. Tests: `test_fleet_unit_placement.py` (cost terms, refusal path). Ledger: placement decisions with every candidate host's cost.
 - [ ] 3.4 Weight cache with on-demand CAS fetch, bounds and LRU. Tests: `test_weight_cache.py`.
 - [ ] 3.5 Generic process node generated from a catalog row; remove hand-written unit files once every unit is in the catalog. Tests: `test_process_node_catalog.py`.
