@@ -2173,7 +2173,7 @@ class HostBroker:
         return {"host": self.host_id, "as_of": world.now, "wall_time": time.time(),
                 "cards": cards, "hosts": {h: dict(v) for h, v in (world.hosts or {}).items()},
                 "host_reserve": {h: dict(v) for h, v in (world.host_reserve or {}).items()},
-                "engines": engines}
+                "engines": engines, "load_s": dict(self.reservations.load_s)}
 
     commit_wait_s: float = float(os.environ.get("LIVESTACK_COMMIT_WAIT_S", "60"))
     commit_poll_s: float = 1.0

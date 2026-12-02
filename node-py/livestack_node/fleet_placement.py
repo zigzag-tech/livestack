@@ -1,0 +1,86 @@
+"""Where a catalog unit COULD be placed in the fleet, DRY RUN (fleet placement increment 3).
+
+Ranks the hosts in the fleet's capacity adverts for one unit of the catalog and says why
+each host can or cannot take it. Nothing is placed: there is no placement intent yet, and
+no host can be asked to start a unit it does not serve. The ranking exists so its choices
+can be read, and argued with, before anything acts on them.
+
+Cost, in seconds (lower is better):
+* a host that already serves the unit has its weights: no fetch; any other host must fetch
+  them (`FETCH_S` until the weight cache measures it);
+* its load time (the host's measured `load_s` for the unit when known, else `LOAD_S`);
+* evictions: a host fits the unit in what is FREE now, or it is refused here (a dry run
+  does not ask a host's planner what it would evict);
+* distance: the measured link from the broker ranking to that host, when known.
+A host is refused, with the reason, when it runs no engine the unit needs, has no card
+layout with room for the unit's figure for that layout, or lacks the host RAM.
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Mapping, Optional
+
+FETCH_S = 600.0       # an unmeasured fetch of a model's weights over the mesh
+LOAD_S = 300.0        # an unmeasured load
+
+
+def _vram(res: Optional[Mapping]) -> float:
+    return float((res or {}).get("vram_bytes", 0.0) or 0.0)
+
+
+def _need(row: Mapping, cards: int) -> float:
+    by = (row.get("footprint_by_cards") or {}).get(str(cards))
+    return _vram(by) if by else _vram(row.get("footprint"))
+
+
+def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, float]] = None) -> List[dict]:
+    """Every host in ``adverts`` for catalog ``row``: fits or not, why, layout, cost."""
+    engine = (row.get("identity") or {}).get("engine") or ""
+    serving = {v.get("host") for v in (row.get("served_by") or {}).values()}
+    ram_need = float((row.get("footprint") or {}).get("ram_bytes", 0.0) or 0.0)
+    max_cards = int(row.get("max_devices") or 1)
+    out = []
+    for ad in adverts:
+        host = ad.get("host")
+        entry = {"host": host, "fits": False, "serves_now": host in serving}
+        if engine and engine not in (ad.get("engines") or []):
+            entry["why_not"] = f"runs no {engine} engine"
+            out.append(entry)
+            continue
+        cards = sorted((c for c in ad.get("cards") or [] if not c.get("leased")),
+                       key=lambda c: -_vram(c.get("free")))
+        if not cards:
+            entry["why_not"] = "advertises no card its broker places on"
+            out.append(entry)
+            continue
+        layout = None
+        for k in range(1, min(max_cards, len(cards)) + 1):
+            need = _need(row, k)
+            free = sum(_vram(c.get("free")) for c in cards[:k])
+            if need and free >= need:
+                layout = (k, need, [c["device"] for c in cards[:k]])
+                break
+        if layout is None:
+            best = max(sum(_vram(c.get("free")) for c in cards[:k])
+                       for k in range(1, min(max_cards, len(cards)) + 1))
+            entry["why_not"] = (f"{best / 1e9:.1f} GB free on its best layout, the unit needs "
+                                f"{_need(row, 1) / 1e9:.1f} GB (1 card)"
+                                + (f" / {_need(row, 2) / 1e9:.1f} GB (2 cards)" if max_cards > 1 else "")
+                                + "; evicting is not asked in a dry run")
+            out.append(entry)
+            continue
+        ram_free = sum(float(v.get("ram_bytes", 0.0)) for v in (ad.get("hosts") or {}).values())
+        if ram_need and ram_free < ram_need:
+            entry["why_not"] = f"{ram_free / 1e9:.1f} GB host RAM free of {ram_need / 1e9:.1f} GB"
+            out.append(entry)
+            continue
+        k, need, devices = layout
+        fetch = 0.0 if host in serving else FETCH_S
+        measured = ad.get("load_s") or {}
+        load = next((float(measured[n]) for n in row.get("names") or [] if n in measured), LOAD_S)
+        dist = float((link_ms or {}).get(host, 0.0)) / 1000.0
+        entry.update(fits=True, cards=k, devices=devices, need_bytes=need,
+                     cost_s=round(fetch + load + dist, 1),
+                     terms={"fetch_s": fetch, "load_s": load, "distance_s": round(dist, 3)})
+        out.append(entry)
+    out.sort(key=lambda e: (not e["fits"], e.get("cost_s", 0.0), str(e["host"])))
+    return out
