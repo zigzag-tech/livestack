@@ -2504,3 +2504,11 @@ per-card flock (`warm_gate`) that a provider facade's model startup takes shared
 (`process_node_warm_fence` wraps `ProcessNode.warm`), so CPU model loading cannot race an
 exclusive job; `/status` lists active `device_leases` for it. histo training on zz-tower0
 runs this way; the code had lived only in an uncommitted worktree there.
+
+Weight fetch (increment 5, OFF by default): with `LIVESTACK_WEIGHT_FETCH=on` on both hosts,
+`POST /harmony/units/<id>/fetch {"from": "<linked host>"}` copies the unit's Hugging Face
+snapshot (its `model` attribute at its `revision`, else the source's `refs/main`) from that
+host's cache into this host's, in the same layout, verifying each blob against its content
+name (sha256 for LFS files, git blob sha1 for small ones) before installing it. Refused when
+it would leave less than `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB` (20) of disk. `GET` the same path
+for progress. Nothing fetches on its own.

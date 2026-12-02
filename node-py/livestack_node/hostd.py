@@ -107,6 +107,7 @@ Config via env:
 from __future__ import annotations
 
 import json
+import urllib.parse
 import os
 import sys
 import time
@@ -277,6 +278,11 @@ def _post_json(url: str, body: dict, timeout: float = 30.0) -> dict:
 # Fleet placement (increment 4) acts only when this is "on": until the dry-run record has
 # been checked, a fleet placement request is refused and the ranking is only reported.
 FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip().lower()
+# Weight fetch (increment 5) serves and fetches only when this is "on"; nothing fetches on
+# its own even then (a fetch is asked for by hand).
+WEIGHT_FETCH = os.environ.get("LIVESTACK_WEIGHT_FETCH", "off").strip().lower()
+# Free disk a fetch must leave on the cache's filesystem.
+WEIGHT_FETCH_MIN_FREE = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB", "20")) * 1e9
 
 
 def build_app(broker: HostBroker):
@@ -859,6 +865,85 @@ def build_app(broker: HostBroker):
         and a page that could preempt from a phone is a second one.
         """
         return HTMLResponse(ui_page())
+
+    from .weights import FetchJobs
+    fetch_jobs = FetchJobs()
+
+    def _weights_on():
+        if WEIGHT_FETCH != "on":
+            raise HTTPException(403, "weight fetch is off on this host (LIVESTACK_WEIGHT_FETCH)")
+
+    def _model_of(unit_id: str):
+        row = next((r for r in unit_catalog(scope="fleet")["units"] if r["unit_id"] == unit_id), None)
+        if row is None:
+            raise HTTPException(404, f"no catalog unit {unit_id!r}")
+        a = row["identity"]["attributes"]
+        if not isinstance(a.get("model"), str) or "/" not in a["model"]:
+            raise HTTPException(409, "the unit names no Hugging Face model to fetch")
+        return row, a["model"], a.get("revision")
+
+    @app.get("/harmony/weights/manifest")
+    def weights_manifest(model: str, revision: Optional[str] = None):
+        """What this host has cached of a model (serving side of a fetch)."""
+        _weights_on()
+        from .weights import manifest
+        m = manifest(model, revision)
+        if m is None:
+            raise HTTPException(404, "this host has no cached snapshot of that model")
+        return m
+
+    @app.get("/harmony/weights/file")
+    def weights_file(model: str, revision: str, path: str):
+        _weights_on()
+        from fastapi.responses import FileResponse
+        from .weights import open_file
+        try:
+            return FileResponse(open_file(model, revision, path))
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e))
+
+    @app.post("/harmony/units/{unit_id}/fetch")
+    def fetch_weights(unit_id: str, payload: dict = Body(...)):
+        """Fetch a catalog unit's weights to THIS host from host ``from`` (a linked host's
+        name or a broker URL), verified blob by blob (fleet placement increment 5). Refused
+        when off, when the source has no snapshot, or when it would leave less than
+        LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB of disk. Runs in the background:
+        GET the same path for its state."""
+        _weights_on()
+        from .weights import disk_room, fetch, manifest as local_manifest
+        row, model, revision = _model_of(unit_id)
+        source = str(payload.get("from") or "")
+        bases = {}
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            bases[named or base] = base.rstrip("/")
+        base = bases.get(source) or (source if source.startswith("http") else None)
+        if not base:
+            raise HTTPException(400, f"unknown source host {source!r}")
+        q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
+        try:
+            m = _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=30)
+        except Exception as e:
+            raise HTTPException(502, f"source has no manifest: {e}"[:300])
+        have = {f["blob"] for f in ((local_manifest(model, m["revision"]) or {}).get("files") or [])}
+        need = sum(f["size"] for f in m["files"] if f["blob"] not in have)
+        room = disk_room()
+        if room - need < WEIGHT_FETCH_MIN_FREE:
+            return {"started": False, "refusal": f"{need / 1e9:.1f} GB to fetch would leave "
+                                                 f"{(room - need) / 1e9:.1f} GB free "
+                                                 f"(minimum {WEIGHT_FETCH_MIN_FREE / 1e9:.0f} GB)"}
+        print(f"[weights] fetching {model}@{m['revision'][:12]} from {source}: "
+              f"{need / 1e9:.2f} GB", flush=True)
+        job = fetch_jobs.start(unit_id, lambda progress: fetch(
+            base, model, m["revision"], m["files"], progress=progress), need)
+        return {"started": True, "model": model, "revision": m["revision"], **job}
+
+    @app.get("/harmony/units/{unit_id}/fetch")
+    def fetch_state(unit_id: str):
+        job = fetch_jobs.jobs.get(unit_id)
+        if job is None:
+            raise HTTPException(404, "no fetch for that unit since this broker started")
+        return job
 
     @app.post("/harmony/units/{unit_id}/place")
     def place_here(unit_id: str, payload: dict = Body(default={})):
