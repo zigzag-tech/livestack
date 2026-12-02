@@ -203,3 +203,37 @@ def test_the_drain_wait_is_bounded(srv, monkeypatch):
             "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 503 and "host memory" in r.text   # the reason reaches the caller
     assert 1 < len(calls) and time.time() - t0 < 5
+
+
+def test_admission_may_wait_as_long_as_the_caller_will(srv, monkeypatch):
+    # A card briefly full (a worker still loading, a lease about to end) is a
+    # wait, not a refusal: the caller's harmony_max_wait_s rides into admission
+    # as the broker's wait_s (xc-tower-ubuntu 2026-12-02 answered 503 at once).
+    from fastapi.testclient import TestClient
+    seen = []
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: seen.append(k.get("queue_wait_s")) or {
+        "granted": False, "kind": "flash_next", "reason": "test: no room"})
+    monkeypatch.setattr(srv, "_held_elsewhere", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
+    with TestClient(srv.app) as client:
+        client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 120,
+            "messages": [{"role": "user", "content": "x"}]})
+        client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,context_len>=100000",
+            "messages": [{"role": "user", "content": "x"}]})
+    assert seen == [120.0, 300.0]
+
+
+def test_the_client_sends_its_wait_to_the_broker(monkeypatch):
+    from livestack_node import client, transport
+    sent = {}
+
+    def dial(base, method, path, headers=None, body=None, timeout=None, **k):
+        sent.update(json.loads(body))
+        return 200, {}, b'{"granted": false}'
+
+    monkeypatch.setattr(transport, "dial", dial)
+    client.admit("", requires={"class": "llm"}, brokers=["http://127.0.0.1:1"], queue_wait_s=45.0)
+    assert sent["wait_s"] == 45.0

@@ -45,7 +45,7 @@ class _FakeAdmit:
 
     def __call__(self, kind="", *, requires=None, owner_id="node",
                  token=None, owner_asserted=False, timeout=240.0,
-                 brokers=None):
+                 brokers=None, queue_wait_s=None):
         self.calls.append({"kind": kind, "requires": requires,
                            "owner_id": owner_id, "token": token,
                            "owner_asserted": owner_asserted})
