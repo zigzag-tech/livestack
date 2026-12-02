@@ -394,7 +394,7 @@ class HostBroker:
         # counter then. Stamped onto placements so the planner's residency floor
         # counts from the real load (`_stamp_lifecycle`; planner `_protected`).
         self._life: Dict[Tuple[str, str, str], dict] = {}
-        self._life_peers: set = set()
+        self._life_t0: Optional[float] = None
         # peer key -> its device id, so `aggregate_units` can say which devices
         # can actually serve each kind.
         self._peer_device: Dict[str, str] = {}
@@ -1540,27 +1540,33 @@ class HostBroker:
         2 s after a 57 s load on xc-tower-ubuntu, 2026-12-02), `served` once the
         node's `served_count` rises (or it is seen busy), and `last_busy_at`."""
         out, present = [], set()
-        # A unit already resident the first time this broker sees its node was
-        # loaded some time ago (a broker restart must not shield every resident
-        # unit as a fresh load): only one that turns up LATER is a new load.
-        first_look = key not in self._life_peers
-        self._life_peers.add(key)
+        # A unit already resident when this broker STARTED was loaded some time
+        # ago (a broker restart must not shield every resident unit as a fresh
+        # load): within LIFE_WARMUP_S of its first stamp, a new entry keeps the
+        # old floor. Not per peer key: one node is reachable under two keys
+        # (its registered URL and mesh://), and a unit first reported under the
+        # second key read as "present at first look", loaded_at 0.0, and was
+        # evicted 2 s into its load (xc-tower-ubuntu 05:47:24, 2026-12-02).
+        if self._life_t0 is None:
+            self._life_t0 = now
+        warming = now - self._life_t0 < LIFE_WARMUP_S
         for pl in placements:
-            k = (key, pl.kind, pl.device_id)
+            # One entry per unit and card, whichever key reports it.
+            k = (pl.kind, pl.device_id)
             present.add(k)
             st = self._life.get(k)
             count = served.get(pl.kind)
             if st is None:
                 st = self._life[k] = ({"since": pl.loaded_at, "served": True, "last_busy": 0.0,
-                                       "count": count} if first_look else
+                                       "count": count, "peer": key} if warming else
                                       {"since": now, "served": False, "last_busy": 0.0,
-                                       "count": count})
+                                       "count": count, "peer": key})
             if pl.busy or (count is not None and st["count"] is not None and count > st["count"]):
                 st["served"], st["last_busy"] = True, now
             st["count"] = count
             out.append(replace(pl, loaded_at=pl.loaded_at or st["since"],
                                served=st["served"], last_busy_at=st["last_busy"]))
-        for k in [k for k in self._life if k[0] == key and k not in present]:
+        for k in [k for k, st in self._life.items() if st.get("peer") == key and k not in present]:
             del self._life[k]
         return out
 
@@ -2820,6 +2826,9 @@ def relays_from_env(env=None) -> Dict[str, dict]:
     return out
 
 
+# How long after its first lifecycle stamp the broker treats a unit it has never
+# seen as loaded before it started (`_stamp_lifecycle`).
+LIFE_WARMUP_S = float(os.environ.get("LIVESTACK_LIFE_WARMUP_S", "120"))
 # Default `serve_grace_s` for units whose node does not declare one.
 SERVE_GRACE_S = float(os.environ.get("LIVESTACK_SERVE_GRACE_S", "60"))
 
