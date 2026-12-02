@@ -369,8 +369,11 @@ characters of `x`, of spaces, or of plain Chinese under the default 8 MiB stack,
 
 Verified on zz-whitby with a 700-token generation running alongside, engine pid
 unchanged: 800 KB run 413, 50 KB run 200, 800 KB prose 413, 900 KB run 400,
-`class=nosuchthing` 503. Deployed on zz-whitby and xc-tower-ubuntu (xc-setup 5b25983);
-zz-leaky's Inkling units are not yet on it.
+`class=nosuchthing` 503. Deployed on zz-whitby and xc-tower-ubuntu (xc-setup 5b25983)
+and zz-leaky (xc-setup, `config/machines/zz-leaky/harmony-llm.zzzzzzzzz-stackguard.conf`): a
+50 KB run through zz-whitby to inkling_mini_long 200 beside a normal request, 900 KB 400.
+zz-leaky's host broker does not yet have 31acf48d (a stopped unit is absent at once), so
+after a harmony-llm restart it refuses on a remembered residency floor for a few minutes.
 
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
