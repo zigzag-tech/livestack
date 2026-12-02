@@ -33,6 +33,7 @@ def test_the_host_that_serves_it_ranks_first_and_a_card_short_host_is_refused_wi
     assert twins["terms"]["fetch_s"] == FETCH_S and twins["terms"]["load_s"] == LOAD_S
     why = {e["host"]: e.get("why_not", "") for e in r if not e["fits"]}
     assert "25.0 GB free" in why["whitby"] and "40.2 GB (2 cards)" in why["whitby"]
+    assert "(1 card, unmeasured)" in why["whitby"]
     assert "host RAM" in why["tight"]
 
 
@@ -65,3 +66,11 @@ def test_the_endpoint_ranks_a_catalog_unit_and_places_nothing(monkeypatch):
     assert doc["dry_run"] is True and doc["ranked"][0]["fits"] and doc["ranked"][0]["host"] == "a"
     assert b.passes == 0                                   # no plan, no warm
     assert c.get("/harmony/placement?unit_id=nope").status_code == 404
+
+
+def test_a_host_where_the_unit_is_resident_costs_nothing():
+    r = rank({**FLUX, "max_devices": 1}, [
+        {"host": "x", "engines": [], "cards": [{"device": "x/0", "free": {"vram_bytes": 0},
+                                                "residents": ["flux_2_dev_depth_int8"]}]},
+        {"host": "y", "engines": [], "cards": [card("y/0", 48)]}])
+    assert r[0]["host"] == "x" and r[0]["resident"] and r[0]["cost_s"] == 0.0
