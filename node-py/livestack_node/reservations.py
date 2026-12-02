@@ -100,7 +100,8 @@ class ReservationLedger:
 
         ``explained`` is what the plan's placements hold there (arriving loads at
         their reservation). An eviction is released once its unit is gone from
-        the node's report and the card no longer holds memory only it explains;
+        the node's report and the card no longer holds memory only it explains
+        (an unmeasured card: on the report alone);
         past ``release_timeout_s`` it is dropped as a discrepancy (what it kept
         shows up as foreign). The foreign figure is what nothing explains."""
         with self._lock:
@@ -112,8 +113,10 @@ class ReservationLedger:
                 held_by_others = sum(_vram(o["bytes"]) for k2, o in mine if k2 != key
                                      and k2 in self.releasing)
                 gone = key[0] not in resident_kinds
-                if (gone and used is not None
-                        and used <= explained + held_by_others + self.tolerance_bytes):
+                # Measured: released when the memory is back. Unmeasured: the node's
+                # word that the unit is gone is all there is to go on.
+                if gone and (used is None
+                             or used <= explained + held_by_others + self.tolerance_bytes):
                     self.releasing.pop(key, None)
                 elif now - e["at"] > self.release_timeout_s:
                     self.releasing.pop(key, None)
