@@ -46,6 +46,14 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
             entry["why_not"] = f"runs no {engine} engine"
             out.append(entry)
             continue
+        names = set(row.get("names") or [])
+        resident = [c["device"] for c in ad.get("cards") or [] if names & set(c.get("residents") or [])]
+        if resident:
+            # Already there: nothing to fetch, load or evict.
+            entry.update(fits=True, resident=True, devices=resident, cards=len(resident),
+                         cost_s=0.0, terms={"fetch_s": 0.0, "load_s": 0.0, "distance_s": 0.0})
+            out.append(entry)
+            continue
         cards = sorted((c for c in ad.get("cards") or [] if not c.get("leased")),
                        key=lambda c: -_vram(c.get("free")))
         if not cards:
@@ -62,9 +70,11 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
         if layout is None:
             best = max(sum(_vram(c.get("free")) for c in cards[:k])
                        for k in range(1, min(max_cards, len(cards)) + 1))
+            def says(k):
+                measured = (row.get("footprint_by_cards") or {}).get(str(k))
+                return f"{_need(row, k) / 1e9:.1f} GB ({k} card{'s' if k > 1 else ''}{'' if measured else ', unmeasured'})"
             entry["why_not"] = (f"{best / 1e9:.1f} GB free on its best layout, the unit needs "
-                                f"{_need(row, 1) / 1e9:.1f} GB (1 card)"
-                                + (f" / {_need(row, 2) / 1e9:.1f} GB (2 cards)" if max_cards > 1 else "")
+                                + " / ".join(says(k) for k in range(1, max_cards + 1))
                                 + "; evicting is not asked in a dry run")
             out.append(entry)
             continue
