@@ -70,6 +70,12 @@ def _bytes_from_gib(text: str) -> "int | None":
     return int(float(m.group(1)) * (1 << 30)) if m else None
 
 
+# Below this share of the memory a start needs, the card cannot hold it: Strata
+# shrinks its expert cache to fit, then fails at cublasCreate or a CUDA stream
+# (measured 2026-12-02 at 6.2 and 2.4 GiB free for a 22 GiB unit).
+NO_ROOM_FRACTION = 0.9
+
+
 class StrataEngine(Engine):
     name = "strata"
 
@@ -161,6 +167,10 @@ class StrataEngine(Engine):
         if granted > 0:
             target = min(target, granted) if target > 0 else granted
         free = self._free_vram_bytes(self._gpu_index(cfg, toks))
+        if target > 0 and free is not None and free < NO_ROOM_FRACTION * target:
+            from . import NoRoom
+            raise NoRoom(f"{spec.get('name')}: {free / (1 << 30):.1f} GiB free on its card, "
+                         f"needs {target / (1 << 30):.1f} GiB")
         reserve_mib = None
         if target > 0 and free is not None:
             reserve_mib = max(0, int((free - target) // (1 << 20)))

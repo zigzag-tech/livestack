@@ -66,6 +66,15 @@ class LineCapture:
         self.lines.append(line)
 
 
+class NoRoom(RuntimeError):
+    """The card this engine would start on MEASURES less free memory than the unit
+    needs, so a start could only fail (and claim the card while failing). Raised
+    before anything is launched; the caller asks the broker for room again
+    instead (xc-tower-ubuntu 2026-12-02: Strata started into 2.4 GiB free a
+    second after the broker evicted it for a TTS unit, failed after 70 s, and
+    the doomed claim evicted the TTS unit too)."""
+
+
 class Engine:
     """What harmony-llm must know to run one unit's engine. Nothing more.
 

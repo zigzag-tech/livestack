@@ -54,6 +54,7 @@ if _HERE not in _sys.path:
 from engines import engine_for as _engine_for          # noqa: E402
 from engines import model_dialect as _model_dialect      # noqa: E402
 from engines import vllm as _vllm_engine               # noqa: E402
+from engines import NoRoom as _NoRoom                  # noqa: E402
 from selection import unit_inventory as _unit_inventory  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_nodes,  # noqa: E402
                          fetch_fleets as _fetch_fleets, pick as _pick_embed,
@@ -1008,6 +1009,33 @@ def _ensure_while_counted(ensure):
         raise
 
 
+async def _await_room(unit: str, body, why: str) -> None:
+    """Re-admit `unit` (the broker may evict an idle tenant for it) and start it,
+    until it starts or the caller's wait budget runs out; then raise NoRoom."""
+    try:
+        budget = min(_wait_budget(body if isinstance(body, dict) else None),
+                     max(0.0, ADMIT_TIMEOUT - 30.0))
+    except ValueError:
+        budget = 0.0
+    deadline = time.time() + budget
+    print(f"[harmony-llm] {unit}: {why}; asking for room again for up to {budget:.0f}s", flush=True)
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise _NoRoom(why)
+        res = await _off_loop(lambda: admit(unit, owner_id=f"harmony-llm:{HOST_ID}",
+                                            token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
+                                            queue_wait_s=remaining))
+        if res.get("granted"):
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    _ENSURE_POOL, lambda: _ensure_on_gpu(unit))
+                return
+            except _NoRoom as e:
+                why = str(e)
+        await asyncio.sleep(min(NO_ROOM_POLL_S, max(0.0, deadline - time.time())))
+
+
 def _ensure_on_gpu(unit: str):
     """The proxy's ensure: counted (`_ensure_while_counted`) and under
     `_gpu_call`, which fixes the lock order (see `_gpu_call`)."""
@@ -1342,6 +1370,8 @@ SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip(
 # through admission there would only add a round trip. Set this when a node
 # shares its card with other tenants that Harmony may need to shed for it.
 MULTI_NODE = os.environ.get("HARMONY_LLM_ADMIT", "").strip().lower() in {"1", "true", "yes"}
+# How long a start refused for a full card waits before asking for room again.
+NO_ROOM_POLL_S = float(os.environ.get("HARMONY_LLM_NO_ROOM_POLL_S", "5"))
 # How often a request waiting for a remembered fleet node re-reads the view.
 FLEET_REMEMBERED_POLL_S = float(os.environ.get("HARMONY_LLM_FLEET_REMEMBERED_POLL_S", "2"))
 # Long: admission BLOCKS while the broker evicts victims and warms the grant,
@@ -2740,6 +2770,15 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # starving the default executor the broker calls use.
             await asyncio.get_running_loop().run_in_executor(
                 _ENSURE_POOL, lambda: _ensure_on_gpu(unit))
+        except _NoRoom as e:
+            # The card filled between the grant and the start (the broker gave it
+            # to another tenant). Ask for room again, within the caller's budget,
+            # rather than start into it or give up at once.
+            try:
+                await _await_room(unit, parsed_body, str(e))
+            except Exception as e2:
+                _release_slot(ctx)
+                raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e2}")
         except Exception as e:
             _release_slot(ctx)
             raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e}")
