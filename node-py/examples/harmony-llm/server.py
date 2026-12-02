@@ -2488,6 +2488,14 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 admit_wait = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
             except ValueError:
                 admit_wait = 0.0
+            # ...but only for a need one of THIS node's units can meet: the host
+            # broker places only them (another host's unit is reached by fleet
+            # routing, before this point), so for any other need waiting can
+            # never end in a grant. Waiting anyway turned the instant "nothing
+            # satisfies" for require:class=llm,params_b=[100000,] into a
+            # 120 s+ hang (zz-whitby 2026-12-02).
+            if requirement is not None and not any(_local_satisfies(n, requirement) for n in SPECS):
+                admit_wait = 0.0
 
             def _ask():
                 return admit(unit if requirement is None else "",
