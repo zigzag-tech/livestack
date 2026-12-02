@@ -237,3 +237,22 @@ def test_the_client_sends_its_wait_to_the_broker(monkeypatch):
     monkeypatch.setattr(transport, "dial", dial)
     client.admit("", requires={"class": "llm"}, brokers=["http://127.0.0.1:1"], queue_wait_s=45.0)
     assert sent["wait_s"] == 45.0
+
+
+def test_a_need_no_unit_here_can_meet_is_refused_without_waiting(srv, monkeypatch):
+    # zz-whitby 2026-12-02: require:class=llm,params_b=[100000,] waited out the
+    # caller's whole budget in admission instead of answering "nothing satisfies".
+    from fastapi.testclient import TestClient
+    seen = []
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: seen.append(k.get("queue_wait_s")) or {
+        "granted": False, "kind": None, "reason": "test: no unit satisfies",
+        "defer_reason": "no unit satisfies {'class': 'llm', 'params_b>=': 100000}"})
+    monkeypatch.setattr(srv, "_held_elsewhere", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
+    with TestClient(srv.app) as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,params_b=[100000,]", "harmony_max_wait_s": 300,
+            "messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 503 and "nothing satisfies" in r.text
+    assert seen and all(w == 0.0 for w in seen)
