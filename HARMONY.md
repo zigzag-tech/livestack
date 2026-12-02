@@ -671,6 +671,20 @@ So the guarantee is now: **Harmony prevents over-subscription, detects
 unexplained memory, and asks the one process that can release it to do so.** What
 it still cannot do is stop a process from leaking in the first place.
 
+## Restarting the host broker: drain it first (2026-12-02)
+
+    node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600
+
+`POST /harmony/drain` on hostd fences new admissions (answered `granted: false`,
+`retry_after_s: 5`, which the process-node facade and harmony-llm ask again on within the
+caller's budget), lets the admissions already waiting inside the broker finish, and reports
+`drained` (`GET /harmony/drain/{id}`); only then is the broker restarted. A drain past its
+deadline is `timeout` and lifts the fence without acting. `GET /harmony/admissions` shows how
+many are in progress. Both callers also ask again when the broker does not answer for a
+moment (its restart). Why: a hostd restart dropped an admission waiting inside it and a
+FLUX painting's round 3 got "Harmony admission unavailable". In-flight loads survive the
+restart (the ledger adopts them). Only scope `broker` exists so far; see the OpenSpec change.
+
 ## Restarting harmony-llm: only through `safe_restart.py`
 
 **Never `systemctl restart harmony-llm` by hand.** Use the guard:

@@ -262,7 +262,7 @@ def build_broker(peer_urls: List[str], device_config=None,
 
 def build_app(broker: HostBroker):
     from fastapi import FastAPI, Body, Header, HTTPException
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import HTMLResponse, JSONResponse
 
     from .ui import page as ui_page
     app = FastAPI(title="Livestack Harmony broker")
@@ -312,6 +312,93 @@ def build_app(broker: HostBroker):
     # (POST /mcp) and plain HTTP. All reads over the fleet view; see fleet_mcp.py.
     from . import fleet_mcp
     fleet_mcp.mount(app, lambda: broker.fleet_view())
+
+    # ---- DRAIN (openspec harmony-fleet-units-measured-footprints-drain, capability
+    # harmony-drain-restart, scope "broker"). A restart used to drop every admission
+    # waiting inside this process: a Gettysburg FLUX painting's round 3 got "Harmony
+    # admission unavailable" on 2026-12-02. A drain fences NEW admissions (they are
+    # refused with `retry_after_s`, and callers ask again within their budget), lets the
+    # ones in progress finish, and reports `drained` when none is left; only then may
+    # the caller restart this broker. A drain past its deadline is `timeout` and lifts
+    # the fence: it never acts. Loads in flight survive the restart (the ledger adopts
+    # them from node reports).
+    import threading as _threading
+    import uuid as _uuid
+    drains = {"active": None, "records": {}}
+    admissions = {"in_progress": 0}
+    admissions_lock = _threading.Lock()
+
+    def _drain_state(rec: dict) -> dict:
+        if rec["state"] == "fencing":
+            if admissions["in_progress"] == 0:
+                rec["state"] = "drained"
+            elif time.time() > rec["deadline"]:
+                rec["state"] = "timeout"
+                if drains["active"] == rec["drain_id"]:
+                    drains["active"] = None
+        return {**rec, "in_progress": admissions["in_progress"]}
+
+    @app.middleware("http")
+    async def _count_admissions(request: HTTPRequest, call_next):
+        if request.url.path != "/admit":
+            return await call_next(request)
+        active = drains["active"]
+        if active is not None and drains["records"][active]["state"] in ("fencing", "drained"):
+            rec = drains["records"][active]
+            return JSONResponse({"granted": False, "draining": True, "retry_after_s": 5,
+                                 "reason": f"host broker draining for {rec['reason'] or 'a restart'} "
+                                           f"(drain {active}); ask again"},
+                                headers={"Retry-After": "5"})
+        with admissions_lock:
+            admissions["in_progress"] += 1
+        try:
+            return await call_next(request)
+        finally:
+            with admissions_lock:
+                admissions["in_progress"] -= 1
+
+    @app.get("/harmony/admissions")
+    def admissions_view():
+        """Admissions this broker is handling right now (waiting for room included)."""
+        return {"in_progress": admissions["in_progress"], "draining": drains["active"]}
+
+    @app.post("/harmony/drain")
+    def drain_start(payload: dict = Body(default={})):
+        scope = payload.get("scope", "broker")
+        if scope != "broker":
+            raise HTTPException(400, "only scope 'broker' is implemented; a node drains through "
+                                     "its own safe-restart")
+        deadline_s = float(payload.get("deadline_s", 600))
+        if not 0 < deadline_s <= 3600:
+            raise HTTPException(400, "deadline_s must be in (0, 3600]")
+        if drains["active"] is not None:
+            return _drain_state(drains["records"][drains["active"]])
+        rec = {"drain_id": _uuid.uuid4().hex[:12], "scope": scope, "state": "fencing",
+               "reason": str(payload.get("reason") or ""), "started": time.time(),
+               "deadline": time.time() + deadline_s}
+        drains["records"][rec["drain_id"]] = rec
+        drains["active"] = rec["drain_id"]
+        print(f"[harmony] drain {rec['drain_id']} ({rec['reason'] or 'no reason given'}): "
+              f"fencing new admissions, {admissions['in_progress']} in progress", flush=True)
+        return _drain_state(rec)
+
+    @app.get("/harmony/drain/{drain_id}")
+    def drain_status(drain_id: str):
+        rec = drains["records"].get(drain_id)
+        if rec is None:
+            raise HTTPException(404, "unknown drain (a restarted broker starts with none)")
+        return _drain_state(rec)
+
+    @app.delete("/harmony/drain/{drain_id}")
+    def drain_cancel(drain_id: str):
+        rec = drains["records"].get(drain_id)
+        if rec is None:
+            raise HTTPException(404, "unknown drain")
+        if rec["state"] in ("fencing", "drained"):
+            rec["state"] = "cancelled"
+        if drains["active"] == drain_id:
+            drains["active"] = None
+        return _drain_state(rec)
 
     @app.post("/admit")
     def admit(http_request: HTTPRequest, payload: dict = Body(...), authorization: str = Header(None)):

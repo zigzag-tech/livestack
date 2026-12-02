@@ -729,6 +729,12 @@ class ProcessNode:
             try: decision = await self.admit(unit)
             except Exception as exc:
                 log.warning('admission failed: broker request raised %s', type(exc).__name__)
+                if isinstance(exc, httpx.TransportError) and time.monotonic() < deadline:
+                    # The broker is not answering for a moment (its restart): ask again
+                    # within the window. 2026-12-02, a FLUX painting's round 3 was refused
+                    # "Harmony admission unavailable" this way.
+                    await asyncio.sleep(GRANT_RETRY_POLL_S)
+                    continue
                 raise HTTPException(503,'Harmony admission unavailable') from None
             granted = tuple(decision.get('devices') or (decision.get('device_id'),))
             if (decision.get('granted') is not True or decision.get('degraded') or
@@ -740,6 +746,10 @@ class ProcessNode:
                 if failure is not None and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue                    # still making room after a failed warm
+                if decision.get('retry_after_s') and time.monotonic() < deadline:
+                    # The broker is draining for a restart: it says when to ask again.
+                    await asyncio.sleep(min(float(decision['retry_after_s']), 30.0))
+                    continue
                 # The planner's own words, so a client (and the journal) can tell
                 # "image job holds the GPU" from "model failed to load".
                 raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),

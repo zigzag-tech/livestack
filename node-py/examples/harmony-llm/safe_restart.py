@@ -16,6 +16,13 @@ Busy is refused. Unreadable is refused too (never "probably idle"). Idle must ho
 `--quiet-s` of consecutive checks before the restart, which narrows (does not close) the
 race with a request arriving in between. `--wait-s` waits, bounded, for idle.
 
+`--broker URL` restarts the HOST BROKER (livestack-hostd) instead, through Harmony's drain:
+`POST /harmony/drain` fences new admissions (callers are told to ask again), the
+admissions already waiting inside the broker finish, and only a `drained` broker is
+restarted. A broker that predates the drain endpoint is waited on until
+`GET /harmony/admissions` reads 0 in progress. A restart that dropped waiting admissions
+cut a FLUX painting on 2026-12-02.
+
 Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart failed.
 """
 import argparse
@@ -24,6 +31,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 MAX_WAIT_S = 3600.0
@@ -54,6 +62,60 @@ def activity(base: str, timeout: float = 5.0) -> "list[str]":
     return busy
 
 
+def _post(base: str, path: str, body: dict, timeout: float) -> dict:
+    req = urllib.request.Request(base.rstrip("/") + path, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tuple[bool, str]":
+    """Drain the host broker at ``broker``: (True, drain_id or "") when nothing is waiting
+    in it any more, (False, why) when that did not happen within ``wait_s``."""
+    try:
+        rec = _post(broker, "/harmony/drain", {"scope": "broker", "deadline_s": max(1.0, wait_s),
+                                               "reason": reason}, 10.0)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return False, f"drain refused: HTTP {e.code}"
+        rec = None                    # a broker without the drain endpoint
+    deadline = time.monotonic() + wait_s
+    while True:
+        if rec is not None:
+            rec = _get(broker, f"/harmony/drain/{rec['drain_id']}", 10.0)
+            if rec["state"] == "drained":
+                return True, rec["drain_id"]
+            if rec["state"] != "fencing":
+                return False, f"drain {rec['drain_id']} ended {rec['state']}"
+            busy = rec.get("in_progress")
+        else:
+            busy = int(_get(broker, "/harmony/admissions", 10.0).get("in_progress") or 0) \
+                if _has_admissions(broker) else None
+            if busy == 0:
+                return True, ""
+            if busy is None:
+                return False, "the broker reports neither a drain nor its admissions"
+        if time.monotonic() >= deadline:
+            if rec is not None:
+                try:
+                    req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{rec['drain_id']}",
+                                                 method="DELETE")
+                    urllib.request.urlopen(req, timeout=10).read()
+                except Exception:
+                    pass
+            return False, f"{busy} admission(s) still in progress after {wait_s:g}s"
+        print(f"safe-restart: draining the broker, {busy} admission(s) in progress", flush=True)
+        time.sleep(poll_s)
+
+
+def _has_admissions(broker: str) -> bool:
+    try:
+        _get(broker, "/harmony/admissions", 5.0)
+        return True
+    except Exception:
+        return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="http://127.0.0.1:8188", help="the node's own address")
@@ -67,7 +129,12 @@ def main(argv=None) -> int:
     ap.add_argument("--restart-cmd", default=None,
                     help="override the restart command (default: sudo -n systemctl restart UNIT)")
     ap.add_argument("--ready-timeout-s", type=float, default=240.0)
+    ap.add_argument("--broker", default=None,
+                    help="restart the host broker at this URL (e.g. http://127.0.0.1:8799) "
+                         "through its drain, instead of harmony-llm")
     a = ap.parse_args(argv)
+    if a.broker:
+        return restart_broker(a)
     if not 0 <= a.wait_s <= MAX_WAIT_S:
         print(f"safe-restart: --wait-s must be between 0 and {MAX_WAIT_S:g}", file=sys.stderr)
         return 2
@@ -111,6 +178,34 @@ def main(argv=None) -> int:
             time.sleep(1.0)
     print(f"safe-restart: restarted but /health did not answer within {a.ready_timeout_s:g}s",
           file=sys.stderr)
+    return 2
+
+
+def restart_broker(a) -> int:
+    if a.check:
+        n = _get(a.broker, "/harmony/admissions", 10.0) if _has_admissions(a.broker) else {}
+        print(f"safe-restart: broker admissions {n}")
+        return 0
+    ok, why = drain_broker(a.broker, a.wait_s, a.poll_s, "safe-restart")
+    if not ok:
+        print(f"safe-restart: REFUSED, {why}", file=sys.stderr)
+        return 3
+    cmd = shlex.split(a.restart_cmd) if a.restart_cmd else ["sudo", "-n", "systemctl", "restart",
+                                                            "livestack-hostd"]
+    print(f"safe-restart: broker drained{' (' + why + ')' if why else ''}; running {' '.join(cmd)}",
+          flush=True)
+    started = time.monotonic()
+    if subprocess.run(cmd).returncode != 0:
+        print("safe-restart: restart command FAILED", file=sys.stderr)
+        return 2
+    while time.monotonic() - started < a.ready_timeout_s:
+        try:
+            _get(a.broker, "/harmony/admissions", 3.0)
+            print(f"safe-restart: broker restarted; answering after {time.monotonic() - started:.0f}s")
+            return 0
+        except Exception:
+            time.sleep(1.0)
+    print("safe-restart: broker restarted but did not answer", file=sys.stderr)
     return 2
 
 
