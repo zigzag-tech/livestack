@@ -219,6 +219,27 @@ Two anti-pathology guards: **anti-thrash** (a freshly-loaded unit is protected b
 `restore_debounce_s` before restore) and **anti-starvation** (a deferred request's
 effective priority ages upward so low-priority work is never starved forever).
 
+**A load serves before it can be evicted (2026-12-02).** Whatever the priority, a
+resident unit is protected (planner `_protected`):
+
+- for its `min_residency_s`;
+- until it has **served** since it loaded (the node's `served_count` rose, or it was
+  seen busy), at most `PlannerPolicy.unserved_protect_s` (600 s);
+- for `serve_grace_s` after it was last busy (per unit in its `/residence` report, else
+  the node's `LIVESTACK_SERVE_GRACE_S`, default 60).
+
+A request may still evict a protected unit when the protection would outlast its own
+**declared** wait budget (`Request.wait_budget_s`, which hostd sets from `/admit`'s
+`wait_s`). A request with no wait declared has no budget to weigh: it is refused now and
+asks again. Why: on xc-tower-ubuntu GPU1 a story run's critic (flash_next, 22 GB) and its
+TTS (drama3, 19 GB, priority 25) took turns all morning, 24 swaps and 12 Strata loads in
+41 min, flash_next evicted at 05:16:05 two seconds after a 57 s load, before it served.
+`min_residency_s` had never protected anything a node reports: `RestPeer` placements
+carried `loaded_at=0.0` ("loaded long ago"). The broker now stamps each reported placement
+with when it first saw it resident (`HostBroker._stamp_lifecycle`); a unit present at its
+first look at a node keeps the old floor, so a broker restart shields nothing. The
+exclusive-lease drain's residency-floor check fires now for the same reason.
+
 ### Unit economics, declared
 
 Measured on node-a 2026-09-19: evicting and reloading the 27B costs
