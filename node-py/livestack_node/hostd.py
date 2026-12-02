@@ -1673,6 +1673,15 @@ def main():
     )
     broker.node_control_token = node_control_token
     broker.host_id = host_id
+    if dispatch:
+        # Measured load times survive a restart (`reservations.py`); the rest of the
+        # reservation ledger is rebuilt from what nodes report and cards read.
+        from .reservations import ReservationLedger
+        broker.reservations = ReservationLedger(
+            log=lambda m: print(m, flush=True),
+            load_times_path=os.path.join(
+                os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack"),
+                f"load-times-{host_id}.json"))
     # The shared host-RAM ledger (host_ledger.py), on the broker that DISPATCHES
     # on this Linux machine — the one master of its RAM, as of its cards. A
     # fleet broker observes other machines and has no local ledger to keep.

@@ -384,6 +384,10 @@ different card). The host broker now keeps its own account across plans
   `foreign_tenant` event; while a card goes unmeasured its last foreign figure is held.
 - **Load times are measured** (dispatch to resident, `WorldState.load_s`), for the
   eviction cost below.
+- **Across a broker restart** the ledger is rebuilt, not lost: measured load times are
+  kept in `~/.cache/livestack/load-times-<host>.json`; a load a node reports running
+  (`loading` with its `devices`) is adopted as in flight; foreign tenants and evictions
+  not yet released are memory nothing explains at the first reading, counted, never free.
 
 Host RAM: a loading unit's `ram_bytes` is reserved in the host pool (`_host_pools`) and
 MemAvailable reconciles it, but the commit step does not gate on host RAM. A unit's

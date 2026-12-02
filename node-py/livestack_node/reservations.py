@@ -29,6 +29,7 @@ discrepancy event (``events``, served at ``GET /harmony/ledger``).
 from __future__ import annotations
 
 import collections
+import json
 import os
 import threading
 import time
@@ -46,7 +47,8 @@ def _vram(res: Optional[Mapping[str, float]]) -> float:
 
 class ReservationLedger:
     def __init__(self, *, release_timeout_s: float = RELEASE_TIMEOUT_S,
-                 tolerance_bytes: float = TOLERANCE_BYTES, log=print):
+                 tolerance_bytes: float = TOLERANCE_BYTES, log=print,
+                 load_times_path: Optional[str] = None):
         self.release_timeout_s = release_timeout_s
         self.tolerance_bytes = tolerance_bytes
         self._log = log
@@ -59,6 +61,20 @@ class ReservationLedger:
         self.foreign: Dict[str, float] = {}
         # kind -> seconds its loads took (dispatch to resident), EWMA
         self.load_s: Dict[str, float] = {}
+        # Measured load times are the one part of the ledger a restart cannot
+        # re-measure at once (the next load of each unit), so they are kept on disk.
+        # Everything else is rebuilt from what nodes report and cards read:
+        # foreign tenants and unreleased evictions from the first reading (both
+        # are memory nothing explains, never free), loads in flight from nodes
+        # that say they are loading (`HostBroker` adopts them).
+        self.load_times_path = load_times_path
+        if load_times_path:
+            try:
+                with open(load_times_path) as fh:
+                    self.load_s = {str(k): float(v) for k, v in json.load(fh).items()
+                                   if float(v) > 0}
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.load_s = {}
         self.events = collections.deque(maxlen=200)
 
     # -- events ---------------------------------------------------------------
@@ -84,6 +100,19 @@ class ReservationLedger:
             if took_s > 0:
                 prev = self.load_s.get(kind)
                 self.load_s[kind] = took_s if prev is None else 0.5 * prev + 0.5 * took_s
+                self._save_load_times()
+
+    def _save_load_times(self) -> None:
+        if not self.load_times_path:
+            return
+        try:
+            tmp = self.load_times_path + ".tmp"
+            os.makedirs(os.path.dirname(self.load_times_path) or ".", exist_ok=True)
+            with open(tmp, "w") as fh:
+                json.dump(self.load_s, fh)
+            os.replace(tmp, self.load_times_path)
+        except OSError as e:
+            self._log(f"[ledger] could not keep load times: {e}")
 
     # -- evictions --------------------------------------------------------------
     def release(self, kind: str, device: str, res: Mapping[str, float], now: float) -> None:
