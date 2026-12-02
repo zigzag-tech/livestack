@@ -109,6 +109,42 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(token, self.node.holds)
         self.node.finish(token)
 
+    async def test_a_grant_whose_warm_fails_is_asked_for_again_and_served(self):
+        # xc-tower-ubuntu 2026-12-02: FLUX depth's load ran out of GPU memory on a card
+        # other units still held, and the painting was refused "grant did not warm this
+        # provider" twice, though the broker would have made room on a second ask.
+        import livestack_node.process_node as pn
+        pn.GRANT_RETRY_POLL_S = 0.01
+        asks = []
+        async def admit(unit):
+            asks.append(unit)
+            return {'granted':True,'device_id':self.cfg['device_id']}
+        self.node.admit = admit
+        real = self.node._warm_locked
+        calls = {'n': 0}
+        async def warm(*a, **k):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('CUDA out of memory')
+            return await real(*a, **k)
+        self.node._warm_locked = warm
+        token = await self.node.begin('asr')
+        self.assertEqual(len(asks), 2)
+        self.assertIn('asr', self.node.resident)
+        self.node.finish(token)
+
+    async def test_a_grant_that_never_warms_is_a_503_once_the_window_ends(self):
+        import livestack_node.process_node as pn
+        pn.GRANT_RETRY_POLL_S = 0.01
+        self.node.config['grant_retry_s'] = 0.05
+        async def admit(unit): return {'granted':True,'device_id':self.cfg['device_id']}
+        self.node.admit = admit
+        async def warm(*a, **k): raise RuntimeError('CUDA out of memory')
+        self.node._warm_locked = warm
+        with self.assertRaises(Exception) as caught:
+            await self.node.begin('asr')
+        self.assertIn('did not warm', str(getattr(caught.exception, 'detail', caught.exception)))
+
     async def test_the_residence_report_says_its_owner_vouches_for_absence(self):
         report = await self.node.residence()
         self.assertEqual(report['residence_authority'], 'owner')
