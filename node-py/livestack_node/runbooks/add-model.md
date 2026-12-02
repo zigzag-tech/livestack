@@ -63,6 +63,10 @@ Choosing attributes:
   number above every production unit on its card, or production demand is refused
   "no device can fit even with preemption ... blocked by pins/priority" while it is
   resident (node-h, 2026-11-23: Inkling at 60 blocked `flash_next` at 110).
+- **Bringing back a retired unit: check its runtime, not only its weights.** Retiring
+  `flash_next` kept the weights, engine release and config on disk but not Strata's
+  `.venv`, so its first load failed `No such file or directory: .../.venv/bin/python`
+  (xc-tower-ubuntu, 2026-12-02). Run the engine's own setup, or rebuild the venv, first.
 - **The footprint is weights plus peak activation, measured.** It is not the
   checkpoint size. Load the model once and read the peak.
 
