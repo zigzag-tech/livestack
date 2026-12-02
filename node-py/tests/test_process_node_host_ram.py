@@ -31,9 +31,21 @@ def test_an_undeclared_host_ram_is_the_measured_peak_and_a_declared_one_wins():
     row = {"kind": "flux", "footprint": {"vram_bytes": 38_000_000_000}}
     with_host_ram(row, 24_000_000_000)
     assert row["footprint"] == {"vram_bytes": 38_000_000_000, "ram_bytes": 24_000_000_000}
-    assert row["host_ram_source"] == "measured-peak"
+    assert row["host_ram_source"] == "measured-resident"
     declared = {"kind": "x", "footprint": {"vram_bytes": 1, "ram_bytes": 5}}
     assert with_host_ram(declared, 24)["footprint"]["ram_bytes"] == 5
     legacy = with_host_ram({"kind": "y", "footprint": 7}, 9)
     assert legacy["footprint"] == {"vram_bytes": 7, "ram_bytes": 9}
     assert with_host_ram({"kind": "z", "footprint": {"vram_bytes": 1}}, 0)["footprint"] == {"vram_bytes": 1}
+
+
+def test_resident_memory_counts_no_swap_and_pinned_is_kept_apart(tmp_path):
+    from livestack_node.process_node import worker_host_memory
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    (cg / "memory.stat").write_text("anon 3000000000\nfile 60000000000\nshmem 1000000000\n")
+    (cg / "memory.swap.current").write_text("41000000000\n")
+    mem = worker_host_memory(0, cg)
+    # page cache (file) is not a need, swap is reported apart, never counted resident
+    assert mem["resident"] == 4_000_000_000 and mem["swap"] == 41_000_000_000
+    assert set(worker_host_memory(os.getpid())) == {"resident", "swap", "pinned"}

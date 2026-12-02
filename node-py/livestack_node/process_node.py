@@ -168,44 +168,69 @@ def probe_units(config):
 
 
 def with_host_ram(row: dict, peak: int) -> dict:
-    """Give a unit row that declares no host RAM the worker's measured peak as
-    `footprint.ram_bytes` (a declared `ram_bytes` always wins)."""
+    """Give a unit row that declares no host RAM the worker's measured RESIDENT peak as
+    `footprint.ram_bytes` (a declared `ram_bytes` always wins), labelled
+    `measured-resident`: it counts no swap, so the broker may gate a commit on it."""
     fp = row.get('footprint')
     if not peak:
         return row
     if isinstance(fp, dict) and 'ram_bytes' not in fp:
         row['footprint'] = {**fp, 'ram_bytes': int(peak)}
-        row['host_ram_source'] = 'measured-peak'
+        row['host_ram_source'] = 'measured-resident'
     elif isinstance(fp, (int, float)) and not isinstance(fp, bool):
         row['footprint'] = {'vram_bytes': int(fp), 'ram_bytes': int(peak)}
-        row['host_ram_source'] = 'measured-peak'
+        row['host_ram_source'] = 'measured-resident'
     return row
 
 
-def worker_host_bytes(pid: int) -> int:
-    """Host memory a worker's process tree holds: resident plus swapped bytes
-    (VmRSS + VmSwap) of ``pid`` and every descendant, from /proc. 0 when
-    unreadable (the worker gone, not Linux)."""
-    total, seen, todo = 0, set(), [int(pid)]
-    while todo:
-        p = todo.pop()
-        if p in seen:
-            continue
-        seen.add(p)
+def _status_kib(path, keys):
+    out = dict.fromkeys(keys, 0)
+    with open(path) as fh:
+        for line in fh:
+            k = line.split(':', 1)[0]
+            if k in out:
+                out[k] = int(line.split()[1]) * 1024
+    return out
+
+
+def worker_host_memory(pid: int, cgroup=None) -> dict:
+    """What a worker holds in host memory now: `resident` (anonymous + shared memory
+    it cannot drop; page cache it read its weights through is not counted, the kernel
+    reclaims that), `swap` (swapped out) and `pinned` (locked, unswappable: a CUDA
+    pinned arena). From the worker's cgroup when it has one (memory.stat, memory.swap
+    .current), else summed over its process tree from /proc. Zeros when unreadable.
+
+    Was resident + swap (VmRSS + VmSwap): FLUX depth's figure became 59 GB on a 62 GB
+    host after it had been paged out, MemAvailable could never meet it, and a commit
+    gated on it refused FLUX every time (2026-12-02)."""
+    out = {'resident': 0, 'swap': 0, 'pinned': 0}
+    pids = process_tree(pid) if pid else set()
+    for p in pids:
         try:
-            with open(f'/proc/{p}/status') as fh:
-                for line in fh:
-                    if line.startswith(('VmRSS:', 'VmSwap:')):
-                        total += int(line.split()[1]) * 1024
-            for task in os.listdir(f'/proc/{p}/task'):
-                try:
-                    with open(f'/proc/{p}/task/{task}/children') as fh:
-                        todo.extend(int(c) for c in fh.read().split())
-                except OSError:
-                    pass
+            st = _status_kib(f'/proc/{p}/status', ('RssAnon', 'RssShmem', 'VmSwap', 'VmPin', 'VmLck'))
         except (OSError, ValueError):
             continue
-    return total
+        out['resident'] += st['RssAnon'] + st['RssShmem']
+        out['swap'] += st['VmSwap']
+        out['pinned'] += max(st['VmPin'], st['VmLck'])
+    if cgroup is not None:
+        try:
+            stat = {}
+            for line in (Path(cgroup) / 'memory.stat').read_text().splitlines():
+                k, _, v = line.partition(' ')
+                stat[k] = int(v)
+            out['resident'] = stat.get('anon', 0) + stat.get('shmem', 0)
+            swap = Path(cgroup) / 'memory.swap.current'
+            if swap.exists():
+                out['swap'] = int(swap.read_text())
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def worker_host_bytes(pid: int) -> int:
+    """Resident host memory of a worker's process tree (no swap, no page cache)."""
+    return worker_host_memory(pid)['resident']
 
 
 
@@ -253,8 +278,9 @@ class ProcessNode:
             for kind, entry in json.loads(needs_path(self.config).read_text()).items():
                 if kind in self.rows and entry.get('declared') == declared_vram(self.rows[kind]):
                     self.needs[kind] = entry
-                    with_need(self.rows[kind], entry['vram_bytes'],
-                              entry.get('source', 'worker-need'))
+                    if int(entry.get('vram_bytes') or 0) > entry['declared']:
+                        with_need(self.rows[kind], entry['vram_bytes'],
+                                  entry.get('source', 'worker-need'))
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
         self.process = None
@@ -591,8 +617,51 @@ class ProcessNode:
                                                  float(peak.get(d, 0)))}
                            for d in self.devices}
         total = sum(peak.values())
+        self.note_shape(unit, len(self.devices), total, sorted(peak.values(), reverse=True))
         if total > declared_vram(self.rows[unit]) + MEASURE_TOLERANCE_BYTES:
             self.learn_need(unit, {'vram_bytes': total}, source='measured-load')
+
+    def _entry(self, unit):
+        """The unit's learned entry (created against its current declaration)."""
+        return self.needs.setdefault(unit, {'declared': declared_vram(self.rows[unit]),
+                                            'vram_bytes': declared_vram(self.rows[unit]),
+                                            'source': 'declared'})
+
+    def note_shape(self, unit, cards, total, per_card):
+        """Keep what the unit held on this many cards (its peak), keyed by layout: a split
+        pays a margin per card, so one figure for every layout is wrong for all but one."""
+        shapes = self._entry(unit).setdefault('shapes', {})
+        key = str(int(cards))
+        prev = shapes.get(key) or {}
+        if total > int(prev.get('vram_bytes') or 0) + MEASURE_TOLERANCE_BYTES or not prev:
+            shapes[key] = {'vram_bytes': int(total), 'per_card': [int(b) for b in per_card]}
+            self._save_needs()
+
+    def note_host_peak(self, unit, mem):
+        """Keep the unit's peak RESIDENT host memory (no swap) and its pinned bytes."""
+        e = self._entry(unit)
+        changed = False
+        for key, value in (('ram_bytes', mem['resident']), ('pinned_bytes', mem['pinned'])):
+            if value > int(e.get(key) or 0) + MEASURE_TOLERANCE_BYTES:
+                e[key] = int(value)
+                changed = True
+        if changed:
+            self._save_needs()
+
+    def _save_needs(self):
+        now = time.monotonic()
+        if now - getattr(self, '_needs_saved_at', 0.0) < 5:
+            self._needs_dirty = True
+            return
+        self._needs_saved_at, self._needs_dirty = now, False
+        try:
+            path = needs_path(self.config)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(self.needs))
+            os.replace(tmp, path)
+        except OSError as error:
+            log.warning('could not keep the learned need: %s', error)
 
     def learn_need(self, unit, needs, source='worker-need'):
         """The worker refused a grant as too small and said what the unit needs: raise the
@@ -608,16 +677,13 @@ class ProcessNode:
             return False
         declared = self.needs.get(unit, {}).get('declared', declared_vram(row))
         with_need(row, needed, source)
-        self.needs[unit] = {'declared': declared, 'vram_bytes': needed, 'source': source}
+        self.needs[unit] = {**self.needs.get(unit, {}), 'declared': declared,
+                            'vram_bytes': needed, 'source': source}
         self.need_learned_at = time.monotonic()
         log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
                     unit, needed, declared)
-        try:
-            path = needs_path(self.config)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(self.needs))
-        except OSError as error:
-            log.warning('could not keep the learned need: %s', error)
+        self._needs_saved_at = 0.0
+        self._save_needs()
         return True
 
     async def evict(self, unit, headers=None):
@@ -864,14 +930,25 @@ class ProcessNode:
         # VRAM only) was co-placed with flash_next's 37 GB pinned arena on a 62 GB
         # host and paged 30 GB to swap, half the host's CPU in sys time.
         if self._alive():
-            measured = worker_host_bytes(self.process.pid)
-            if measured:
-                self.host_ram_peak = max(getattr(self, 'host_ram_peak', 0), measured)
+            mem = worker_host_memory(self.process.pid, self.cgroup)
+            self.host_mem_now = mem
+            unit = self.warming or (next(iter(self.resident)) if len(self.resident) == 1 else None)
+            if unit and mem['resident']:
+                self.note_host_peak(unit, mem)
             await asyncio.get_running_loop().run_in_executor(None, self.note_measured_hold)
+        if getattr(self, '_needs_dirty', False):
+            self._save_needs()
         rows=[]
         for name, original in self.rows.items():
             row = copy.deepcopy(original)
-            with_host_ram(row, getattr(self, 'host_ram_peak', 0))
+            learned = self.needs.get(name, {})
+            with_host_ram(row, int(learned.get('ram_bytes') or 0))
+            if learned.get('pinned_bytes'):
+                row['pinned_bytes'] = int(learned['pinned_bytes'])
+            if learned.get('shapes'):
+                # The device footprint per card layout (planner `Unit.footprint_by_cards`).
+                row['footprint_by_cards'] = {n: {'vram_bytes': int(v['vram_bytes'])}
+                                             for n, v in learned['shapes'].items()}
 
             row.update(residency=2,resident=name in self.resident,
                        loading=self.warming == name,

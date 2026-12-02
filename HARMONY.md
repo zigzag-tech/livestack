@@ -406,6 +406,16 @@ declaration stands). FLUX depth declared 38 GB and held 41.5 GB; the 6.2 GiB bey
 share had been booked as a foreign tenant. The rest of the measured-footprints proposal
 (host RAM peak, pinned memory, shape keys) is open.
 
+**Measured footprints, per layout, RAM without swap (2026-12-02).** The process node also
+keeps, per unit: its peak device footprint per card layout (`footprint_by_cards`, e.g. what
+FLUX held on 2 cards), which the planner uses for that layout (`Unit.footprint_by_cards`,
+`_admission_need(unit, cards)`); its peak RESIDENT host memory from the worker's cgroup
+(`memory.stat` anon + shmem: no swap, no page cache it read weights through), reported as
+`ram_bytes` with `host_ram_source: measured-resident`; and its pinned bytes (`VmPin`/`VmLck`,
+`pinned_bytes`). With the RAM figure free of swap, the commit step gates on host RAM again
+for such units (MemAvailable must cover it). The old figure was resident + swap: 59 GB for
+FLUX on a 62 GB host after it had been paged out, which no reading could meet.
+
 ### Eviction is priced in seconds
 
 `planner._protected` weighs an eviction's cost against the deadline (wait budget) of the

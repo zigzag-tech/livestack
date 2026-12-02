@@ -2168,20 +2168,26 @@ class HostBroker:
         unit = world.units.get(ld.kind)
         if unit is None or self.commit_wait_s <= 0:
             return None
+        ram_need = float((unit.footprint or {}).get("ram_bytes", 0.0) or 0.0)
+        host = next((d.host_id for d in world.devices if d.id == ld.device_id), None)
         if ld.devices:
             need = {d: float(_device_dims(ld.shares[d]).get("vram_bytes", 0.0)) for d in ld.devices}
         else:
-            need = {ld.device_id: float(_device_dims(_admission_need(unit)).get("vram_bytes", 0.0))}
+            need = {ld.device_id: float(_device_dims(_admission_need(unit, 1)).get("vram_bytes", 0.0))}
         deadline = time.monotonic() + self.commit_wait_s
         while True:
-            # VRAM only. A unit's host RAM is a measured peak that includes swapped
-            # bytes, and MemAvailable counts no swap: gated on it, FLUX depth (55 GiB
-            # peak while staging bf16 weights) was refused every time on a 62 GB host
-            # with 47 GiB available and swap to spare (2026-12-02 11:0x). Host RAM
-            # stays with the planner's host pool and the host ledger.
-            free, _ram = self._fresh_memory(need)
+            # VRAM always; host RAM only when the unit's figure is a measured RESIDENT
+            # peak. A peak that counted swapped bytes (resident + swap) could never be met
+            # by MemAvailable, which counts no swap: FLUX depth (55 GiB that way) was
+            # refused at every commit on a 62 GB host with 47 GiB available (2026-12-02).
+            free, ram = self._fresh_memory(need)
             short = [f"{d} {free[d] / 2**30:.2f} GiB free of {n / 2**30:.2f}"
                      for d, n in need.items() if d in free and free[d] < n]
+            # Host RAM too, once the unit's figure is a measured RESIDENT peak (no swap):
+            # a peak that counted swapped bytes could never be met by MemAvailable.
+            if unit.host_ram_measured and ram_need and host in ram and ram[host] < ram_need:
+                short.append(f"host {host} {ram[host] / 2**30:.2f} GiB RAM available of "
+                             f"{ram_need / 2**30:.2f} (measured resident peak)")
             if not short:
                 return None
             if time.monotonic() >= deadline:
@@ -3218,7 +3224,13 @@ class RestPeer:
                 keep_warm_s=float(u.get("keep_warm_s") or 0.0),
                 # A unit that may be split across this node's cards.
                 max_devices=int(u.get("max_devices") or 1),
-                per_device_min=dict(u.get("per_device_min") or {}))
+                per_device_min=dict(u.get("per_device_min") or {}),
+                # Measured per card layout (process node `note_measured_hold`).
+                footprint_by_cards={int(k): {"vram_bytes": float(v.get("vram_bytes", 0))}
+                                    for k, v in (u.get("footprint_by_cards") or {}).items()
+                                    if str(k).isdigit() and isinstance(v, dict)
+                                    and float(v.get("vram_bytes", 0) or 0) > 0},
+                host_ram_measured=u.get("host_ram_source") == "measured-resident")
         return out
 
     def placements(self):
