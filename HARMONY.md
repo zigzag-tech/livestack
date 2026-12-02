@@ -574,7 +574,7 @@ same gateway. The part derives `vision=true` (`request_language.derived_requirem
 so a plain `require:class=llm` already lands on a unit that can see. Callers that
 want to state the need anyway:
 
-    POST http://100.64.215.1:8188/v1/chat/completions
+    POST http://100.64.0.18:8188/v1/chat/completions   # the tower router the hub uses
     {"model": "require:class=llm,vision=true",
      "messages": [{"role": "user", "content": [
        {"type": "text", "text": "Describe this screenshot."},
