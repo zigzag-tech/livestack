@@ -313,6 +313,19 @@ asks for capability instead of a size or a family: `require:class=llm,aa_index>=
   requirement, so a caller asking `aa_index>=…` will never land on an unscored model.
 
 Declared today (v5.0.1, read 2026-11-23): Inkling 2 Mini `20` (all `inkling_mini*` units).
+AA moved to v5.0.2 by 2026-12-02; re-read then, Inkling 2 Mini is still `20`, and
+Qwen3.8-Flash-Next is `28` (its own page and the Flash-Next vs Inkling comparison, both v5.0.2).
+
+**A second family (2026-12-02).** xc-tower-ubuntu declares `flash_next` again (Strata,
+Q2_0, `exclusive_device`, 22 GB VRAM + 45 GB host RAM, priority 110 like Inkling, not
+`default`), with `family: qwen` and `aa_index: 28`, so a caller that needs a model other
+than the writer's can say so: the Polity Shorts critic asks
+`require:class=llm,family!=inkling,aa_index>=20`, which nothing satisfied while every LLM
+unit was Inkling. Its card (gpu1) holds no speech tenant, and Inkling there sits idle
+(generic demand is served warm by zz-whitby and zz-leaky), so the planner swaps them by
+demand. Generic `require:class=llm` demand can now also land on it (`/fleet/units/plan`
+warns so); a caller that needs Inkling's exact output says `family=inkling`. Config:
+xc-setup `config/machines/xc-tower-ubuntu/harmony-brokers/llm-units.json`.
 
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
