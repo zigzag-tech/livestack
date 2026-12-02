@@ -185,6 +185,24 @@ def test_the_card_is_the_units_gpu_flag(tmp_path, monkeypatch):
     assert seen == [1]
 
 
+def test_free_vram_is_read_on_the_card_cuda_lets_the_engine_see(monkeypatch):
+    # The broker grants a node one card as CUDA_VISIBLE_DEVICES=1, so the engine's
+    # `--gpu 0` is physical card 1: nvidia-smi must be asked about card 1.
+    import subprocess
+    asked = []
+
+    class _Out:
+        stdout = "1024\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: asked.append(cmd) or _Out())
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert StrataEngine._free_vram_bytes(0) == 1024 << 20
+    assert "--id=1" in asked[-1]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    StrataEngine._free_vram_bytes(0)
+    assert "--id=0" in asked[-1]
+
+
 def test_the_units_max_concurrent_is_the_engines_batch_slots(tmp_path, monkeypatch):
     # One knob: Harmony admits `max_concurrent`, so the engine gets that many
     # slots whatever setup wrote — even when free VRAM is unknowable.
