@@ -3,7 +3,7 @@
 ## 1. Measured footprints (first: everything else plans with them)
 
 - [ ] 1.1 `footprints.py`: the store (append-only JSONL, bounded), key `(unit_id, shape)`, grow/decay rule. Tests: `test_footprints.py` (store bounds, decay, corrupt rows ignored). Ledger: a `footprint` record per new sample.
-- [ ] 1.2 Process-node meter: per-card VRAM via NVML per-process, cgroup `memory.peak`, `VmPin`, load seconds; report in `/livestack/residence` as `measured`. Tests: `test_process_node_measure.py` with a scripted NVML and cgroup tree.
+- [ ] 1.2 (VRAM per card done 2026-12-02: `ProcessNode.note_measured_hold`, nvidia-smi per-process for the worker's process tree, per-card peak reported as the split's shares, a total above the footprint raises it as `measured-load`; `test_measured_footprint.py`. Remaining: cgroup `memory.peak`, `VmPin`, load seconds, keyed by shape.) Process-node meter: per-card VRAM via NVML per-process, cgroup `memory.peak`, `VmPin`, load seconds; report in `/livestack/residence` as `measured`. Tests: `test_process_node_measure.py` with a scripted NVML and cgroup tree.
 - [ ] 1.3 Broker: measured footprint replaces the declared one per shape; `GrantTooSmall.needs` recorded as a sample; migrate `needs-*.json`. Tests: `test_hostbroker_measured.py`, the 2026-12-02 FLUX case (38 GB declared, 43 GB measured). Ledger: candidate rows name the footprint source.
 - [ ] 1.4 Reservation ledger discrepancy event when a resident unit's hold differs from its footprint. Tests in `test_reservation_ledger.py`.
 
