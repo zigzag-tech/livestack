@@ -166,7 +166,7 @@ class FetchJobs:
             if job and job["state"] == "running":
                 return job
             job = {"unit_id": unit_id, "state": "running", "bytes": 0, "total": total,
-                   "started": time.time()}
+                   "started_at": time.time()}
             self.jobs[unit_id] = job
 
         def body():
@@ -174,6 +174,6 @@ class FetchJobs:
                 job.update(run(lambda n: job.__setitem__("bytes", n)), state="done")
             except Exception as e:
                 job.update(state="failed", error=f"{type(e).__name__}: {e}"[:300])
-            job["ended"] = time.time()
+            job["ended_at"] = time.time()
         threading.Thread(target=body, daemon=True, name=f"fetch-{unit_id}").start()
         return job
