@@ -260,6 +260,12 @@ def build_broker(peer_urls: List[str], device_config=None,
                       emitter_id=emitter_id)
 
 
+def _http_json(url: str, timeout: float = 5.0) -> dict:
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def build_app(broker: HostBroker):
     from fastapi import FastAPI, Body, Header, HTTPException
     from fastapi.responses import HTMLResponse, JSONResponse
@@ -803,6 +809,27 @@ def build_app(broker: HostBroker):
         and a page that could preempt from a phone is a second one.
         """
         return HTMLResponse(ui_page())
+
+    @app.get("/harmony/units")
+    def unit_catalog(scope: str = "host"):
+        """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
+        IS (`unit_catalog.identity_of`), where it is served and its largest footprint seen.
+        `scope=fleet` merges every linked host broker's catalog; nothing is placed."""
+        from .unit_catalog import merge
+        mine = broker.catalog.view() if broker.catalog is not None else []
+        if scope != "fleet":
+            return {"scope": "host", "host": broker.host_id, "units": mine}
+        catalogs, hosts, unreachable = [mine], [broker.host_id], []
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            try:
+                doc = _http_json(base.rstrip("/") + "/harmony/units", timeout=5)
+                catalogs.append(doc.get("units") or [])
+                hosts.append(doc.get("host") or named or base)
+            except Exception as e:
+                unreachable.append({"host": named or base, "error": str(e)[:200]})
+        return {"scope": "fleet", "hosts": hosts, "unreachable": unreachable,
+                "units": merge(catalogs)}
 
     @app.get("/harmony/ledger")
     def reservation_ledger():
@@ -1760,6 +1787,9 @@ def main():
     )
     broker.node_control_token = node_control_token
     broker.host_id = host_id
+    if dispatch:
+        from .unit_catalog import UnitCatalog, default_path
+        broker.catalog = UnitCatalog(default_path(host_id))
     if dispatch:
         # Measured load times survive a restart (`reservations.py`); the rest of the
         # reservation ledger is rebuilt from what nodes report and cards read.

@@ -2460,3 +2460,14 @@ that budget added to `max_tokens`, named or requirement-routed, so a no-thinking
 `max_tokens: 40` gets an answer instead of empty `content`. A caller that truly needs a unit
 able to stop thinking puts `thinking_off=true` in its requirement (every unit reports the
 attribute, `engines.can_think_off`). `thinking_off` is not part of a unit's identity.
+
+## The unit catalog (read-only, fleet placement increment 1, 2026-12-02)
+
+`GET /harmony/units` on a host broker lists every unit its nodes serve, once per unit by
+what it IS (`unit_catalog.identity_of`: attributes minus per-node capacity and derived
+capabilities, plus engine and engine revision; `unit_id` is its hash), with the names it is
+served under, where, and the largest footprint seen (and per-layout figures).
+`?scope=fleet` merges every linked host broker's catalog (`LIVESTACK_LINK_PEERS`); hosts it
+could not reach are listed. Kept in `~/.cache/livestack/unit-catalog-<host>.json`, so a unit
+stays listed while its node is down. Nothing reads it to place a unit: placement on a new
+host waits for the ranker and its refusals (openspec harmony-fleet-units-measured-footprints-drain).
