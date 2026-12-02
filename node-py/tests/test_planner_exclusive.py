@@ -177,3 +177,27 @@ def test_active_device_leases_also_fence_hard_pin_and_soft_pin_placement():
 
     shared = _with_device_lease(world_with(units={"hard": hard, "soft": soft}), "shared")
     assert {a.kind for a in plan(shared).of(Load)} == {"hard", "soft"}
+
+
+def _measured(free, placements=(), requests=()):
+    w = world_with(placements=placements, requests=requests)
+    return WorldState(devices=w.devices, units=w.units, placements=w.placements,
+                      requests=w.requests, now=w.now, hosts=w.hosts,
+                      host_reserve=w.host_reserve,
+                      measured_free={"gpu0": {"vram_bytes": free}})
+
+
+def test_memory_held_outside_the_plan_is_not_counted_as_free_for_an_exclusive_claim():
+    # xc-tower-ubuntu 2026-12-02: a FLUX worker still loading held 18 of 24 GB and
+    # reported nothing resident; flash_next was loaded into 6.2 free and died.
+    p = plan(_measured(6.0, requests=[Request("r1", "flash_next")]))
+    assert not p.of(Load) and not p.of(Grant)
+    assert [d.request_id for d in p.of(Defer)] == ["r1"]
+
+
+def test_an_idle_tenant_measured_on_the_card_is_still_evicted_to_make_room():
+    # The tenant's own bytes ARE in the plan: evicting it returns them.
+    idle = Placement("llm_general", "gpu0", loaded_at=0.0)
+    p = plan(_measured(3.0, placements=[idle], requests=[Request("r1", "flash_next")]))
+    assert [e.kind for e in p.of(Evict)] == ["llm_general"]
+    assert [g.request_id for g in p.of(Grant)] == ["r1"]

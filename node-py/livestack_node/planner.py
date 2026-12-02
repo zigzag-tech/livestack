@@ -698,6 +698,19 @@ class _World:
         self.actions.append(Load(kind=kind, device_id=device_id, reason=reason,
                                  caused_by=caused_by, budget=budget))
 
+    def foreign(self, device_id: str) -> Dict[str, float]:
+        """Device memory MEASURED as held by nothing the planner places: capacity
+        less the measured free reading less what the snapshot's placements hold
+        (the reading and the snapshot describe the same moment, so this cycle's
+        own loads and evictions do not change it). Empty when unmeasured."""
+        meas = self.w.measured_free.get(device_id) if self.w.measured_free else None
+        if not meas:
+            return {}
+        cap = self.devices[device_id].capacity
+        held = self._used_at_snapshot.get(device_id, {})
+        return {k: max(0.0, cap[k] - v - held.get(k, 0.0))
+                for k, v in meas.items() if k in cap}
+
     def _launch_budget(self, kind: str, device_id: str) -> Dict[str, float]:
         unit = self.w.units.get(kind)
         if unit is not None and unit.exclusive_device:
@@ -1284,7 +1297,13 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             # capacity - reserve - headroom — the latter could never admit a
             # 22 GiB claim on a 24 GB card (measured 2026-10-02: "the planner
             # could not place it on any device", exactly this arithmetic).
-            freed = dict(d.capacity)
+            # Less what the device MEASURED as held by nothing the planner places
+            # (another process, a worker still loading after its in-flight record
+            # lapsed): evicting tenants cannot return those bytes. Without this,
+            # flash_next (22 GiB, exclusive) was started into 6.2 GiB free while
+            # FLUX held the rest, and Strata died at cublasCreate
+            # (xc-tower-ubuntu, 2026-12-02).
+            freed = _sub(dict(d.capacity), world.foreign(d.id))
             freed.update(world.host_free(d.host_id))
             for v in victims:
                 freed = _add(freed, _host_dims(world.w.units[v.kind].footprint))
