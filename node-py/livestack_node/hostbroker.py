@@ -2134,7 +2134,7 @@ class HostBroker:
         return free, ram
 
     def _commit(self, ld, world: WorldState) -> Optional[str]:
-        """None when the load's cards (and host) show what it is granted, waiting up to
+        """None when the load's cards show what it is granted, waiting up to
         `commit_wait_s` for evictions to release; else why not."""
         from .planner import _admission_need, _device_dims
         unit = world.units.get(ld.kind)
@@ -2144,16 +2144,16 @@ class HostBroker:
             need = {d: float(_device_dims(ld.shares[d]).get("vram_bytes", 0.0)) for d in ld.devices}
         else:
             need = {ld.device_id: float(_device_dims(_admission_need(unit)).get("vram_bytes", 0.0))}
-        ram_need = float((unit.footprint or {}).get("ram_bytes", 0.0) or 0.0)
-        host = next((d.host_id for d in world.devices if d.id == ld.device_id), None)
         deadline = time.monotonic() + self.commit_wait_s
         while True:
-            free, ram = self._fresh_memory(need)
+            # VRAM only. A unit's host RAM is a measured peak that includes swapped
+            # bytes, and MemAvailable counts no swap: gated on it, FLUX depth (55 GiB
+            # peak while staging bf16 weights) was refused every time on a 62 GB host
+            # with 47 GiB available and swap to spare (2026-12-02 11:0x). Host RAM
+            # stays with the planner's host pool and the host ledger.
+            free, _ram = self._fresh_memory(need)
             short = [f"{d} {free[d] / 2**30:.2f} GiB free of {n / 2**30:.2f}"
                      for d, n in need.items() if d in free and free[d] < n]
-            if ram_need and host in ram and ram[host] < ram_need:
-                short.append(f"host {host} {ram[host] / 2**30:.2f} GiB RAM of "
-                             f"{ram_need / 2**30:.2f}")
             if not short:
                 return None
             if time.monotonic() >= deadline:
