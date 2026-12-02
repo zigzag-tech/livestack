@@ -809,3 +809,74 @@ def test_health_reports_the_revision_even_when_the_script_is_a_symlink(srv, tmp_
     from fastapi.testclient import TestClient
     h = TestClient(srv.app).get("/health").json()
     assert h["revision"] == srv._REVISION and h["contract"] == 1 and "region" in h
+
+
+# ── a need only a node missing from the live view meets ───────────────────
+
+def test_a_need_met_only_by_a_restarting_node_waits_for_it(srv, node, monkeypatch):
+    """zz-whitby 2026-12-02: family!=inkling got "nothing satisfies" twice while
+    flash_next's node restarted and dropped out of the fleet view. A node the view
+    showed minutes ago still DECLARES its units: wait for it, re-reading the view."""
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())           # seen before its restart
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            return full if calls["n"] > 3 else {"generated_at": time.time(), "hosts": {}}
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen")
+        assert r.status_code == 200, r.text
+        assert t.got and calls["n"] > 3
+        assert node["routes"][-1]["fleet_route"]["waited_for_remembered_s"] >= 0
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_need_nothing_ever_declared_meets_is_refused_at_once(srv, node, monkeypatch):
+    """...and a need no node ever showed is refused at once, as before (histo's
+    live test: require:class=llm,params_b=[100000,] within 30 s)."""
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())
+        monkeypatch.setattr(srv, "_fleet_view", lambda u: full)
+        started = time.time()
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,params_b=[100000,]", harmony_max_wait_s=300)
+        assert r.status_code == 503 and time.time() - started < 5
+        assert t.got == []
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_with_recent_adds_only_missing_nodes_seen_within_the_window():
+    url = "http://fleet.test:1"
+    a = _node("a", "na", True)
+    b = _node("b", "na", True)
+    fleet_route._seen.pop(url, None)
+    fleet_route._note_seen(url, _view(a, b), 1000.0)
+    live = _view(a)
+    out = fleet_route.with_recent(live, url, max_age_s=900, now=1500.0)
+    peers = [n["peer"] for h in out["hosts"].values() for n in h["nodes"]]
+    assert sorted(peers) == sorted([a["peer"], b["peer"]])
+    added = next(n for h in out["hosts"].values() for n in h["nodes"] if n["peer"] == b["peer"])
+    assert added["ready"] is False and added["remembered"] and not added["units"][0]["resident"]
+    stale = fleet_route.with_recent(live, url, max_age_s=900, now=2000.0)
+    assert [n["peer"] for h in stale["hosts"].values() for n in h["nodes"]] == [a["peer"]]
+    fleet_route._seen.pop(url, None)

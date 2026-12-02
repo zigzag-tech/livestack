@@ -65,7 +65,8 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
                          send_routed as _send_routed, view_age_s as _view_age_s,
-                         wants_fleet_route as _wants_fleet_route)
+                         wants_fleet_route as _wants_fleet_route,
+                         with_recent as _with_recent)
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -1341,6 +1342,8 @@ SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip(
 # through admission there would only add a round trip. Set this when a node
 # shares its card with other tenants that Harmony may need to shed for it.
 MULTI_NODE = os.environ.get("HARMONY_LLM_ADMIT", "").strip().lower() in {"1", "true", "yes"}
+# How often a request waiting for a remembered fleet node re-reads the view.
+FLEET_REMEMBERED_POLL_S = float(os.environ.get("HARMONY_LLM_FLEET_REMEMBERED_POLL_S", "2"))
 # Long: admission BLOCKS while the broker evicts victims and warms the grant,
 # and warming a 15 GB model is minutes, not seconds.
 ADMIT_TIMEOUT = float(os.environ.get("HARMONY_LLM_ADMIT_TIMEOUT", "600"))
@@ -2381,6 +2384,33 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             fleet_target, ctx["fleet_route"] = _fleet_choose(
                 view, route_require, prefer, SELF_BASE,
                 expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+            # NOT ADVERTISED IS NOT UNDECLARED. A need no unit here meets, with no
+            # target in the live view, may still be met by a node the view showed
+            # minutes ago and has dropped while it restarts: wait for it within the
+            # caller's budget, re-reading the view. A need nothing ever declared
+            # meets is refused at once, as before (zz-whitby 2026-12-02: both).
+            if (not fleet_target and requirement is not None
+                    and not any(_local_satisfies(n, requirement) for n in SPECS)):
+                known, _ = _fleet_choose(
+                    _view_with_self(_with_recent(view, FLEET_URL)), route_require, prefer, SELF_BASE,
+                    expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+                if known:
+                    try:
+                        budget = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                    except ValueError:
+                        budget = 0.0
+                    waited_from = time.time()
+                    print(f"[harmony-llm] {route_require}: met only by {known}, not in the live "
+                          f"fleet view; waiting up to {budget:.0f}s for it", flush=True)
+                    while not fleet_target and time.time() - waited_from < budget:
+                        await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                        view = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                        if view is not None:
+                            fleet_target, ctx["fleet_route"] = _fleet_choose(
+                                view, route_require, prefer, SELF_BASE,
+                                expected_tokens=_expected_tokens(parsed_body), regions=regions,
+                                **route_kind)
+                    ctx["fleet_route"]["waited_for_remembered_s"] = round(time.time() - waited_from, 1)
             age = _view_age_s(FLEET_URL)
             ctx["fleet_route"].update(
                 trigger=trigger, request_id=ctx["request_id"],
