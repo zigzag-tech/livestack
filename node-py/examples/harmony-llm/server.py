@@ -906,8 +906,29 @@ _UNITS = {
     )
     for name, spec in SPECS.items()
 }
+def _stopped(name: str) -> bool:
+    """No engine process for this unit: none this node started, and nothing
+    accepting connections on its port (an engine adopted across a restart is
+    not ours but is up). A FACT, unlike the health probe behind `resident`
+    (a busy engine can miss one): the broker believes it at once instead of
+    keeping the unit resident for its grace period (hostbroker
+    `authoritative_absent`). Without it, after this node's own idle sweep the
+    broker granted flash_next as "resident" on a card an image worker had
+    since filled, and the start died at cublasCreate (xc-tower-ubuntu 2026-12-02)."""
+    import socket
+    p = _procs.get(name)
+    if p is not None and p.poll() is None:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(SPECS[name]["port"])), timeout=0.5):
+            return False
+    except OSError:
+        return True
+
+
 for _name, _u in _UNITS.items():
-    _u.extra_report = (lambda n=_name: {"demand_log": DEMAND.status(),
+    _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
+                                        "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
                                         # what is in flight and what is waiting,
                                         # so a saturated unit is visible before

@@ -2967,8 +2967,12 @@ class RestPeer:
         `residency_grace_s` (see `_with_recently_resident`). Empty for every node
         that does not say so: their absence stays a sample."""
         snap = self._s() or {}
+        # A unit whose node reports it `stopped` (no engine process at all, e.g.
+        # harmony-llm after its own idle sweep) is absent whoever the authority.
+        stopped = frozenset(u["kind"] for u in snap.get("units", [])
+                            if u.get("stopped") and not u.get("resident"))
         if snap.get("residence_authority") != "owner":
-            return frozenset()
+            return stopped
         return frozenset(u["kind"] for u in snap.get("units", []) if not u.get("resident"))
 
     def device_memory(self):

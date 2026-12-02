@@ -1430,6 +1430,23 @@ def test_a_unit_its_owner_says_is_gone_is_not_remembered_resident():
         "an owner-confirmed absence must be acted on at once, not after the grace window"
 
 
+def test_a_unit_reported_stopped_is_absent_whoever_owns_residence():
+    # harmony-llm's `resident` is a health probe, so its absence is only a sample;
+    # but a unit it reports `stopped` has no engine process at all. Remembering it
+    # resident granted flash_next "resident" onto a card an image worker had since
+    # filled (xc-tower-ubuntu 2026-12-02).
+    from livestack_node.hostbroker import RestPeer
+    peer = RestPeer("http://127.0.0.1:1")
+    peer._snap = {"units": [
+        {"kind": "flash_next", "resident": False, "stopped": True},
+        {"kind": "inkling_mini", "resident": False},
+        {"kind": "embed_multi", "resident": True, "stopped": False},
+    ]}
+    assert peer.authoritative_absent() == frozenset({"flash_next"})
+    peer._snap["residence_authority"] = "owner"
+    assert peer.authoritative_absent() == frozenset({"flash_next", "inkling_mini"})
+
+
 def _image_routing_unit(kind, quantization="nf4", depth=False):
     attributes = {
         "class": "imagegen", "task": "text_to_image",
