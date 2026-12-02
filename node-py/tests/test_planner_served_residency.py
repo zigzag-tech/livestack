@@ -118,3 +118,15 @@ def test_one_unit_reported_under_two_peer_keys_is_one_load():
     a = broker._stamp_lifecycle("http://n:8188/livestack", [fresh], 5000.0, {})
     b = broker._stamp_lifecycle("mesh://livestack/n", [fresh], 5002.0, {})
     assert a[0].loaded_at == b[0].loaded_at == 5000.0 and not b[0].served
+
+
+def test_a_load_still_arriving_is_protected_until_it_serves():
+    # xc-tower-ubuntu 07:26:41: an in-flight FLUX load was evicted 65 s after dispatch
+    # (past its 60 s floor) by an exclusive claim, before serving anything.
+    loading = Placement("flash_next", "gpu1", loaded_at=1000.0, loading=True, served=False)
+    assert not evicts_flash(plan(world(loading, 1065.0)))
+    from livestack_node.hostbroker import HostBroker
+    broker = HostBroker([CARD], [], clock=lambda: 1065.0)
+    broker._in_flight[("flash_next", "gpu1")] = (1000.0, "h")
+    rows = broker._in_flight_placements([], 1065.0, {"flash_next": FLASH})
+    assert rows and rows[0].loading and rows[0].served is False

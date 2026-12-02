@@ -1470,8 +1470,11 @@ class HostBroker:
             if key[0] not in units:
                 continue
             span, share = self._span_of.get(key, ((), {}))
+            # A load still arriving has served nothing: protected until it has
+            # (planner `_protected`), not just for min_residency_s. xc-tower-ubuntu
+            # 2026-12-02 07:26:41: a FLUX load was evicted 65 s in, before it served.
             out.append(Placement(key[0], key[1], loaded_at=at, loading=True,
-                                 span=span, share=share))
+                                 span=span, share=share, served=False))
         return out
 
     def _with_recently_resident(self, units: Mapping[str, Unit],
