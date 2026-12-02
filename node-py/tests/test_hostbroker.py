@@ -2,6 +2,7 @@
 case — polyasr/polytts/chipgen are separate processes). Fake peers stand in for the
 three servers; we assert the broker dispatches the right warm/evict calls."""
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -1990,6 +1991,9 @@ def test_exclusive_drain_leaves_a_just_granted_unit_for_the_grant_hold():
     # before the caller's facade could start the request it was granted for.
     peer = ExclusivePeer("http://alpha", "alpha", resident=False, free=20_000,
                          reclaim_free=24_000)
+    # The grant hold alone: a unit whose residency floor is 0 (a reported load
+    # now carries its real load time, so a 15 s floor would hold it too).
+    peer.unit = replace(peer.unit, min_residency_s=0.0)
     broker = _exclusive_broker(peer, clock=time.monotonic)
     broker.grant_hold_s = 0.4
     p = broker.plan_and_apply([Request("tts-1", "alpha", owner="voice",

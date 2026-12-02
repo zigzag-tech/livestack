@@ -447,12 +447,20 @@ def build_app(broker: HostBroker):
         # room from. Waiters for the same requirement are served in arrival
         # order; a different requirement is never held up behind them.
 
+        admit_started = time.monotonic()
+
         def attempt():
+            # What this request can still wait: a protected load (planner
+            # `_protected`) stands aside only when its protection outlasts it. A
+            # request that declares no wait has stated no budget to weigh, and
+            # does not override (it is refused now and asks again).
+            budget_req = (replace(req, wait_budget_s=max(0.0, wait_s - (time.monotonic() - admit_started)))
+                          if wait_s > 0 else req)
             try:
                 if device_lease_id is None:
-                    p = broker.plan_and_apply([req], state["last_evicted_at"])
+                    p = broker.plan_and_apply([budget_req], state["last_evicted_at"])
                 else:
-                    p = broker.plan_and_apply([req], state["last_evicted_at"], device_lease_id)
+                    p = broker.plan_and_apply([budget_req], state["last_evicted_at"], device_lease_id)
             except Exception as e:  # a peer down etc. — degrade: let the caller proceed
                 if device_lease_id is not None:
                     return {"granted": False, "reason": str(e), "device_id": req.selector.get("device_id")}
