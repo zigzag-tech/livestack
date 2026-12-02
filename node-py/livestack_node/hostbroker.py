@@ -247,6 +247,7 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
             reload_cost=max(prev.reload_cost, unit.reload_cost),
             selector=prev.selector or unit.selector,
             min_residency_s=max(prev.min_residency_s, unit.min_residency_s),
+            serve_grace_s=max(prev.serve_grace_s, unit.serve_grace_s),
             restore_debounce_s=max(prev.restore_debounce_s, unit.restore_debounce_s),
             activation_headroom=_res_max(prev.activation_headroom,
                                          unit.activation_headroom),
@@ -388,6 +389,12 @@ class HostBroker:
         # `_with_recently_resident`, where a shared key made every node that
         # merely DECLARES a unit re-assert another node's copy of it.
         self._resident_at: Dict[Tuple[str, str, str], float] = {}
+        # Per (peer, kind, device): when the broker first saw it resident, whether
+        # it has served since, when it was last busy, and the node's served
+        # counter then. Stamped onto placements so the planner's residency floor
+        # counts from the real load (`_stamp_lifecycle`; planner `_protected`).
+        self._life: Dict[Tuple[str, str, str], dict] = {}
+        self._life_peers: set = set()
         # peer key -> its device id, so `aggregate_units` can say which devices
         # can actually serve each kind.
         self._peer_device: Dict[str, str] = {}
@@ -1233,6 +1240,13 @@ class HostBroker:
             peer_placements = self._with_recently_resident(
                 peer_units, peer_placements, self._clock() if self._clock else 0.0, key,
                 absent=absent)
+            try:
+                served = {u["kind"]: int(u["served_count"]) for u in ((p._s() or {}).get("units") or [])
+                          if isinstance(u, dict) and u.get("served_count") is not None}
+            except Exception:
+                served = {}                   # a Peer need not report it
+            peer_placements = self._stamp_lifecycle(
+                key, peer_placements, self._clock() if self._clock else 0.0, served)
             self._last_good[key] = {"units": peer_units, "placements": peer_placements}
             try:
                 if p.node_id:
@@ -1515,6 +1529,39 @@ class HostBroker:
                 continue
             span, share = self._span_of.get((kind, did), ((), {}))
             out.append(Placement(kind, did, loaded_at=at, span=span, share=share))
+        return out
+
+    def _stamp_lifecycle(self, key: str, placements: List[Placement], now: float,
+                         served: "Mapping[str, int]") -> List[Placement]:
+        """Each placement as the planner needs it for its residency floor:
+        `loaded_at` when this broker first saw it resident (a node's report
+        carries no load time, so it read 0.0 -- "loaded long ago" -- and
+        `min_residency_s` never protected a reported unit: flash_next was evicted
+        2 s after a 57 s load on xc-tower-ubuntu, 2026-12-02), `served` once the
+        node's `served_count` rises (or it is seen busy), and `last_busy_at`."""
+        out, present = [], set()
+        # A unit already resident the first time this broker sees its node was
+        # loaded some time ago (a broker restart must not shield every resident
+        # unit as a fresh load): only one that turns up LATER is a new load.
+        first_look = key not in self._life_peers
+        self._life_peers.add(key)
+        for pl in placements:
+            k = (key, pl.kind, pl.device_id)
+            present.add(k)
+            st = self._life.get(k)
+            count = served.get(pl.kind)
+            if st is None:
+                st = self._life[k] = ({"since": pl.loaded_at, "served": True, "last_busy": 0.0,
+                                       "count": count} if first_look else
+                                      {"since": now, "served": False, "last_busy": 0.0,
+                                       "count": count})
+            if pl.busy or (count is not None and st["count"] is not None and count > st["count"]):
+                st["served"], st["last_busy"] = True, now
+            st["count"] = count
+            out.append(replace(pl, loaded_at=pl.loaded_at or st["since"],
+                               served=st["served"], last_busy_at=st["last_busy"]))
+        for k in [k for k in self._life if k[0] == key and k not in present]:
+            del self._life[k]
         return out
 
     def _remembered_peer(self, key: str) -> "Optional[dict]":
@@ -2773,6 +2820,10 @@ def relays_from_env(env=None) -> Dict[str, dict]:
     return out
 
 
+# Default `serve_grace_s` for units whose node does not declare one.
+SERVE_GRACE_S = float(os.environ.get("LIVESTACK_SERVE_GRACE_S", "60"))
+
+
 class RestPeer:
     """Peer backed by a livestack node's /livestack REST facade (GET /residence,
     POST /model/warm, POST /model/evict). Priority is derived from the residency
@@ -2917,6 +2968,10 @@ class RestPeer:
                 residency=Residency(r), activation_headroom=hdrm,
                 min_residency_s=(float(u["min_residency_s"])
                                  if u.get("min_residency_s") is not None else 15.0),
+                # Shielded this long after it last served (planner `_protected`):
+                # the unit's own, else this node's default.
+                serve_grace_s=(float(u["serve_grace_s"]) if u.get("serve_grace_s") is not None
+                               else SERVE_GRACE_S),
                 reload_cost=(float(u["reload_cost"])
                              if u.get("reload_cost") is not None else 1.0),
                 # Contention class, when the node declares one.

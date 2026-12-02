@@ -114,6 +114,9 @@ class Unit:
     reload_cost: float = 1.0                        # ~seconds to load; tie-break weight
     selector: Mapping[str, str] = field(default_factory=dict)   # device labels required
     min_residency_s: float = 15.0                  # anti-thrash: no preempt this soon after load
+    # ...and none within this long of its last served request, whatever the priority
+    # (see `_protected`). 0 = only `min_residency_s` (the node default fills it in).
+    serve_grace_s: float = 0.0
     restore_debounce_s: float = 20.0               # anti-thrash: wait after pressure before restore
     # Peak-activation VRAM kept FREE on the device while this unit is resident, so
     # its runtime activation never OOMs. `footprint` is resident weights; a unit's
@@ -241,6 +244,11 @@ class Placement:
     # anything else. `loaded_at` is when the load was DISPATCHED, which is what
     # makes anti-thrash protect an in-flight load like any other fresh one.
     loading: bool = False
+    # Has it served a request since this load, and when was it last seen busy
+    # (`_protected`)? Defaults keep a placement the planner made itself, or one a
+    # node reports without them, protected by `min_residency_s` alone.
+    served: bool = True
+    last_busy_at: float = 0.0
     # A unit SPLIT across devices is one placement row per device, each naming
     # the whole span (primary first) and charged only its own `share`. Empty
     # span = a whole unit on one device, charged its footprint, as always.
@@ -258,6 +266,9 @@ class Request:
     priority: Optional[int] = None              # default: the unit's priority
     selector: Mapping[str, str] = field(default_factory=dict)
     locality_host: Optional[str] = None         # where the input lives (placement pref)
+    # How long this request may still wait for room. A protected load stands
+    # aside for it only when the protection would outlast this (`_protected`).
+    wait_budget_s: Optional[float] = None
     # True when `owner` was ASSERTED by a caller a fronting engine trusts (the
     # engine's inbound `X-Harmony-Owner` header), False when the engine admits
     # under its own identity because the caller named nobody. Travels with the
@@ -436,6 +447,9 @@ class PlannerPolicy:
     aging_step: int = 5                 # ...by this many points (lower = more important)
     max_aging_boost: int = 80           # cap so aging can't invert HARD/UNPINNED tiers entirely
     allow_busy_preemption: bool = False # interrupt busy lower-priority work for a higher req?
+    # A load that has not served yet is protected at most this long (its requester
+    # may have gone away); see `_protected`.
+    unserved_protect_s: float = 600.0
     locality_penalty: float = 2.0       # cost added when placing off the data's host
     # Scales the expected cost of future thrash between same-class units sharing
     # a device (see `_contention_cost`). The cost itself comes from the
@@ -454,6 +468,8 @@ class _World:
 
     def __init__(self, w: WorldState):
         self.w = w
+        # The wait budget of the request being placed right now (`_protected`).
+        self.req_budget: Optional[float] = None
         self.devices = {d.id: d for d in w.devices}
         # device_id -> {kind: Placement}
         self.resident: Dict[str, Dict[str, Placement]] = {d.id: {} for d in w.devices}
@@ -921,6 +937,35 @@ def _yields_at_equal_priority(_world: _World, p: Placement, u: Unit,
     return True
 
 
+def _protected(world: "_World", p: Placement, u: Unit,
+               pol: "Optional[PlannerPolicy]" = None) -> bool:
+    """Is resident ``p`` shielded from eviction right now, whatever the priority?
+
+    A load is protected for its unit's ``min_residency_s``; until it has SERVED a
+    request (at most ``unserved_protect_s``); and for ``serve_grace_s`` after it
+    was last busy. Measured 2026-12-02 on xc-tower-ubuntu GPU1: flash_next (critic)
+    and a 19 GB TTS unit took turns, flash_next evicted 2 s after a 57 s load and
+    before serving anything, every minute of a story run. The request being placed
+    may still evict it when the protection would outlast that request's own wait
+    budget (``world.req_budget``)."""
+    now = world.w.now
+    pol = pol or PlannerPolicy()
+    until = p.loaded_at + u.min_residency_s
+    if p.last_busy_at > 0 and u.serve_grace_s > 0:
+        until = max(until, p.last_busy_at + u.serve_grace_s)
+    # What a waiting request is weighed against: an unserved load is about to serve
+    # (its requester is waiting for it), and then has its grace; `unserved_protect_s`
+    # only caps how long that expectation is believed.
+    expected = until
+    if not p.served and now < p.loaded_at + pol.unserved_protect_s:
+        until = p.loaded_at + pol.unserved_protect_s
+        expected = max(expected, now + u.serve_grace_s)
+    if until - now <= 0:
+        return False
+    budget = getattr(world, "req_budget", None)
+    return not budget or expected - now <= budget
+
+
 def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerPolicy,
                requester_kind: str = "") -> List[Placement]:
     """Residents of ``device_id`` a request at ``requester_prio`` may evict,
@@ -938,7 +983,7 @@ def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerP
         if u.priority == requester_prio and not _yields_at_equal_priority(
                 world, p, u, requester_kind):
             continue                            # equal importance and still wanted
-        if (world.w.now - p.loaded_at) < u.min_residency_s:   # anti-thrash
+        if _protected(world, p, u, pol):          # anti-thrash
             continue
         if p.busy and not pol.allow_busy_preemption:
             continue
@@ -1002,8 +1047,7 @@ def _residency_floor_blocker(world: _World, device_id: str, need: Res,
             continue
         if p.busy and not pol.allow_busy_preemption:
             continue
-        (young if (world.w.now - p.loaded_at) < u.min_residency_s
-         else evictable).append(p)
+        (young if _protected(world, p, u, pol) else evictable).append(p)
     freed = dict(world.free(device_id, unit))
     if _fits(need, freed):
         return None                             # it fits as-is; no blocker
@@ -1042,7 +1086,7 @@ def _shed_victim(world: _World, device_id: str, pol: PlannerPolicy,
             continue
         if wanted and p.kind in wanted:
             continue
-        if (world.w.now - p.loaded_at) < u.min_residency_s:
+        if _protected(world, p, u, pol):
             continue
         if p.busy and not pol.allow_busy_preemption:
             continue
@@ -1080,7 +1124,7 @@ def _exclusive_victims(world: _World, device_id: str, unit: Unit,
             pinned.append(p)
         elif p.busy and not pol.allow_busy_preemption:
             busy.append(p)
-        elif (world.w.now - p.loaded_at) < u.min_residency_s:
+        elif _protected(world, p, u, pol):
             young.append(p)
         else:
             victims.append(p)
@@ -1569,6 +1613,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                        r.created_at, r.id),
     )
     for req in reqs:
+        W.req_budget = req.wait_budget_s
         # A request may NAME a unit or merely STATE WHAT IT NEEDS. The caller
         # should not have to know which model is loaded, on which card, or
         # whether anything has to move to make room — that is the whole point of
@@ -1674,6 +1719,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                     devices=opt.devices, budgets=opt.budgets, shares=opt.shares)
         else:
             W.grant(req, opt.device_id, why, budget=W.free(opt.device_id))
+    W.req_budget = None                         # later rules place no request
 
     # 2) HARD_PIN floor: guarantee >= min_resident warm replicas (mandatory).
     for kind, unit in world.units.items():

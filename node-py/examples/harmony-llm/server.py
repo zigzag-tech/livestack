@@ -930,6 +930,7 @@ def _stopped(name: str) -> bool:
 
 for _name, _u in _UNITS.items():
     _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
+                                        "served_count": _SERVED.get(n, 0),
                                         "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
                                         # what is in flight and what is waiting,
@@ -1042,6 +1043,9 @@ def _ensure_on_gpu(unit: str):
     return _ensure_while_counted(lambda: _gpu_call(lambda: manager.ensure(unit)))
 
 
+_SERVED: "dict[str, int]" = {}
+
+
 def _release_slot(ctx: dict) -> None:
     """Give this request's queue place back (design §4a).
 
@@ -1052,6 +1056,11 @@ def _release_slot(ctx: dict) -> None:
     name = ctx.get("unit")
     if slot is not None:
         slot.release()
+        # A request this unit took is done: the broker reads the rise in
+        # `served_count` as "it has served since it loaded" (hostbroker
+        # `_stamp_lifecycle`), which ends its unserved protection.
+        if name:
+            _SERVED[name] = _SERVED.get(name, 0) + 1
         try:
             if slot._queue.status()["in_flight"] == 0 and name:
                 manager.units[name].busy = False
