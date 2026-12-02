@@ -327,6 +327,27 @@ demand. Generic `require:class=llm` demand can now also land on it (`/fleet/unit
 warns so); a caller that needs Inkling's exact output says `family=inkling`. Config:
 xc-setup `config/machines/xc-tower-ubuntu/harmony-brokers/llm-units.json`.
 
+**Started into a full card, twice, the same day.** `require:class=llm,family!=inkling`
+began answering 503 (`strata exited during startup (rc=1)`): Strata had been started on
+GPU1 with 5-6 GiB free, shrank its expert cache to 0.41 GiB and died at
+`cublasCreate: cuBLAS status 1`. Two holes, each fixed generally:
+
+- **The planner counted memory held outside the plan as free for an exclusive claim.**
+  A FLUX depth worker was 15+ min into a load, its facade reporting nothing resident;
+  the broker's 900 s in-flight record lapsed, and 2 s later flash_next was LOADED there.
+  An exclusive claim was fitted against the whole card once its tenants left; it now
+  subtracts `_World.foreign` (capacity - measured free - the snapshot's placements),
+  so it defers instead (livestack bcb4ef6f).
+- **The broker granted flash_next "resident" from memory after this node evicted it**
+  (its own idle sweep, or a direct evict), because a harmony-llm absence was only a
+  probe sample. Each unit now reports `stopped` when it has no engine process and
+  nothing listens on its port, and the broker believes that at once (31acf48d).
+
+And a refusal is now a wait: admission carries the caller's `harmony_max_wait_s` as the
+broker's `wait_s` (be51d407), so a briefly full card is planned again as it changes.
+Proved through zz-whitby with an outside 18 GiB hold on GPU1: deferred 65 s with no
+Strata start, loaded 46 s after the hold was released, HTTP 200.
+
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
 `require:class=llm,family=qwen,params_b=[20,30)` and never learned a unit name;
