@@ -810,6 +810,23 @@ def build_app(broker: HostBroker):
         """
         return HTMLResponse(ui_page())
 
+    @app.get("/harmony/placement")
+    def placement_dry_run(unit_id: str):
+        """DRY RUN (fleet placement increment 3): where catalog unit ``unit_id`` could be placed
+        in the fleet, ranked, with why each host can or cannot take it. Nothing is placed."""
+        from .fleet_placement import rank
+        units = unit_catalog(scope="fleet")
+        row = next((r for r in units["units"] if r["unit_id"] == unit_id), None)
+        if row is None:
+            raise HTTPException(404, f"no catalog unit {unit_id!r}")
+        caps = capacity(scope="fleet")
+        ranked = rank(row, caps["adverts"], getattr(broker, "link_ms", {}) or {})
+        print(f"[placement] dry run for {row['names']}: "
+              + ", ".join(f"{e['host']}={'fits ' + str(e['cost_s']) + 's' if e['fits'] else 'no'}"
+                          for e in ranked), flush=True)
+        return {"dry_run": True, "unit": row, "ranked": ranked,
+                "unreachable": caps["unreachable"]}
+
     @app.get("/harmony/capacity")
     def capacity(scope: str = "host"):
         """What each host could take (READ-ONLY; fleet placement increment 2): cards with the

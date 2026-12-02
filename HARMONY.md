@@ -2477,3 +2477,10 @@ capacity, reserve, what placed units hold, what the ledger holds outside the pla
 foreign tenant, what is free, residents and lease state; the host's free RAM and reserve;
 the engines its nodes run. Read from the last plan's snapshot (`as_of`), so it costs no
 probe. `?scope=fleet` adds every linked host broker's advert.
+
+`GET /harmony/placement?unit_id=<id>` (increment 3) ranks every fleet host for a catalog
+unit as a DRY RUN: hosts that could take it now, by fetch + load + distance in seconds
+(a host already serving it fetches nothing; measured load times where known), and every
+other host with why not (no engine, no card its broker places on, no layout with room for
+the unit's figure for that layout, not enough host RAM). It asks no host to evict and
+places nothing; placement intents and the host's own refusals come next.
