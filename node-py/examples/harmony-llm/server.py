@@ -1154,7 +1154,7 @@ async def route_explain(request: Request):
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
     derived = _derived_requirements("chat/completions", body)
     if requirement is not None and derived:
-        requirement = {**requirement, **derived}
+        requirement = _and_derived(requirement, derived)
     local = []
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
@@ -2169,6 +2169,19 @@ async def _send_while_caller_waits(client, req, request):
             raise _CallerGone()
 
 
+def _and_derived(requirement: dict, derived: dict) -> dict:
+    """The caller's need ANDed with what the request itself implies. A caller
+    clause the request contradicts makes it unsatisfiable: overwriting it served
+    `require:class=nosuchthing` as class=llm with a 200 (zz-whitby 2026-12-02)."""
+    clash = {k: (requirement[k], v) for k, v in derived.items()
+             if k in requirement and requirement[k] != v}
+    if clash:
+        raise HTTPException(status_code=503, detail=(
+            f"nothing satisfies {requirement}: this request itself needs "
+            + ", ".join(f"{k}={v!r} (asked {mine!r})" for k, (mine, v) in clash.items())))
+    return {**requirement, **derived}
+
+
 async def _proxy_impl(path: str, request: Request, ctx: dict):
     """OpenAI-compatible surface. Every call goes through `manager.ensure`, so a
     request against an evicted unit reloads it through Harmony's admission
@@ -2222,7 +2235,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 # Derived clauses are ANDed in and may only make the query
                 # STRICTER. A caller cannot declare `vision: false` to escape
                 # having sent an image.
-                requirement = {**requirement, **derived}
+                # ...and a caller clause the derived one CONTRADICTS makes the
+                # request unsatisfiable: overwriting it served
+                # `require:class=nosuchthing` as class=llm with a 200 (zz-whitby
+                # 2026-12-02), when nothing satisfies it.
+                requirement = _and_derived(requirement, derived)
             elif requirement is None and named:
                 # A CALLER THAT NAMES A UNIT HAS CHOSEN ONE.
                 #
@@ -2643,6 +2660,16 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # A request the FLEET placed elsewhere is that node's to queue: holding a
     # place in a local unit's queue for it would make this node's own unit
     # look busy (and one slot tighter) while serving nothing.
+    # A request this unit's ENGINE cannot take without dying (llama.cpp's
+    # tokenizer on a long unbroken run) is refused here, before it costs a queue
+    # place, and before it can crash the engine under every other caller
+    # (zz-whitby 2026-12-02: one ~50 KB test prompt segfaulted inkling_mini and
+    # 502'd every request in flight).
+    if not elsewhere and not fleet_target and unit in SPECS and isinstance(parsed_body, dict):
+        _why = _engine_for(SPECS[unit]).request_refusal(SPECS[unit], path, parsed_body)
+        if _why:
+            print(f"[harmony-llm] refused for {unit}: {_why[:160]}", flush=True)
+            raise HTTPException(status_code=400, detail=_why)
     if not fleet_target and not warm_only:
         _slot = await _queue_admit(unit, parsed_body, ctx)
         # How many requests this unit is running, this one included: a batched

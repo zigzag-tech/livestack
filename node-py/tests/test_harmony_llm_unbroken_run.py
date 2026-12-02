@@ -1,0 +1,83 @@
+"""A request the engine cannot tokenize without crashing is refused before it
+reaches the engine, and costs no queue place. zz-whitby 2026-12-02: a ~50 KB run
+with no whitespace segfaulted llama-server (inkling_mini) and 502'd every request
+in flight on it, including another caller's long writer call."""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+
+
+@pytest.fixture(scope="module")
+def srv(tmp_path_factory):
+    import os
+    root = tmp_path_factory.mktemp("runs")
+    units = root / "units.json"
+    units.write_text(json.dumps([
+        {"name": "inkling_mini", "model": "m/inkling", "port": 8192, "footprint_gb": 22,
+         "engine": "llamacpp", "llamacpp_bin": "/opt/llama-server", "gguf": "/m/x.gguf",
+         "max_model_len": "131072", "default": True,
+         "attributes": {"class": "llm", "family": "inkling", "params_b": 26.4}},
+    ]))
+    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units),
+                       "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+                       "HARMONY_LLM_WARM_ON_START": "0"})
+    spec = importlib.util.spec_from_file_location("harmony_llm_server_runs", HERE)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["harmony_llm_server_runs"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as e:
+        pytest.skip(f"harmony-llm server not importable here: {e}")
+    return module
+
+
+def test_a_long_unbroken_run_is_a_400_and_never_queued(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+    from engines.llamacpp import max_unbroken_chars
+    queued = []
+
+    async def queue_admit(*a, **k):
+        queued.append(1)
+        raise AssertionError("queued a request the engine cannot take")
+
+    monkeypatch.setattr(srv, "_queue_admit", queue_admit)
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: {
+        "granted": True, "kind": "inkling_mini", "device_id": srv.DEVICE_ID_SELF})
+    monkeypatch.setattr(srv, "_held_elsewhere", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"inkling_mini"}))
+    limit = max_unbroken_chars(srv.SPECS["inkling_mini"])
+    with TestClient(srv.app) as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "inkling_mini", "max_tokens": 1,
+            "messages": [{"role": "user", "content": "x" * (limit + 1)}]})
+    assert r.status_code == 400, r.text
+    assert "unbroken run" in r.text and str(limit) in r.text
+    assert queued == []
+
+
+def test_a_class_the_request_contradicts_is_refused_not_overwritten(srv, monkeypatch):
+    # zz-whitby 2026-12-02: `require:class=nosuchthing` on /chat/completions was
+    # answered 200 -- the path-derived class=llm overwrote the caller's clause.
+    from fastapi.testclient import TestClient
+    called = []
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: called.append(1) or {"granted": False})
+    with TestClient(srv.app) as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "require:class=nosuchthing", "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 503, r.text
+    assert "nothing satisfies" in r.text and "nosuchthing" in r.text
+    assert called == []
+
+
+def test_a_matching_class_is_still_served_as_asked():
+    import importlib
+    srv = sys.modules["harmony_llm_server_runs"]
+    assert srv._and_derived({"class": "llm", "family!=": "x"}, {"class": "llm"}) == \
+        {"class": "llm", "family!=": "x"}

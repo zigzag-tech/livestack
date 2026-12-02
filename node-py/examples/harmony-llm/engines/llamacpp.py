@@ -28,6 +28,7 @@ NVML reading of the process confirms or corrects it.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shlex
 from typing import Mapping, Optional
@@ -62,6 +63,54 @@ def _slots(spec: dict) -> int:
     return n if n > 0 else DEFAULT_MAX_CONCURRENT
 
 
+# llama-server's tokenizer splits text with a recursive regex, so a run of text
+# with no whitespace boundary (a minified blob, base64, padding, or plain Chinese)
+# costs stack in proportion to its length. Measured on llama.cpp b12633 with
+# Inkling 2 Mini (zz-whitby, 2026-12-02): ~320 bytes of stack per character, so the
+# default 8 MiB stack segfaults at ~26,000 characters -- killing the shared engine
+# and every request in flight on it (a ~50 KB test prompt did exactly that).
+# The engine therefore starts with STACK_MIB of stack (prlimit; per-unit `stack_mb`),
+# and a run longer than half of what that stack holds is refused up front.
+STACK_MIB = 512
+STACK_BYTES_PER_CHAR = 320
+_RUN = re.compile(r"\S+|\s+")
+
+
+def _stack_bytes(spec: dict) -> int:
+    try:
+        mib = int(spec.get("stack_mb") or STACK_MIB)
+    except (TypeError, ValueError):
+        mib = STACK_MIB
+    return max(8, mib) * (1 << 20)
+
+
+def max_unbroken_chars(spec: dict) -> int:
+    """The longest run without (or of) whitespace this unit's engine is sent."""
+    return _stack_bytes(spec) // (2 * STACK_BYTES_PER_CHAR)
+
+
+def _longest_run(value, limit: int) -> int:
+    """The longest whitespace-bounded run in any string inside ``value``; stops
+    counting once one passes ``limit``."""
+    best = 0
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if len(v) > best:
+                for m in _RUN.finditer(v):
+                    n = m.end() - m.start()
+                    if n > best:
+                        best = n
+                        if best > limit:
+                            return best
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return best
+
+
 class LlamaCppEngine(Engine):
     name = "llamacpp"
 
@@ -73,7 +122,10 @@ class LlamaCppEngine(Engine):
             raise ValueError(f"unit {spec.get('name')!r}: a llamacpp unit needs "
                              f"`llamacpp_bin` and `gguf`")
         slots = _slots(spec)
-        cmd = [binary, "-m", gguf, "--host", "127.0.0.1", "--port", str(spec["port"]),
+        # Through prlimit (util-linux), which execs the server: the pid is the
+        # server's, and its threads take this stack size as their default.
+        cmd = ["prlimit", f"--stack={_stack_bytes(spec)}", "--",
+               binary, "-m", gguf, "--host", "127.0.0.1", "--port", str(spec["port"]),
                "--alias", str(spec["name"]), "-ngl", "999", "-np", str(slots)]
         if spec.get("max_model_len"):
             pool = 1 if "--kv-unified" in _tokens(spec) else slots
@@ -149,6 +201,16 @@ class LlamaCppEngine(Engine):
             asked = 0
         req["top_logprobs"] = max(asked, CHOICE_TOP_LOGPROBS)
         return json.dumps(req).encode()
+
+    def request_refusal(self, spec: dict, path: str, body) -> Optional[str]:
+        limit = max_unbroken_chars(spec)
+        run = _longest_run(body, limit)
+        if run <= limit:
+            return None
+        return (f"this request holds an unbroken run of over {limit} characters "
+                f"(text with no whitespace between, or whitespace alone); "
+                f"{spec.get('name')}'s engine (llama.cpp) tokenizes such a run "
+                f"recursively and would crash. Break the run up or send less.")
 
     def stop(self, proc) -> None:
         terminate_and_wait(proc, "llama-server")

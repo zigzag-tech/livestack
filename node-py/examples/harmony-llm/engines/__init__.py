@@ -140,6 +140,13 @@ class Engine:
         lacks one, translates here. The default sends the body unchanged."""
         return body
 
+    def request_refusal(self, spec: dict, path: str, body) -> Optional[str]:
+        """A request THIS engine cannot take without failing as a whole (not a
+        caller error it would answer itself): the reason, answered 400 before the
+        engine sees it, or None. ``body`` is the parsed JSON request. The default
+        refuses nothing."""
+        return None
+
     def context_refusal(self, status: int, body: bytes) -> Optional[str]:
         """Does this refusal mean "the prompt is too long"? Returns the
         vendor's text when it does (the router turns it into a routing fact);
