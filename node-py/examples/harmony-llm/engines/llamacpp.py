@@ -89,14 +89,25 @@ def max_unbroken_chars(spec: dict) -> int:
     return _stack_bytes(spec) // (2 * STACK_BYTES_PER_CHAR)
 
 
+# Content parts that carry media the engine decodes, never tokenizes as text: a base64
+# data URL in one is a single unbroken run of megabytes and was refused as if it were
+# text (zz-leaky inkling_mini, a 1 MB PNG, 2026-12-02). Other typed objects (a tool's
+# {"type": "function"}, a json_schema) ARE rendered into the prompt and still count.
+_MEDIA_PARTS = frozenset({"image_url", "input_image", "image", "input_audio", "audio",
+                          "video_url", "input_video", "file", "input_file"})
+
+
 def _longest_run(value, limit: int) -> int:
-    """The longest whitespace-bounded run in any string inside ``value``; stops
-    counting once one passes ``limit``."""
+    """The longest whitespace-bounded run in any string inside ``value`` that the
+    tokenizer would read; stops counting once one passes ``limit``. Media parts and
+    data URLs are skipped (`_MEDIA_PARTS`)."""
     best = 0
     stack = [value]
     while stack:
         v = stack.pop()
         if isinstance(v, str):
+            if v.startswith("data:"):
+                continue
             if len(v) > best:
                 for m in _RUN.finditer(v):
                     n = m.end() - m.start()
@@ -105,6 +116,8 @@ def _longest_run(value, limit: int) -> int:
                         if best > limit:
                             return best
         elif isinstance(v, dict):
+            if v.get("type") in _MEDIA_PARTS:
+                continue                       # a media part: not tokenized as text
             stack.extend(v.values())
         elif isinstance(v, list):
             stack.extend(v)

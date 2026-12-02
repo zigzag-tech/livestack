@@ -129,6 +129,28 @@ def test_a_long_unbroken_run_is_refused_before_the_engine_sees_it():
                                {"messages": [{"role": "user", "content": "x" * limit}]}) is None
 
 
+def test_an_image_part_over_a_megabyte_passes_and_text_beside_it_still_counts():
+    # zz-leaky 2026-12-02: two image_url parts (data:image/png;base64, the second a
+    # 1 MB 576x1024 PNG) were refused as an unbroken run; the engine decodes images,
+    # it does not tokenize them.
+    import base64
+    from engines.llamacpp import max_unbroken_chars
+    limit = max_unbroken_chars(SPEC)
+    png = "data:image/png;base64," + base64.b64encode(b"\x89PNG" + b"\x00" * 1_000_000).decode()
+    assert len(png) > limit
+    eng = LlamaCppEngine()
+    for part in ({"type": "image_url", "image_url": {"url": png}},
+                 {"type": "input_image", "image_url": png}):
+        body = {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Describe both."}, part, part]}]}
+        assert eng.request_refusal(SPEC, "chat/completions", body) is None
+        body["messages"][0]["content"].append({"type": "text", "text": "x" * (limit + 1)})
+        assert eng.request_refusal(SPEC, "chat/completions", body)
+    tool = {"type": "function", "function": {"name": "f", "description": "x" * (limit + 1)}}
+    assert eng.request_refusal(SPEC, "chat/completions",
+                               {"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
+
+
 def test_the_refusal_bound_is_half_what_the_stack_holds():
     from engines.llamacpp import STACK_BYTES_PER_CHAR, max_unbroken_chars
     # 512 MiB at the measured ~320 B/char holds ~1.68 M characters; refuse past half.
