@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 
 from ..freeing import free_cuda
-from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL,
-                      _decode_control_image, granted_memory, stop_when,
+from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL, GrantedCardsTooSmall,
+                      _decode_control_image, granted_memory, granted_need, stop_when,
                       validate_depth_variant, validate_image)
 
 
@@ -179,12 +179,10 @@ class Flux2ImageRuntime:
             max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
             max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
             map_memory = max_memory
+        no_split = ["Flux2SingleTransformerBlock", "Flux2TransformerBlock",
+                    "Flux2ControlTransformerBlock"]
         device_map = infer_auto_device_map(
-            transformer, max_memory=map_memory,
-            no_split_module_classes=[
-                "Flux2SingleTransformerBlock", "Flux2TransformerBlock",
-                "Flux2ControlTransformerBlock",
-            ])
+            transformer, max_memory=map_memory, no_split_module_classes=no_split)
         for prefix in ("transformer_blocks", "control_transformer_blocks"):
             if prefix in device_map:
                 device = device_map.pop(prefix)
@@ -196,10 +194,16 @@ class Flux2ImageRuntime:
             if elsewhere:
                 # accelerate adds "cpu"/"disk" by itself when the weights do not fit;
                 # a placement=gpu unit must not quietly become a 75-minute one.
-                raise DepthConfigurationError(
+                # It says what it needs, so Harmony grants that next time.
+                block = max((sum(stored_bytes(t) for t in list(m.parameters()) + list(m.buffers()))
+                             for m in transformer.modules() if type(m).__name__ in no_split),
+                            default=0)
+                needs = granted_need(offload, held, block, len(max_memory))
+                raise GrantedCardsTooSmall(
                     f"placement=gpu refused: {len(elsewhere)} modules do not fit the granted "
                     f"cards {max_memory}; the transformer holds {held / 2**30:.2f} GiB "
-                    f"(first: {elsewhere[:4]})")
+                    f"(first: {elsewhere[:4]}); it needs {needs} bytes on {len(max_memory)} cards",
+                    {"vram_bytes": needs})
         self.gpu_devices = sorted({device for device in device_map.values()
                                    if isinstance(device, int)})
         if self.device not in device_map.values():

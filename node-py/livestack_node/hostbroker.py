@@ -372,6 +372,13 @@ class HostBroker:
         # must not reserve a card forever.
         self.snapshot_store = snapshot_store
         self._in_flight: Dict[Tuple[str, str], Tuple[float, str]] = {}
+        # One plan at a time, from its snapshot to the record of what it decided
+        # (`plan_and_apply`). Each admission plans on its own thread; without it
+        # two plans 0.23 s apart read the same world and both gave GPU1 away:
+        # xc-tower-ubuntu 2026-12-02 08:01:47, flash_next (exclusive) and a FLUX
+        # depth split whose primary was that same card. The dispatch itself stays
+        # outside: a warm can take minutes, and a node it reaches may admit back.
+        self._plan_lock = threading.Lock()
         # peer key -> its last successful units/placements read (see
         # `_remembered_peer`): a peer that stops answering must not read as a
         # peer that stopped holding.
@@ -1141,6 +1148,9 @@ class HostBroker:
         # one. Iterating self.peers in list order would let a localhost seed win
         # on one host and lose on the next.
         seen_nodes: Dict[str, str] = {}
+        # (kind, device) the node that owns the worker says is neither resident
+        # nor loading: an in-flight load there is over (`_in_flight_placements`).
+        settled: set = set()
         self.peer_alias = {}
         ordered = sorted(self.peers, key=self._probe_order)
         # THE DUPLICATE MUST BE RESOLVED BEFORE THE PROBE, not after it.
@@ -1240,6 +1250,11 @@ class HostBroker:
             peer_placements = self._with_recently_resident(
                 peer_units, peer_placements, self._clock() if self._clock else 0.0, key,
                 absent=absent)
+            try:
+                cards = tuple(getattr(p, "device_candidates", None) or (p.device_id,))
+                settled.update((kind, d) for kind in p.settled_absent() for d in cards)
+            except Exception:
+                pass                          # a Peer need not implement it
             try:
                 served = {u["kind"]: int(u["served_count"]) for u in ((p._s() or {}).get("units") or [])
                           if isinstance(u, dict) and u.get("served_count") is not None}
@@ -1348,7 +1363,7 @@ class HostBroker:
         # A hosted device has no peer reporting placements either — the broker's
         # own ledger is the only account of how full it is.
         placements.extend(self._hosted_placements(now))
-        placements.extend(self._in_flight_placements(placements, now, units))
+        placements.extend(self._in_flight_placements(placements, now, units, settled))
         # Keep a card we are loading onto in the world even if its node stopped
         # answering mid-load (see `_in_flight_devices`). `setdefault`: a peer
         # that IS answering stays authoritative for its own device.
@@ -1441,7 +1456,8 @@ class HostBroker:
         return None
 
     def _in_flight_placements(self, known: List[Placement], now: float,
-                              units: Mapping[str, Unit]) -> List[Placement]:
+                              units: Mapping[str, Unit],
+                              settled: "frozenset | set" = frozenset()) -> List[Placement]:
         """Loads we dispatched that no peer reports as resident yet.
 
         Reconciled against what the peers just said, so the ledger cannot drift:
@@ -1459,6 +1475,18 @@ class HostBroker:
         for key, (at, _host) in list(self._in_flight.items()):
             if key in arrived:
                 del self._in_flight[key]            # the load finished
+                continue
+            if key in settled and now - at > IN_FLIGHT_SETTLE_S:
+                # The node that starts and stops the worker says no load is running
+                # and the unit is not there: the load ended without arriving (the
+                # warm failed after this broker stopped waiting on it). Kept, it held
+                # the card and the plan it was made on for `in_flight_ttl_s`: a
+                # facade's retry was granted the same too-small split twice, and the
+                # stale `loaded_at` let flash_next evict the second attempt as a
+                # 9.5-minute-old load (xc-tower-ubuntu 2026-12-02 08:09-08:11).
+                self._log(f"[hostbroker] in-flight {key[0]}@{key[1]} ended without "
+                          f"arriving (its node reports it neither resident nor loading)")
+                del self._in_flight[key]
                 continue
             if now - at > self.in_flight_ttl_s:
                 # Stale: the load died, or the unit was evicted elsewhere. Let
@@ -2046,25 +2074,31 @@ class HostBroker:
                        last_evicted_at: Optional[Mapping[str, float]] = None,
                        device_lease_id: Optional[str] = None):
         """Snapshot the fleet, plan, and dispatch every action to the owning peer.
-        Evicts are applied before loads so VRAM is freed first. Returns the Plan."""
-        world = self.snapshot(requests, last_evicted_at, device_lease_id)
-        p = plan(world, self.policy)
-        requested_ids = {r.id for r in (requests or [])}
-        semantic = {r.id: r for r in world.requests if not r.kind}
-        self._note_demand([replace(semantic[g.request_id], kind=g.kind)
-                           for g in p.of(Grant) if g.request_id in semantic], world.now)
-        self._emit_plan(world, p)
-        if not self.dispatch:
-            # Observe-only. The plan is still computed, recorded and returned —
-            # that is the product of a fleet broker — but nothing is sent to a
-            # peer. One card, one master: only the host broker on a machine may
-            # warm or evict units on that machine.
-            self._record_request_grants(p, requested_ids)
-            return p
-        for ev in p.of(Evict):
-            peer = self._peer_for(ev.kind, ev.device_id)
-            if peer is not None:
-                self._log(f"[hostbroker] evict {ev.kind}@{ev.device_id}: {ev.reason}")
+        Evicts are applied before loads so VRAM is freed first. Returns the Plan.
+
+        The snapshot, the plan and the record of its decisions (in-flight loads,
+        evictions) happen under `_plan_lock`, so the next plan sees them; the
+        calls to the peers happen after it is released."""
+        with self._plan_lock:
+            world = self.snapshot(requests, last_evicted_at, device_lease_id)
+            p = plan(world, self.policy)
+            requested_ids = {r.id for r in (requests or [])}
+            semantic = {r.id: r for r in world.requests if not r.kind}
+            self._note_demand([replace(semantic[g.request_id], kind=g.kind)
+                               for g in p.of(Grant) if g.request_id in semantic], world.now)
+            self._emit_plan(world, p)
+            if not self.dispatch:
+                # Observe-only. The plan is still computed, recorded and returned —
+                # that is the product of a fleet broker — but nothing is sent to a
+                # peer. One card, one master: only the host broker on a machine may
+                # warm or evict units on that machine.
+                self._record_request_grants(p, requested_ids)
+                return p
+            evicts = [(ev, self._peer_for(ev.kind, ev.device_id)) for ev in p.of(Evict)]
+            loads = [(ld, self._peer_for(ld.kind, ld.device_id)) for ld in p.of(Load)]
+            for ev, peer in evicts:
+                if peer is None:
+                    continue
                 # An evicted unit is no longer arriving, whatever we dispatched
                 # before. Leaving the entry would reserve the card we just freed.
                 # Dropped BEFORE the call, like the warm records its decision
@@ -2079,32 +2113,46 @@ class HostBroker:
                 for remembered in [k for k in self._resident_at
                                    if k[1] == ev.kind and k[2] in (ev.devices or (ev.device_id,))]:
                     self._resident_at.pop(remembered, None)
+            for ld, peer in loads:
+                if peer is None:
+                    continue
+                # RECORD BEFORE DISPATCHING. What must be remembered is the DECISION
+                # to put this unit here, and that is already made — it does not
+                # become truer because an HTTP call came back.
+                #
+                # Recording after the call looked equivalent and was not: `warm` has
+                # a 180s timeout and a 27B takes ~5 minutes, so the confirmation
+                # cannot arrive for exactly the loads worth remembering. The call
+                # raised, this line never ran, and the next cycle — seeing no copy
+                # anywhere — warmed a second one on the other card. The dispatch
+                # that "failed" had started the load perfectly well.
+                for did in ld.devices or (ld.device_id,):
+                    self._in_flight[(ld.kind, did)] = (
+                        self._clock() if self._clock else 0.0,
+                        getattr(peer, "host_id", "") or "")
+                    if ld.devices:
+                        self._span_of[(ld.kind, did)] = (tuple(ld.devices), dict(ld.shares[did]))
+        try:
+            for ev, peer in evicts:
+                if peer is None:
+                    continue
+                self._log(f"[hostbroker] evict {ev.kind}@{ev.device_id}: {ev.reason}")
                 # A raise still aborts the plan (the loads after it were planned
                 # into the room this evict was to free); if the unit is in fact
                 # still resident, the node's next report says so.
                 peer.evict(ev.kind)
                 self._telemetry.increment(ev.kind, "evicted")
-        for ld in p.of(Load):
-            peer = self._peer_for(ld.kind, ld.device_id)
+        except BaseException:
+            # The loads it aborts were never sent: they must not hold their cards.
+            for ld, peer in loads:
+                if peer is not None:
+                    for did in ld.devices or (ld.device_id,):
+                        self._in_flight.pop((ld.kind, did), None)
+            raise
+        for ld, peer in loads:
             if peer is None:
                 continue
             self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id}: {ld.reason}")
-            # RECORD BEFORE DISPATCHING. What must be remembered is the DECISION
-            # to put this unit here, and that is already made — it does not
-            # become truer because an HTTP call came back.
-            #
-            # Recording after the call looked equivalent and was not: `warm` has
-            # a 180s timeout and a 27B takes ~5 minutes, so the confirmation
-            # cannot arrive for exactly the loads worth remembering. The call
-            # raised, this line never ran, and the next cycle — seeing no copy
-            # anywhere — warmed a second one on the other card. The dispatch
-            # that "failed" had started the load perfectly well.
-            for did in ld.devices or (ld.device_id,):
-                self._in_flight[(ld.kind, did)] = (
-                    self._clock() if self._clock else 0.0,
-                    getattr(peer, "host_id", "") or "")
-                if ld.devices:
-                    self._span_of[(ld.kind, did)] = (tuple(ld.devices), dict(ld.shares[did]))
             try:
                 # Tell the node WHICH device the plan chose. A peer that serves
                 # one card ignores it; a peer that can see several needs it, or
@@ -2834,6 +2882,9 @@ def relays_from_env(env=None) -> Dict[str, dict]:
 LIFE_WARMUP_S = float(os.environ.get("LIVESTACK_LIFE_WARMUP_S", "120"))
 # Default `serve_grace_s` for units whose node does not declare one.
 SERVE_GRACE_S = float(os.environ.get("LIVESTACK_SERVE_GRACE_S", "60"))
+# An in-flight load its owner node reports neither resident nor loading is over,
+# once it is this old: long enough for the warm to have reached the node.
+IN_FLIGHT_SETTLE_S = float(os.environ.get("LIVESTACK_IN_FLIGHT_SETTLE_S", "15"))
 
 
 class RestPeer:
@@ -3041,6 +3092,18 @@ class RestPeer:
         if snap.get("residence_authority") != "owner":
             return stopped
         return frozenset(u["kind"] for u in snap.get("units", []) if not u.get("resident"))
+
+    def settled_absent(self):
+        """Units the node that owns the worker says are neither resident nor loading.
+
+        Only a node that reports `loading` per unit (the process-node facade) can
+        say so; for every other node it is empty, and an in-flight load stays
+        believed until it arrives or its TTL ends."""
+        snap = self._s() or {}
+        if snap.get("residence_authority") != "owner":
+            return frozenset()
+        return frozenset(u["kind"] for u in snap.get("units", [])
+                         if not u.get("resident") and u.get("loading") is False)
 
     def device_memory(self):
         """Measured free resource vector (e.g. {"vram_bytes": ...}) the node read off

@@ -963,7 +963,10 @@ def _protected(world: "_World", p: Placement, u: Unit,
     if until - now <= 0:
         return False
     budget = getattr(world, "req_budget", None)
-    return not budget or expected - now <= budget
+    # The wait is until it serves, but never past the end of its protection: at
+    # 08:11:23 (xc-tower-ubuntu 2026-12-02) a load 26 s from its unserved cap was
+    # weighed as a 60 s wait against a 59.7 s budget, and evicted.
+    return not budget or min(expected, until) - now <= budget
 
 
 def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerPolicy,

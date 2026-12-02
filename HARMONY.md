@@ -247,6 +247,66 @@ load (xc-tower-ubuntu 05:47:24, 4962b634). Deployed on xc-tower-ubuntu, zz-whitb
 zz-leaky (xc-setup c13e5dd; the key fix patched into the same `-served` copies).
 An in-flight load (dispatched, not yet reported) is `served=False` too (361341db): a FLUX
 depth load was evicted 65 s in, past its 60 s floor, before it served.
+The wait a protected load imposes is `min(expected, until)`: until it serves, but never
+past the end of its protection. At 08:11:23 a load 26 s from its unserved cap was weighed
+as a 60 s wait (its serve grace) against a 59.7 s budget, and evicted.
+
+### A split grant covers the real need, on cards nobody else was promised (2026-12-02)
+
+xc-tower-ubuntu, 08:01-08:15 EST: the first FLUX.2 depth request after the morning's
+restarts ended in a 503. The unit declares 38 GB and may split over the two 24 GB cards.
+What actually happened, from the decision ledger and its snapshots (not stale
+free-memory readings: the readings were right, and the refusal was deterministic, the
+same split refused twice and seven times since 2026-12-01 23:46):
+
+1. **The declared footprint was less than the worker needs.** The plan granted
+   a46c4c2e 23.77 GB + 4bac2869 15.77 GB (shares summing to the declared 38 GB). The
+   worker keeps 4 GiB free on the primary and 1 GiB on the other card (VAE, activations,
+   the streamed text-encoder block, CUDA context), which left 19.47 + 14.70 = 34.17 GB for
+   a transformer that holds 33.89 GiB (36.4 GB). The real need is ~43 GB: weights, each
+   card's margin, and up to one indivisible block lost at each card's edge.
+2. **Two admissions planned on one snapshot.** At 08:01:47.115 a plan gave a46c4c2e to
+   flash_next (exclusive) and dispatched it; 0.23 s later another admission's plan, made
+   on a snapshot taken before the first had recorded anything, gave the same card to the
+   FLUX split as its primary. `plan_and_apply` ran unserialized on each admission thread.
+3. **The retry loaded under the same grant.** The broker's warm call timed out at 180 s
+   and kept the load as in flight (TTL 900 s); when the worker refused at 08:09:21 the
+   facade's retry (e96940b0) was granted against that in-flight record, warmed under its
+   old 34 GB split and was refused again at 08:14:53, and the stale `loaded_at` (08:01:47)
+   made the 102 s-old second attempt read as 574 s old to the eviction rule.
+
+The fix, in the engine:
+
+- **One plan at a time** (`HostBroker._plan_lock`): snapshot, plan, and the record of what
+  it decided (in-flight loads, evictions) are atomic; the HTTP calls to the nodes happen
+  after the lock is released (a warm takes minutes, and a node may admit back). An evict
+  that raises drops the in-flight records of the loads it aborts.
+- **A worker says what it needs** (`livestack_node.grant.GrantTooSmall`): a load refused
+  because the granted cards cannot hold it raises it with `needs`
+  (`{"vram_bytes": n}`); the worker facade answers `/model/warm` with **507** and
+  `detail.needs`. FLUX.2 (`imagegen/runtime.granted_need`) reports weights + margins + a
+  block per card.
+- **The process node learns it** (`ProcessNode.learn_need`): the unit's footprint is
+  raised to the need (never lowered), labelled `footprint_source: worker-need`, and kept
+  in `~/.cache/livestack/needs-<node_id>.json` (config `needs_file`) for as long as the
+  declared footprint it corrected stands. The broker plans the next grant for it; a
+  request that cannot be given it waits (it does not evict higher-priority tenants).
+- **A grant planned before the need was learned is not loaded under.** `begin()` asks
+  again and the retry window (`grant_retry_s`) re-arms from the moment the need was
+  learned (bounded: only a strictly larger need re-arms it).
+- **A load its owner node reports over is over.** A process node reports `loading` per
+  unit; a unit its owner reports neither resident nor loading drops its in-flight record
+  once that is older than `LIVESTACK_IN_FLIGHT_SETTLE_S` (15 s), so the next plan is fresh,
+  with a fresh `loaded_at`. Nodes that do not report `loading` are unchanged.
+
+**On evicting a load that is clearly progressing.** The rules stay as 56d28cdb, 4962b634
+and 361341db set them: an arriving load is protected until it serves (cap 600 s), and a
+request whose declared wait budget cannot outlast that may still evict it. The 9.5-minute
+eviction was not a progressing load losing to that rule: it was a retry already doomed by
+the too-small grant, counted from the first attempt's dispatch. With the fixes above a
+retry is a new load with its own clock, and the cap is not crossed by a healthy FLUX load
+(~7.5 min here). An impatient LLM request can still evict a load still arriving; that is
+the owner's chosen trade, not changed here.
 
 **Host memory is a tenant too (2026-12-02).** A process node reports its worker's measured
 peak host memory (resident + swapped, the whole process tree) as the unit's `ram_bytes` when

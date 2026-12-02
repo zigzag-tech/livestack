@@ -172,12 +172,49 @@ def worker_host_bytes(pid: int) -> int:
 # How long a facade waits between asking again after a grant that did not warm.
 GRANT_RETRY_POLL_S = float(os.environ.get('LIVESTACK_GRANT_RETRY_POLL_S', '5'))
 
+def needs_path(config):
+    """Where a node keeps the VRAM its worker said its units need (`learn_need`)."""
+    if config.get('needs_file'):
+        return Path(config['needs_file'])
+    name = str(config['node_id']).replace('/', '-').replace(':', '-')
+    return Path.home() / '.cache' / 'livestack' / f'needs-{name}.json'
+
+
+def declared_vram(row):
+    fp = row.get('footprint')
+    if isinstance(fp, dict):
+        return int(fp.get('vram_bytes') or 0)
+    return int(fp or 0) if not isinstance(fp, bool) else 0
+
+
+def with_need(row, needed):
+    """`row` with its VRAM footprint raised to `needed`, labelled `worker-need`."""
+    fp = row.get('footprint')
+    row['footprint'] = {**(fp if isinstance(fp, dict) else {}), 'vram_bytes': int(needed)}
+    row['footprint_source'] = 'worker-need'
+    return row
+
+
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
         self.rows = {row['kind']: copy.deepcopy(row) for row in config['units']}
         if not self.rows or config['default_unit'] not in self.rows:
             raise ValueError('process_node_declared_default_required')
+        # The unit whose warm is running now; reported per row as `loading`, so the
+        # broker can tell a load still coming from one that ended without arriving.
+        self.warming = None
+        self.need_learned_at = 0.0
+        # VRAM a worker said a unit needs when it refused a grant (`learn_need`),
+        # kept across restarts while the declared footprint it corrected stands.
+        self.needs = {}
+        try:
+            for kind, entry in json.loads(needs_path(self.config).read_text()).items():
+                if kind in self.rows and entry.get('declared') == declared_vram(self.rows[kind]):
+                    self.needs[kind] = entry
+                    with_need(self.rows[kind], entry['vram_bytes'])
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            pass
         self.process = None
         self.resident = set()
         # One entry per admitted request, keyed by token, valued by the task
@@ -441,6 +478,7 @@ class ProcessNode:
             await self._stop()      # the plan moved it: a worker's cards are fixed at start
         self.devices = devices
         self.shares = {d: dict(b) for d, b in (shares or {}).items()} if len(devices) > 1 else {}
+        self.warming = unit
         try:
             await self._start(budgets or ({devices[0]: budget} if budget else None))
             result = await self._request('POST', '/livestack/model/warm',
@@ -451,9 +489,41 @@ class ProcessNode:
             self.resident = set(result['resident'])
             self.last_used = time.monotonic()
             return result
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 507:
+                try: needs = exc.response.json()['detail']['needs']
+                except (ValueError, KeyError, TypeError): needs = None
+                if needs: self.learn_need(unit, needs)
             if not self._protected(): await self._stop()
             raise
+        finally:
+            self.warming = None
+
+    def learn_need(self, unit, needs):
+        """The worker refused a grant as too small and said what the unit needs: raise the
+        unit's footprint to it (never lower it), so the broker plans the next grant for the
+        real need, and remember it across restarts. Returns whether it rose.
+
+        xc-tower-ubuntu 2026-12-02: FLUX.2 depth declared 38 GB; its worker needs the 36.4 GB
+        transformer plus a margin on each card. Every split planned for 38 GB was refused
+        after a 7-minute load, and the retry was granted the same split again."""
+        needed = int((needs or {}).get('vram_bytes') or 0)
+        row = self.rows[unit]
+        if needed <= declared_vram(row):
+            return False
+        declared = self.needs.get(unit, {}).get('declared', declared_vram(row))
+        with_need(row, needed)
+        self.needs[unit] = {'declared': declared, 'vram_bytes': needed}
+        self.need_learned_at = time.monotonic()
+        log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
+                    unit, needed, declared)
+        try:
+            path = needs_path(self.config)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.needs))
+        except OSError as error:
+            log.warning('could not keep the learned need: %s', error)
+        return True
 
     async def evict(self, unit, headers=None):
         async with self.lock:
@@ -560,6 +630,7 @@ class ProcessNode:
         deadline = time.monotonic() + float(self.config.get('grant_retry_s', 300) or 0)
         failure = None
         while True:
+            asked = time.monotonic()
             try: decision = await self.admit(unit)
             except Exception as exc:
                 log.warning('admission failed: broker request raised %s', type(exc).__name__)
@@ -579,7 +650,15 @@ class ProcessNode:
                 raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),
                                     headers={'Retry-After':'30'})
             async with self.lock:
-                if not self._alive() or unit not in self.resident or granted != self.devices:
+                if self.need_learned_at > asked:
+                    # A warm finished while this grant was being answered (the one the broker
+                    # dispatched for it) and taught the unit's real need: this grant was planned
+                    # for less. Do not load under it again; ask for a plan for the real need,
+                    # owed the whole retry window (bounded: each re-arm needs a larger need).
+                    failure = failure or RuntimeError('grant_too_small')
+                    deadline = max(deadline, self.need_learned_at
+                                   + float(self.config.get('grant_retry_s', 300) or 0))
+                elif not self._alive() or unit not in self.resident or granted != self.devices:
                     # The broker granted without dispatching a warm because its picture of
                     # this node said the unit was resident (it keeps a unit it stopped
                     # hearing about "resident" for `residency_grace_s`, so a worker this
@@ -594,6 +673,9 @@ class ProcessNode:
                     except Exception as exc:
                         failure = exc
                         log.warning('warming under the grant failed: %s', type(exc).__name__)
+                        if self.need_learned_at > asked:
+                            deadline = max(deadline, self.need_learned_at
+                                           + float(self.config.get('grant_retry_s', 300) or 0))
                 if self._alive() and unit in self.resident and granted == self.devices:
                     token = uuid.uuid4().hex
                     self.holds[token] = owner or asyncio.current_task()
@@ -677,6 +759,7 @@ class ProcessNode:
             with_host_ram(row, getattr(self, 'host_ram_peak', 0))
 
             row.update(residency=2,resident=name in self.resident,
+                       loading=self.warming == name,
                        busy=bool(self._protected() or self.last_error))
             if row['resident'] and len(self.devices) > 1:
                 row.update(devices=list(self.devices), shares=self.shares)

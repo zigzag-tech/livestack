@@ -13,6 +13,7 @@ import time
 from typing import Callable, Mapping, Optional
 
 from .announce import node_region as _node_region
+from .grant import GrantTooSmall
 from .lease import Capability
 
 
@@ -523,7 +524,11 @@ def build_router(manager, coordinator, capability: Capability,
                 detail=f"device '{device}' is not one this node can load on "
                        f"({', '.join(device_candidates)})")
         budget = payload.get("budget") or None
-        gpu_call(lambda: manager.ensure(unit, device=device, budget=budget))
+        try:
+            gpu_call(lambda: manager.ensure(unit, device=device, budget=budget))
+        except GrantTooSmall as e:
+            # 507: the grant, not the request, was too small; `needs` is what to plan for.
+            raise HTTPException(status_code=507, detail={"error": str(e), "needs": e.needs})
         return {"resident": sorted(manager.resident), "device": device or device_id}
 
     @router.post("/model/evict")
