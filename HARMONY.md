@@ -245,6 +245,29 @@ is reachable under two keys (its URL and `mesh://`), and keyed per peer a fresh 
 reported under the second key read as already resident and was evicted 2 s into its
 load (xc-tower-ubuntu 05:47:24, 4962b634). Deployed on xc-tower-ubuntu, zz-whitby and
 zz-leaky (xc-setup c13e5dd; the key fix patched into the same `-served` copies).
+An in-flight load (dispatched, not yet reported) is `served=False` too (361341db): a FLUX
+depth load was evicted 65 s in, past its 60 s floor, before it served.
+
+**Host memory is a tenant too (2026-12-02).** A process node reports its worker's measured
+peak host memory (resident + swapped, the whole process tree) as the unit's `ram_bytes` when
+the unit declares none (`process_node.worker_host_bytes`, `with_host_ram`; `host_ram_source:
+measured-peak`), so the broker's host pool counts it: xc-tower-ubuntu's FLUX worker (~24 GB,
+declared VRAM only) had been co-placed with flash_next's 37 GB pinned arena on a 62 GB host,
+41 GB of swap and half the CPU in sys time (b6be79b7). Strata refuses a start (`NoRoom`) when
+MemAvailable is under 90% of its `ram_gb`, and the request asks for room again.
+
+**A grant that does not warm is re-planned, not refused.** When a process node's load under
+a grant fails (FLUX ran out of GPU memory on a card that filled between plan and load), the
+node reports the unit absent and asks the broker again every few seconds within its
+`grant_retry_s` (default 300) before answering "grant did not warm this provider" (e96940b0).
+
+**Routing waits for a declared unit (harmony-llm).** A need no unit on this node meets is
+never refused for want of a live target while the fleet declared one recently: fleet units
+are remembered per unit for 15 min (a restarting node that stays in the view with no units
+no longer erases them), the wait runs with or without a live view, and a target refusing
+connections before any byte is re-routed from a fresh view within the caller's budget
+(25dacabe, aa8c489f). Proved through zz-whitby: a critic call sent as flash_next's node
+restarted was served after 274 s, HTTP 200.
 
 ### Unit economics, declared
 
