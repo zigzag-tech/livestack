@@ -256,3 +256,32 @@ def test_a_need_no_unit_here_can_meet_is_refused_without_waiting(srv, monkeypatc
             "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 503 and "nothing satisfies" in r.text
     assert seen and all(w == 0.0 for w in seen)
+
+
+def test_a_start_refused_for_no_room_asks_for_room_again_until_it_starts(srv, monkeypatch):
+    import asyncio
+    calls = {"admit": 0, "ensure": 0}
+
+    def admit(*a, **k):
+        calls["admit"] += 1
+        return {"granted": True, "kind": "flash_next"}
+
+    def ensure(unit):
+        calls["ensure"] += 1
+        if calls["ensure"] < 3:
+            raise srv._NoRoom("flash_next: 2.4 GiB free on its card, needs 22.0 GiB")
+        return object()
+
+    monkeypatch.setattr(srv, "admit", admit)
+    monkeypatch.setattr(srv, "_ensure_on_gpu", ensure)
+    monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
+    asyncio.run(srv._await_room("flash_next", {"harmony_max_wait_s": 30}, "first start: no room"))
+    assert calls == {"admit": 3, "ensure": 3}      # two more refusals, then it starts
+
+
+def test_no_room_past_the_budget_is_a_no_room_answer(srv, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: {"granted": False, "reason": "no room"})
+    monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
+    with pytest.raises(srv._NoRoom):
+        asyncio.run(srv._await_room("flash_next", {"harmony_max_wait_s": 0.2}, "no room"))
