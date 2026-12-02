@@ -11,6 +11,10 @@ writes it, and measured capacity never reads as health.
 
 - Absent: eligible (every host that never needed one).
 - `"state": "eligible"`: eligible (a released hold keeps its record).
+- `"state": "eligible-with-caveats"`: eligible, the caveat kept as the reason (an owner who
+  accepted a known risk for their own work: zz-leaky 2026-11-19, residual RAM risk accepted,
+  Harmony admission to be enabled; the gate read it as malformed and held the host's only
+  card out of the broker's world for two weeks).
 - Anything else, unreadable or malformed: HELD. A gate that fails open is not a gate.
 
 Read on every planning pass, cached on (mtime, size), so a change applies without a restart.
@@ -50,13 +54,16 @@ def read_file(path: str) -> dict:
         doc = json.loads(raw)
     except ValueError:
         return _held("host health file is not JSON", path)
-    if not isinstance(doc, dict) or doc.get("state") not in ("held", "eligible"):
-        return _held("host health file has no state 'held' or 'eligible'", path)
+    if not isinstance(doc, dict) or doc.get("state") not in ("held", "eligible",
+                                                            "eligible-with-caveats"):
+        return _held("host health file has no state 'held', 'eligible' or "
+                     "'eligible-with-caveats'", path)
     owner = doc.get("owner") if isinstance(doc.get("owner"), str) else None
     reason = doc.get("reason") if isinstance(doc.get("reason"), str) else ""
     if doc["state"] == "held":
         return _held(reason or "held (no reason given)", path, owner)
-    return {"state": "eligible", "held": False, "owner": owner, "reason": reason[:240] or None, "source": path}
+    return {"state": doc["state"], "held": False, "owner": owner, "reason": reason[:240] or None,
+            "source": path}
 
 
 class HostHealthFile:

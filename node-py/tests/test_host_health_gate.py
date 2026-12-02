@@ -33,6 +33,7 @@ def write(path, doc):
     (None, False),
     ({'state': 'eligible', 'owner': 'memory-test', 'reason': 'all-four soak clean'}, False),
     ({'state': 'held', 'owner': 'memory-test', 'reason': 'bit-60 flips'}, True),
+    ({'state': 'eligible-with-caveats', 'owner': 't737u', 'reason': 'residual RAM risk accepted'}, False),
     ({'state': 'HELD'}, True),           # not a state this gate knows: closed
     ({'owner': 'x'}, True),
     ('not json', True),

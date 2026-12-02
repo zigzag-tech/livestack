@@ -54,9 +54,9 @@ def host_health_hold(path):
         doc = json.loads(raw)
     except ValueError:
         return 'host health file is not JSON'
-    if not isinstance(doc, dict) or doc.get('state') not in ('held', 'eligible'):
-        return "host health file has no state 'held' or 'eligible'"
-    if doc['state'] == 'eligible':
+    if not isinstance(doc, dict) or doc.get('state') not in ('held', 'eligible', 'eligible-with-caveats'):
+        return "host health file has no state 'held', 'eligible' or 'eligible-with-caveats'"
+    if doc['state'] in ('eligible', 'eligible-with-caveats'):
         return None
     reason = doc.get('reason') if isinstance(doc.get('reason'), str) else ''
     return ('host health held: ' + (reason or 'held (no reason given)'))[:240]
