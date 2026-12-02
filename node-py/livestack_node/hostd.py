@@ -717,6 +717,13 @@ def build_app(broker: HostBroker):
         """
         return HTMLResponse(ui_page())
 
+    @app.get("/harmony/ledger")
+    def reservation_ledger():
+        """The reservation ledger (`reservations.py`): loads still arriving and what
+        they reserve, evictions not yet released, the foreign tenant on each card,
+        measured load times, and the discrepancy events. Read-only."""
+        return broker.reservations.view()
+
     @app.get("/fleet")
     def fleet():
         """The whole-fleet view: every node the broker knows, grouped by host,
