@@ -366,8 +366,8 @@ different card). The host broker now keeps its own account across plans
   FLUX depth was granted 15.77 GB on a card where its share was 14.23 GB, and the 1.54 GB
   between read as free. A single-card load reserves its footprint, as before.
 - **A load commits before it starts** (`HostBroker._commit`). After the plan's evictions
-  are dispatched and before the warm is sent, the broker re-reads the target cards (and
-  the host's RAM) from their nodes and waits, up to `LIVESTACK_COMMIT_WAIT_S` (60 s), for
+  are dispatched and before the warm is sent, the broker re-reads the target cards from
+  their nodes and waits, up to `LIVESTACK_COMMIT_WAIT_S` (60 s), for
   them to show the load's share free. If they do not, the load is not started, its
   reservation is dropped, a `commit_refused` event is recorded, and the request's grant
   becomes a deferral it can ask again within its budget. A card filling between grant and
@@ -385,9 +385,13 @@ different card). The host broker now keeps its own account across plans
 - **Load times are measured** (dispatch to resident, `WorldState.load_s`), for the
   eviction cost below.
 
-Host RAM follows the same rules: a loading unit's `ram_bytes` is reserved in the host
-pool (`_host_pools`), the commit step checks the host's fresh MemAvailable, and
-MemAvailable is the reading that reconciles it.
+Host RAM: a loading unit's `ram_bytes` is reserved in the host pool (`_host_pools`) and
+MemAvailable reconciles it, but the commit step does not gate on host RAM. A unit's
+`ram_bytes` is a measured peak including swapped bytes, and MemAvailable counts no swap:
+gated on it, FLUX depth (55 GiB peak while it stages bf16 weights) was refused at every
+commit on a 62 GB host with 47 GiB available and swap to spare (2026-12-02 11:00-11:17),
+and the flash_next eviction made for it was wasted. Measuring host RAM properly is part of
+the measured-footprints proposal.
 
 ### Eviction is priced in seconds
 
