@@ -22,7 +22,9 @@ def test_the_units_file_selects_it():
 
 def test_the_launch_line_gives_each_slot_the_declared_window():
     argv = LlamaCppEngine().argv(SPEC)
-    assert argv[0] == "/opt/llama/llama-server"
+    # Through prlimit, with a stack the tokenizer's recursion cannot overrun.
+    assert argv[:3] == ["prlimit", f"--stack={512 << 20}", "--"]
+    assert argv[3] == "/opt/llama/llama-server"
     assert argv[argv.index("-m") + 1] == SPEC["gguf"]
     assert argv[argv.index("-np") + 1] == "2"
     assert argv[argv.index("-c") + 1] == "65536"      # 2 slots x 32768
@@ -104,3 +106,32 @@ def test_other_engines_send_the_body_as_it_is():
     from engines.strata import StrataEngine
     for e in (VllmEngine(), StrataEngine()):
         assert e.prepare_request({}, "chat/completions", _body()) == _body()
+
+
+def test_a_unit_may_set_its_own_stack():
+    argv = LlamaCppEngine().argv({**SPEC, "stack_mb": 1024})
+    assert argv[1] == f"--stack={1024 << 20}"
+
+
+def test_a_long_unbroken_run_is_refused_before_the_engine_sees_it():
+    # zz-whitby 2026-12-02: a ~50 KB run with no whitespace segfaulted llama-server
+    # (its tokenizer recurses per character) and 502'd every request in flight.
+    from engines.llamacpp import max_unbroken_chars
+    limit = max_unbroken_chars(SPEC)
+    eng = LlamaCppEngine()
+    ok = {"messages": [{"role": "user", "content": "word " * 200_000}]}
+    assert eng.request_refusal(SPEC, "chat/completions", ok) is None
+    for text in ("x" * (limit + 1), " " * (limit + 1), "\u4e2d" * (limit + 1)):
+        body = {"messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]}
+        why = eng.request_refusal(SPEC, "chat/completions", body)
+        assert why and str(limit) in why
+    assert eng.request_refusal(SPEC, "chat/completions",
+                               {"messages": [{"role": "user", "content": "x" * limit}]}) is None
+
+
+def test_the_refusal_bound_is_half_what_the_stack_holds():
+    from engines.llamacpp import STACK_BYTES_PER_CHAR, max_unbroken_chars
+    # 512 MiB at the measured ~320 B/char holds ~1.68 M characters; refuse past half.
+    assert max_unbroken_chars(SPEC) == (512 << 20) // (2 * STACK_BYTES_PER_CHAR)
+    # Even the default 8 MiB process stack would hold the bound for a unit set that low.
+    assert max_unbroken_chars({**SPEC, "stack_mb": 8}) < 26_000
