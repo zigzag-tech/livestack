@@ -2583,7 +2583,24 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                              owner_asserted=bool(asserted),
                              token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                              queue_wait_s=admit_wait)
-            res = await _off_loop(_ask)
+            # A broker draining for a restart answers `retry_after_s`, and a broker in the
+            # seconds of that restart does not answer at all: both are asked again within
+            # the caller's budget instead of being a 503 (2026-12-02, a FLUX painting's
+            # round 3 refused "Harmony admission unavailable" by a broker restart).
+            asked_from = time.time()
+            while True:
+                try:
+                    res = await _off_loop(_ask)
+                except OSError:
+                    if time.time() - asked_from >= admit_wait:
+                        raise
+                    await asyncio.sleep(2.0)
+                    continue
+                if (not res.get("granted") and res.get("retry_after_s")
+                        and time.time() - asked_from < admit_wait):
+                    await asyncio.sleep(min(float(res["retry_after_s"]), 30.0))
+                    continue
+                break
             # DRAIN, DON'T KILL (livestack host_ledger.py): a load refused for
             # HOST MEMORY is waiting for task attempts on this machine to
             # finish, and the broker has written it to the host's ledger so no

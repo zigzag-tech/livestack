@@ -9,7 +9,7 @@
 
 ## 2. Drain and restart
 
-- [ ] 2.1 `drains.py`: durable drain records and states; `POST /harmony/drain`, `GET /harmony/drain/{id}`. Tests: `test_drains.py` (state machine, restart recovery, deadline).
+- [ ] 2.1 (scope `broker` built 2026-12-02 in hostd: `POST /harmony/drain`, `GET`/`DELETE /harmony/drain/{id}`, `GET /harmony/admissions`; new admissions fenced with `retry_after_s`, which the process node and harmony-llm honour; `safe_restart.py --broker` drains before restarting; `test_harmony_drain.py`. Not yet durable, no node/unit/card scopes, no owner notification.) `drains.py`: durable drain records and states; `POST /harmony/drain`, `GET /harmony/drain/{id}`. Tests: `test_drains.py` (state machine, restart recovery, deadline).
 - [ ] 2.2 Fencing in admission (deferred with the drain's reason) and batch-aware draining. Tests: planner and hostd tests for fenced scopes. Ledger: defer records carry `drain_id`.
 - [ ] 2.3 Actions: restart a node, switch a release drop-in with rollback, stop; verification probe. Tests with a fake systemd runner.
 - [ ] 2.4 Owner notification (owner header, benchday mailbox hook) and broker self-drain with ledger handoff. Tests: `test_drains_notify.py`, `test_broker_handoff.py`.
