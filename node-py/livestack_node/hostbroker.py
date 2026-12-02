@@ -436,6 +436,8 @@ class HostBroker:
         # The reservation ledger (`reservations.py`): grants reserve, evictions
         # release only when the memory comes back, a load commits before it starts.
         self.reservations = ReservationLedger(log=log)
+        # The unit catalog (`unit_catalog.py`), set by hostd on a dispatching host broker.
+        self.catalog = None
         self.device_config = device_config or {}
         # Hosted-backend health, keyed by device id. Set by whatever probes the
         # endpoint (hostd's reconcile loop); an unhealthy backend simply stops
@@ -1390,6 +1392,15 @@ class HostBroker:
         # "which node reported this kind" — a question the folded map cannot
         # answer.
         self.peer_units = per_peer_units
+        if self.dispatch and self.catalog is not None:
+            # The unit catalog (read-only, fleet placement increment 1): what this host serves.
+            try:
+                self.catalog.observe(
+                    (kind, unit, discovered.get(self._peer_device.get(key)) or self.host_id or "",
+                     key)
+                    for (kind, key), unit in per_peer_units.items())
+            except Exception as e:                      # never stops planning
+                self._log(f"[catalog] observe failed: {type(e).__name__}: {e}")
         units = aggregate_units(per_peer_units, self._peer_device, self._peer_candidates)
         # Config-declared kinds (a hosted backend has no peer to report them).
         # Peers stay authoritative for the kinds they DO report.
