@@ -193,6 +193,15 @@ class Unit:
     # The smallest share worth putting on one card (its largest unsplittable
     # block plus a CUDA context and workspace). A card with less is not used.
     per_device_min: Res = field(default_factory=dict)
+    # MEASURED device footprint per card layout (number of cards it is split over):
+    # what the unit held on 1, 2, ... cards. A split pays a margin on every card, so
+    # the same unit needs more VRAM in all on two cards than on one; planning every
+    # layout with one figure under-grants the split or over-reserves the single card.
+    # Empty = `footprint` for every layout (`_admission_need`).
+    footprint_by_cards: Mapping[int, Res] = field(default_factory=dict)
+    # The unit's `ram_bytes` is a measured RESIDENT peak (no swap): the host broker may
+    # then gate a load's commit on the host's available RAM (`HostBroker._commit`).
+    host_ram_measured: bool = False
 
 
 @dataclass(frozen=True)
@@ -920,13 +929,19 @@ def _can_serve(unit: Unit, d: Device) -> bool:
 MEASURED_SOURCES = frozenset({"vllm-startup", "strata-startup", "allocator"})
 
 
-def _admission_need(unit: Unit) -> Res:
+def _admission_need(unit: Unit, cards: Optional[int] = None) -> Res:
     """VRAM a device must have free to safely ADMIT/place a new load of ``unit``:
     resident weights (``footprint``) plus its transient peak-activation
     ``activation_headroom``. Only the admission/preemption fit checks use this;
     steady-state residence accounting (``_World.used``) still charges ``footprint``
     alone, so headroom prevents an OOM grant without permanently inflating the
-    resident memory model. Default (no headroom) => ``footprint`` unchanged."""
+    resident memory model. Default (no headroom) => ``footprint`` unchanged.
+
+    ``cards``: the layout being planned; a figure measured for it replaces the
+    footprint's device dimensions (`Unit.footprint_by_cards`)."""
+    by = (unit.footprint_by_cards or {}).get(cards) if cards else None
+    if by:
+        return {**_host_dims(unit.footprint), **_device_dims(by)}
     if unit.admission_footprint:
         return unit.admission_footprint         # measured: activation already inside
     if not unit.activation_headroom:
@@ -1426,7 +1441,7 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
         # warm: a resident copy serves another lease for free
         if world.is_resident(req.kind, d.id):
             opt = _Option(d.id, 0.0 + loc_pen, [], needs_load=False,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         elif world.is_loading(req.kind, d.id):
             # A copy is already arriving here. Waiting for it needs no second
             # load and no second card, so it must cost LESS than loading again
@@ -1437,7 +1452,7 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             # above): half a reload is the expected wait, having arrived at a
             # uniformly random point during it.
             opt = _Option(d.id, unit.reload_cost / 2.0 + loc_pen, [], needs_load=False,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         elif unit.exclusive_device:
             # WHOLE-DEVICE CLAIM: every other tenant must be able to leave
             # (evictability is the admission question, not size), and the unit
@@ -1462,7 +1477,7 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             freed.update(world.host_free(d.host_id))
             for v in victims:
                 freed = _add(freed, _host_dims(world.w.units[v.kind].footprint))
-            if not _fits(_admission_need(unit), freed):
+            if not _fits(_admission_need(unit, 1), freed):
                 continue
             preempt_cost = sum(world.w.units[v.kind].reload_cost *
                                (1.0 + max(0.0, float(world.w.demand.get(v.kind, 0.0))))
@@ -1471,13 +1486,13 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             opt = _Option(d.id, unit.reload_cost + loc_pen + preempt_cost + busy_pen
                           + _contention_cost(world, d.id, unit, pol),
                           victims, needs_load=True,
-                          slack=_magnitude(_sub(freed, _admission_need(unit))))
-        elif _fits(_admission_need(unit), world.free(d.id, unit)):
+                          slack=_magnitude(_sub(freed, _admission_need(unit, 1))))
+        elif _fits(_admission_need(unit, 1), world.free(d.id, unit)):
             opt = _Option(d.id, unit.reload_cost + loc_pen
                           + _contention_cost(world, d.id, unit, pol), [], needs_load=True,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         else:
-            victims = _victims_to_free(world, d.id, _admission_need(unit), eff_prio, pol,
+            victims = _victims_to_free(world, d.id, _admission_need(unit, 1), eff_prio, pol,
                                        req.kind, unit=unit)
             if victims is None:
                 continue
@@ -1491,7 +1506,7 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             opt = _Option(d.id, unit.reload_cost + loc_pen + preempt_cost + busy_pen
                           + _contention_cost(world, d.id, unit, pol),
                           victims, needs_load=True,
-                          slack=_magnitude(_sub(freed, _admission_need(unit))))
+                          slack=_magnitude(_sub(freed, _admission_need(unit, 1))))
         if best is None or (opt.cost, opt.slack) < (best.cost, best.slack):
             best = opt
     return best
@@ -1527,7 +1542,6 @@ def _best_span_placement(world: _World, req: Request, unit: Unit, pol: PlannerPo
     eviction it needs, plus `span_penalty` per extra card."""
     if unit.max_devices < 2 or unit.exclusive_device:
         return None
-    need = _admission_need(unit)
     eligible: Dict[str, List[str]] = {}
     for d in world.w.devices:
         if (d.hosted or not _device_matches(d, {**unit.selector, **req.selector})
@@ -1553,6 +1567,7 @@ def _best_span_placement(world: _World, req: Request, unit: Unit, pol: PlannerPo
                 if best is None or opt.cost < best.cost:
                     best = opt
         for k in range(2, min(unit.max_devices, len(ids)) + 1):
+            need = _admission_need(unit, k)     # what this many cards need in all
             for combo in itertools.combinations(sorted(ids), k):
                 if any(world.span_of(req.kind, x) for x in combo):
                     continue

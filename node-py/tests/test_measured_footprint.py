@@ -56,3 +56,21 @@ def test_the_proxy_timeout_is_the_configured_one(tmp_path):
                units=[{"kind": "flux", "footprint": {"vram_bytes": 1}}],
                needs_file=str(tmp_path / "n.json"))
     assert ProcessNode(cfg).http.timeout.read == 7200
+
+
+def test_measurements_are_kept_per_card_layout_and_host_ram_with_them(tmp_path, monkeypatch):
+    held = [(101, 21620 * MIB, "GPU-a"), (101, 17138 * MIB, "GPU-b")]
+    n, cfg = node(tmp_path, monkeypatch, held)
+    n.note_measured_hold()
+    n.note_host_peak("flux", {"resident": 24_000_000_000, "swap": 0, "pinned": 2_000_000_000})
+    n._needs_saved_at = 0.0
+    n._save_needs()
+    again = ProcessNode(cfg)
+    import asyncio
+    monkeypatch.setattr(again, "_refresh", lambda: asyncio.sleep(0))
+    rows = asyncio.run(again.residence())["units"]
+    row = rows[0]
+    assert row["footprint_by_cards"] == {"2": {"vram_bytes": (21620 + 17138) * MIB}}
+    assert row["footprint"]["ram_bytes"] == 24_000_000_000
+    assert row["host_ram_source"] == "measured-resident"
+    assert row["pinned_bytes"] == 2_000_000_000
