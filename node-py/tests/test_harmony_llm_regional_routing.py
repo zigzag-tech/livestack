@@ -956,3 +956,56 @@ def test_a_need_met_by_a_unit_its_node_stopped_listing_waits_for_it(srv, node, m
     finally:
         fleet_route._seen.pop("http://fleet.invalid:8801", None)
         t.close()
+
+
+def test_a_target_refusing_connections_while_it_restarts_is_retried_within_the_budget(srv, node, monkeypatch):
+    """zz-whitby 2026-12-02 06:44: the view still called flash_next's node warm while
+    it restarted; the forward was refused, nothing else met family!=inkling, and the
+    caller got route_failed 502 in 3.5 s. Route again from a fresh view instead."""
+    import socket
+    t = _Target([("200", {"ok": 1})])
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]              # nothing listens here
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        dead = _node("127.0.0.1", "na", True, dead_port)
+        dead["units"] = [{"kind": "flash_next", "resident": True,
+                          "attributes": {"class": "llm", "family": "qwen"}}]
+        back = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen"}, resident=False)
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            nodes = [dead] if calls["n"] <= 2 else [back]
+            return {"generated_at": time.time(), "hosts": {"far": {"nodes": nodes}}}
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=30)
+        assert r.status_code == 200, r.text
+        assert t.got and t.got[0]["routed"].endswith(";expect=cold;v=1")
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_need_this_node_meets_still_fails_over_at_once(srv, node, monkeypatch):
+    """The in-budget re-route is only for a need nowhere else can meet: a need a
+    local unit meets keeps today's single retry and answer."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+    url = "http://fleet.invalid:8801"
+    monkeypatch.setattr(srv, "FLEET_URL", url)
+    dead = _node("127.0.0.1", "na", True, dead_port)
+    monkeypatch.setattr(srv, "_fleet_view", lambda u: {"generated_at": time.time(),
+                                                       "hosts": {"far": {"nodes": [dead]}}})
+    started = time.time()
+    with _client(srv) as c:
+        r = _chat(c, harmony_max_wait_s=30)              # params_b>=20: a local unit meets it
+    assert time.time() - started < 10
+    assert r.status_code in (502, 503)

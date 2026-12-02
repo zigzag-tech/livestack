@@ -2920,18 +2920,50 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             return tgt, (rec.get("expect") or "cold")
 
         ctx["sent_at"] = time.time()
+        # A need no unit HERE meets has nowhere else to go: if every target
+        # refused before a byte reached the caller (a node restarting refuses
+        # connections, or answers not-resident), route again from a fresh view
+        # within the caller's budget rather than fail it (zz-whitby 2026-12-02:
+        # route_failed 502 in 3.5 s while flash_next's node restarted).
         try:
-            resp, client = await _send_routed(
-                first=(fleet_target, fleet_expect), rechoose=_rechoose,
-                router_id=HOST_ID, request_id=ctx["request_id"],
-                method=request.method, path=path, body=body, headers=headers,
-                params=dict(request.query_params), timeout=timeout, attempts=attempts,
-                on_stale=lambda t: _mark_cold(FLEET_URL, t))
-        except _RouteFailed as e:
-            _busy.release()
-            _release_slot(ctx)
-            raise HTTPException(status_code=e.status,
-                                detail={"error": "route_failed", "attempts": e.attempts})
+            retry_budget = (min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                            if requirement is not None
+                            and not any(_local_satisfies(n, requirement) for n in SPECS) else 0.0)
+        except ValueError:
+            retry_budget = 0.0
+        route_from = time.time()
+        while True:
+            try:
+                resp, client = await _send_routed(
+                    first=(fleet_target, fleet_expect), rechoose=_rechoose,
+                    router_id=HOST_ID, request_id=ctx["request_id"],
+                    method=request.method, path=path, body=body, headers=headers,
+                    params=dict(request.query_params), timeout=timeout, attempts=attempts,
+                    on_stale=lambda t: _mark_cold(FLEET_URL, t))
+                break
+            except _RouteFailed as e:
+                if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
+                    _busy.release()
+                    _release_slot(ctx)
+                    raise HTTPException(status_code=e.status,
+                                        detail={"error": "route_failed", "attempts": e.attempts})
+                await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                live = polled if polled is not None else view
+                tgt, rec = _fleet_choose(live, route_require, prefer, SELF_BASE,
+                                         expected_tokens=_expected_tokens(parsed_body),
+                                         regions=regions, **route_kind)
+                if tgt:
+                    # The node the view still calls warm may have just come back
+                    # cold: send it cold so its own admission may load.
+                    fleet_target, fleet_expect = tgt, "cold"
+                    view = live
+
+                    def _rechoose(tried, _view=live):
+                        t2, r2 = _fleet_choose(_view, route_require, prefer, SELF_BASE,
+                                               expected_tokens=_expected_tokens(parsed_body),
+                                               regions=regions, exclude=tried, **route_kind)
+                        return t2, (r2.get("expect") or "cold")
     else:
         client = httpx.AsyncClient(timeout=timeout)
         try:
