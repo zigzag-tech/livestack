@@ -608,7 +608,8 @@ def build_app(broker: HostBroker):
                      if (k == kind or (requires and _unit_satisfies(u, requires)))],
                     defer)
             if dev is None and not_ready_yet(defer):
-                return {**starting(defer), "device_id": None, "plan": p.summary()}
+                return {**starting(defer), "device_id": None, "plan": p.summary(),
+                        "defer_reason": defer}
             served_kind = grant.kind if grant is not None else None
             lease_id = None
             if dev is not None and broker.device_config.get(dev, {}).get("hosted"):
