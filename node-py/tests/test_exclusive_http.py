@@ -468,3 +468,36 @@ def test_http_a_busy_tenants_own_admission_passes_the_drain_waiting_for_it(
     assert other["granted"] is False          # the fence still holds for everyone else
     assert ("warm", "beta") not in beta.calls
     assert flux["granted"] is True and ("evict", "tts") in tts.calls
+
+
+# Ported from the zz-tower0 broker build (2026-12-02): kindless exclusive admit + cancel.
+def test_http_cancel_before_begin_prevents_late_drain(tmp_path, monkeypatch):
+    monkeypatch.setenv('LIVESTACK_LEDGER_DIR', str(tmp_path))
+    broker = _broker([_Peer('http://meter', 'alpha', resident=False)], lambda: 1000.0)
+    app = build_app(broker)
+    async def exercise():
+        async with _client(app) as client:
+            cancelled = await client.post('/device-requests/late/cancel', json={'owner': 'alice'})
+            assert cancelled.json() == {'ok': True}
+            answer = (await client.post('/admit', json=_exclusive_body('late'))).json()
+            assert answer['granted'] is False and 'cancelled' in answer['reason']
+            assert not broker.exclusive_store.active()
+    asyncio.run(exercise())
+
+
+def test_an_exclusive_request_may_name_no_kind(tmp_path, monkeypatch):
+    # `exclusive_run` (zz-tower0 histo training) claims a card, not a unit: kind "".
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    broker = _broker([_Peer("http://meter", "alpha", resident=False)], lambda: 1000.0)
+    app = build_app(broker)
+
+    async def exercise():
+        async with _client(app) as client:
+            answer = (await client.post("/admit", json={**_exclusive_body("kindless"), "kind": ""})).json()
+            assert answer["granted"] is True and answer["lease_id"].startswith("device-lease-")
+            status = (await client.get("/status")).json()
+            assert [l["device_id"] for l in status["device_leases"]] == ["gpu0"]
+            assert (await client.post("/lease/" + answer["lease_id"] + "/heartbeat",
+                                      json={"ttl_seconds": 120})).json() == {"ok": True}
+            assert (await client.post("/lease/" + answer["lease_id"] + "/release")).json() == {"ok": True}
+    asyncio.run(exercise())

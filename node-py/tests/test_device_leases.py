@@ -362,3 +362,27 @@ def test_rows_from_before_boot_ids_were_recorded_count_as_another_boot(tmp_path)
         assert reopened.get(record["request_id"])["state"] == "released"
     finally:
         reopened.close()
+
+
+# Durable cancellation (ported from the zz-tower0 broker build, 2026-12-02).
+def test_cancel_before_begin_prevents_late_or_replayed_acquisition(store):
+    assert store.cancel_request('cancel-before-begin', 'owner-1', 100)
+    with pytest.raises(ValueError, match='cancelled'):
+        begin(store, request_id='cancel-before-begin')
+    assert store.active() == []
+
+
+def test_cancel_pending_request_releases_only_its_own_drain(store):
+    record = begin(store)
+    with pytest.raises(ValueError, match='another owner'):
+        store.cancel_request(record['request_id'], 'wrong-owner', 101)
+    assert store.cancel_request(record['request_id'], record['owner'], 102)
+    assert store.get(record['request_id'])['state'] == 'released'
+
+
+def test_cancel_request_cannot_release_a_running_lease(store):
+    record = begin(store)
+    store.mark_exclusive(record['request_id'], record['lease_id'], 2048, 101)
+    assert not store.cancel_request(record['request_id'], record['owner'], 102)
+    assert store.get(record['request_id'])['state'] == 'exclusive'
+    assert len(store.active()) == 1

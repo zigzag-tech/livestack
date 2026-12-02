@@ -2491,3 +2491,16 @@ host that does not serve the unit (its weights are not there) refuses. `POST
 /harmony/placement/place {"unit_id"}` ranks the fleet and sends the intent to each fitting
 host in order until one takes it, but only with `LIVESTACK_FLEET_PLACEMENT=on`; otherwise
 (the default) it returns the ranking and places nothing.
+
+## Exclusive runs (ported from the zz-tower0 broker build, 2026-12-02)
+
+`python -m livestack_node.exclusive_run --device-id <card> --owner <who> -- <command>` takes
+an exclusive device lease (kindless `/admit` with `exclusive_device`), waits for Harmony to
+drain the card, runs the command in its own process group with `HARMONY_DEVICE_LEASE_ID`,
+heartbeats the lease (`heartbeat_renewal`: transport failures retried only within the last
+acknowledged lifetime), stops the group before releasing, and cancels a request still
+draining (`POST /device-requests/<id>/cancel`, durable). `fenced_exclusive_run` adds a
+per-card flock (`warm_gate`) that a provider facade's model startup takes shared
+(`process_node_warm_fence` wraps `ProcessNode.warm`), so CPU model loading cannot race an
+exclusive job; `/status` lists active `device_leases` for it. histo training on zz-tower0
+runs this way; the code had lived only in an uncommitted worktree there.

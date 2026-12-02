@@ -445,7 +445,9 @@ def build_app(broker: HostBroker):
 
         kind = payload.get("kind") or ""
         requires = payload.get("requires") or {}
-        if not kind and not requires:
+        # An exclusive device request claims a card, not a unit: `exclusive_run` (histo
+        # training on zz-tower0) admits with no kind.
+        if not kind and not requires and payload.get("exclusive_device") is not True:
             raise HTTPException(400, "'kind' or 'requires' is required")
         # WHO, before the request is planned — exactly as /fleet/admit: the
         # credential decides the owner; the body is consulted only for a
@@ -708,6 +710,20 @@ def build_app(broker: HostBroker):
             return {"ok": broker.exclusive_release(lease_id)}
         return {"ok": broker.hosted_release(lease_id, **extra)}
 
+    @app.post("/device-requests/{request_id}/cancel")
+    def cancel_device_request(request_id: str, payload: dict = Body(...)):
+        """Cancel an exclusive request by id (an `exclusive_run` interrupted while its
+        admission was still draining). Durable: a request cancelled before the broker
+        began it is refused when it arrives."""
+        try:
+            accepted = broker.exclusive_store.cancel_request(request_id, payload.get("owner"),
+                                                             broker._now())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        with broker._exclusive_condition:
+            broker._exclusive_condition.notify_all()
+        return {"ok": accepted}
+
     # `:path`: a device id names its host (`node-d/2aef6b61`), so a bare
     # `{device_id}` 404s on every real card.
     @app.post("/devices/{device_id:path}/hold")
@@ -827,6 +843,9 @@ def build_app(broker: HostBroker):
                 "host_health": broker.host_health.read(),
                 "meshlink": meshlink_runtime.probe(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()},
+                # Active exclusive device leases: a provider facade defers its own model
+                # startup while one names its card (`process_node_warm_fence`).
+                "device_leases": broker.exclusive_store.active(),
                 "counters": counters}
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
