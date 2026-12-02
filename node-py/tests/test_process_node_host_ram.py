@@ -1,0 +1,39 @@
+"""A process node reports its worker's measured host memory as the unit's
+`ram_bytes` when the unit declares none, so the broker's host pool counts it.
+xc-tower-ubuntu 2026-12-02: the FLUX worker (~24 GB host RAM, VRAM-only footprint)
+was co-placed with flash_next's 37 GB pinned arena on a 62 GB host and paged 30 GB
+to swap."""
+import os
+import subprocess
+import sys
+
+from livestack_node.process_node import with_host_ram, worker_host_bytes
+
+
+def test_the_worker_tree_is_measured_children_included():
+    alone = worker_host_bytes(os.getpid())
+    assert alone > 0
+    child = subprocess.Popen([sys.executable, "-c",
+                              "x = bytearray(64 << 20); import time; time.sleep(30)"])
+    try:
+        import time
+        for _ in range(50):
+            if worker_host_bytes(os.getpid()) >= alone + (48 << 20):
+                break
+            time.sleep(0.1)
+        assert worker_host_bytes(os.getpid()) >= alone + (48 << 20)
+    finally:
+        child.kill(); child.wait()
+    assert worker_host_bytes(2 ** 22 + 12345) == 0            # no such process
+
+
+def test_an_undeclared_host_ram_is_the_measured_peak_and_a_declared_one_wins():
+    row = {"kind": "flux", "footprint": {"vram_bytes": 38_000_000_000}}
+    with_host_ram(row, 24_000_000_000)
+    assert row["footprint"] == {"vram_bytes": 38_000_000_000, "ram_bytes": 24_000_000_000}
+    assert row["host_ram_source"] == "measured-peak"
+    declared = {"kind": "x", "footprint": {"vram_bytes": 1, "ram_bytes": 5}}
+    assert with_host_ram(declared, 24)["footprint"]["ram_bytes"] == 5
+    legacy = with_host_ram({"kind": "y", "footprint": 7}, 9)
+    assert legacy["footprint"] == {"vram_bytes": 7, "ram_bytes": 9}
+    assert with_host_ram({"kind": "z", "footprint": {"vram_bytes": 1}}, 0)["footprint"] == {"vram_bytes": 1}

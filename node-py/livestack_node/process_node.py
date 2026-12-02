@@ -126,6 +126,48 @@ def probe_units(config):
     return result
 
 
+
+def with_host_ram(row: dict, peak: int) -> dict:
+    """Give a unit row that declares no host RAM the worker's measured peak as
+    `footprint.ram_bytes` (a declared `ram_bytes` always wins)."""
+    fp = row.get('footprint')
+    if not peak:
+        return row
+    if isinstance(fp, dict) and 'ram_bytes' not in fp:
+        row['footprint'] = {**fp, 'ram_bytes': int(peak)}
+        row['host_ram_source'] = 'measured-peak'
+    elif isinstance(fp, (int, float)) and not isinstance(fp, bool):
+        row['footprint'] = {'vram_bytes': int(fp), 'ram_bytes': int(peak)}
+        row['host_ram_source'] = 'measured-peak'
+    return row
+
+
+def worker_host_bytes(pid: int) -> int:
+    """Host memory a worker's process tree holds: resident plus swapped bytes
+    (VmRSS + VmSwap) of ``pid`` and every descendant, from /proc. 0 when
+    unreadable (the worker gone, not Linux)."""
+    total, seen, todo = 0, set(), [int(pid)]
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            with open(f'/proc/{p}/status') as fh:
+                for line in fh:
+                    if line.startswith(('VmRSS:', 'VmSwap:')):
+                        total += int(line.split()[1]) * 1024
+            for task in os.listdir(f'/proc/{p}/task'):
+                try:
+                    with open(f'/proc/{p}/task/{task}/children') as fh:
+                        todo.extend(int(c) for c in fh.read().split())
+                except OSError:
+                    pass
+        except (OSError, ValueError):
+            continue
+    return total
+
+
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
@@ -595,9 +637,21 @@ class ProcessNode:
 
     async def residence(self):
         await self._refresh()
+        # The worker's host memory, measured (resident + swapped, its whole process
+        # tree), kept as the peak this node has seen. A unit that declares no
+        # `ram_bytes` reports that peak, so the broker's host pool counts it:
+        # xc-tower-ubuntu 2026-12-02, the FLUX worker (~24 GB of host RAM, declared
+        # VRAM only) was co-placed with flash_next's 37 GB pinned arena on a 62 GB
+        # host and paged 30 GB to swap, half the host's CPU in sys time.
+        if self._alive():
+            measured = worker_host_bytes(self.process.pid)
+            if measured:
+                self.host_ram_peak = max(getattr(self, 'host_ram_peak', 0), measured)
         rows=[]
         for name, original in self.rows.items():
             row = copy.deepcopy(original)
+            with_host_ram(row, getattr(self, 'host_ram_peak', 0))
+
             row.update(residency=2,resident=name in self.resident,
                        busy=bool(self._protected() or self.last_error))
             if row['resident'] and len(self.devices) > 1:
