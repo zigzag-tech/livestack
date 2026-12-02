@@ -406,7 +406,20 @@ request it is for:
   throws away no more than the request is willing to wait (a victim still in demand costs
   its reload; FLUX, 550 s, is not evicted for a 300 s LLM call between review rounds).
 
-Tests: `node-py/tests/test_reservation_ledger.py` (08:01-08:15, 07:00, 05:16, 09:10 cases).
+- **Renewable protection is bounded for a waiting request.** Serve grace, reload time and
+  a queue that keeps refilling end one `batch_window_s` after the request that wants the
+  card began waiting (its floor and an arriving load still hold). First live run, 10:32:
+  flash_next answered a critic call every 20 s, so its grace never ended and a FLUX
+  painting waited behind it for 13 minutes.
+
+Two live fixes from the same run: a load the broker is still committing or sending is not
+dropped as "ended" because its node, not yet asked, reports it not loading (10:31:14, the
+card went back to flash_next mid-commit); and a split's room after evicting an exclusive
+tenant is capped at the card less its reserve (a 25.77 GB share of a 25.77 GB card was
+over budget the moment it was resident, and step 0 shed it at 10:30:03).
+
+Tests: `node-py/tests/test_reservation_ledger.py` (08:01-08:15, 07:00, 05:16, 09:10 and
+10:30-10:32 cases).
 The larger items (fleet-level unit placement, footprints learned from measured loads, a
 drain-and-restart operation) are proposed in
 `openspec/changes/harmony-fleet-units-measured-footprints-drain/`.
