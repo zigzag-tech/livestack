@@ -70,13 +70,15 @@ def test_an_always_reasoning_unit_gets_its_reasoning_budget_on_top_of_the_caller
     assert out["max_completion_tokens"] == 1064
 
 
-def test_thinking_off_is_a_capability_a_request_implies():
+def test_enable_thinking_false_is_a_parameter_not_a_routing_requirement():
     from engines import can_think_off
     from request_language import derived_requirements
     asked = {"messages": [{"role": "user", "content": "hi"}],
              "chat_template_kwargs": {"enable_thinking": False}}
-    assert derived_requirements("chat/completions", asked)["thinking_off"] is True
-    assert "thinking_off" not in derived_requirements("chat/completions", {"messages": []})
+    # A parameter, not a capability: it never changes which unit is chosen (histo sends
+    # enable_thinking:false on every call; deriving it moved and refused them, 2026-12-02).
+    assert derived_requirements("chat/completions", asked) == \
+        derived_requirements("chat/completions", {"messages": asked["messages"]})
     assert can_think_off(INKLING, {"thinking": True}) is False        # budget only
     assert can_think_off({"name": "qwen"}, {"thinking": True}) is True  # the template switch
     assert can_think_off(INKLING, {"thinking": False}) is True        # never thinks
