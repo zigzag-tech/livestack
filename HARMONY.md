@@ -239,6 +239,12 @@ carried `loaded_at=0.0` ("loaded long ago"). The broker now stamps each reported
 with when it first saw it resident (`HostBroker._stamp_lifecycle`); a unit present at its
 first look at a node keeps the old floor, so a broker restart shields nothing. The
 exclusive-lease drain's residency-floor check fires now for the same reason.
+The lifecycle is kept per (unit, card), not per peer key, and "already resident" means
+seen within `LIVESTACK_LIFE_WARMUP_S` (120 s) of the broker's start: one harmony-llm node
+is reachable under two keys (its URL and `mesh://`), and keyed per peer a fresh load
+reported under the second key read as already resident and was evicted 2 s into its
+load (xc-tower-ubuntu 05:47:24, 4962b634). Deployed on xc-tower-ubuntu, zz-whitby and
+zz-leaky (xc-setup c13e5dd; the key fix patched into the same `-served` copies).
 
 ### Unit economics, declared
 
