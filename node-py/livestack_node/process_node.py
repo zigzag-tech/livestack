@@ -761,7 +761,7 @@ class ProcessNode:
             row.update(residency=2,resident=name in self.resident,
                        loading=self.warming == name,
                        busy=bool(self._protected() or self.last_error))
-            if row['resident'] and len(self.devices) > 1:
+            if (row['resident'] or row['loading']) and len(self.devices) > 1:
                 row.update(devices=list(self.devices), shares=self.shares)
             rows.append(row)
         # `residence_authority: owner` -- this report comes from the process that starts

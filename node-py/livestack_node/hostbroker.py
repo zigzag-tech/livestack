@@ -1275,6 +1275,22 @@ class HostBroker:
             except Exception:
                 pass                          # a Peer need not implement it
             try:
+                # A load its node says is running and this broker has no record of
+                # (it restarted, or the node warmed under a grant itself) is in
+                # flight from now: the ledger is rebuilt from what nodes report.
+                stamp = self._clock() if self._clock else 0.0
+                for kind, devices in (p.loading_units() or {}).items():
+                    devices = tuple(devices) or (p.device_id,)
+                    if any((kind, d) in self._in_flight for d in devices):
+                        continue
+                    for d in devices:
+                        self._in_flight[(kind, d)] = (stamp, getattr(p, "host_id", "") or "")
+                        if len(devices) > 1:
+                            self._span_of[(kind, d)] = (devices, {})
+                    self._log(f"[ledger] adopted a load {kind}@{devices[0]} its node reports running")
+            except Exception:
+                pass                          # a Peer need not implement it
+            try:
                 served = {u["kind"]: int(u["served_count"]) for u in ((p._s() or {}).get("units") or [])
                           if isinstance(u, dict) and u.get("served_count") is not None}
             except Exception:
@@ -3244,6 +3260,14 @@ class RestPeer:
         if snap.get("residence_authority") != "owner":
             return stopped
         return frozenset(u["kind"] for u in snap.get("units", []) if not u.get("resident"))
+
+    def loading_units(self):
+        """{kind: devices} of loads the node that owns the worker says are running."""
+        snap = self._s() or {}
+        if snap.get("residence_authority") != "owner":
+            return {}
+        return {u["kind"]: list(u.get("devices") or ()) for u in snap.get("units", [])
+                if u.get("loading") is True and not u.get("resident")}
 
     def settled_absent(self):
         """Units the node that owns the worker says are neither resident nor loading.
