@@ -2462,12 +2462,23 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # probe timeout per admission, during which every stream this node
             # is relaying stops being read and its engine stops decoding
             # (node-g 2026-10-18; tests/test_harmony_llm_loop_blocking.py).
+            # The caller's own wait budget is how long the broker may hold the
+            # admission for room (an idle tenant evicted, a lease ended, a worker
+            # done loading) before a refusal is final. Without it a card briefly
+            # full answered 503 at once (xc-tower-ubuntu 2026-12-02). Bounded so
+            # the HTTP call outlives the broker's wait.
+            try:
+                admit_wait = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+            except ValueError:
+                admit_wait = 0.0
+
             def _ask():
                 return admit(unit if requirement is None else "",
                              requires=requirement,
                              owner_id=asserted or f"harmony-llm:{HOST_ID}",
                              owner_asserted=bool(asserted),
-                             token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT)
+                             token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
+                             queue_wait_s=admit_wait)
             res = await _off_loop(_ask)
             # DRAIN, DON'T KILL (livestack host_ledger.py): a load refused for
             # HOST MEMORY is waiting for task attempts on this machine to

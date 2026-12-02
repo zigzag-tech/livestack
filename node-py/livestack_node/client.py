@@ -91,8 +91,12 @@ def admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "n
           exclusive_device: bool = False, device_lease_id: Optional[str] = None,
           device_lease_ids: Optional[list] = None,
           min_free_bytes: Optional[int] = None, wait_timeout_s: Optional[float] = None,
-          request_id: Optional[str] = None, device_id: Optional[str] = None) -> dict:
+          request_id: Optional[str] = None, device_id: Optional[str] = None,
+          queue_wait_s: Optional[float] = None) -> dict:
     """Ask Harmony to MAKE ROOM for `kind`, and say where it granted it.
+
+    `queue_wait_s`: how long the broker may hold the request, planning it again
+    as the fleet changes, before a refusal is final (the host broker's `wait_s`).
 
     This is the missing half of arbitration. A node that loads a unit straight
     off an incoming request never asks the planner anything, so the planner
@@ -140,7 +144,7 @@ def admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "n
         exclusive_device=exclusive_device, device_lease_id=device_lease_id,
         device_lease_ids=device_lease_ids,
         min_free_bytes=min_free_bytes, wait_timeout_s=wait_timeout_s,
-        request_id=request_id, device_id=device_id)
+        request_id=request_id, device_id=device_id, queue_wait_s=queue_wait_s)
     return res
 
 
