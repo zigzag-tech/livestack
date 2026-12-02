@@ -354,6 +354,63 @@ wait, not a refusal of the request's worth. See
 `examples/harmony-llm/llm-units.example.json` for the 27B declared with its
 measured numbers.
 
+## The reservation ledger (2026-12-02)
+
+Harmony used to plan from a snapshot (read free memory, decide, load later against a
+different card). The host broker now keeps its own account across plans
+(`node-py/livestack_node/reservations.py`, `GET /harmony/ledger` on hostd):
+
+- **A grant reserves.** A split load reserves its grant on each card (`Load.budgets`, what
+  a split worker sizes itself to), carried to the planner as `Placement.reserved` until
+  the unit is resident; the planner charges an arriving load `max(share, reservation)`.
+  FLUX depth was granted 15.77 GB on a card where its share was 14.23 GB, and the 1.54 GB
+  between read as free. A single-card load reserves its footprint, as before.
+- **A load commits before it starts** (`HostBroker._commit`). After the plan's evictions
+  are dispatched and before the warm is sent, the broker re-reads the target cards (and
+  the host's RAM) from their nodes and waits, up to `LIVESTACK_COMMIT_WAIT_S` (60 s), for
+  them to show the load's share free. If they do not, the load is not started, its
+  reservation is dropped, a `commit_refused` event is recorded, and the request's grant
+  becomes a deferral it can ask again within its budget. A card filling between grant and
+  load (FLUX 07:00: GPU0 254 MiB free) now fails in a minute at grant time, not after a
+  ten-minute load.
+- **An eviction holds its memory until it is seen back.** An evicted unit's charge stays
+  on the card as `releasing` (`WorldState.held`) until its node no longer reports it and
+  the reading shows the memory returned; past `LIVESTACK_RELEASE_TIMEOUT_S` (120 s) it is
+  dropped with an `eviction_not_released` event and whatever it kept is foreign.
+- **Foreign tenants are never free.** Memory the ledger does not explain is a foreign
+  tenant: `_World.free()` is now the ledger (capacity - reserve - placed units - headroom
+  - held - foreign), with foreign reconciled from the reading. Measured free never adds
+  room. A change beyond `LIVESTACK_LEDGER_TOLERANCE_BYTES` (512 MiB) is a
+  `foreign_tenant` event; while a card goes unmeasured its last foreign figure is held.
+- **Load times are measured** (dispatch to resident, `WorldState.load_s`), for the
+  eviction cost below.
+
+Host RAM follows the same rules: a loading unit's `ram_bytes` is reserved in the host
+pool (`_host_pools`), the commit step checks the host's fresh MemAvailable, and
+MemAvailable is the reading that reconciles it.
+
+### Eviction is priced in seconds
+
+`planner._protected` weighs an eviction's cost against the deadline (wait budget) of the
+request it is for:
+
+- **Work in progress is not thrown away for an impatient request**: a load still arriving
+  (only `unserved_protect_s` ends it), and a unit with requests queued for it
+  (`Placement.queued`, from the node's queue), which serves them before the card switches,
+  for at most `PlannerPolicy.batch_window_s` (300 s) after it loaded. One swap per batch,
+  not per request (05:16, flash_next and drama3 swapped every minute).
+- **An idle unit stays at least as long as its measured reload takes** after it was last
+  busy (ski rental), as well as for `min_residency_s` and `serve_grace_s`.
+- **The budget override** (56d28cdb) remains for units protection alone shields, but only
+  when the eviction serves the request in time (its own measured load fits its budget) and
+  throws away no more than the request is willing to wait (a victim still in demand costs
+  its reload; FLUX, 550 s, is not evicted for a 300 s LLM call between review rounds).
+
+Tests: `node-py/tests/test_reservation_ledger.py` (08:01-08:15, 07:00, 05:16, 09:10 cases).
+The larger items (fleet-level unit placement, footprints learned from measured loads, a
+drain-and-restart operation) are proposed in
+`openspec/changes/harmony-fleet-units-measured-footprints-drain/`.
+
 ## Context-awareness: it plans against *measured* reality
 
 Two things keep the plan tied to the real machine, not just declared estimates:

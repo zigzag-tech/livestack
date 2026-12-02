@@ -29,9 +29,10 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .planner import (
     Device, Placement, Request, Unit, WorldState, PlannerPolicy, plan, Residency,
-    Load, Evict, Grant, Defer,
+    Load, Evict, Grant, Defer, Plan,
 )
 from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_interval
+from .reservations import ReservationLedger
 from .ledger import Candidate, Decision, JsonlLedger
 from .device_leases import DeviceLeaseStore
 from .host_health import HostHealthFile
@@ -429,6 +430,9 @@ class HostBroker:
         self.policy = policy or PlannerPolicy()
         self._clock = clock
         self._log = log
+        # The reservation ledger (`reservations.py`): grants reserve, evictions
+        # release only when the memory comes back, a load commits before it starts.
+        self.reservations = ReservationLedger(log=log)
         self.device_config = device_config or {}
         # Hosted-backend health, keyed by device id. Set by whatever probes the
         # endpoint (hostd's reconcile loop); an unhealthy backend simply stops
@@ -1396,13 +1400,36 @@ class HostBroker:
                 if (record.get("state") == "draining"
                         and self._serves_on(request, device_id, busy_kinds, units)):
                     device_leases.pop(device_id)
-        return WorldState(devices=tuple(resolved),
-                          units=units,
-                          placements=tuple(placements), requests=tuple(requests or ()),
-                          now=now, last_evicted_at=dict(last_evicted_at or {}),
-                          measured_free=measured,
-                          hosts=hosts, host_reserve=host_reserve,
-                          demand=self.demand(now), device_leases=device_leases)
+        world = WorldState(devices=tuple(resolved),
+                           units=units,
+                           placements=tuple(placements), requests=tuple(requests or ()),
+                           now=now, last_evicted_at=dict(last_evicted_at or {}),
+                           measured_free=measured,
+                           hosts=hosts, host_reserve=host_reserve,
+                           demand=self.demand(now), device_leases=device_leases)
+        return self._reconcile(world)
+
+    def _reconcile(self, world: WorldState) -> WorldState:
+        """Square the reservation ledger with this snapshot's readings, and hand the
+        planner what the ledger holds outside the plan (`WorldState.held`) and the
+        measured load times (`WorldState.load_s`)."""
+        from .planner import _World, _device_dims
+        try:
+            w = _World(world)
+            held = {}
+            for d in world.devices:
+                kinds = {p.kind for p in world.placements
+                         if p.device_id == d.id and not p.loading}
+                explained = float(_device_dims(w.used(d.id)).get("vram_bytes", 0.0))
+                meas = (world.measured_free or {}).get(d.id)
+                self.reservations.reconcile(d.id, d.capacity, meas, explained, kinds, world.now)
+                h = self.reservations.held(d.id, measured=bool(meas))
+                if h:
+                    held[d.id] = h
+            return replace(world, held=held, load_s=dict(self.reservations.load_s))
+        except Exception as e:                  # the ledger must never stop planning
+            self._log(f"[ledger] reconcile failed: {type(e).__name__}: {e}")
+            return world
 
     # -- demand ----------------------------------------------------------------
     #
@@ -1475,6 +1502,7 @@ class HostBroker:
         for key, (at, _host) in list(self._in_flight.items()):
             if key in arrived:
                 del self._in_flight[key]            # the load finished
+                self.reservations.arrived(key[0], key[1], now - at)
                 continue
             if key in settled and now - at > IN_FLIGHT_SETTLE_S:
                 # The node that starts and stops the worker says no load is running
@@ -1502,7 +1530,11 @@ class HostBroker:
             # (planner `_protected`), not just for min_residency_s. xc-tower-ubuntu
             # 2026-12-02 07:26:41: a FLUX load was evicted 65 s in, before it served.
             out.append(Placement(key[0], key[1], loaded_at=at, loading=True,
-                                 span=span, share=share, served=False))
+                                 span=span, share=share, served=False,
+                                 reserved=dict(self.reservations.reserved.get(key) or {})))
+        for key in list(self.reservations.reserved):
+            if key not in self._in_flight:
+                self.reservations.unreserve(*key)          # it ended, one way or another
         return out
 
     def _with_recently_resident(self, units: Mapping[str, Unit],
@@ -2070,6 +2102,61 @@ class HostBroker:
                     and lease["owner"] == owner and lease["device_id"] == device_id
                     and lease["expires_at"] > self._now())
 
+    commit_wait_s: float = float(os.environ.get("LIVESTACK_COMMIT_WAIT_S", "60"))
+    commit_poll_s: float = 1.0
+
+    def _fresh_memory(self, devices) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """(device -> free VRAM bytes, host -> available RAM bytes), read now from the
+        nodes on ``devices``. A device no node measures is absent: unknown, not free."""
+        want = set(devices)
+        free: Dict[str, float] = {}
+        ram: Dict[str, float] = {}
+        for p in list(self.peers):
+            try:
+                cards = set(getattr(p, "device_candidates", None) or (p.device_id,))
+                if not (cards & want) or not hasattr(p, "refresh"):
+                    continue
+                p.refresh()
+                mem = p.device_memory() or {}
+                if p.device_id in want and "vram_bytes" in mem:
+                    free[p.device_id] = float(mem["vram_bytes"])
+                for did, m in (p.candidate_memory() or {}).items():
+                    if did in want and (m.get("free") or {}).get("vram_bytes") is not None:
+                        free.setdefault(did, float(m["free"]["vram_bytes"]))
+                avail = ((p.report() or {}).get("host_mem") or {}).get("available_bytes")
+                if isinstance(avail, (int, float)):
+                    ram[p.host_id] = float(avail)
+            except Exception:
+                continue
+        return free, ram
+
+    def _commit(self, ld, world: WorldState) -> Optional[str]:
+        """None when the load's cards (and host) show what it is granted, waiting up to
+        `commit_wait_s` for evictions to release; else why not."""
+        from .planner import _admission_need, _device_dims
+        unit = world.units.get(ld.kind)
+        if unit is None or self.commit_wait_s <= 0:
+            return None
+        if ld.devices:
+            need = {d: float(_device_dims(ld.shares[d]).get("vram_bytes", 0.0)) for d in ld.devices}
+        else:
+            need = {ld.device_id: float(_device_dims(_admission_need(unit)).get("vram_bytes", 0.0))}
+        ram_need = float((unit.footprint or {}).get("ram_bytes", 0.0) or 0.0)
+        host = next((d.host_id for d in world.devices if d.id == ld.device_id), None)
+        deadline = time.monotonic() + self.commit_wait_s
+        while True:
+            free, ram = self._fresh_memory(need)
+            short = [f"{d} {free[d] / 2**30:.2f} GiB free of {n / 2**30:.2f}"
+                     for d, n in need.items() if d in free and free[d] < n]
+            if ram_need and host in ram and ram[host] < ram_need:
+                short.append(f"host {host} {ram[host] / 2**30:.2f} GiB RAM of "
+                             f"{ram_need / 2**30:.2f}")
+            if not short:
+                return None
+            if time.monotonic() >= deadline:
+                return "; ".join(short) + f" after {self.commit_wait_s:.0f}s"
+            time.sleep(self.commit_poll_s)
+
     def plan_and_apply(self, requests: Optional[List[Request]] = None,
                        last_evicted_at: Optional[Mapping[str, float]] = None,
                        device_lease_id: Optional[str] = None):
@@ -2096,9 +2183,17 @@ class HostBroker:
                 return p
             evicts = [(ev, self._peer_for(ev.kind, ev.device_id)) for ev in p.of(Evict)]
             loads = [(ld, self._peer_for(ld.kind, ld.device_id)) for ld in p.of(Load)]
+            from .planner import _World, _device_dims
+            ledger_view = _World(world)
+            stamp = self._clock() if self._clock else 0.0
             for ev, peer in evicts:
                 if peer is None:
                     continue
+                # The memory stays the ledger's until it is seen to come back.
+                for pl in world.placements:
+                    if pl.kind == ev.kind and pl.device_id in (ev.devices or (ev.device_id,)):
+                        self.reservations.release(pl.kind, pl.device_id,
+                                            _device_dims(ledger_view.charge(pl)), stamp)
                 # An evicted unit is no longer arriving, whatever we dispatched
                 # before. Leaving the entry would reserve the card we just freed.
                 # Dropped BEFORE the call, like the warm records its decision
@@ -2132,6 +2227,9 @@ class HostBroker:
                         getattr(peer, "host_id", "") or "")
                     if ld.devices:
                         self._span_of[(ld.kind, did)] = (tuple(ld.devices), dict(ld.shares[did]))
+                        # A split worker sizes itself to its grant on each card: that
+                        # is what it reserves until it is resident.
+                        self.reservations.reserve(ld.kind, did, ld.budgets[did])
         try:
             for ev, peer in evicts:
                 if peer is None:
@@ -2148,9 +2246,24 @@ class HostBroker:
                 if peer is not None:
                     for did in ld.devices or (ld.device_id,):
                         self._in_flight.pop((ld.kind, did), None)
+                        self.reservations.unreserve(ld.kind, did)
             raise
+        refused: Dict[str, str] = {}
         for ld, peer in loads:
             if peer is None:
+                continue
+            # COMMIT: the cards must show the bytes this load is granted before it
+            # starts (an eviction this plan made may still be releasing them).
+            # Refused here, the request is deferred and asks again within its
+            # budget -- not told ten minutes into a load that the card was full.
+            why = self._commit(ld, world)
+            if why:
+                for did in ld.devices or (ld.device_id,):
+                    self._in_flight.pop((ld.kind, did), None)
+                    self._span_of.pop((ld.kind, did), None)
+                    self.reservations.unreserve(ld.kind, did)
+                self.reservations.event("commit_refused", ld.device_id, f"{ld.kind}: {why}", unit=ld.kind)
+                refused[ld.kind] = why
                 continue
             self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id}: {ld.reason}")
             try:
@@ -2204,6 +2317,12 @@ class HostBroker:
                     self._log(f"[hostbroker] warm {ld.kind}@{ld.device_id} did not "
                               f"confirm ({type(e).__name__}: {e}) — treating it as "
                               f"in flight")
+        if refused:
+            p = Plan(tuple(
+                Defer(request_id=a.request_id,
+                      reason=f"load not committed: {refused[a.kind]}; the request may ask again")
+                if isinstance(a, Grant) and a.kind in refused else a
+                for a in p.actions))
         now = self._now()
         for grant in p.of(Grant):
             if grant.request_id in requested_ids and grant.device_id:
@@ -3066,13 +3185,19 @@ class RestPeer:
             if not u["resident"]:
                 continue
             devices = tuple(u.get("devices") or ())
+            # Requests waiting for it at the node: it serves them before the card
+            # switches (planner `_protected`, batched swaps).
+            q = u.get("queue") or {}
+            queued = int(q.get("waiting") or 0) + int(q.get("in_flight") or 0)
             if len(devices) > 1:
                 # A split copy: one row per card, each charged its own share.
                 for did in devices:
                     out.append(Placement(u["kind"], did, busy=u["busy"], span=devices,
-                                         share=dict((u.get("shares") or {}).get(did) or {})))
+                                         share=dict((u.get("shares") or {}).get(did) or {}),
+                                         queued=queued))
             else:
-                out.append(Placement(u["kind"], snap["device_id"], busy=u["busy"]))
+                out.append(Placement(u["kind"], snap["device_id"], busy=u["busy"],
+                                     queued=queued))
         return out
 
     def authoritative_absent(self):

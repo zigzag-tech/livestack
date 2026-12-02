@@ -1,0 +1,157 @@
+"""The host broker's reservation ledger: what each card holds, by whom, from grant to release.
+
+Harmony used to plan from a snapshot: read free memory, decide, and load later
+against whatever the card held by then. Every failure of 2026-12-02 on
+xc-tower-ubuntu had that shape -- a unit still counted resident after it left, a
+card filling between the grant and the load, a FLUX split granted 34.2 GB for a
+36.4 GB transformer and found out ten minutes into the load. The ledger is the
+broker's own account instead, kept across plans:
+
+* a **reservation** is made when a load is dispatched: the grant's bytes on each
+  card (``Load.budget`` / ``budgets``), held until the unit is resident
+  (`HostBroker._in_flight` carries it to the planner as ``Placement.reserved``);
+* an **eviction** stays on the card as ``releasing`` until the memory is seen to
+  come back (or ``release_timeout_s`` passes, which is a discrepancy event): the
+  next plan does not spend bytes a dying process still holds;
+* memory no entry explains is a **foreign tenant**, never free. While a card is
+  measured, the planner reconciles it from the reading (`_World.foreign`); the
+  ledger remembers the last figure, so a card that stops being measured does not
+  turn its foreign tenant into free room;
+* a load **commits** against its reservation before it is dispatched
+  (`HostBroker._commit`): the cards must show the bytes free, or the load is not
+  started and its grant becomes a deferral the requester can ask again within its
+  budget -- at grant time, not after a ten-minute load.
+
+Measured free memory only reconciles the ledger: it finds memory the ledger does
+not explain, and every disagreement beyond ``tolerance_bytes`` is recorded as a
+discrepancy event (``events``, served at ``GET /harmony/ledger``).
+"""
+from __future__ import annotations
+
+import collections
+import os
+import threading
+import time
+from typing import Dict, Mapping, Optional, Tuple
+
+Res = Dict[str, float]
+
+RELEASE_TIMEOUT_S = float(os.environ.get("LIVESTACK_RELEASE_TIMEOUT_S", "120"))
+TOLERANCE_BYTES = float(os.environ.get("LIVESTACK_LEDGER_TOLERANCE_BYTES", str(512 << 20)))
+
+
+def _vram(res: Optional[Mapping[str, float]]) -> float:
+    return float((res or {}).get("vram_bytes", 0.0) or 0.0)
+
+
+class ReservationLedger:
+    def __init__(self, *, release_timeout_s: float = RELEASE_TIMEOUT_S,
+                 tolerance_bytes: float = TOLERANCE_BYTES, log=print):
+        self.release_timeout_s = release_timeout_s
+        self.tolerance_bytes = tolerance_bytes
+        self._log = log
+        self._lock = threading.Lock()
+        # (kind, device) -> bytes reserved for a load still arriving
+        self.reserved: Dict[Tuple[str, str], Res] = {}
+        # (kind, device) -> {"bytes": Res, "at": t}: an eviction not yet seen released
+        self.releasing: Dict[Tuple[str, str], dict] = {}
+        # device -> last foreign figure (vram) the reading revealed
+        self.foreign: Dict[str, float] = {}
+        # kind -> seconds its loads took (dispatch to resident), EWMA
+        self.load_s: Dict[str, float] = {}
+        self.events = collections.deque(maxlen=200)
+
+    # -- events ---------------------------------------------------------------
+    def event(self, kind: str, device: str, detail: str, **data) -> None:
+        row = {"at": time.time(), "type": kind, "device": device, "detail": detail, **data}
+        self.events.append(row)
+        self._log(f"[ledger] {kind} {device}: {detail}")
+
+    # -- reservations -----------------------------------------------------------
+    def reserve(self, kind: str, device: str, res: Mapping[str, float]) -> None:
+        with self._lock:
+            self.reserved[(kind, device)] = {k: float(v) for k, v in dict(res or {}).items()
+                                             if k == "vram_bytes"}
+
+    def unreserve(self, kind: str, device: str) -> None:
+        with self._lock:
+            self.reserved.pop((kind, device), None)
+
+    def arrived(self, kind: str, device: str, took_s: float) -> None:
+        """A reserved load became resident: its charge is now what it occupies."""
+        with self._lock:
+            self.reserved.pop((kind, device), None)
+            if took_s > 0:
+                prev = self.load_s.get(kind)
+                self.load_s[kind] = took_s if prev is None else 0.5 * prev + 0.5 * took_s
+
+    # -- evictions --------------------------------------------------------------
+    def release(self, kind: str, device: str, res: Mapping[str, float], now: float) -> None:
+        with self._lock:
+            self.reserved.pop((kind, device), None)
+            if _vram(res) > 0:
+                self.releasing[(kind, device)] = {"bytes": {"vram_bytes": _vram(res)}, "at": now}
+
+    # -- reconciliation ---------------------------------------------------------
+    def reconcile(self, device: str, capacity: Optional[Mapping[str, float]],
+                  measured_free: Optional[Mapping[str, float]], explained: float,
+                  resident_kinds, now: float) -> None:
+        """Square the ledger with a reading of ``device``.
+
+        ``explained`` is what the plan's placements hold there (arriving loads at
+        their reservation). An eviction is released once its unit is gone from
+        the node's report and the card no longer holds memory only it explains
+        (an unmeasured card: on the report alone);
+        past ``release_timeout_s`` it is dropped as a discrepancy (what it kept
+        shows up as foreign). The foreign figure is what nothing explains."""
+        with self._lock:
+            mine = [(key, e) for key, e in self.releasing.items() if key[1] == device]
+            cap = _vram(capacity)
+            free = _vram(measured_free) if measured_free else None
+            used = (cap - free) if (free is not None and cap > 0) else None
+            for key, e in mine:
+                held_by_others = sum(_vram(o["bytes"]) for k2, o in mine if k2 != key
+                                     and k2 in self.releasing)
+                gone = key[0] not in resident_kinds
+                # Measured: released when the memory is back. Unmeasured: the node's
+                # word that the unit is gone is all there is to go on.
+                if gone and (used is None
+                             or used <= explained + held_by_others + self.tolerance_bytes):
+                    self.releasing.pop(key, None)
+                elif now - e["at"] > self.release_timeout_s:
+                    self.releasing.pop(key, None)
+                    self.event("eviction_not_released", device,
+                               f"{key[0]} evicted {now - e['at']:.0f}s ago still holds memory "
+                               f"(unit {'gone' if gone else 'still reported'}); counted foreign",
+                               unit=key[0])
+            if used is None:
+                return
+            releasing = sum(_vram(e["bytes"]) for key, e in self.releasing.items()
+                            if key[1] == device)
+            foreign = max(0.0, used - explained - releasing)
+            last = self.foreign.get(device, 0.0)
+            if abs(foreign - last) > self.tolerance_bytes:
+                self.event("foreign_tenant", device,
+                           f"{foreign / 2**30:.2f} GiB held by nothing Harmony placed "
+                           f"(was {last / 2**30:.2f} GiB)", bytes=foreign)
+            self.foreign[device] = foreign
+
+    def held(self, device: str, measured: bool) -> Res:
+        """Bytes on ``device`` the plan must not spend that it does not place: evictions
+        not yet released, and, while the card is unmeasured, its last foreign figure."""
+        with self._lock:
+            total = sum(_vram(e["bytes"]) for key, e in self.releasing.items() if key[1] == device)
+            if not measured:
+                total += self.foreign.get(device, 0.0)
+        return {"vram_bytes": total} if total > 0 else {}
+
+    def view(self) -> dict:
+        with self._lock:
+            return {
+                "reserved": [{"unit": k, "device": d, **v} for (k, d), v in self.reserved.items()],
+                "releasing": [{"unit": k, "device": d, "since": e["at"], **e["bytes"]}
+                              for (k, d), e in self.releasing.items()],
+                "foreign": dict(self.foreign),
+                "load_s": dict(self.load_s),
+                "events": list(self.events),
+            }
