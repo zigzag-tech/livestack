@@ -171,6 +171,16 @@ class StrataEngine(Engine):
             from . import NoRoom
             raise NoRoom(f"{spec.get('name')}: {free / (1 << 30):.1f} GiB free on its card, "
                          f"needs {target / (1 << 30):.1f} GiB")
+        # ...and on the host: Strata pins its expert arena in RAM (37 GB for Q2_0),
+        # so a start into a host whose memory another worker holds swaps the host
+        # and then fails (xc-tower-ubuntu 2026-12-02 07:11: FLUX had 24 GB of the
+        # 62 GB host, the start died, the host paged 30 GB).
+        need_ram = float(spec.get("ram_gb") or 0) * (1 << 30)
+        avail = self._host_available_bytes()
+        if need_ram > 0 and avail is not None and avail < NO_ROOM_FRACTION * need_ram:
+            from . import NoRoom
+            raise NoRoom(f"{spec.get('name')}: {avail / (1 << 30):.1f} GiB of host memory "
+                         f"available, needs {need_ram / (1 << 30):.1f} GiB")
         reserve_mib = None
         if target > 0 and free is not None:
             reserve_mib = max(0, int((free - target) // (1 << 20)))
@@ -215,6 +225,18 @@ class StrataEngine(Engine):
             return int(str(cfg.get("gpu", 0)).split(",")[0])
         except ValueError:
             return 0
+
+    @staticmethod
+    def _host_available_bytes() -> "int | None":
+        """MemAvailable from /proc/meminfo, or None when unreadable."""
+        try:
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError):
+            return None
+        return None
 
     @staticmethod
     def _free_vram_bytes(index: int) -> "int | None":
