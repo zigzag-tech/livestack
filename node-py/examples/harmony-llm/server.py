@@ -53,6 +53,7 @@ if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 from engines import engine_for as _engine_for          # noqa: E402
 from engines import model_dialect as _model_dialect      # noqa: E402
+from engines import can_think_off                         # noqa: E402
 from engines import vllm as _vllm_engine               # noqa: E402
 from engines import NoRoom as _NoRoom                  # noqa: E402
 from selection import unit_inventory as _unit_inventory  # noqa: E402
@@ -160,7 +161,9 @@ def _attributes_for(spec: dict) -> dict:
     """A unit's attributes: declared, with the launch-line facts the ENGINE
     derives always winning (an attribute that lies is worse than one that is
     missing — see engines/*.py)."""
-    return _engine_for(spec).launch_attributes(spec)
+    attrs = _engine_for(spec).launch_attributes(spec)
+    attrs["thinking_off"] = can_think_off(spec, attrs)
+    return attrs
 
 
 def _unit_specs() -> "list[dict]":
@@ -1625,6 +1628,10 @@ def _named_route(named: "str | None", requirement) -> "str | None":
 
 # Attributes that describe a unit's CAPACITY on one node, not what the unit is.
 _CAPACITY_ATTRIBUTES = frozenset({"max_concurrent"})
+# Capabilities derived from other attributes and the units file, not part of what a
+# unit IS: `thinking_off` (engines.can_think_off) is new, and a node that does not
+# publish it yet still serves the same unit.
+_DERIVED_ATTRIBUTES = frozenset({"thinking_off"})
 
 
 def _identity_of(name: str) -> dict:
@@ -1632,7 +1639,7 @@ def _identity_of(name: str) -> dict:
     minus per-node capacity (`max_concurrent` -- node-g's flash_next 3,
     node-a's 1 -- would make the same unit look like another)."""
     return {k: v for k, v in _attributes_for(SPECS[name]).items()
-            if k not in _CAPACITY_ATTRIBUTES}
+            if k not in _CAPACITY_ATTRIBUTES and k not in _DERIVED_ATTRIBUTES}
 
 
 def _model_choice(body) -> "str | None":
