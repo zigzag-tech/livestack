@@ -693,23 +693,30 @@ class ProcessNode:
             self._busy = (now, value)
         return self._busy[1]
 
-    async def admit(self, unit):
+    async def admit(self, unit, wait_s=0, device_lease_ids=None):
         broker = self.config.get('broker_url', 'http://127.0.0.1:8799')
         headers = self._broker_headers()
-        # `admit_wait_s`: hold the request at the broker for room instead of
-        # refusing on the first pass (a residency floor lapses in seconds).
-        wait_s = float(self.config.get('admit_wait_s', 0) or 0)
-        response = await self.http.post(broker.rstrip('/')+'/admit',
-            json={'kind':unit,'owner':'inference:'+self.config['node_id'],
-                  'id':uuid.uuid4().hex, **({'wait_s':wait_s} if wait_s > 0 else {})},
+        # How long the broker may hold the request for room instead of refusing on the
+        # first pass: the caller's own `harmony_wait_s` (`patience`), else the node's
+        # `admit_wait_s` (a residency floor lapses in seconds).
+        wait_s = float(wait_s or self.config.get('admit_wait_s', 0) or 0)
+        payload = {'kind':unit,'owner':'inference:'+self.config['node_id'],
+                   'id':uuid.uuid4().hex, **({'wait_s':wait_s} if wait_s > 0 else {})}
+        if device_lease_ids:
+            # The caller holds whole-device leases for this unit (an image ingress); the
+            # broker admits only their owner onto those devices, so admit as that owner.
+            payload.update(owner=self.config['device_lease_owner'], device_lease_ids=device_lease_ids)
+        response = await self.http.post(broker.rstrip('/')+'/admit', json=payload,
             headers=headers,timeout=self.config.get('warm_timeout',600)+wait_s)
         response.raise_for_status()
         return response.json()
 
-    async def begin(self, unit, owner=None):
+    async def begin(self, unit, owner=None, wait_s=0, device_lease_ids=None):
         """Admit one request; returns the hold token to hand to `finish`.
 
-        `owner` is the task whose end ends the request (default: the caller's)."""
+        `owner` is the task whose end ends the request (default: the caller's). `wait_s`
+        is how long the caller can wait for the device (`harmony_wait_s`), and
+        `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`)."""
         if (hold := self.hold()):raise HTTPException(503,hold)
         # Crucially outside self.lock: the broker dispatches /model/warm back
         # to this listener before acknowledging the grant.
@@ -722,11 +729,13 @@ class ProcessNode:
         # Only past `grant_retry_s` is it a 503 (xc-tower-ubuntu 2026-12-02: FLUX
         # depth OOM'd on a card flash_next and drama3 held, and a painting was
         # refused "grant did not warm this provider" twice with the card then free).
-        deadline = time.monotonic() + float(self.config.get('grant_retry_s', 300) or 0)
+        deadline = time.monotonic() + max(float(self.config.get('grant_retry_s', 300) or 0),
+                                          float(wait_s or 0))
         failure = None
         while True:
             asked = time.monotonic()
-            try: decision = await self.admit(unit)
+            try: decision = await (self.admit(unit, wait_s, device_lease_ids)
+                                    if (wait_s or device_lease_ids) else self.admit(unit))
             except Exception as exc:
                 log.warning('admission failed: broker request raised %s', type(exc).__name__)
                 if isinstance(exc, httpx.TransportError) and time.monotonic() < deadline:
@@ -1063,6 +1072,27 @@ def create_app(node):
         node.leases[ident]['deadline']=time.monotonic()+ttl
         return {'lease_id':ident,'expires_at':node.leases[ident]['deadline']}
 
+    def device_leases(request):
+        # `X-Harmony-Device-Lease`: the ordered exclusive-device lease ids an ingress holds
+        # for this request. Honoured only where the deployment names their owner.
+        raw=request.headers.get('x-harmony-device-lease')
+        if not raw or not node.config.get('device_lease_owner'):return None
+        try:ids=json.loads(raw)
+        except ValueError:raise HTTPException(400,'malformed device lease header') from None
+        if (not isinstance(ids,list) or not ids or len(set(ids))!=len(ids)
+                or any(not isinstance(v,str) or not v for v in ids)):
+            raise HTTPException(400,'malformed device lease header')
+        return ids
+
+    def patience(body,content_type):
+        # `harmony_wait_s` in a JSON request body: how long the caller can wait for the
+        # device (0..3600 s). Dropped, a FLUX painting asked with 3600 s was refused at
+        # once whenever the cards were briefly busy.
+        if 'json' not in content_type:return 0
+        try:value=float(json.loads(body).get('harmony_wait_s') or 0)
+        except (ValueError,TypeError,AttributeError):return 0
+        return max(0,min(value,3600))
+
     @app.api_route('/{path:path}',methods=['GET','POST','PUT','DELETE','PATCH'])
     async def proxy(path:str,request:Request):
         if path.startswith('livestack/'):raise HTTPException(404,'unknown Harmony control route')
@@ -1072,7 +1102,8 @@ def create_app(node):
             if len(body)+len(chunk)>maximum:raise HTTPException(413,'inference body exceeds limit')
             body.extend(chunk)
         unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
-        hold=await node.begin(unit)
+        hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type','')),
+                              device_lease_ids=device_leases(request))
         sending=None
         try:
             headers={k:v for k,v in request.headers.items() if k.lower() not in HOP_HEADERS}
