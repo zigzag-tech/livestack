@@ -295,7 +295,22 @@ def build_app(broker: HostBroker):
         principal_for=lambda headers: request_log.principal_label(
             headers.get("authorization"),
             getattr(broker, "fleet_principals", None)))
-    state = {"last_evicted_at": {}}
+    state = {"last_evicted_at": {}, "started": time.monotonic()}
+
+    def not_ready_yet(reason: Optional[str]) -> bool:
+        """Is this refusal only the broker not having heard from its nodes yet? Within
+        LIVESTACK_STARTUP_GRACE_S of a (re)start, "unknown kind" or "no unit satisfies"
+        means a node has not registered or been probed, not that the unit does not exist:
+        an intent seconds after a restart was refused "unknown kind" (zz-whitby 2026-12-02)."""
+        grace = float(os.environ.get("LIVESTACK_STARTUP_GRACE_S", "45"))
+        return bool(reason) and time.monotonic() - state["started"] < grace and (
+            reason == "unknown kind" or reason.startswith("no unit satisfies"))
+
+    def starting(reason: str) -> dict:
+        left = max(1.0, float(os.environ.get("LIVESTACK_STARTUP_GRACE_S", "45"))
+                   - (time.monotonic() - state["started"]))
+        return {"granted": False, "not_ready": True, "retry_after_s": min(5.0, left),
+                "reason": f"host broker starting: not yet heard from every node ({reason}); ask again"}
     if hasattr(broker, "use_exclusive_store"):
         ledger_dir = os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack")
         os.makedirs(ledger_dir, exist_ok=True)
@@ -592,6 +607,8 @@ def build_app(broker: HostBroker):
                     [k for k, u in units.items()
                      if (k == kind or (requires and _unit_satisfies(u, requires)))],
                     defer)
+            if dev is None and not_ready_yet(defer):
+                return {**starting(defer), "device_id": None, "plan": p.summary()}
             served_kind = grant.kind if grant is not None else None
             lease_id = None
             if dev is not None and broker.device_config.get(dev, {}).get("hosted"):
@@ -835,6 +852,8 @@ def build_app(broker: HostBroker):
         here = sorted({v["kind"] for v in (row or {}).get("served_by", {}).values()
                        if v.get("host") == broker.host_id})
         if row is None or not here:
+            if not_ready_yet("unknown kind"):
+                return {"placed": False, "host": broker.host_id, **starting("unit not seen yet")}
             return {"placed": False, "host": broker.host_id,
                     "refusal": "this host does not serve the unit (its weights are not here)"}
         owner = str(payload.get("owner") or "fleet-placement")
@@ -846,6 +865,8 @@ def build_app(broker: HostBroker):
         if grant is None:
             why = next((d.reason for d in p.of(Defer) if d.request_id == req.id),
                        "the planner placed nothing")
+            if not_ready_yet(why):
+                return {"placed": False, "host": broker.host_id, "kind": here[0], **starting(why)}
             print(f"[placement] {here[0]} refused here: {why}", flush=True)
             return {"placed": False, "host": broker.host_id, "kind": here[0], "refusal": why}
         print(f"[placement] {here[0]} placed here on {grant.devices or (grant.device_id,)}", flush=True)
