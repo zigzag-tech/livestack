@@ -35,6 +35,9 @@ is why this file was moved here in the first place. The fork undid that, so the
 symlink is the structural fix: the drift cannot reopen while the deployed path
 cannot hold its own bytes.
 
+**Restart only through `safe_restart.py`** (this directory): it refuses while anything is in
+flight or loading, as the node itself reports it. See `HARMONY.md`, "Restarting harmony-llm".
+
 ## Shape
 
 * vLLM runs as a **subprocess** per unit; the unit's loader/freer start and stop

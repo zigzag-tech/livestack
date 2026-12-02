@@ -499,6 +499,25 @@ So the guarantee is now: **Harmony prevents over-subscription, detects
 unexplained memory, and asks the one process that can release it to do so.** What
 it still cannot do is stop a process from leaking in the first place.
 
+## Restarting harmony-llm: only through `safe_restart.py`
+
+**Never `systemctl restart harmony-llm` by hand.** Use the guard:
+
+    node-py/examples/harmony-llm/safe_restart.py [--wait-s 600] [--check]
+
+It asks the node itself whether anything is in flight and refuses (exit 3) when it is:
+the facade's own count (`/livestack/capability` `load.in_flight`, source `server`, which
+includes requests this node FORWARDED to a peer), each unit's queue (`/livestack/residence`
+`queue.in_flight` / `queue.waiting`), and any unit loading (`/health`). An unreadable node
+is refused too (exit 2). Idle must hold for `--quiet-s` (default 10 s) before it restarts;
+`--wait-s` waits for idle, bounded at 3600 s. Then it waits for `/health` again.
+
+Why (2026-12-02): two restarts judged idle from the journal ("no `POST /v1` line in 90 s")
+cut a live run: a critic call got a 503 on one node, and another node refused connections
+for 100 s. An access-log line is written when a response starts, so a generation that
+began earlier is invisible to it, and a forwarded request is in no local queue. The guard
+narrows the race with a request arriving in its last second; it does not close it.
+
 ## How a server joins (zero ceremony)
 
 ```python
