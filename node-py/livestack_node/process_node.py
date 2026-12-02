@@ -168,6 +168,10 @@ def worker_host_bytes(pid: int) -> int:
     return total
 
 
+
+# How long a facade waits between asking again after a grant that did not warm.
+GRANT_RETRY_POLL_S = float(os.environ.get('LIVESTACK_GRANT_RETRY_POLL_S', '5'))
+
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
@@ -546,40 +550,60 @@ class ProcessNode:
         # to this listener before acknowledging the grant.
         began = time.monotonic()
         cold = not self._alive()
-        try: decision = await self.admit(unit)
-        except Exception as exc:
-            log.warning('admission failed: broker request raised %s', type(exc).__name__)
-            raise HTTPException(503,'Harmony admission unavailable') from None
-        granted = tuple(decision.get('devices') or (decision.get('device_id'),))
-        if (decision.get('granted') is not True or decision.get('degraded') or
-                granted[0] != decision.get('device_id') or not self.owns(granted)):
-            why = decision.get('defer_reason') or decision.get('reason')
-            log.warning('admission refused: granted=%r degraded=%r device_match=%r reason=%r',
-                        decision.get('granted'), decision.get('degraded'),
-                        self.owns(granted), why)
-            # The planner's own words, so a client (and the journal) can tell
-            # "image job holds the GPU" from "model failed to load".
-            raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),
-                                headers={'Retry-After':'30'})
-        async with self.lock:
-            if not self._alive() or unit not in self.resident or granted != self.devices:
-                # The broker granted without dispatching a warm because its picture of
-                # this node said the unit was resident (it keeps a unit it stopped
-                # hearing about "resident" for `residency_grace_s`, so a worker this
-                # facade reclaimed on idle looks warm for up to 90 s; observed
-                # 2026-11-06 00:50-00:51Z). The grant stands and the planner already
-                # counts the unit's memory as taken, so load it here under that grant
-                # rather than refuse a request the fleet said yes to.
-                log.warning('admission granted but the provider is not resident; warming it under the grant')
-                try: await self._warm_locked(unit, None, decision.get('budget'),
-                                             granted, decision.get('budgets'),
-                                             decision.get('shares'))
-                except Exception as exc:
-                    log.warning('warming under the grant failed: %s', type(exc).__name__)
-                    raise HTTPException(503,'Harmony grant did not warm this provider') from None
-            token = uuid.uuid4().hex
-            self.holds[token] = owner or asyncio.current_task()
-            self.last_used = time.monotonic()
+        # A grant whose provider then fails to warm (its load ran out of GPU memory
+        # because the card filled between plan and load, or the broker granted a
+        # worker this facade had reclaimed) is asked for again: this node now
+        # reports the unit absent, so the broker plans the room and the warm afresh.
+        # Only past `grant_retry_s` is it a 503 (xc-tower-ubuntu 2026-12-02: FLUX
+        # depth OOM'd on a card flash_next and drama3 held, and a painting was
+        # refused "grant did not warm this provider" twice with the card then free).
+        deadline = time.monotonic() + float(self.config.get('grant_retry_s', 300) or 0)
+        failure = None
+        while True:
+            try: decision = await self.admit(unit)
+            except Exception as exc:
+                log.warning('admission failed: broker request raised %s', type(exc).__name__)
+                raise HTTPException(503,'Harmony admission unavailable') from None
+            granted = tuple(decision.get('devices') or (decision.get('device_id'),))
+            if (decision.get('granted') is not True or decision.get('degraded') or
+                    granted[0] != decision.get('device_id') or not self.owns(granted)):
+                why = decision.get('defer_reason') or decision.get('reason')
+                log.warning('admission refused: granted=%r degraded=%r device_match=%r reason=%r',
+                            decision.get('granted'), decision.get('degraded'),
+                            self.owns(granted), why)
+                if failure is not None and time.monotonic() < deadline:
+                    await asyncio.sleep(GRANT_RETRY_POLL_S)
+                    continue                    # still making room after a failed warm
+                # The planner's own words, so a client (and the journal) can tell
+                # "image job holds the GPU" from "model failed to load".
+                raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),
+                                    headers={'Retry-After':'30'})
+            async with self.lock:
+                if not self._alive() or unit not in self.resident or granted != self.devices:
+                    # The broker granted without dispatching a warm because its picture of
+                    # this node said the unit was resident (it keeps a unit it stopped
+                    # hearing about "resident" for `residency_grace_s`, so a worker this
+                    # facade reclaimed on idle looks warm for up to 90 s; observed
+                    # 2026-11-06 00:50-00:51Z). The grant stands and the planner already
+                    # counts the unit's memory as taken, so load it here under that grant
+                    # rather than refuse a request the fleet said yes to.
+                    log.warning('admission granted but the provider is not resident; warming it under the grant')
+                    try: await self._warm_locked(unit, None, decision.get('budget'),
+                                                 granted, decision.get('budgets'),
+                                                 decision.get('shares'))
+                    except Exception as exc:
+                        failure = exc
+                        log.warning('warming under the grant failed: %s', type(exc).__name__)
+                if self._alive() and unit in self.resident and granted == self.devices:
+                    token = uuid.uuid4().hex
+                    self.holds[token] = owner or asyncio.current_task()
+                    self.last_used = time.monotonic()
+                    break
+            if time.monotonic() >= deadline:
+                raise HTTPException(503,'Harmony grant did not warm this provider')
+            log.warning('grant did not warm this provider; asking the broker again (%.0fs left)',
+                        deadline - time.monotonic())
+            await asyncio.sleep(GRANT_RETRY_POLL_S)
         if cold: self.last_warm_s = time.monotonic() - began
         return token
 
