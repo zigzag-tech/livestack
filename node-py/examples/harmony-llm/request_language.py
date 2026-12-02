@@ -239,12 +239,13 @@ def derived_requirements(path: str, body_json: dict) -> dict:
     kwargs = body_json.get("chat_template_kwargs")
     if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True:
         out["thinking"] = True
-    # ...and the other way round: a request that turns thinking OFF needs a unit
-    # that can answer without reasoning. Inkling-2-Mini always reasons; asked for
-    # no thinking at max_tokens 40 it spent them all on reasoning_content and
-    # returned empty `content` with 200 (zz-whitby 2026-12-02).
-    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
-        out["thinking_off"] = True
+    # NOT the other way round. `enable_thinking: false` is a generation parameter and
+    # must not change which unit is chosen: histo sends it on every call, and deriving
+    # `thinking_off` from it (5c73a1b9) refused its story writer (503 "nothing
+    # satisfies ... thinking_off") and moved its aa_index>=20 calls from inkling_mini to
+    # flash_next (2026-12-02). An always-reasoning unit instead gets its reasoning
+    # budget added to max_tokens (engines.model_dialect). A caller that needs a unit
+    # able to stop thinking says `thinking_off=true` in its requirement.
 
     # Tools: a request that ships tool schemas has said it needs a unit that can
     # CALL them, exactly as an image says it needs vision. Nobody should have to

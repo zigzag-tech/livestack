@@ -2439,15 +2439,14 @@ revision, so editing it and redeploying the broker updates every agent.
 LLM/embed nodes; image, OCR and speech nodes announce to na). Code:
 `node-py/livestack_node/fleet_mcp.py`.
 
-## Thinking off is a capability too (2026-12-02)
+## Thinking off is a parameter, not a routing requirement (2026-12-02)
 
-`enable_thinking: true` implies the `thinking` capability (a unit that separates its
-reasoning). `enable_thinking: false` now implies `thinking_off`: a unit that can answer
-WITHOUT reasoning. It is derived per unit (`engines.can_think_off`): a unit that does not
-think has it; a thinking unit has it unless its `thinking_off` dialect only budgets the
-reasoning (`thinking_budget_tokens`, as Inkling-2-Mini's does: it always reasons). Asked for
-no thinking at `max_tokens: 40`, Inkling spent all 40 on `reasoning_content` and returned
-empty `content` with HTTP 200 (zz-whitby). A requirement now routes such a request to a unit
-that can stop thinking, or refuses it ("nothing satisfies"); a caller that NAMES an
-always-reasoning unit still gets it, with the reasoning budget added to its `max_tokens` so
-the answer is not starved. `thinking_off` is not part of a unit's identity across nodes.
+`enable_thinking: false` does NOT change which unit is chosen. 5c73a1b9 derived a
+`thinking_off` requirement from it, and since histo sends it on every call its story writer
+got 503 "nothing satisfies ... thinking_off" and its aa_index>=20 calls moved from
+inkling_mini to flash_next for ~1.5 h (reverted the same day). What stays: a unit that cannot
+stop reasoning (its `thinking_off` dialect only budgets it, as Inkling-2-Mini's does) gets
+that budget added to `max_tokens`, named or requirement-routed, so a no-thinking request at
+`max_tokens: 40` gets an answer instead of empty `content`. A caller that truly needs a unit
+able to stop thinking puts `thinking_off=true` in its requirement (every unit reports the
+attribute, `engines.can_think_off`). `thinking_off` is not part of a unit's identity.

@@ -141,3 +141,25 @@ def test_ensure_never_runs_on_the_event_loop(srv):
     import inspect
     src = inspect.getsource(srv._proxy_impl)
     assert "run_in_executor(\n                _ENSURE_POOL, lambda: _ensure_on_gpu(unit))" in src
+
+
+def test_enable_thinking_false_chooses_the_same_unit_as_without_it(srv, monkeypatch):
+    # 2026-12-02: deriving `thinking_off` from enable_thinking:false (5c73a1b9) refused
+    # histo's story writer and moved its aa_index>=20 calls to another unit. A generation
+    # parameter must not change which unit is chosen.
+    def candidates(body):
+        req = srv._requirement_from(body)
+        derived = srv._derived_requirements("chat/completions", body)
+        req = srv._and_derived(req, derived) if req is not None else derived
+        return sorted(n for n in srv.SPECS if srv._local_satisfies(n, req))
+    # An always-reasoning unit, as inkling_mini is: thinking, and "off" only budgets it.
+    inkling = {**srv.SPECS["llm_title"], "name": "inkling", "extra_args": "--reasoning-parser qwen3",
+               "attributes": {"class": "llm", "params_b": 26, "family": "inkling"},
+               "thinking_off": {"thinking_budget_tokens": 1024}}
+    monkeypatch.setitem(srv.SPECS, "inkling", inkling)
+    assert srv._attributes_for(inkling)["thinking_off"] is False
+    for model in ("require:class=llm,params_b>=20", "require:class=llm,family=inkling",
+                  "require:class=llm"):
+        plain = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        off = {**plain, "chat_template_kwargs": {"enable_thinking": False}}
+        assert candidates(off) == candidates(plain) and candidates(plain)
