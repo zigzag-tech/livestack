@@ -710,6 +710,18 @@ class HostBroker:
             at = float(rep.get("at") or 0.0)
             if hid not in freshest or at > freshest[hid][0]:
                 freshest[hid] = (at, float(avail))
+        if self.dispatch and self.host_id and self.host_id not in freshest:
+            # No node here reports the host's RAM (an older harmony-llm does not), but
+            # this broker runs ON the host: read it here rather than call it
+            # unmeasured and refuse every `ram_bytes` unit (zz-whitby 2026-12-02,
+            # inkling_mini "host memory unmeasured" on a broker upgrade).
+            try:
+                from .meters import host_mem
+                mine = (host_mem() or {}).get("available_bytes")
+                if isinstance(mine, (int, float)):
+                    freshest[self.host_id] = (time.time(), float(mine))
+            except Exception:
+                pass
         loading: Dict[str, float] = {}
         for pl in placements:
             if not pl.loading:
