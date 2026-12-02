@@ -2144,6 +2144,37 @@ class HostBroker:
                     and lease["owner"] == owner and lease["device_id"] == device_id
                     and lease["expires_at"] > self._now())
 
+    def capacity_advert(self) -> dict:
+        """What this host could take, READ-ONLY (fleet placement increment 2): per card its
+        capacity, reserve, what placed units hold (an arriving load at its reservation),
+        what the ledger holds outside the plan, the foreign tenant, and what is free; the
+        host's free RAM; the engines its nodes run; the units resident. From the last
+        plan's snapshot (``as_of``), so an advert costs no probe. Nothing places from it
+        until the ranker and its refusals exist."""
+        from .planner import _World, _device_dims
+        world = getattr(self, "_last_world", None)
+        if world is None:
+            return {"host": self.host_id, "as_of": None, "cards": [], "hosts": {}}
+        w = _World(world)
+        cards = []
+        for d in world.devices:
+            if d.hosted:
+                continue
+            cards.append({
+                "device": d.id, "host": d.host_id,
+                "capacity": dict(d.capacity), "reserved": dict(d.reserved),
+                "placed": _device_dims(w.used(d.id)), "held": w.held(d.id),
+                "foreign": w.foreign(d.id), "free": _device_dims(w.free(d.id)),
+                "measured_free": dict((world.measured_free or {}).get(d.id) or {}),
+                "residents": sorted({p.kind for p in world.placements if p.device_id == d.id}),
+                "leased": (world.device_leases or {}).get(d.id, {}).get("state"),
+            })
+        engines = sorted({u.engine for u in world.units.values() if u.engine})
+        return {"host": self.host_id, "as_of": world.now, "wall_time": time.time(),
+                "cards": cards, "hosts": {h: dict(v) for h, v in (world.hosts or {}).items()},
+                "host_reserve": {h: dict(v) for h, v in (world.host_reserve or {}).items()},
+                "engines": engines}
+
     commit_wait_s: float = float(os.environ.get("LIVESTACK_COMMIT_WAIT_S", "60"))
     commit_poll_s: float = 1.0
 
@@ -2216,6 +2247,7 @@ class HostBroker:
         calls to the peers happen after it is released."""
         with self._plan_lock:
             world = self.snapshot(requests, last_evicted_at, device_lease_id)
+            self._last_world = world               # what `capacity_advert` reads
             p = plan(world, self.policy)
             requested_ids = {r.id for r in (requests or [])}
             semantic = {r.id: r for r in world.requests if not r.kind}

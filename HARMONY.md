@@ -2471,3 +2471,9 @@ served under, where, and the largest footprint seen (and per-layout figures).
 could not reach are listed. Kept in `~/.cache/livestack/unit-catalog-<host>.json`, so a unit
 stays listed while its node is down. Nothing reads it to place a unit: placement on a new
 host waits for the ranker and its refusals (openspec harmony-fleet-units-measured-footprints-drain).
+
+`GET /harmony/capacity` (increment 2, read-only) is each host's advert: per card its
+capacity, reserve, what placed units hold, what the ledger holds outside the plan, the
+foreign tenant, what is free, residents and lease state; the host's free RAM and reserve;
+the engines its nodes run. Read from the last plan's snapshot (`as_of`), so it costs no
+probe. `?scope=fleet` adds every linked host broker's advert.

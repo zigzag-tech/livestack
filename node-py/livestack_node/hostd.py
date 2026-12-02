@@ -810,6 +810,23 @@ def build_app(broker: HostBroker):
         """
         return HTMLResponse(ui_page())
 
+    @app.get("/harmony/capacity")
+    def capacity(scope: str = "host"):
+        """What each host could take (READ-ONLY; fleet placement increment 2): cards with the
+        ledger's placed/held/foreign/free, host RAM, engines, residents. `scope=fleet` adds
+        every linked host broker's advert; nothing is placed from it."""
+        mine = broker.capacity_advert()
+        if scope != "fleet":
+            return mine
+        adverts, unreachable = [mine], []
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            try:
+                adverts.append(_http_json(base.rstrip("/") + "/harmony/capacity", timeout=5))
+            except Exception as e:
+                unreachable.append({"host": named or base, "error": str(e)[:200]})
+        return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
+
     @app.get("/harmony/units")
     def unit_catalog(scope: str = "host"):
         """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
