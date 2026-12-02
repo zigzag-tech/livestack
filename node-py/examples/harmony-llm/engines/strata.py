@@ -193,7 +193,7 @@ class StrataEngine(Engine):
 
     @staticmethod
     def _gpu_index(cfg: dict, toks: "list[str]") -> int:
-        """The card the engine will run on, as nvidia-smi numbers it: the
+        """The card the engine will run on, as the engine numbers it (CUDA_VISIBLE_DEVICES applied): the
         unit's `--gpu` (what the planner's one-card claim is about), else the
         config's `gpu`, else 0."""
         for i, t in enumerate(toks):
@@ -212,9 +212,15 @@ class StrataEngine(Engine):
         in this process would itself take card space). None when unknowable,
         and then the launch keeps the config as setup wrote it."""
         import subprocess
+        # The engine's `--gpu` counts the cards CUDA lets this process see; nvidia-smi
+        # counts every card. Under a grant of one card (CUDA_VISIBLE_DEVICES=1, how the
+        # broker hands a node its card) `--gpu 0` is physical card 1: reading card 0
+        # sized the expert cache to the wrong card's free memory.
+        visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()]
+        card = visible[index] if 0 <= index < len(visible) else str(index)
         try:
             out = subprocess.run(
-                ["nvidia-smi", f"--id={index}", "--query-gpu=memory.free",
+                ["nvidia-smi", f"--id={card}", "--query-gpu=memory.free",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=5)
             return int(float(out.stdout.strip().splitlines()[0]) * (1 << 20))
