@@ -904,3 +904,55 @@ def test_with_recent_adds_only_missing_nodes_seen_within_the_window():
     stale = fleet_route.with_recent(live, url, max_age_s=900, now=2000.0)
     assert [n["peer"] for h in stale["hosts"].values() for n in h["nodes"]] == [a["peer"]]
     fleet_route._seen.pop(url, None)
+
+
+def test_a_restarting_node_still_in_the_view_keeps_its_remembered_units():
+    """zz-whitby 2026-12-02, 06:16: xc-tower-ubuntu restarting stayed in the view
+    with no units; the row overwrote the memory and the node counted as present,
+    so flash_next was forgotten and the critic got 'nothing satisfies' 12 times."""
+    url = "http://fleet.test:2"
+    t = _Target([])
+    try:
+        n = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen"}, resident=True)
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, {"hosts": {"far": {"nodes": [n]}}}, 1000.0)
+        restarting = {**n, "ready": False, "units": []}
+        fleet_route._note_seen(url, {"hosts": {"far": {"nodes": [restarting]}}}, 1010.0)
+        out = fleet_route.with_recent({"hosts": {"far": {"nodes": [restarting]}}}, url, now=1020.0)
+        units = [u for h in out["hosts"].values() for x in h["nodes"] for u in x["units"]]
+        assert [(u["kind"], u["resident"]) for u in units] == [("flash_next", False)]
+        none = fleet_route.with_recent(None, url, now=1020.0)          # no view at all
+        assert [u["kind"] for h in none["hosts"].values() for x in h["nodes"] for u in x["units"]] == ["flash_next"]
+    finally:
+        fleet_route._seen.pop(url, None)
+        t.close()
+
+
+def test_a_need_met_by_a_unit_its_node_stopped_listing_waits_for_it(srv, node, monkeypatch):
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        restarting = {"generated_at": time.time(),
+                      "hosts": {"far": {"nodes": [{**flash, "ready": False, "units": []}]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return restarting
+            return None if calls["n"] <= 3 else full                 # then no view, then back
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen")
+        assert r.status_code == 200, r.text
+        assert t.got and calls["n"] > 3
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()

@@ -2423,33 +2423,36 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             fleet_target, ctx["fleet_route"] = _fleet_choose(
                 view, route_require, prefer, SELF_BASE,
                 expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
-            # NOT ADVERTISED IS NOT UNDECLARED. A need no unit here meets, with no
-            # target in the live view, may still be met by a node the view showed
-            # minutes ago and has dropped while it restarts: wait for it within the
-            # caller's budget, re-reading the view. A need nothing ever declared
-            # meets is refused at once, as before (zz-whitby 2026-12-02: both).
-            if (not fleet_target and requirement is not None
-                    and not any(_local_satisfies(n, requirement) for n in SPECS)):
-                known, _ = _fleet_choose(
-                    _view_with_self(_with_recent(view, FLEET_URL)), route_require, prefer, SELF_BASE,
-                    expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
-                if known:
-                    try:
-                        budget = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
-                    except ValueError:
-                        budget = 0.0
-                    waited_from = time.time()
-                    print(f"[harmony-llm] {route_require}: met only by {known}, not in the live "
-                          f"fleet view; waiting up to {budget:.0f}s for it", flush=True)
-                    while not fleet_target and time.time() - waited_from < budget:
-                        await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
-                        view = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
-                        if view is not None:
-                            fleet_target, ctx["fleet_route"] = _fleet_choose(
-                                view, route_require, prefer, SELF_BASE,
-                                expected_tokens=_expected_tokens(parsed_body), regions=regions,
-                                **route_kind)
-                    ctx["fleet_route"]["waited_for_remembered_s"] = round(time.time() - waited_from, 1)
+        # NOT ADVERTISED IS NOT UNDECLARED. A need no unit here meets, with no
+        # target in the live view (or no view at all: the fleet broker answered
+        # slowly), may still be met by a unit the view showed minutes ago and has
+        # dropped while its node restarts: wait for it within the caller's budget,
+        # re-reading the view. A need nothing ever declared meets is refused at
+        # once, as before (zz-whitby 2026-12-02: both).
+        if (not fleet_target and requirement is not None
+                and not any(_local_satisfies(n, requirement) for n in SPECS)):
+            known, _ = _fleet_choose(
+                _view_with_self(_with_recent(view, FLEET_URL)), route_require, prefer, SELF_BASE,
+                expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+            if known:
+                try:
+                    budget = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                except ValueError:
+                    budget = 0.0
+                waited_from = time.time()
+                print(f"[harmony-llm] {route_require}: met only by {known}, not in the live "
+                      f"fleet view; waiting up to {budget:.0f}s for it", flush=True)
+                while not fleet_target and time.time() - waited_from < budget:
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    if polled is not None:
+                        view = polled
+                        fleet_target, ctx["fleet_route"] = _fleet_choose(
+                            view, route_require, prefer, SELF_BASE,
+                            expected_tokens=_expected_tokens(parsed_body), regions=regions,
+                            **route_kind)
+                ctx["fleet_route"]["waited_for_remembered_s"] = round(time.time() - waited_from, 1)
+        if view is not None:
             age = _view_age_s(FLEET_URL)
             ctx["fleet_route"].update(
                 trigger=trigger, request_id=ctx["request_id"],
@@ -2591,6 +2594,15 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 res = await _off_loop(_ask)
             if ctx.get("drain_logged"):
                 ctx["drain_ms"] = round((time.time() - drain_started) * 1000, 1)
+            # A DEGRADED answer (the broker's plan raised: a peer call timed out)
+            # is a broker hiccup, not a verdict: ask again within the caller's
+            # budget before refusing "arbitration unavailable" (xc-tower-ubuntu
+            # 2026-12-02 06:18:38, a story's critic call refused that way).
+            degraded_from = time.time()
+            while (res.get("granted") and res.get("degraded") and not res.get("kind")
+                   and time.time() - degraded_from < admit_wait):
+                await asyncio.sleep(min(NO_ROOM_POLL_S, max(0.0, admit_wait - (time.time() - degraded_from))))
+                res = await _off_loop(_ask)
             served = res.get("kind")
             # A GRANT THAT NAMES NO UNIT answers no requirement. It is the degrade
             # shape (`granted: True, device_id: None, degraded: <why>`: no broker

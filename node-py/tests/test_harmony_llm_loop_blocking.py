@@ -285,3 +285,23 @@ def test_no_room_past_the_budget_is_a_no_room_answer(srv, monkeypatch):
     monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
     with pytest.raises(srv._NoRoom):
         asyncio.run(srv._await_room("flash_next", {"harmony_max_wait_s": 0.2}, "no room"))
+
+
+def test_a_degraded_admission_is_asked_again_within_the_budget(srv, monkeypatch):
+    # xc-tower-ubuntu 2026-12-02 06:18:38: the broker's plan hit a peer timeout and
+    # answered degraded; the critic call was refused "arbitration unavailable".
+    from fastapi.testclient import TestClient
+    answers = [{"granted": True, "device_id": None, "degraded": "timed out"},
+               {"granted": False, "kind": "flash_next", "reason": "test: refused after retry"}]
+    seen = []
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: seen.append(1) or answers[min(len(seen) - 1, 1)])
+    monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
+    monkeypatch.setattr(srv, "_held_elsewhere", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
+    with TestClient(srv.app) as client:
+        r = client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 30,
+            "messages": [{"role": "user", "content": "x"}]})
+    assert len(seen) == 2                       # asked again, not refused on the degrade
+    assert r.status_code == 503 and "arbitration unavailable" not in r.text

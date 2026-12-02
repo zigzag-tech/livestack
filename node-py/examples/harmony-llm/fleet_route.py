@@ -163,39 +163,57 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
 # (zz-whitby 2026-12-02: the critic's family!=inkling got "nothing satisfies"
 # twice while flash_next's node restarted).
 REMEMBER_S = 900.0
-_seen: "dict[str, dict[str, tuple[float, str, dict]]]" = {}
+_seen: "dict[str, dict[str, dict]]" = {}
 
 
 def _note_seen(url: str, view: dict, now: float) -> None:
+    """Remember each node row, and each UNIT it shows, by when it was last seen.
+    A unit's absence never erases it: a node restarting stays in the view with
+    no units, and overwriting the row then forgot flash_next exactly when it was
+    needed (zz-whitby 2026-12-02, 12 "nothing satisfies" in 30 min)."""
     rows = _seen.setdefault(url, {})
     for hid, host in (view.get("hosts") or {}).items():
         for n in (host or {}).get("nodes") or []:
             peer = str((n or {}).get("peer") or "")
-            if peer:
-                rows[peer] = (now, hid, n)
+            if not peer:
+                continue
+            prev = rows.get(peer) or {}
+            units = dict(prev.get("units") or {})
+            for u in (n or {}).get("units") or []:
+                if isinstance(u, dict) and u.get("kind"):
+                    units[u["kind"]] = (now, u)
+            rows[peer] = {"at": now, "hid": hid, "node": n, "units": units}
 
 
 def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
-                now: "float | None" = None) -> "dict | None":
-    """The view plus every node it no longer shows but showed within `max_age_s`,
-    as not ready and holding nothing: what the fleet DECLARES, not what it serves
-    now. Routing against it answers "could anything ever meet this need?"."""
+                now: "float | None" = None) -> "dict":
+    """The view plus what the fleet DECLARED within `max_age_s` and does not show
+    now, as not ready and holding nothing: a node missing from the view, and a
+    unit missing from a node that is still in it. Routing against it answers
+    "could anything ever meet this need?". No view at all is an empty one."""
     if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
-        return view
+        view = {"hosts": {}}
     now = time.time() if now is None else now
-    present = {str((n or {}).get("peer") or "") for host in view["hosts"].values()
-               for n in (host or {}).get("nodes") or []}
-    hosts = {hid: {**(host or {}), "nodes": list((host or {}).get("nodes") or [])}
+    hosts = {hid: {**(host or {}), "nodes": [dict(n) for n in (host or {}).get("nodes") or []]}
              for hid, host in view["hosts"].items()}
+    live = {str(n.get("peer") or ""): n for host in hosts.values() for n in host["nodes"]}
     with _lock:
         rows = dict(_seen.get(url) or {})
-    for peer, (at, hid, n) in rows.items():
-        if peer in present or now - at > max_age_s:
+    for peer, row in rows.items():
+        recent = [{**u, "resident": False} for (at, u) in (row.get("units") or {}).values()
+                  if now - at <= max_age_s]
+        if not recent:
             continue
-        units = [{**u, "resident": False} if isinstance(u, dict) else u for u in (n.get("units") or [])]
-        hosts.setdefault(hid, {"nodes": []})["nodes"].append(
-            {**n, "ready": False, "detail": "remembered: not in the live view", "units": units,
-             "remembered": True})
+        if peer in live:
+            n = live[peer]
+            have = {u.get("kind") for u in n.get("units") or [] if isinstance(u, dict)}
+            missing = [u for u in recent if u.get("kind") not in have]
+            if missing:
+                n["units"] = list(n.get("units") or []) + missing
+        else:
+            hosts.setdefault(row.get("hid") or "", {"nodes": []})["nodes"].append(
+                {**(row.get("node") or {}), "ready": False, "remembered": True,
+                 "detail": "remembered: not in the live view", "units": recent})
     return {**view, "hosts": hosts}
 
 
