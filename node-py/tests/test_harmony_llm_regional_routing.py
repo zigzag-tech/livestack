@@ -233,6 +233,28 @@ def test_a_stale_route_is_retried_once_on_the_next_target():
         a.close(), b.close()
 
 
+def test_a_stale_warm_route_with_no_other_target_is_sent_cold_to_the_same_target():
+    # zz-whitby 2026-12-02: the view still showed flash_next warm on a node that had
+    # just restarted; it answered route_stale/not_resident, nothing else could serve,
+    # and the caller got route_failed in 3 s. The node is up: let it load.
+    a = _Target([STALE, ("200", {"ok": 1})])
+    try:
+        async def go():
+            attempts = []
+            resp, client = await _send((a.base, "warm"), lambda tried: (None, "cold"), attempts)
+            body = await resp.aread()
+            await resp.aclose()
+            await client.aclose()
+            return resp.status_code, json.loads(body), attempts
+        status, body, attempts = _run(go())
+        assert status == 200 and body == {"ok": 1}
+        assert [(x["expect"], x["result"]) for x in attempts] == [
+            ("warm", "route_stale/not_resident"), ("cold", "ok")]
+        assert [g["routed"] for g in a.got] == ["r1;expect=warm;v=1", "r1;expect=cold;v=1"]
+    finally:
+        a.close()
+
+
 def test_a_passed_pooled_client_carries_the_retry_and_is_left_open():
     import httpx
     a, b = _Target([STALE]), _Target([("200", {"ok": 1})])
@@ -319,14 +341,16 @@ def test_a_non_saturation_refusal_is_not_retried_cold():
 
 
 def test_nothing_to_retry_onto_is_a_failure_not_a_replay():
-    a = _Target([STALE])
+    a = _Target([STALE, STALE])
     try:
         async def go():
             with pytest.raises(fleet_route.RouteFailed) as e:
                 await _send((a.base, "warm"), lambda tried: (None, "cold"), [])
             return e.value
         assert _run(go()).status == 503
-        assert len(a.got) == 1
+        # The stale warm target is offered the request once more, cold (it is up and
+        # may load), and refuses again: still a failure, never a replay.
+        assert [g["routed"] for g in a.got] == ["r1;expect=warm;v=1", "r1;expect=cold;v=1"]
     finally:
         a.close()
 

@@ -460,6 +460,13 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         if attempt == max_attempts - 1:
             break
         nxt, nxt_expect = rechoose(list(tried))
+        if not nxt and expect == "warm" and refused == "route_stale/not_resident":
+            # The target ANSWERED: it is up and holds nothing resident (it just
+            # restarted, or idled out), and nothing else can serve. Send it the same
+            # request cold, so its own admission may load the unit, rather than
+            # fail a need it can meet (zz-whitby 2026-12-02: route_failed 503 in 3 s
+            # while flash_next's node restarted).
+            nxt, nxt_expect = target, "cold"
         if not nxt:
             break
         target, expect = nxt, nxt_expect
