@@ -567,6 +567,26 @@ the gateway -- never an address, never Ollama / TEI / a cloud provider:
 Vectors of any other model or dimension are a different space: a store holding
 them is dropped and re-embedded, not mixed.
 
+### Image input (describe a screenshot)
+
+Image understanding is a chat completion with an `image_url` part, asked of the
+same gateway. The part derives `vision=true` (`request_language.derived_requirements`),
+so a plain `require:class=llm` already lands on a unit that can see. Callers that
+want to state the need anyway:
+
+    POST http://100.64.215.1:8188/v1/chat/completions
+    {"model": "require:class=llm,vision=true",
+     "messages": [{"role": "user", "content": [
+       {"type": "text", "text": "Describe this screenshot."},
+       {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]}]}
+
+`vision` is derived by the engine, never hand-declared: llama.cpp when the unit's
+`mmproj` file exists, Strata from the run config's `vision` section, and vLLM unless
+`--language-model-only`. Today that is `inkling_mini` / `inkling_mini_long`
+(Inkling-2-Mini plus `mmproj-F16.gguf`) and `flash_next`. Verified 2026-12-02:
+an image request to `inkling_mini` on zz-leaky got an accurate description in 2.9 s
+(benchday `docs/livestack-harmony.md`, "Image understanding").
+
 ### A multimodal embedder: `livestack_node.embedding.serve_gemma`
 
 EmbeddingGemma 2 (text, images, video frames; 768d truncatable to
