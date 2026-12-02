@@ -318,7 +318,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         # Do not log authorization headers, body content or query parameters.
-        logging.info('workloads %s %s', self.command, urlparse(self.path).path)
+        # A connection that times out before its first request line (an idle
+        # kept-alive one included) is logged with no command or path parsed;
+        # raising here turned each into an AttributeError traceback.
+        logging.info('workloads %s %s', getattr(self, 'command', None) or '-',
+                     urlparse(getattr(self, 'path', None) or '').path or '-')
 
     def principal(self):
         header = self.headers.get('Authorization', '')

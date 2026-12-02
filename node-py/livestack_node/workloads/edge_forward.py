@@ -274,7 +274,9 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(self.server.timeout)
 
     def log_message(self, fmt, *args):
-        logging.info('edge %s %s', self.command, urlparse(self.path).path)
+        # No command or path yet when a connection times out before its request line (see http.Handler.log_message).
+        logging.info('edge %s %s', getattr(self, 'command', None) or '-',
+                     urlparse(getattr(self, 'path', None) or '').path or '-')
 
     def reply(self, status, value, headers=()):
         raw = json.dumps(value).encode()
