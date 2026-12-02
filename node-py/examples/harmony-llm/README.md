@@ -372,8 +372,10 @@ unchanged: 800 KB run 413, 50 KB run 200, 800 KB prose 413, 900 KB run 400,
 `class=nosuchthing` 503. Deployed on zz-whitby and xc-tower-ubuntu (xc-setup 5b25983)
 and zz-leaky (xc-setup, `config/machines/zz-leaky/harmony-llm.zzzzzzzzz-stackguard.conf`): a
 50 KB run through zz-whitby to inkling_mini_long 200 beside a normal request, 900 KB 400.
-zz-leaky's host broker does not yet have 31acf48d (a stopped unit is absent at once), so
-after a harmony-llm restart it refuses on a remembered residency floor for a few minutes.
+zz-whitby's and zz-leaky's host brokers got bcb4ef6f and 31acf48d the same day (xc-setup,
+`config/machines/<host>/hostd-placement-fixes.conf`, backported onto
+livestack-e2bd4810-trial), and their harmony-llm the `stopped` report and the admission
+wait; a request straight after the restart no longer meets a remembered residency floor.
 
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
