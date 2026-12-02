@@ -464,7 +464,12 @@ def build_app(broker: HostBroker):
             except Exception as e:  # a peer down etc. — degrade: let the caller proceed
                 if device_lease_id is not None:
                     return {"granted": False, "reason": str(e), "device_id": req.selector.get("device_id")}
-                return {"granted": True, "device_id": None, "degraded": str(e)}
+                # Said out loud: an answer that lets the caller proceed without
+                # arbitration left no trace here, so a node's 503 during a cold
+                # load had nothing to be traced to (xc-tower-ubuntu 2026-12-02).
+                print(f"[hostbroker] admit {req.id} kind={kind or None} requires={requires or None}: "
+                      f"planning raised {type(e).__name__}: {e} -- answering degraded", flush=True)
+                return {"granted": True, "device_id": None, "degraded": f"{type(e).__name__}: {e}"}
             _track(p)
             grant = next((g for g in p.of(Grant) if g.request_id == req.id), None)
             dev = grant.device_id if grant is not None else None

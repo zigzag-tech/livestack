@@ -2592,6 +2592,35 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             if ctx.get("drain_logged"):
                 ctx["drain_ms"] = round((time.time() - drain_started) * 1000, 1)
             served = res.get("kind")
+            # A GRANT THAT NAMES NO UNIT answers no requirement. It is the degrade
+            # shape (`granted: True, device_id: None, degraded: <why>`: no broker
+            # answered, or planning raised inside hostd). Read as "no kind", it
+            # became `503 nothing satisfies {...}` with no reason and no log line
+            # while flash_next cold-loaded (xc-tower-ubuntu 2026-12-02), and the
+            # "arbitration unavailable" refusal below never ran. A unit that
+            # satisfies the need and whose engine THIS node already started needs
+            # no placement, so wait on it; otherwise refuse, naming the degrade.
+            if requirement is not None and not served and res.get("granted"):
+                why = res.get("degraded") or "the broker granted without naming a unit"
+                started = next((n for n in _ordered(prefer)
+                                if _local_satisfies(n, requirement) and n in _procs), None)
+                if started is None:
+                    print(f"[harmony-llm] admit(requires={requirement}) answered without a "
+                          f"unit ({why}); refusing", flush=True)
+                    # No unit here meets it at all: that is still "nothing
+                    # satisfies", now with the degrade named beside it.
+                    if not any(_local_satisfies(n, requirement) for n in SPECS):
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(f"nothing satisfies {requirement} — no unit on this node "
+                                    f"meets it, and arbitration is unavailable ({why})"))
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"cannot resolve {requirement}: arbitration unavailable ({why})")
+                print(f"[harmony-llm] admit(requires={requirement}) answered without a unit "
+                      f"({why}); serving {started}, already started on this node", flush=True)
+                served = started
+                res = {**res, "kind": started, "device_id": DEVICE_ID_SELF, "degraded": None}
             # A loading transition temporarily withholds this facade's fleet
             # registration. During that gap the broker can answer "nothing
             # satisfies" even though this process's static catalogue declares
@@ -2638,11 +2667,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     # satisfies {...}" and "residency floor: llm_general loaded
                     # 37s ago is protected for 60s" are different answers and
                     # cost different actions (change the request vs wait).
-                    why = str(res.get("defer_reason") or res.get("reason") or "")
+                    why = str(res.get("defer_reason") or res.get("reason")
+                              or "the broker refused without a reason")
                     raise HTTPException(
                         status_code=503,
-                        detail=(f"nothing satisfies {requirement}"
-                                + (f" — {why}" if why else "")))
+                        detail=f"nothing satisfies {requirement} — {why}")
                 # WHICH unit a requirement resolved to, every time it changes
                 # the answer. Only refusals were logged, so a grant that chose
                 # a different model than the caller had in mind left no trace

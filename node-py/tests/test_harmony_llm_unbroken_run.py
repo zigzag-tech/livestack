@@ -81,3 +81,62 @@ def test_a_matching_class_is_still_served_as_asked():
     srv = sys.modules["harmony_llm_server_runs"]
     assert srv._and_derived({"class": "llm", "family!=": "x"}, {"class": "llm"}) == \
         {"class": "llm", "family!=": "x"}
+
+
+def _require_vision(client):
+    return client.post("/v1/chat/completions", json={
+        "model": "require:class=llm", "max_tokens": 1,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]})
+
+
+def test_a_degraded_admit_names_its_reason_instead_of_nothing_satisfies(srv, monkeypatch):
+    # xc-tower-ubuntu 2026-12-02: while flash_next cold-loaded, an image request
+    # got `503 nothing satisfies {'class': 'llm', 'vision': True}` with no reason
+    # and no log line. The broker had answered the degrade shape (granted, no
+    # kind); the node read "no kind" as "nothing satisfies".
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_local_satisfies", lambda n, r: True)
+    monkeypatch.setattr(srv, "_held_on_host", lambda name: None)
+    monkeypatch.setattr(srv, "_procs", {})
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: {
+        "granted": True, "device_id": None, "degraded": "TimeoutError: timed out"})
+    with TestClient(srv.app) as client:
+        r = _require_vision(client)
+    assert r.status_code == 503, r.text
+    assert "arbitration unavailable" in r.text and "TimeoutError: timed out" in r.text
+    assert "nothing satisfies" not in r.text
+
+
+def test_a_degraded_admit_waits_on_a_satisfying_unit_this_node_already_started(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    async def queue_admit(name, body, ctx):
+        raise _Served(name)
+
+    class _Served(Exception):
+        pass
+
+    monkeypatch.setattr(srv, "_local_satisfies", lambda n, r: True)
+    monkeypatch.setattr(srv, "_held_on_host", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(srv, "_procs", {"inkling_mini": object()})
+    monkeypatch.setattr(srv, "_queue_admit", queue_admit)
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: {
+        "granted": True, "device_id": None, "degraded": "TimeoutError: timed out"})
+    with TestClient(srv.app, raise_server_exceptions=True) as client:
+        with pytest.raises(_Served, match="inkling_mini"):
+            _require_vision(client)
+
+
+def test_a_refusal_always_carries_a_reason(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_local_satisfies", lambda n, r: True)
+    monkeypatch.setattr(srv, "_held_on_host", lambda name: None)
+    monkeypatch.setattr(srv, "_procs", {})
+    monkeypatch.setattr(srv, "admit", lambda *a, **k: {"granted": False})
+    with TestClient(srv.app) as client:
+        r = _require_vision(client)
+    assert r.status_code == 503, r.text
+    assert "nothing satisfies" in r.text and "the broker refused without a reason" in r.text
