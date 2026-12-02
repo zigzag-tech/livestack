@@ -153,7 +153,50 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
         return None
     with _lock:
         _cache[url] = (now, view)
+        _note_seen(url, view, now)
     return view
+
+
+# Every node row a view has shown, by fleet URL and peer, with when it was last
+# seen: a node missing from the live view (restarting, re-announcing) is still
+# DECLARED for this long, so a need only it meets is waited for, not refused
+# (zz-whitby 2026-12-02: the critic's family!=inkling got "nothing satisfies"
+# twice while flash_next's node restarted).
+REMEMBER_S = 900.0
+_seen: "dict[str, dict[str, tuple[float, str, dict]]]" = {}
+
+
+def _note_seen(url: str, view: dict, now: float) -> None:
+    rows = _seen.setdefault(url, {})
+    for hid, host in (view.get("hosts") or {}).items():
+        for n in (host or {}).get("nodes") or []:
+            peer = str((n or {}).get("peer") or "")
+            if peer:
+                rows[peer] = (now, hid, n)
+
+
+def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
+                now: "float | None" = None) -> "dict | None":
+    """The view plus every node it no longer shows but showed within `max_age_s`,
+    as not ready and holding nothing: what the fleet DECLARES, not what it serves
+    now. Routing against it answers "could anything ever meet this need?"."""
+    if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+        return view
+    now = time.time() if now is None else now
+    present = {str((n or {}).get("peer") or "") for host in view["hosts"].values()
+               for n in (host or {}).get("nodes") or []}
+    hosts = {hid: {**(host or {}), "nodes": list((host or {}).get("nodes") or [])}
+             for hid, host in view["hosts"].items()}
+    with _lock:
+        rows = dict(_seen.get(url) or {})
+    for peer, (at, hid, n) in rows.items():
+        if peer in present or now - at > max_age_s:
+            continue
+        units = [{**u, "resident": False} if isinstance(u, dict) else u for u in (n.get("units") or [])]
+        hosts.setdefault(hid, {"nodes": []})["nodes"].append(
+            {**n, "ready": False, "detail": "remembered: not in the live view", "units": units,
+             "remembered": True})
+    return {**view, "hosts": hosts}
 
 
 def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S):
@@ -174,6 +217,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
                 if isinstance(view, dict) and isinstance(view.get("hosts"), dict):
                     with _lock:
                         _cache[url] = (time.time(), view)
+                        _note_seen(url, view, time.time())
             except Exception:
                 pass
             stop.wait(every_s)
