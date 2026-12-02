@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from ..freeing import free_cuda
+from ..grant import GrantTooSmall
 
 
 QWEN_IMAGE_MODEL = "Qwen/Qwen-Image-2512"
@@ -54,6 +55,10 @@ def stop_when(pipe, cancel) -> dict:
 
 class DepthConfigurationError(ValueError):
     pass
+
+
+class GrantedCardsTooSmall(GrantTooSmall, DepthConfigurationError):
+    """placement=gpu refused: the granted cards cannot hold the transformer (see `GrantTooSmall`)."""
 
 
 def validate_controlnet_quantization(depth_guide):
@@ -110,12 +115,24 @@ def granted_memory(offload, environ=None):
     memory = {}
     for index, device in enumerate(ids):
         vram = float((budgets.get(device) or {}).get("vram_bytes") or 0)
-        margin = offload.get("primary_margin_gib" if index == 0 else "margin_gib",
-                             4 if index == 0 else 1) * GIB
+        margin = _granted_margin(offload, index)
         if vram - margin <= 0:
             raise DepthConfigurationError(f"granted card {device} has no room: {vram:.0f} bytes")
         memory[index] = int(vram - margin)
     return memory
+
+
+def _granted_margin(offload, index):
+    """Bytes `granted_memory` leaves free on the `index`-th granted card."""
+    return offload.get("primary_margin_gib" if index == 0 else "margin_gib",
+                       4 if index == 0 else 1) * GIB
+
+
+def granted_need(offload, held, block, cards):
+    """VRAM in all a granted load needs on `cards` cards: the transformer's `held` stored bytes,
+    each card's margin, and up to one indivisible `block` lost at each card's edge. What a refusal
+    reports as `needs`, so the next grant is planned for it."""
+    return int(held + sum(_granted_margin(offload, i) for i in range(cards)) + cards * block)
 
 
 def validate_offload(offload):

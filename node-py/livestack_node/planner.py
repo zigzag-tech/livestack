@@ -962,8 +962,18 @@ def _protected(world: "_World", p: Placement, u: Unit,
         expected = max(expected, now + u.serve_grace_s)
     if until - now <= 0:
         return False
+    if p.loading and not p.served:
+        # A load still ARRIVING is not given up for an impatient request: its work is
+        # minutes in, and the request would still wait for its own load. Only the cap
+        # above ends this. xc-tower-ubuntu 2026-12-02: FLUX depth loads were evicted 4,
+        # 7 and 9.5 min in by flash_next requests with under 60 s of budget left, and
+        # each one then waited ~60 s more for flash_next's own load.
+        return True
     budget = getattr(world, "req_budget", None)
-    return not budget or expected - now <= budget
+    # The wait is until it serves, but never past the end of its protection: at
+    # 08:11:23 (xc-tower-ubuntu 2026-12-02) a load 26 s from its unserved cap was
+    # weighed as a 60 s wait against a 59.7 s budget, and evicted.
+    return not budget or min(expected, until) - now <= budget
 
 
 def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerPolicy,
