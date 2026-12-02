@@ -968,9 +968,10 @@ def _yields_at_equal_priority(_world: _World, p: Placement, u: Unit,
     return True
 
 
-def _protected(world: "_World", p: Placement, u: Unit,
-               pol: "Optional[PlannerPolicy]" = None, requester_kind: str = "") -> bool:
-    """Is resident ``p`` shielded from eviction right now, whatever the priority?
+def _protection(world: "_World", p: Placement, u: Unit,
+                pol: "Optional[PlannerPolicy]" = None, requester_kind: str = "") -> Optional[str]:
+    """Why resident ``p`` is shielded from eviction right now, whatever the priority,
+    or None. The reason names what holds it (a deferral says it to the caller).
 
     The cost of an eviction is the work it throws away plus the reload, weighed
     against the deadline (wait budget) of the request it is made for. In seconds:
@@ -997,51 +998,85 @@ def _protected(world: "_World", p: Placement, u: Unit,
     pol = pol or PlannerPolicy()
     load_s = world.w.load_s or {}
     reload_s = float(load_s.get(p.kind, 0.0))
-    until = p.loaded_at + u.min_residency_s
+    age = now - p.loaded_at
+    floor_until = p.loaded_at + u.min_residency_s
+    until, held_by = floor_until, "floor"
     if p.last_busy_at > 0:
         # Kept idle at least as long as reloading it takes (ski rental: evicting
         # sooner risks paying the reload for a pause shorter than it).
-        until = max(until, p.last_busy_at + max(u.serve_grace_s, reload_s))
+        idle_until = p.last_busy_at + max(u.serve_grace_s, reload_s)
+        if idle_until > until:
+            until, held_by = idle_until, "idle"
     # What a waiting request is weighed against: an unserved load is about to serve
     # (its requester is waiting for it), and then has its grace; `unserved_protect_s`
     # only caps how long that expectation is believed.
     expected = until
     if not p.served and now < p.loaded_at + pol.unserved_protect_s:
-        until = p.loaded_at + pol.unserved_protect_s
+        until, held_by = p.loaded_at + pol.unserved_protect_s, "unserved"
         expected = max(expected, now + u.serve_grace_s)
     queued = p.queued + sum(1 for r in world.w.requests if r.kind == p.kind)
     batch = queued > 0 and now < p.loaded_at + pol.batch_window_s
     if batch:
         until = max(until, p.loaded_at + pol.batch_window_s)
+    arriving = p.loading and not p.served
     # Renewable protection (serve grace, reload time, a queue that keeps refilling)
     # ends one batch window after the request that wants the card began waiting: a
     # unit served every 20 s otherwise kept a two-card painting waiting forever
     # (flash_next critic calls vs FLUX depth, 2026-12-02 10:32). Its floor and an
     # arriving load are not renewable and still hold.
     since = getattr(world, "req_since", None)
-    if since is not None and not (p.loading and not p.served):
-        cap = max(since + pol.batch_window_s, p.loaded_at + u.min_residency_s)
+    if since is not None and not arriving:
+        cap = max(since + pol.batch_window_s, floor_until)
         if now >= cap:
-            return False
-        until = min(until, cap)
+            return None
+        if cap < until:
+            until = cap
+            if cap == floor_until:
+                held_by = "floor"
         batch = batch and now < cap
     if until - now <= 0:
-        return False
-    if (p.loading and not p.served) or batch:
-        return True                             # work in progress is not thrown away
+        return None
+    # Say what holds it: the caller's next move depends on it (wait for a load to
+    # finish, for a batch to drain, or for a floor of a few seconds).
+    if arriving:
+        return (f"{p.kind} is still loading ({age:.0f}s since it was dispatched); a load "
+                f"in progress is kept until it serves (at most {pol.unserved_protect_s:.0f}s)")
+    if batch:
+        return (f"{p.kind} has {queued} request(s) queued and serves that batch before the "
+                f"card switches ({until - now:.0f}s left of batch_window_s)")
+    why = {
+        "floor": (f"residency floor: {p.kind} loaded {age:.0f}s ago is protected for "
+                  f"{u.min_residency_s:.0f}s (min_residency_s)"),
+        "idle": (f"{p.kind} served {now - p.last_busy_at:.0f}s ago and is kept "
+                 f"{max(u.serve_grace_s, reload_s):.0f}s after its last use (serve grace, "
+                 f"or its measured {reload_s:.0f}s reload)"),
+        "unserved": (f"{p.kind} loaded {age:.0f}s ago and has not served yet; kept until it "
+                     f"serves (at most {pol.unserved_protect_s:.0f}s)"),
+    }[held_by]
     budget = getattr(world, "req_budget", None)
     # The wait is until it serves, but never past the end of its protection: at
     # 08:11:23 a load 26 s from its unserved cap was weighed as a 60 s wait
     # against a 59.7 s budget, and evicted.
     if not budget or min(expected, until) - now <= budget:
-        return True
+        return why
     # The request cannot wait it out. Evict only if that serves it in time, and
     # throws away no more than the request is worth waiting: a unit still in
     # demand costs its next caller its reload.
-    if float(load_s.get(requester_kind, 0.0)) > budget:
-        return True
+    own = float(load_s.get(requester_kind, 0.0))
+    if own > budget:
+        return (f"{why}; evicting it would not serve the request in time (its own load "
+                f"takes {own:.0f}s, its budget is {budget:.0f}s)")
     in_demand = float((world.w.demand or {}).get(p.kind, 0.0)) >= 0.5
-    return in_demand and reload_s > budget
+    if in_demand and reload_s > budget:
+        return (f"{why}; {p.kind} is still in demand and its {reload_s:.0f}s reload costs "
+                f"more than the request's {budget:.0f}s budget")
+    return None
+
+
+def _protected(world: "_World", p: Placement, u: Unit,
+               pol: "Optional[PlannerPolicy]" = None, requester_kind: str = "") -> bool:
+    """Is resident ``p`` shielded from eviction right now (see `_protection`)?"""
+    return _protection(world, p, u, pol, requester_kind) is not None
 
 
 def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerPolicy,
@@ -1097,8 +1132,8 @@ def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: i
 def _residency_floor_blocker(world: _World, device_id: str, need: Res,
                              requester_prio: int, pol: PlannerPolicy,
                              requester_kind: str = "",
-                             unit: Optional[Unit] = None) -> Optional[tuple]:
-    """`(kind, min_residency_s, age_s)` of a load whose residency floor is what
+                             unit: Optional[Unit] = None) -> Optional[str]:
+    """Why (`_protection`) a load whose protection is what
     stands between ``need`` and this device — or None when the floor is not the
     blocker.
 
@@ -1137,10 +1172,9 @@ def _residency_floor_blocker(world: _World, device_id: str, need: Res,
         freed = _add(freed, world.charge(p))
     if not _fits(need, freed):
         return None                             # even everything would not fit
-    # Only the floor stands between: name the largest protected load.
+    # Only protection stands between: say what holds the largest protected load.
     p = max(young, key=lambda p: _magnitude(units[p.kind].footprint))
-    return (p.kind, units[p.kind].min_residency_s,
-            world.w.now - p.loaded_at)
+    return _protection(world, p, units[p.kind], pol, requester_kind)
 
 
 def _shed_victim(world: _World, device_id: str, pol: PlannerPolicy,
@@ -1216,9 +1250,8 @@ def _exclusive_victims(world: _World, device_id: str, unit: Unit,
                       f"{p.kind} is busy there (idle-only preemption); the admission waits")
     if young:
         p = max(young, key=lambda p: _magnitude(units[p.kind].footprint))
-        return None, (f"residency floor: {p.kind} loaded {world.w.now - p.loaded_at:.0f}s ago "
-                      f"is protected for {units[p.kind].min_residency_s:.0f}s "
-                      f"(min_residency_s); the room exists behind the floor")
+        return None, (f"{_protection(world, p, units[p.kind], pol, unit.kind)}; "
+                      f"the room exists behind it")
     return victims, ""
 
 
@@ -1754,10 +1787,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                                 W, d.id, _admission_need(u), e, pol, kind, unit=u)] if b),
                            None))
             if blocker is not None:
-                b_kind, b_floor, b_age = blocker
-                reason = (f"residency floor: {b_kind} loaded {b_age:.0f}s ago "
-                          f"is protected for {b_floor:.0f}s (min_residency_s); "
-                          f"the room exists behind the floor")
+                reason = f"{blocker}; the room exists behind it"
             W.defer(req, reason)
             continue
         req = Request(**{**req.__dict__, "kind": unit.kind})
