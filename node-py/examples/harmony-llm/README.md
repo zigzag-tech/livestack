@@ -348,6 +348,30 @@ broker's `wait_s` (be51d407), so a briefly full card is planned again as it chan
 Proved through zz-whitby with an outside 18 GiB hold on GPU1: deferred 65 s with no
 Strata start, loaded 46 s after the hold was released, HTTP 200.
 
+**One prompt crashed a shared llama.cpp engine (2026-12-02 02:56:19, zz-whitby).** A
+~50 KB test prompt with no whitespace segfaulted `llama-server` (kernel: segfault in
+libc, fault 8 bytes above the stack pointer) and every request in flight on
+inkling_mini got 502, another caller's long writer call among them. llama.cpp's
+tokenizer splits text with a recursive regex, so a run with no whitespace boundary
+costs stack per character: `llama-tokenize` (b12633, the Inkling GGUF) dies at ~26,000
+characters of `x`, of spaces, or of plain Chinese under the default 8 MiB stack, about
+320 B/char; prose with spaces is fine at any length. Fixed in 2a5d2450:
+
+- llama.cpp units start through `prlimit --stack` (512 MiB; per-unit `stack_mb`), so
+  anything that fits a 131072-token window tokenizes, and an over-long prompt reaches
+  the existing 413 (`request (400013 tokens) exceeds the available context size`).
+- `Engine.request_refusal`: an engine names the requests that would crash it, answered
+  400 before a queue place. llama.cpp refuses an unbroken run over half what its stack
+  holds (838,860 characters at 512 MiB).
+- `require:class=nosuchthing` was answered 200: the path-derived `class=llm` overwrote
+  the caller's clause. A caller clause the request contradicts is now a 503, nothing
+  satisfies.
+
+Verified on zz-whitby with a 700-token generation running alongside, engine pid
+unchanged: 800 KB run 413, 50 KB run 200, 800 KB prose 413, 900 KB run 400,
+`class=nosuchthing` 503. Deployed on zz-whitby and xc-tower-ubuntu (xc-setup 5b25983);
+zz-leaky's Inkling units are not yet on it.
+
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
 `require:class=llm,family=qwen,params_b=[20,30)` and never learned a unit name;
