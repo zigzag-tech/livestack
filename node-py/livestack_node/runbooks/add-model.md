@@ -39,8 +39,8 @@ Call these first, and paste what they return into your notes:
 Choosing attributes:
 
 - **Reuse names that exist** (`class`, `family`, `params_b`, `context_len`,
-  `thinking`, `tools`, `vision`, `modality`, `task`, `quant`, `backend`,
-  `model`). A new name is new vocabulary that callers have to learn. Add one only
+  `thinking`, `tools`, `vision`, `structured_output`, `modality`, `task`, `quant`,
+  `backend`, `model`). A new name is new vocabulary that callers have to learn. Add one only
   when no existing name says it.
 - **`class` is required.** The localhost router forwards only `llm` (chat and
   completions) and `embed` (embeddings). A new class needs an ingress (route C
