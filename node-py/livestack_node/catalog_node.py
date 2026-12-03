@@ -81,7 +81,10 @@ def host_files(rows, host_id: str) -> Dict[str, object]:
     out: Dict[str, object] = {}
     for port, (_, url, launch) in sorted(by_port.items()):
         if launch.get("kind") == "harmony-llm":
-            out["llm-units.json"] = launch.get("units") or []
+            # One harmony-llm node per card: a node on any port but harmony-llm's default
+            # (8188) gets its own file (xc-tower-ubuntu 2026-12-04, flash_next offered on GPU0 too).
+            name = "llm-units.json" if port == 8188 else f"llm-units-{port}.json"
+            out[name] = launch.get("units") or []
         elif launch.get("argv") and launch.get("worker_port") is not None:
             cfg = config_for({}, host_id, launch, launch.get("default_unit") or "",
                              node_host=urllib.parse.urlparse(url).hostname, port=port)

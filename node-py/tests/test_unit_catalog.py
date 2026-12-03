@@ -191,3 +191,16 @@ def test_a_redeclared_recipe_regenerates_while_the_node_still_reports_the_old_on
     clock[0] = 200.0
     cat.observe([("drama3", unit, "x", node, old)])          # still running the old file
     assert host_files(cat.view(), "x")["node-8227.json"]["device_candidates"] == "auto"
+
+
+def test_a_second_harmony_llm_node_on_a_host_gets_its_own_unit_file():
+    from livestack_node.catalog_node import host_files
+    from livestack_node.unit_catalog import UnitCatalog, declarations_from_llm_units
+    a = [{"name": "flash_next", "model": "m", "port": 8191, "footprint_gb": 22, "attributes": {"class": "llm"}}]
+    b = [{"name": "flash_next", "model": "m", "port": 8181, "footprint_gb": 22, "attributes": {"class": "llm"}}]
+    cat = UnitCatalog()
+    for rows, node in ((a, "http://x:8188/livestack"), (b, "http://x:8178/livestack")):
+        for d in declarations_from_llm_units(rows, "x", node):
+            cat.declare(d)
+    files = host_files(cat.view(), "x")
+    assert files == {"llm-units.json": a, "llm-units-8178.json": b}

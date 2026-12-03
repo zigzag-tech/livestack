@@ -1067,3 +1067,17 @@ def test_servable_on_empty_constrains_nothing():
     u = {"x": Unit("x", {"vram": 3}, residency=Residency.SOFT_PIN)}
     w = WorldState(devices=(gpu(id="gpu0", cap=24),), units=u, now=1000)
     assert "x" in kinds_of(plan(w).of(Load), Load)
+
+
+def test_a_load_takes_a_free_card_before_evicting_on_a_full_one():
+    """xc-tower 2026-12-04: flash_next evicted drama3 on GPU1 while GPU0 sat empty, because
+    flash_next's node offered only GPU1. Offered both, a load goes to the free card."""
+    g0, g1 = gpu("gpu0"), gpu("gpu1")
+    units = {"drama3": Unit("drama3", {"vram": 18}, priority=100),
+             "flash": Unit("flash", {"vram": 22}, priority=100)}
+    w = WorldState(devices=(g0, g1), units=units, now=1000.0,
+                   placements=(Placement("drama3", "gpu1", loaded_at=0.0, served=True, last_busy_at=900.0),),
+                   requests=(Request("r", "flash", created_at=1000.0),))
+    p = plan(w)
+    assert [(l.kind, l.device_id) for l in p.of(Load)] == [("flash", "gpu0")]
+    assert p.of(Evict) == []
