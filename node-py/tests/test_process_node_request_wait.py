@@ -180,3 +180,47 @@ async def test_a_job_status_poll_rides_the_running_worker_without_admission(monk
         r = await c.get("/v1/tts/jobs/j")
     assert r.status_code == 200 and r.json()["state"] == "running" and asked == []
     assert not n.holds
+
+
+@pytest.mark.anyio
+async def test_any_read_rides_a_running_worker_and_a_bad_wait_header_is_a_400(monkeypatch):
+    n = speech_node([{"kind": "drama3_unconditioned", "footprint": {"vram_bytes": 1}}])
+
+    async def post(url, json=None, headers=None, timeout=None):
+        raise AssertionError("a read must not be admitted while the worker runs")
+    monkeypatch.setattr(n.http, "post", post)
+    monkeypatch.setattr(n, "_alive", lambda: True)
+
+    class Streamed:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self):
+            yield b'{"engines": {}}'
+
+        async def aclose(self):
+            pass
+
+    async def send(req, stream=True):
+        return Streamed()
+    monkeypatch.setattr(n.http, "send", send)
+    app = create_app(n)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        assert (await c.get("/v1/tts/capabilities", headers={"x-harmony-wait-s": "600"})).status_code == 200
+        r = await c.post("/v1/tts/jobs", content=b"{}", headers={"content-type": "application/json",
+                                                               "x-harmony-wait-s": "ten"})
+    assert r.status_code == 400 and "malformed X-Harmony-Wait-S" in r.text
+
+
+@pytest.mark.anyio
+async def test_a_worker_that_does_not_answer_in_time_is_a_named_504(monkeypatch):
+    n = speech_node([{"kind": "drama3_unconditioned", "footprint": {"vram_bytes": 1}}])
+    monkeypatch.setattr(n, "_alive", lambda: True)
+
+    async def send(req, stream=True):
+        raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(n.http, "send", send)
+    app = create_app(n)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/v1/tts/jobs/j/artifacts/audio.wav")
+    assert r.status_code == 504 and "proxy_timeout_s" in r.text and not n.holds

@@ -1485,8 +1485,12 @@ def create_app(node):
         # whenever the cards were briefly busy; and a drama3 capabilities GET sent with the
         # header was refused at once behind flash_next's serve grace (xc-tower 2026-12-04).
         value=0.0
-        try:value=float((headers or {}).get('x-harmony-wait-s') or 0)
-        except (ValueError,TypeError):value=0.0
+        raw=(headers or {}).get('x-harmony-wait-s')
+        if raw is not None:
+            # A typo is the caller's to fix, not a silent "wait 0" and an unexplained refusal
+            # (the pre-main drama3 facade, d446ef9c, answered 400 here).
+            try:value=float(raw)
+            except (ValueError,TypeError):raise HTTPException(400,'malformed X-Harmony-Wait-S header') from None
         if 'json' in content_type:
             try:value=max(value,float(json.loads(body).get('harmony_wait_s') or 0))
             except (ValueError,TypeError,AttributeError):pass
@@ -1521,7 +1525,10 @@ def create_app(node):
         unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
         # A read of a managed job (its status, artifacts, cancel) rides the running worker:
         # the job holds its own admission. Anything else, or no worker, is admitted.
-        read_only=request.method in ('GET','HEAD') and '/jobs/' in '/'+path or (
+        # So does any GET/HEAD while the worker runs (a capabilities or voices read): it needs
+        # no room, and admitting it fenced it during a drain and kept an idle unit resident.
+        # Both rules are the pre-main drama3 facade's (d446ef9c), lost on the move to main.
+        read_only=request.method in ('GET','HEAD') or (
             request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
         hold=node.attach() if read_only else None
         used=hold is None
@@ -1544,6 +1551,11 @@ def create_app(node):
                     await asyncio.gather(sending,return_exceptions=True)
                     raise HTTPException(503,'caller went away; worker call cut')
             response=sending.result()
+        except httpx.TimeoutException as e:
+            # Named, so a caller can tell a slow worker from a crashed facade: unnamed it was a
+            # bare 500 (xc-tower 2026-12-02 12:33; the c1761ed3-proxy-timeout facade named it).
+            node.finish(hold,used)
+            raise HTTPException(504,f'worker did not answer within proxy_timeout_s ({type(e).__name__})') from None
         except BaseException:
             if sending is not None:sending.cancel()
             node.finish(hold,used);raise
