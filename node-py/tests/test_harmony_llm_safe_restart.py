@@ -170,3 +170,26 @@ def test_the_broker_can_carry_out_the_whole_restart(monkeypatch):
     states = iter(["fencing", "rolled_back"])
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states), "why": "x"})
     assert sr.main(["--broker-acts", "http://b", "--node-url", "http://n:1/livestack", "--poll-s", "0"]) == 2
+
+
+def test_harmony_llm_reports_its_unit_rows_as_its_launch_recipe(tmp_path):
+    """openspec 3.5: a host's llm-units.json can be generated from what the node reports."""
+    import os
+    units = tmp_path / "units.json"
+    rows = [{"name": "inkling_mini", "model": "m", "port": 8192, "footprint_gb": 22,
+             "attributes": {"class": "llm"}}]
+    units.write_text(json.dumps(rows))
+    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units),
+                       "HARMONY_UNIT_COSTS_FILE": str(tmp_path / "c.jsonl"),
+                       "HARMONY_LLM_WARM_ON_START": "0"})
+    s = importlib.util.spec_from_file_location("harmony_llm_server_launch", HL / "server.py")
+    m = importlib.util.module_from_spec(s)
+    sys.modules["harmony_llm_server_launch"] = m
+    try:
+        s.loader.exec_module(m)
+    except Exception as e:
+        pytest.skip(f"harmony-llm server not importable here: {e}")
+    from fastapi.testclient import TestClient
+    with TestClient(m.app) as c:
+        launch = c.get("/livestack/residence").json()["launch"]
+    assert launch["kind"] == "harmony-llm" and launch["units"] == rows

@@ -284,7 +284,8 @@ def build_router(manager, coordinator, capability: Capability,
                  identity_node_id: Optional[str] = None,
                  benchday_host_id: Optional[str] = None,
                  node_principals=None,
-                 subsystems: Optional[Mapping[str, Callable[[], Mapping]]] = None):
+                 subsystems: Optional[Mapping[str, Callable[[], Mapping]]] = None,
+                 launch=None):
     # Resolved ONCE, here, so /capability and /residence can never disagree
     # about which device this node is on — a disagreement the broker would read
     # as two devices.
@@ -703,6 +704,13 @@ def build_router(manager, coordinator, capability: Capability,
                 out["host_mem"] = hm
         except Exception:
             pass
+        # How this node runs its units (a mapping or a zero-arg callable), for the unit
+        # catalog: a host's unit files can be generated from it (catalog_node.py).
+        if launch is not None:
+            try:
+                out["launch"] = launch() if callable(launch) else dict(launch)
+            except Exception as e:
+                out["launch_error"] = str(e)[:200]
         return out
 
     return router
