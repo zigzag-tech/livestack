@@ -1337,15 +1337,18 @@ def build_app(broker: HostBroker):
                 evicted.append(v)
         print(f"[weights] fetching {what} from {source}: {need / 1e9:.2f} GB", flush=True)
 
+        if created:
+            # Recorded when the fetch STARTS: a cut fetch leaves the path behind, and the
+            # fetch that resumes it must still know it was a fetch's (zz-leaky 2026-12-03:
+            # the resumed qwen fetch found the path existing and recorded nothing).
+            fetch_ledger.record(key, where, m["bytes"])
+
         def run(progress):
-            out = (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id,
-                              mirrors=mirrors)
-                   if spec[0] == "path"
-                   else fetch(base, model, m["revision"], m["files"], progress=progress,
-                              mirrors=mirrors))
-            if created:
-                fetch_ledger.record(key, where, m["bytes"])
-            return out
+            return (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id,
+                               mirrors=mirrors)
+                    if spec[0] == "path"
+                    else fetch(base, model, m["revision"], m["files"], progress=progress,
+                               mirrors=mirrors))
         job = fetch_jobs.start(unit_id, run, need)
         return {"started": True, "weights": what, "evicted": evicted, **job}
 

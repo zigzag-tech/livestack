@@ -643,6 +643,14 @@ class UnitsProbeTest(unittest.TestCase):
         cfg['units'][0]['attributes'] = {'class': 'operator'}          # the config's own keys win
         self.assertEqual(self.probe(cfg)[0]['units'][0]['attributes'], {'class': 'operator'})
 
+    def test_a_unit_the_provider_declares_in_full_is_offered_without_a_config_row(self):
+        out, logs = self.probe(self.cfg(
+            "import json;print(json.dumps([{'kind':'voxcpm','attributes':{'class':'speech'}},"
+            "{'kind':'qwen','attributes':{'class':'speech'},'footprint':{'vram_bytes':9}}]))"))
+        self.assertEqual([r['kind'] for r in out['units']], ['voxcpm', 'qwen'])
+        self.assertEqual(out['units'][1]['footprint'], {'vram_bytes': 9})
+        self.assertIn('unit qwen offered', logs)
+
     def test_a_probe_that_fails_once_is_tried_again(self):
         """xc-mac-studio 2026-12-03: the probe died at start-up with EINTR once."""
         import tempfile
