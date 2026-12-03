@@ -2610,6 +2610,52 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   first. It never evicts weights a unit on this host serves, and never anything a fetch did
   not create. When even evicting all of it would not make room, the fetch is refused.
 
+### Live qualifications, 2026-12-03
+
+**FLUX depth on xc-tower-ubuntu (no fetch: the only host with two cards that hold it).**
+- **Catalog:** one identity, `c24549533fc776e1`.
+- **Ranking (from zz-leaky):** every host with its reason. xc-tower had one card free, the
+  others lack a layout with room, and zz-tower0 is reserved.
+- **Placement intent:** xc-tower's planner refused it on host RAM, correctly. flash_next
+  (priority 110) held a 35.6 GB arena.
+- **Served:** a depth-guided request with `harmony_wait_s` was admitted when room came,
+  loaded FLUX on both cards, and produced a 1024x1024 painting in 319 s.
+- **Ledger:** `footprint_discrepancy` for FLUX (held 37.11 GB, footprint 40.24 GB).
+- **Found:** a request without the worker credential cost a five-minute load before its
+  401. Hence `caller_token_file`.
+
+**Weight fetch to a single card, zz-leaky, which lacked the weights.** The unit is polytts's
+`qwen` (`8f61edf540fea36e`), a non-HF unit: `weights_path: models/Qwen3-TTS-12Hz-1.7B-Base`,
+relative to the polytts directory.
+1. **Rank before the fetch:** zz-leaky "has room (1 card) but serves no node for it".
+2. **First cache entry:** an HF fetch of PaddleOCR-VL to zz-leaky (1.93 GB, 11 blobs
+   verified, 706 s) went into the fetch ledger.
+3. **LRU eviction:** fetching qwen, with a temporary `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB`,
+   evicted the PaddleOCR-VL copy, least recently served, and the relative path resolved to
+   zz-leaky's own `~/polytts/models/...`.
+4. **Cut, then resumed from a mirror:** a drain-restart of the source broker cut that
+   transfer at 2.1 of 4.5 GB (0.35 MB/s across the border); the sha256 check refused the
+   partial file. Re-run with resume and `via: [xc-mac-studio]`, which holds a byte-identical
+   copy (same sha256 of the 3.86 GB `model.safetensors`): 32 files kept, 8 fetched, 1.25 GB
+   in 154 s, mostly from the mirror.
+5. **Offered:** after a broker-run restart of zz-leaky's polytts, the provider's probe
+   declared qwen in full, and the node offered it although its config listed only voxcpm.
+   The catalog then had zz-leaky serving it.
+6. **Placed and loaded:** the intent was placed and loaded on zz-leaky in 7 s.
+7. **First serve:** ran out of memory. qwen held 8.97 GiB against a declared 8.7 GB, granted
+   with 0.8 GiB to spare beside inkling_mini. The broker evicted inkling_mini to relieve the
+   card.
+8. **Served:** the next request was served, 5.2 s of 24 kHz speech in 8.7 s.
+9. **Ledger:** `footprint` 8.70 -> 10.50 GB after polytts raised its declaration.
+10. **Fixed along the way:**
+    - Resumable fetches with mirrors.
+    - Transfers hold a drain 60 s at most.
+    - Single-card nodes measure what they hold; they measured nothing before, which is
+      why the footprint was not learned.
+    - A probe may add a unit its config does not list.
+    - A fetch records its path when it starts.
+11. **Copy left in place:** the fetched qwen copy stays; zz-leaky has 670 GB free.
+
 Units can be declared (2026-12-03, openspec 3.1).
 - **Endpoint:** `POST /harmony/units {names, attributes (with class), engine, engine_rev,
   footprint, max_devices, launch, requires_host}` on any broker, the fleet broker included
