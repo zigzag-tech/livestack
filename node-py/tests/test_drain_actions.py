@@ -199,3 +199,55 @@ def test_an_idle_node_counts_as_up_a_failed_readiness_probe_does_not(monkeypatch
                             lambda url, timeout=None, cap=cap: R(b"ok" if url.endswith("/health")
                                                                  else _json.dumps(cap).encode()))
         assert (da.probe("http://n:8188/livestack") is not None) is up, cap
+
+
+def run_with(rec, fake, probe, request):
+    states = []
+
+    def update(**kw):
+        rec.update(kw)
+        states.append(rec.get("state"))
+        return dict(rec)
+    r = da.Runner(systemctl=fake.systemctl, write_dropin=fake.write_dropin, read_dropin=fake.read_dropin, probe=lambda url: probe(),
+                  sleep=lambda s: None, clock=iter(range(0, 100000, 1)).__next__, request=request)
+    return r.run(rec, update), states
+
+
+def test_a_switch_onto_another_code_line_must_serve_a_real_request_or_it_rolls_back():
+    """xc-tower drama3 2026-12-04: a release on main answered every readiness check and refused
+    every real take with 400 'unknown speech engine'."""
+    probes = [{"method": "POST", "path": "/v1/tts/jobs", "body": {"engine": "drama3"}},
+              {"method": "GET", "path": "/v1/tts/jobs/j", "until": {"field": "state", "in": ["succeeded"],
+                                                                   "fail_in": ["failed"]}}]
+    fake = FakeSystemd()
+    rec = {"action": "switch-release", "service": "n.service", "target": "http://n:1/livestack",
+           "ready_timeout_s": 60, "release": {"name": "zz-new.conf", "content": "x", "probes": probes}}
+    out, _ = run_with(rec, fake, lambda: {"ready": True},
+                      lambda url, m, b, h, t: (400, {"detail": "unknown speech engine"}, "unknown speech engine"))
+    assert out["state"] == "rolled_back" and "real-request probe failed" in out["why"]
+    assert "unknown speech engine" in out["why"] and "zz-new.conf" not in fake.dropins
+
+    seen = []
+    states_of_job = iter(["queued", "running", "succeeded"])
+
+    def serves(url, method, body, headers, timeout):
+        seen.append((method, url))
+        if method == "POST":
+            return 200, {"state": "queued"}, ""
+        return 200, {"state": next(states_of_job)}, ""
+    fake = FakeSystemd()
+    rec = {"action": "switch-release", "service": "n.service", "target": "http://n:1/livestack",
+           "ready_timeout_s": 60, "release": {"name": "zz-new.conf", "content": "x", "probes": probes}}
+    out, _ = run_with(rec, fake, lambda: {"ready": True}, serves)
+    assert out["state"] == "done" and seen[0] == ("POST", "http://n:1/v1/tts/jobs")
+    assert len([s for s in seen if s[0] == "GET"]) == 3
+
+
+def test_a_release_switch_without_probes_is_refused_unless_it_says_same_line():
+    ok, why = da.release_spec({"name": "zz-new.conf", "content": "x"})
+    assert ok is None and "probes" in why
+    ok, _ = da.release_spec({"name": "zz-new.conf", "content": "x", "same_line": True})
+    assert ok["same_line"] and ok["probes"] == []
+    ok, _ = da.release_spec({"name": "zz-new.conf", "content": "x", "probes": [{"path": "/v1/x"}]})
+    assert ok["probes"] == [{"path": "/v1/x"}]
+    assert da.release_spec({"name": "zz-new.conf", "content": "x", "probes": [{"path": "v1"}]})[0] is None

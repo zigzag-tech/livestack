@@ -642,9 +642,10 @@ def build_app(broker: HostBroker):
                      "ready_timeout_s": float(payload.get("ready_timeout_s", 240))}
             if action == "switch-release":
                 rel = payload.get("release") or {}
-                if not _drain_actions.valid_dropin(rel.get("name")) or not isinstance(rel.get("content"), str):
-                    raise HTTPException(400, "switch-release needs release {name: <x>.conf, content}")
-                extra["release"] = {"name": rel["name"], "content": rel["content"]}
+                spec, why = _drain_actions.release_spec(rel)
+                if spec is None:
+                    raise HTTPException(400, why)
+                extra["release"] = spec
         rec = drain_store.start(scope, target if scope != "broker" else None, kinds,
                                 str(payload.get("reason") or ""), deadline_s, payload.get("owner"),
                                 **extra)

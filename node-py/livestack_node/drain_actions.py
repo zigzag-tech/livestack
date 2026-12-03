@@ -93,9 +93,10 @@ class Runner:
 
     def __init__(self, systemctl: Optional[Callable] = None, write_dropin: Optional[Callable] = None,
                  probe: Optional[Callable] = None, sleep: Callable = time.sleep,
-                 clock: Callable = time.monotonic, read_dropin: Optional[Callable] = None):
+                 clock: Callable = time.monotonic, read_dropin: Optional[Callable] = None,
+                 request: Optional[Callable] = None):
         self._fns = {"systemctl": systemctl, "write_dropin": write_dropin, "probe": probe,
-                     "read_dropin": read_dropin}
+                     "read_dropin": read_dropin, "request": request}
         self.sleep, self.clock = sleep, clock
 
     def __getattr__(self, name):
@@ -141,10 +142,18 @@ class Runner:
                 else self.systemctl([*manager_args(unit), "restart", unit_name(unit)]))
         rec = update(state="verifying")
         ok = done.returncode == 0 and (self._verify(node_url, timeout) if node_url else True)
-        if ok:
-            return update(state="done")
         why = (f"systemctl restart: {done.stderr.strip()[-300:]}" if done.returncode
                else f"not ready within {timeout:g}s")
+        if ok and action == "switch-release" and node_url:
+            # Readiness is not service. A release on another code line answered every
+            # readiness check and refused every real take (xc-tower drama3 2026-12-04, 400
+            # 'unknown speech engine'): each unit's real-request probe must pass before done.
+            failed = run_probes(node_url, rec["release"].get("probes") or [], self.request, self.sleep,
+                                self.clock)
+            if failed:
+                ok, why = False, f"real-request probe failed: {failed}"
+        if ok:
+            return update(state="done")
         if action == "switch-release":
             try:
                 self.write_dropin(unit, rec["release"]["name"], previous)
@@ -156,6 +165,76 @@ class Runner:
             except Exception as e:
                 return update(state="failed", why=f"{why}; rollback failed: {e}")
         return update(state="failed", why=why)
+
+
+def release_spec(rel) -> "tuple[Optional[dict], str]":
+    """(the switch-release spec to record, or None; why not). A switch onto another code line
+    must prove a real request per unit (`probes`), not readiness alone (xc-tower drama3
+    2026-12-04: ready, and a 400 on every take). Only a caller stating the release is the same
+    code line (`same_line: true`) may skip them."""
+    rel = rel if isinstance(rel, dict) else {}
+    if not valid_dropin(rel.get("name")) or not isinstance(rel.get("content"), str):
+        return None, "switch-release needs release {name: <x>.conf, content}"
+    probes = rel.get("probes")
+    if probes is not None and (not isinstance(probes, list) or not all(
+            isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"].startswith("/")
+            for p in probes)):
+        return None, "release.probes must be a list of {method, path, ...}"
+    if not probes and rel.get("same_line") is not True:
+        return None, ("switch-release needs release.probes (a real request per unit), "
+                      "or release.same_line: true")
+    return {"name": rel["name"], "content": rel["content"], "probes": probes or [],
+            "same_line": rel.get("same_line") is True}, ""
+
+
+def request(url: str, method: str, body=None, headers=None, timeout: float = 600.0):
+    """(status, parsed JSON or None, raw text) of one HTTP call; never raises for an HTTP status."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        **({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read().decode("utf-8", "replace"), e.code
+    try:
+        return status, json.loads(raw), raw
+    except ValueError:
+        return status, None, raw
+
+
+def run_probes(node_url: str, probes: list, request=None, sleep=time.sleep,
+               clock=time.monotonic) -> Optional[str]:
+    """Run a release's real-request probes against the node (its root, not /livestack), in
+    order; None when all pass, else what failed. A probe: {method, path, body?, headers?,
+    expect: [status...] (default 200..299)}; with `until: {field, in: [...], fail_in: [...]}`
+    it is repeated (every 5 s, within `within_s`, default 900) until the field reaches a value,
+    for an asynchronous job (submit, then poll its status)."""
+    request = request or globals()["request"]
+    base = node_url.rstrip("/")
+    root = base[: -len("/livestack")] if base.endswith("/livestack") else base
+    for p in probes:
+        expect = set(p.get("expect") or range(200, 300))
+        end = clock() + float(p.get("within_s", 900))
+        until = p.get("until")
+        while True:
+            try:
+                status, value, raw = request(root + p["path"], p.get("method", "GET"), p.get("body"),
+                                             p.get("headers"), float(p.get("timeout_s", 600)))
+            except Exception as e:
+                return f"{p.get('method', 'GET')} {p['path']}: {type(e).__name__}: {e}"[:300]
+            if status not in expect:
+                return f"{p.get('method', 'GET')} {p['path']} answered {status}: {raw[:200]}"
+            if not until:
+                break
+            got = (value or {}).get(until["field"]) if isinstance(value, dict) else None
+            if got in (until.get("in") or []):
+                break
+            if got in (until.get("fail_in") or []) or clock() >= end:
+                return f"{p['path']}: {until['field']}={got!r}"
+            sleep(5.0)
+    return None
 
 
 def ledger_handoff(ledger) -> dict:
