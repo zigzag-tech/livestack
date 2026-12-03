@@ -356,6 +356,16 @@ def needs_path(config):
     return Path.home() / '.cache' / 'livestack' / f'needs-{name}.json'
 
 
+def own_service():
+    """This process's systemd service (`<name>.service`) from its cgroup, or None."""
+    try:
+        with open('/proc/self/cgroup') as fh:
+            last = fh.read().strip().splitlines()[-1].split('/')[-1]
+        return last if last.endswith('.service') else None
+    except OSError:
+        return None
+
+
 def footprints_path(config):
     """Where a node keeps its measured footprints (`footprints.FootprintStore`)."""
     if config.get('footprints_file'):
@@ -1126,6 +1136,8 @@ class ProcessNode:
         # residents, `_refresh`), so a broker may stop remembering it as resident at once.
         result = dict(host_id=self.config['host_id'],node_id=self.config['node_id'],
                       residence_authority='owner',
+                      # The systemd service this node runs as: what a drain's action restarts.
+                      **({'service': own_service()} if own_service() else {}),
                       device_id=self.devices[0],device_candidates=self.candidates(),
                       units=rows,process_mem=self.last_child_report.get('process_mem') or
                       {'allocated_bytes':0,'reserved_bytes':0},

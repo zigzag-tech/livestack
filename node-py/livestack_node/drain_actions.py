@@ -1,0 +1,156 @@
+"""What a drain does once its scope is idle (openspec harmony-drain-restart, task 2.3/2.4).
+
+A drain with an ``action`` is carried out by the host broker itself: the requester asks for
+"restart this node at idle" and gets ``done`` or ``failed`` back, without touching systemd.
+
+* ``restart``: restart the node's service, then verify (its ``/health`` answers and its
+  capability is ready within ``ready_timeout_s``).
+* ``stop``: stop the node's service; verified when it no longer answers.
+* ``switch-release``: write ``release.content`` as the drop-in ``release.name`` for the node's
+  service, reload systemd, restart, verify; when verification fails the drop-in is removed
+  again and the service restarted on what it ran before (``rolled_back``).
+
+The service is the one the node reported it runs as (``service`` in its residence report,
+read from its own cgroup). The broker acts on nothing else, so an action can only reach a
+process that registered with it.
+
+A broker drain's action restarts the broker itself. Before it does, the reservation ledger's
+reservations and releasing evictions are written into the drain record (``handoff``), and the
+broker that starts reloads them before its first plan (`load_handoff`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+from typing import Callable, List, Optional
+
+ACTIONS = ("restart", "stop", "switch-release")
+_UNIT = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
+_DROPIN = re.compile(r"^[A-Za-z0-9_.-]+\.conf$")
+
+
+def systemctl(args: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True, timeout=120)
+
+
+def write_dropin(unit: str, name: str, content: Optional[str]) -> None:
+    """Write (or, with ``content`` None, remove) a drop-in for ``unit`` as root."""
+    path = f"/etc/systemd/system/{unit}.d/{name}"
+    if content is None:
+        subprocess.run(["sudo", "-n", "rm", "-f", path], check=True, timeout=30)
+        return
+    subprocess.run(["sudo", "-n", "mkdir", "-p", os.path.dirname(path)], check=True, timeout=30)
+    subprocess.run(["sudo", "-n", "tee", path], input=content, text=True, check=True,
+                   stdout=subprocess.DEVNULL, timeout=30)
+
+
+def probe(node_url: str, timeout: float = 5.0) -> Optional[dict]:
+    """The node's capability when it answers and says it is ready, else None."""
+    base = node_url.rstrip("/")
+    root = base[: -len("/livestack")] if base.endswith("/livestack") else base
+    try:
+        with urllib.request.urlopen(root + "/health", timeout=timeout):
+            pass
+        with urllib.request.urlopen(base + "/capability", timeout=timeout) as r:
+            cap = json.loads(r.read())
+        return cap if cap.get("ready", True) else None
+    except Exception:
+        return None
+
+
+class Runner:
+    """Carries out one action; every side effect goes through the injectable functions,
+    so tests drive it with a fake systemd."""
+
+    def __init__(self, systemctl: Optional[Callable] = None, write_dropin: Optional[Callable] = None,
+                 probe: Optional[Callable] = None, sleep: Callable = time.sleep,
+                 clock: Callable = time.monotonic):
+        self._fns = {"systemctl": systemctl, "write_dropin": write_dropin, "probe": probe}
+        self.sleep, self.clock = sleep, clock
+
+    def __getattr__(self, name):
+        # Unset functions resolve to this module's at call time (tests patch the module).
+        fns = self.__dict__.get("_fns") or {}
+        if name in fns:
+            return fns[name] or globals()[name]
+        raise AttributeError(name)
+
+    def _verify(self, node_url: str, ready_timeout_s: float, want_up: bool = True) -> bool:
+        end = self.clock() + ready_timeout_s
+        while True:
+            up = self.probe(node_url) is not None
+            if up == want_up:
+                return True
+            if self.clock() >= end:
+                return False
+            self.sleep(2.0)
+
+    def run(self, rec: dict, update: Callable[..., dict]) -> dict:
+        action, unit, node_url = rec["action"], rec["service"], rec.get("target")
+        timeout = float(rec.get("ready_timeout_s") or 240)
+        rec = update(state="acting")
+        if action == "stop":
+            done = self.systemctl(["stop", unit])
+            if done.returncode != 0:
+                return update(state="failed", why=f"systemctl stop: {done.stderr.strip()[-300:]}")
+            rec = update(state="verifying")
+            ok = self._verify(node_url, timeout, want_up=False) if node_url else True
+            return update(state="done" if ok else "failed", why=None if ok else "still answers")
+        if action == "switch-release":
+            rel = rec["release"]
+            try:
+                self.write_dropin(unit, rel["name"], rel["content"])
+                if self.systemctl(["daemon-reload"]).returncode != 0:
+                    raise RuntimeError("daemon-reload failed")
+            except Exception as e:
+                return update(state="failed", why=f"writing the drop-in: {e}")
+        done = self.systemctl(["restart", unit])
+        rec = update(state="verifying")
+        ok = done.returncode == 0 and (self._verify(node_url, timeout) if node_url else True)
+        if ok:
+            return update(state="done")
+        why = (f"systemctl restart: {done.stderr.strip()[-300:]}" if done.returncode
+               else f"not ready within {timeout:g}s")
+        if action == "switch-release":
+            try:
+                self.write_dropin(unit, rec["release"]["name"], None)
+                self.systemctl(["daemon-reload"])
+                self.systemctl(["restart", unit])
+                back = self._verify(node_url, timeout) if node_url else True
+                return update(state="rolled_back", why=why,
+                              rollback="verified" if back else "not ready after rollback")
+            except Exception as e:
+                return update(state="failed", why=f"{why}; rollback failed: {e}")
+        return update(state="failed", why=why)
+
+
+def ledger_handoff(ledger) -> dict:
+    """The reservation ledger's in-flight state, for the broker that starts next."""
+    with ledger._lock:
+        return {"reserved": [[k, d, dict(v)] for (k, d), v in ledger.reserved.items()],
+                "releasing": [[k, d, dict(v["bytes"])] for (k, d), v in ledger.releasing.items()]}
+
+
+def load_handoff(ledger, handoff: dict, now: float) -> int:
+    """Reload a handoff before the first plan; returns how many entries it restored."""
+    n = 0
+    for kind, device, res in (handoff or {}).get("reserved") or []:
+        ledger.reserve(kind, device, res)
+        n += 1
+    for kind, device, res in (handoff or {}).get("releasing") or []:
+        with ledger._lock:
+            ledger.releasing[(kind, device)] = {"bytes": dict(res), "at": now}
+        n += 1
+    return n
+
+
+def valid_unit(name: str) -> bool:
+    return bool(_UNIT.match(name or ""))
+
+
+def valid_dropin(name: str) -> bool:
+    return bool(_DROPIN.match(name or ""))

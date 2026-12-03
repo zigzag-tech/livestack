@@ -24,7 +24,8 @@ import time
 import uuid
 from typing import Callable, Dict, Iterable, List, Optional
 
-OPEN = ("fencing", "drained")
+OPEN = ("fencing", "drained", "acting", "verifying")
+ACTING = ("acting", "verifying")
 SCOPES = ("broker", "unit", "node")
 KEEP = 50
 
@@ -64,7 +65,15 @@ class DrainStore:
         with self._lock:
             for r in self.records.values():
                 if r["scope"] == "broker" and r["state"] in OPEN:
-                    r["state"] = "done" if r["state"] == "drained" else "interrupted"
+                    # `drained`: the caller restarted it; `acting`: it restarted itself.
+                    r["state"] = "done" if r["state"] in ("drained",) + ACTING else "interrupted"
+                    r["ended"] = self.clock()
+                    closed.append(dict(r))
+                elif r["state"] in ACTING:
+                    # A node action this broker was carrying out when it went down: its
+                    # outcome is unknown, so the fence is lifted and that is said.
+                    r["state"] = "interrupted"
+                    r["why"] = "the broker restarted while carrying out the action"
                     r["ended"] = self.clock()
                     closed.append(dict(r))
             if closed:
@@ -72,12 +81,12 @@ class DrainStore:
         return closed
 
     def start(self, scope: str, target: Optional[str], kinds: Iterable[str], reason: str,
-              deadline_s: float, owner: Optional[str]) -> dict:
+              deadline_s: float, owner: Optional[str], **action) -> dict:
         now = self.clock()
         rec = {"drain_id": uuid.uuid4().hex[:12], "scope": scope, "target": target,
                "kinds": sorted(set(kinds)), "state": "fencing", "reason": reason,
                "owner": owner, "started": now, "deadline": now + deadline_s,
-               "notified": [], "refused_owners": []}
+               "notified": [], "refused_owners": [], **action}
         with self._lock:
             self.records[rec["drain_id"]] = rec
             self._save()

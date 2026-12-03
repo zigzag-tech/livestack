@@ -370,8 +370,65 @@ def build_app(broker: HostBroker):
     drain_store = _drains.DrainStore()
     admissions = {"in_progress": 0, "inflight": {}}
     admissions_lock = _threading.Lock()
+    from . import drain_actions as _drain_actions
     for closed in drain_store.recover():
+        if closed.get("handoff") and getattr(broker, "reservations", None) is not None:
+            # A broker that drained and restarted itself left its in-flight ledger here.
+            n = _drain_actions.load_handoff(broker.reservations, closed["handoff"], time.monotonic())
+            print(f"[harmony] drain {closed['drain_id']}: {n} ledger entries handed over", flush=True)
         _drains.notify("drain-ended", closed, closed["notified"] + closed["refused_owners"])
+    drain_runner = _drain_actions.Runner()
+    drain_workers = {}
+
+    def _own_service() -> Optional[str]:
+        try:
+            with open("/proc/self/cgroup") as fh:
+                last = fh.read().strip().splitlines()[-1].split("/")[-1]
+            return last if _drain_actions.valid_unit(last) else None
+        except OSError:
+            return None
+
+    def _act(rec: dict) -> None:
+        """Carry out a drained drain's action (drain_actions.py), off the request path."""
+        def update(**kw):
+            out = drain_store.update(rec["drain_id"], **kw)
+            if kw.get("state") not in (None,) + _drains.OPEN:
+                print(f"[harmony] drain {rec['drain_id']} {kw['state']}"
+                      + (f": {kw.get('why')}" if kw.get("why") else ""), flush=True)
+                _drains.notify("drain-ended", out, out["notified"] + out["refused_owners"])
+            return out
+        try:
+            if rec["scope"] == "broker":
+                handoff = (_drain_actions.ledger_handoff(broker.reservations)
+                           if getattr(broker, "reservations", None) is not None else {})
+                update(state="acting", handoff=handoff)
+                # --no-block: systemd restarts this process after the call returns.
+                done = drain_runner.systemctl(["--no-block", "restart", rec["service"]])
+                if done.returncode != 0:
+                    update(state="failed", why=f"systemctl restart: {done.stderr.strip()[-300:]}")
+                return
+            drain_runner.run(rec, update)
+        except Exception as e:
+            update(state="failed", why=f"{type(e).__name__}: {e}")
+
+    def _drive_drains() -> None:
+        """Advance drains on their own: a drained drain with an action is carried out."""
+        while True:
+            time.sleep(float(os.environ.get("LIVESTACK_DRAIN_POLL_S", "1")))
+            try:
+                for rec in list(drain_store.records.values()):
+                    if rec["state"] in ("fencing", "drained"):
+                        rec = _drain_state(rec)
+                    if (rec["state"] == "drained" and rec.get("action")
+                            and rec["drain_id"] not in drain_workers):
+                        t = _threading.Thread(target=_act, args=(dict(rec),), daemon=True,
+                                              name=f"drain-{rec['drain_id']}")
+                        drain_workers[rec["drain_id"]] = t
+                        t.start()
+            except Exception as e:
+                print(f"[harmony] drain driver: {type(e).__name__}: {e}", flush=True)
+
+    _threading.Thread(target=_drive_drains, daemon=True, name="drain-driver").start()
 
     def _in_scope(rec: dict) -> List[tuple]:
         """Admissions in progress inside a drain's scope, as (kind, owner)."""
@@ -459,8 +516,35 @@ def build_app(broker: HostBroker):
                 raise HTTPException(404, f"no unit is served by node {target!r}")
         else:
             kinds = []
+        action = payload.get("action")
+        extra = {}
+        if action is not None:
+            if action not in _drain_actions.ACTIONS:
+                raise HTTPException(400, f"action must be one of {', '.join(_drain_actions.ACTIONS)}")
+            if scope == "unit":
+                raise HTTPException(400, "a unit drain has no service to act on; drain its node")
+            if scope == "broker":
+                if action != "restart":
+                    raise HTTPException(400, "a broker drain's only action is restart")
+                service = _own_service()
+            else:
+                peer = next((p for p in broker.peers
+                             if str(getattr(p, "base", "")).rstrip("/") == target.rstrip("/")), None)
+                service = ((getattr(peer, "_snap", None) or {}).get("service")
+                           if peer is not None else None)
+            if not service or not _drain_actions.valid_unit(service):
+                raise HTTPException(409, f"{target or 'this broker'} reports no systemd service to "
+                                         f"act on; drain without an action and act yourself")
+            extra = {"action": action, "service": service,
+                     "ready_timeout_s": float(payload.get("ready_timeout_s", 240))}
+            if action == "switch-release":
+                rel = payload.get("release") or {}
+                if not _drain_actions.valid_dropin(rel.get("name")) or not isinstance(rel.get("content"), str):
+                    raise HTTPException(400, "switch-release needs release {name: <x>.conf, content}")
+                extra["release"] = {"name": rel["name"], "content": rel["content"]}
         rec = drain_store.start(scope, target if scope != "broker" else None, kinds,
-                                str(payload.get("reason") or ""), deadline_s, payload.get("owner"))
+                                str(payload.get("reason") or ""), deadline_s, payload.get("owner"),
+                                **extra)
         owners = sorted({o for _, o in _in_scope(rec) if o})
         rec = drain_store.update(rec["drain_id"], notified=owners)
         print(f"[harmony] drain {rec['drain_id']} {scope} {target or ''} "
@@ -487,6 +571,8 @@ def build_app(broker: HostBroker):
             raise HTTPException(404, "unknown drain")
         if outcome not in ("done", "cancelled"):
             raise HTTPException(400, "outcome must be done or cancelled")
+        if rec["state"] in _drains.ACTING:
+            raise HTTPException(409, f"drain {drain_id} is {rec['state']}; it ends on its own")
         if rec["state"] in _drains.OPEN:
             rec = drain_store.update(drain_id, state=outcome)
             _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
