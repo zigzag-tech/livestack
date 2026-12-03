@@ -107,7 +107,9 @@ def resolve_device_id(host_id: str, explicit: Optional[str] = None,
         return f"{machine}/mlx0"
     except Exception:
         pass
-    return f"{host_id}/gpu0"
+    # The machine, like the branches above: 096328b4 moved them off `host_id` and missed this
+    # one, so nodes on a host without CUDA or MLX visible still split one device by name.
+    return f"{machine}/gpu0"
 
 
 def resolve_device_candidates(host_id: str, explicit: Optional[str] = None) -> list:

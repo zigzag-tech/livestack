@@ -164,9 +164,11 @@ def test_the_env_names_the_device_when_the_server_does_not(monkeypatch):
     assert run(go())["device_id"] == "h/from-env"
 
 
-def test_a_node_that_passes_nothing_keeps_the_legacy_id(monkeypatch):
-    """No behaviour change for a single-GPU node with no CUDA/MLX present."""
+def test_a_node_with_no_accelerator_is_the_machines_gpu0(monkeypatch):
+    """With no CUDA/MLX visible the id is still the MACHINE's (096328b4: a node's chosen
+    name is not device identity), here pinned by LIVESTACK_MACHINE_ID."""
     monkeypatch.delenv("LIVESTACK_DEVICE_ID", raising=False)
+    monkeypatch.setenv("LIVESTACK_MACHINE_ID", "h")
     from livestack_node.facade import resolve_device_id
     import builtins
     real_import = builtins.__import__
