@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import json
 import urllib.parse
+from pathlib import Path
 import os
 import sys
 import time
@@ -270,6 +271,13 @@ def _http_json(url: str, timeout: float = 5.0) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def _delete_json(url: str, timeout: float = 30.0) -> dict:
+    import urllib.request
+    req = urllib.request.Request(url, method="DELETE")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
 def _post_json(url: str, body: dict, timeout: float = 30.0) -> dict:
     import urllib.request
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
@@ -284,6 +292,7 @@ FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip()
 # Weight fetch (increment 5) serves and fetches only when this is "on"; nothing fetches on
 # its own even then (a fetch is asked for by hand).
 KEEP_WEIGHTS_EVERY_S = float(os.environ.get("LIVESTACK_KEEP_WEIGHTS_EVERY_S", "600"))
+STAGE_HUB = Path(os.environ.get("LIVESTACK_WEIGHT_STAGE_HUB") or os.path.expanduser("~/.cache/livestack/stage-hub"))
 WEIGHT_FETCH = os.environ.get("LIVESTACK_WEIGHT_FETCH", "off").strip().lower()
 # Free disk a fetch must leave on the cache's filesystem.
 WEIGHT_FETCH_MIN_FREE = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB", "20")) * 1e9
@@ -1194,12 +1203,14 @@ def build_app(broker: HostBroker):
                 marked = _keep_served_weights()
                 if marked:
                     print(f"[harmony] marked served weights kept: {marked}", flush=True)
+                if WEIGHT_FETCH == "on":
+                    healed = _heal_missing()
+                    if healed:
+                        print(f"[harmony] missing served weights: {healed}", flush=True)
             except Exception as e:
                 print(f"[harmony] keep-marking served weights failed: {e}", flush=True)
             time.sleep(KEEP_WEIGHTS_EVERY_S)
 
-    if getattr(broker, "catalog", None) is not None and KEEP_WEIGHTS_EVERY_S > 0:
-        _threading.Thread(target=_keep_loop, daemon=True, name="keep-served-weights").start()
 
     def _in_use_keys():
         models, roots = _served_here()
@@ -1271,7 +1282,7 @@ def build_app(broker: HostBroker):
             return m
         if not model:
             raise HTTPException(400, "model or root is required")
-        m = manifest(model, revision)
+        m = manifest(model, revision) or manifest(model, revision, hub=STAGE_HUB)
         if m is None:
             raise HTTPException(404, "this host has no cached snapshot of that model")
         return m
@@ -1283,8 +1294,111 @@ def build_app(broker: HostBroker):
         from .weights import open_file
         try:
             return FileResponse(open_file(model, revision, path))
-        except FileNotFoundError as e:
-            raise HTTPException(404, str(e))
+        except FileNotFoundError:
+            try:
+                return FileResponse(open_file(model, revision, path, hub=STAGE_HUB))
+            except FileNotFoundError as e:
+                raise HTTPException(404, str(e))
+
+    # STAGING FOR A PEER: download a model with THIS host's own credential into a staging cache
+    # that only fetches read, so a host whose login cannot read a gated repo pulls it from here
+    # and no token leaves its host (xc-tower-ubuntu 2026-12-04: its Hugging Face login had
+    # expired on the gated LocateAnything-3B; zz-tower0's still read it).
+    stage_jobs = FetchJobs()
+
+    @app.post("/harmony/weights/stage")
+    def stage_weights(payload: dict = Body(...)):
+        _weights_on()
+        from .weights import manifest
+        model, revision = str(payload.get("model") or ""), payload.get("revision")
+        if "/" not in model:
+            raise HTTPException(400, "model is required (org/name)")
+        if manifest(model, revision) or manifest(model, revision, hub=STAGE_HUB):
+            return {"state": "done", "model": model, "revision": revision}
+
+        def run(progress):
+            from huggingface_hub import snapshot_download
+            path = snapshot_download(model, revision=revision, cache_dir=str(STAGE_HUB))
+            return {"path": path}
+        return stage_jobs.start(f"{model}@{revision or 'main'}", run, 0)
+
+    @app.get("/harmony/weights/stage")
+    def stage_state(model: str, revision: Optional[str] = None):
+        job = stage_jobs.jobs.get(f"{model}@{revision or 'main'}")
+        if job is None:
+            raise HTTPException(404, "nothing staged for that model here")
+        return job
+
+    @app.delete("/harmony/weights/stage")
+    def stage_drop(model: str, revision: Optional[str] = None):
+        _weights_on()
+        import shutil as _sh
+        from .weights import repo_dir
+        _sh.rmtree(repo_dir(model, STAGE_HUB), ignore_errors=True)
+        stage_jobs.jobs.pop(f"{model}@{revision or 'main'}", None)
+        return {"dropped": True}
+
+    heal_pending: Dict[str, str] = {}      # unit_id -> peer base a stage was asked of
+
+    def _heal_missing():
+        """A served unit whose Hugging Face snapshot is not on this host is fetched again on
+        its own: from a fleet peer that has it, or else staged on a peer whose credential can
+        read it, fetched from there, and the staging dropped (OpenSpec 3.4b)."""
+        from .weights import snapshot
+        started = []
+        bases = [(e.split("=", 1)[1] if "=" in e else e).rstrip("/") for e in broker.link_peers]
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if not any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                continue
+            a = (r.get("identity") or {}).get("attributes") or {}
+            model, revision = a.get("model"), a.get("revision")
+            if not isinstance(model, str) or "/" not in model or isinstance(a.get("weights_path"), str):
+                continue
+            uid = r["unit_id"]
+            job = fetch_jobs.jobs.get(uid)
+            if snapshot(model, revision) is not None:
+                peer = heal_pending.pop(uid, None)
+                if peer and job and job.get("state") == "done":
+                    try:
+                        _delete_json(f"{peer}/harmony/weights/stage?model={urllib.parse.quote(model)}"
+                                     + (f"&revision={revision}" if revision else ""))
+                    except Exception:
+                        pass
+                continue
+            if job and job.get("state") == "running":
+                continue
+            q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
+            source = None
+            for base in bases:
+                try:
+                    _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=30)
+                    source = base
+                    break
+                except Exception:
+                    continue
+            if source:
+                try:
+                    out = _start_fetch(uid, {"from": source})
+                    started.append((model, source, out.get("started")))
+                except HTTPException as e:
+                    started.append((model, source, e.detail))
+                continue
+            if uid in heal_pending:
+                continue                      # a peer is staging it; fetch once it has it
+            for base in bases:
+                try:
+                    _post_json(f"{base}/harmony/weights/stage",
+                               {"model": model, "revision": revision}, timeout=30)
+                    heal_pending[uid] = base
+                    started.append((model, base, "staging"))
+                    break
+                except Exception:
+                    continue
+        return started
+
+    app.state.heal_missing = _heal_missing          # driven by the keep loop; tests call it
+    if getattr(broker, "catalog", None) is not None and KEEP_WEIGHTS_EVERY_S > 0:
+        _threading.Thread(target=_keep_loop, daemon=True, name="keep-served-weights").start()
 
     @app.post("/harmony/units/{unit_id}/fetch")
     def fetch_weights(unit_id: str, payload: dict = Body(...)):
@@ -1294,6 +1408,9 @@ def build_app(broker: HostBroker):
         LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB of disk. Runs in the background:
         GET the same path for its state."""
         _weights_on()
+        return _start_fetch(unit_id, payload)
+
+    def _start_fetch(unit_id: str, payload: dict):
         from .weights import (disk_room, fetch, fetch_path, manifest as local_manifest,
                               path_manifest as local_path_manifest, repo_dir)
         row, spec = _weights_of(unit_id)

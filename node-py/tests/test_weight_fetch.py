@@ -380,3 +380,59 @@ def test_served_weights_are_marked_kept_for_disk_cleaners(tmp_path):
     assert (repo / KEEP_MARKER).read_text().startswith("Harmony") and (root / KEEP_MARKER).exists()
     assert mark_kept([repo], "again") == []                      # idempotent
     assert not missing.exists()
+
+
+def _healing_broker(tmp_path, monkeypatch, src_has):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog
+    from test_hostd_admit_wait import _Broker
+    src = tmp_path / "src"
+    make_snapshot(src)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "dst"))
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_ms = "dst", {}
+    b.link_peers = ["src=http://src:8799"]
+    b.catalog = UnitCatalog()
+    b.catalog.observe([("m", Unit("m", {"vram_bytes": 1}, attributes={"class": "llm", "model": "org/m"}),
+                        "dst", "http://dst:1/livestack")])
+    asked = []
+
+    def http_json(url, timeout=5):
+        if "manifest" in url:
+            if not src_has:
+                raise OSError("404")
+            return weights.manifest("org/m", None, src)
+        return {"host": "src", "units": b.catalog.view()}
+    monkeypatch.setattr(hostd, "_http_json", http_json)
+    monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30: asked.append((url, body)) or {})
+    monkeypatch.setattr(weights.urllib.request, "urlopen", opener_for(src))
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 0.0)
+    app = hostd.build_app(b)
+    return app, TestClient(app), asked
+
+
+def test_a_served_units_missing_weights_are_fetched_again_from_a_peer_that_has_them(tmp_path, monkeypatch):
+    """OpenSpec 3.4b: a missing snapshot heals itself instead of failing every load
+    (xc-tower 2026-12-04: LocateAnything-3B reaped, every perception warm failed)."""
+    app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=True)
+    started = app.state.heal_missing()
+    assert started and started[0][:2] == ("org/m", "http://src:8799") and started[0][2] is True
+    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
+    for _ in range(100):
+        state = c.get(f"/harmony/units/{uid}/fetch").json()
+        if state["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert state["state"] == "done" and weights.snapshot("org/m", None) is not None
+    assert app.state.heal_missing() == [] and asked == []
+
+
+def test_when_no_peer_has_them_a_peer_is_asked_to_stage_them_with_its_own_credential(tmp_path, monkeypatch):
+    app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=False)
+    assert app.state.heal_missing() == [("org/m", "http://src:8799", "staging")]
+    assert asked == [("http://src:8799/harmony/weights/stage", {"model": "org/m", "revision": None})]
+    assert app.state.heal_missing() == []              # asked once; fetched when it appears
