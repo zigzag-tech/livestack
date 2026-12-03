@@ -2454,6 +2454,15 @@ class HostBroker:
         cap = getattr(peer, "capability", None)
         if cap is None:
             return self._capabilities.get(key)
+        # One probe per node at a time; everyone else gets the last known descriptor.
+        # 2026-12-03, xc-tower-ubuntu: a slow node's capability asked this broker's /fleet,
+        # every /fleet probed that node again, and all 40 worker threads ended up waiting on
+        # the same node; admissions and drains waited a minute or more.
+        probing = self.__dict__.setdefault("_capability_probing", set())
+        with self.__dict__.setdefault("_capability_probing_lock", threading.Lock()):
+            if key in probing:
+                return self._capabilities.get(key)
+            probing.add(key)
         try:
             got = cap()
         except Exception as e:
@@ -2463,6 +2472,8 @@ class HostBroker:
             # row must still say what this node is, and `state`/`last_error`
             # already say that it cannot be read right now.
             return self._capabilities.get(key)
+        finally:
+            probing.discard(key)
         self._capabilities[key] = got
         self._capability_at[key] = now
         self._capability_observed_at_ms[key] = int(time.time() * 1000)
