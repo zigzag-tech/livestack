@@ -11,6 +11,7 @@ from livestack_node import attach, counting, transport
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
+from .admission import deadline_wait_s
 from .admission import (LOCATEANYTHING_CUDA_UNIT, LOCATEANYTHING_MLX_UNIT,
                         broker_admission_payload)
 from .contract import PerceptionContractError
@@ -24,6 +25,8 @@ def _post_json(url: str, payload: dict, token: str | None = None, timeout: float
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    # The broker may hold an admission for its whole wait: never give up on it first.
+    timeout = max(timeout, float(payload.get("wait_s") or 0) + 60)
     target, path = transport.split_target(url)
     try:
         _status, _headers, raw = transport.dial(
@@ -112,7 +115,7 @@ def create_app():
         if required.get("backend") not in (None, backend_name):
             raise PerceptionContractError("unsupported", f"this node serves the {backend_name} backend", 422)
         result = _post_json(
-            f"{broker}/admit", broker_admission_payload(request["requestId"], owner, unit), broker_token,
+            f"{broker}/admit", broker_admission_payload(request["requestId"], owner, unit, wait_s=deadline_wait_s(request)), broker_token,
         )
         if not result.get("granted"):
             raise PerceptionContractError("unavailable", result.get("reason", "Harmony refused capacity"), 503, retryable=True)

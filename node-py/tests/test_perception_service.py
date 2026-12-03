@@ -121,3 +121,15 @@ def test_fastapi_treats_request_as_connection_state_not_query_parameter():
     response = asyncio.run(post())
     assert response.status_code == 200, response.text
     assert backend.calls == 1
+
+
+def test_a_perception_admission_carries_the_request_deadline_as_its_wait():
+    """xc-tower 2026-12-04: a grounding request with a 600 s deadline was refused at once
+    ("the planner could not place it") while GPU0 was briefly full."""
+    from livestack_node.perception.admission import deadline_wait_s
+    req = request()
+    assert "wait_s" not in broker_admission_payload("r", "histo")
+    req["limits"]["deadlineMs"] = 600_000
+    assert broker_admission_payload("r", "histo", wait_s=deadline_wait_s(req))["wait_s"] == 600.0
+    req["limits"]["deadlineMs"] = 10 ** 9
+    assert deadline_wait_s(req) == 3600.0

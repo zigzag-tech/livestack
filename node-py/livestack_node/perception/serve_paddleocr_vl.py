@@ -8,7 +8,7 @@ from livestack_node import attach, counting
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .admission import PADDLEOCR_VL_UNIT, broker_admission_payload
+from .admission import deadline_wait_s, PADDLEOCR_VL_UNIT, broker_admission_payload
 from .contract import PerceptionContractError
 from .paddleocr_vl import PaddleOcrVlAdapter, PaddleOcrVlRuntime
 from .serve import _post_json
@@ -66,7 +66,7 @@ def create_app():
             raise PerceptionContractError("unsupported", "worker serves text_detection and text_recognition", 422)
         result = _post_json(
             f"{broker}/admit",
-            broker_admission_payload(request["requestId"], owner, PADDLEOCR_VL_UNIT),
+            broker_admission_payload(request["requestId"], owner, PADDLEOCR_VL_UNIT, wait_s=deadline_wait_s(request)),
             broker_token)
         if not result.get("granted"):
             raise PerceptionContractError(
