@@ -13,7 +13,10 @@ two names on two hosts is one catalog row; a different quantization or revision 
 
 Each host broker keeps the catalog of its own host (`GET /harmony/units`), persisted so a
 unit stays listed while its node is down (with when it was last seen); `?scope=fleet`
-merges every linked host broker's catalog (`LIVESTACK_LINK_PEERS`).
+merges every linked host broker's catalog (`LIVESTACK_LINK_PEERS`). Units can also be
+DECLARED (`POST /harmony/units`, `UnitCatalog.declare`), on a host broker or the fleet
+broker, before any node serves them; `python -m livestack_node.unit_catalog --import`
+declares the units of existing process-node config files.
 """
 from __future__ import annotations
 
@@ -120,6 +123,41 @@ class UnitCatalog:
         except OSError:
             pass
 
+    def declare(self, decl: Mapping, by: str = "") -> dict:
+        """Declare a unit once (openspec 3.1): what it IS (``attributes`` with a ``class``,
+        ``engine``, ``engine_rev``), the ``names`` it is asked for by, and optionally a
+        footprint prior, a launch recipe (how a process node starts its worker) and host
+        requirements. A unit nodes already serve gets the declaration merged in; a declared
+        unit no node serves yet is listed with ``served_by`` empty, for placement and
+        catalog_node to start one from it."""
+        attrs = {k: v for k, v in dict(decl.get("attributes") or {}).items() if k not in NOT_IDENTITY}
+        if not attrs.get("class"):
+            raise ValueError("a declared unit needs attributes.class")
+        names = sorted({str(n) for n in decl.get("names") or [] if n})
+        if not names:
+            raise ValueError("a declared unit needs at least one name")
+        ident = {"attributes": attrs, "engine": str(decl.get("engine") or ""),
+                 "engine_rev": str(decl.get("engine_rev") or "")}
+        uid = unit_id(ident)
+        now = self._clock()
+        with self._lock:
+            row = self.rows.setdefault(uid, {"unit_id": uid, "identity": ident, "names": [],
+                                             "served_by": {}, "first_seen": now})
+            row["names"] = sorted(set(row["names"]) | set(names))
+            fp = {k: float(v) for k, v in dict(decl.get("footprint") or {}).items()}
+            if fp:
+                prior = row.get("footprint") or {}
+                row["footprint"] = {k: max(fp.get(k, 0.0), float(prior.get(k, 0.0)))
+                                    for k in set(fp) | set(prior)}
+                row.setdefault("footprint_source", "declared")
+            if decl.get("max_devices"):
+                row["max_devices"] = int(decl["max_devices"])
+            row["declared"] = {"at": now, "by": by,
+                               **{k: decl[k] for k in ("launch", "requires_host") if decl.get(k)}}
+            row.setdefault("last_seen", now)
+            self._save()
+            return dict(row)
+
     def view(self) -> list:
         with self._lock:
             return sorted((dict(r) for r in self.rows.values()),
@@ -146,3 +184,44 @@ def merge(catalogs: Iterable[list]) -> list:
             cur["last_seen"] = max(cur.get("last_seen", 0), r.get("last_seen", 0))
     return sorted(out.values(), key=lambda r: (r["identity"]["attributes"].get("class", ""),
                                                r["unit_id"]))
+
+
+def declaration_from_config(cfg: Mapping) -> list:
+    """Declarations for the units of a process-node config file (its rows and launch)."""
+    from .process_node import launch_recipe
+    out = []
+    for row in cfg.get("units") or []:
+        attrs = dict(row.get("attributes") or {})
+        if not attrs.get("class"):
+            continue
+        out.append({"names": [row["kind"]], "attributes": attrs, "engine": row.get("engine") or "",
+                    "engine_rev": row.get("engine_rev") or "",
+                    "footprint": dict(row.get("footprint") or {}) if isinstance(row.get("footprint"), dict)
+                    else {"vram_bytes": float(row.get("footprint") or 0)},
+                    "max_devices": row.get("max_devices"), "launch": launch_recipe(cfg)})
+    return out
+
+
+def main(argv=None) -> int:
+    """python -m livestack_node.unit_catalog --import <config.json>... --broker URL"""
+    import argparse
+    import urllib.request
+    ap = argparse.ArgumentParser(description="Declare the units of process-node config files.")
+    ap.add_argument("--import", dest="files", nargs="+", required=True)
+    ap.add_argument("--broker", default="http://127.0.0.1:8799")
+    a = ap.parse_args(argv)
+    n = 0
+    for f in a.files:
+        for decl in declaration_from_config(json.loads(Path(f).read_text())):
+            req = urllib.request.Request(a.broker.rstrip("/") + "/harmony/units",
+                                         data=json.dumps(decl).encode(),
+                                         headers={"content-type": "application/json"}, method="POST")
+            row = json.loads(urllib.request.urlopen(req, timeout=30).read())
+            print(f"{f}: {decl['names']} -> {row['unit_id']}")
+            n += 1
+    print(f"declared {n} unit(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

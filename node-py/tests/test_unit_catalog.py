@@ -74,3 +74,46 @@ def test_the_endpoint_lists_this_host_and_merges_linked_hosts(monkeypatch):
     fleet = c.get("/harmony/units?scope=fleet").json()
     assert fleet["hosts"] == ["whitby", "leaky"] and fleet["unreachable"][0]["host"] == "down"
     assert [r["names"] for r in fleet["units"]] == [["inkling", "inkling_mini"]]
+
+
+def test_a_declared_unit_is_listed_before_any_node_serves_it_and_merges_when_one_does(tmp_path):
+    """openspec 3.1: a unit is declared once; the catalog lists it, then nodes join it."""
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog, unit_id, identity_of
+    cat = UnitCatalog(tmp_path / "c.json")
+    row = cat.declare({"names": ["qwen_image_2512"], "attributes": {"class": "imagegen", "model": "Qwen/Qwen-Image-2512"},
+                       "footprint": {"vram_bytes": 20.5e9}, "launch": {"kind": "imagegen", "argv": ["py"]}}, by="ops")
+    assert row["served_by"] == {} and row["footprint_source"] == "declared" and row["declared"]["by"] == "ops"
+    u = Unit("qwen_image_2512", {"vram_bytes": 21e9}, attributes={"class": "imagegen", "model": "Qwen/Qwen-Image-2512"})
+    assert unit_id(identity_of(u)) == row["unit_id"]
+    cat.observe([("qwen_image_2512", u, "xc", "http://xc:8210/livestack")])
+    merged = next(r for r in cat.view() if r["unit_id"] == row["unit_id"])
+    assert merged["declared"]["launch"]["kind"] == "imagegen" and "xc|http://xc:8210/livestack" in merged["served_by"]
+    assert merged["footprint"]["vram_bytes"] == 21e9                  # the larger figure
+    import pytest
+    with pytest.raises(ValueError):
+        cat.declare({"names": ["x"], "attributes": {}})
+    assert UnitCatalog(tmp_path / "c.json").view()[0]["declared"]["by"] == "ops"   # kept
+
+
+def test_the_endpoint_and_the_importer_declare_units(tmp_path, monkeypatch):
+    import json
+    import pytest
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.unit_catalog import UnitCatalog, declaration_from_config
+    from test_hostd_admit_wait import _Broker
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_peers, b.link_ms = "fleet", [], {}
+    b.catalog = UnitCatalog()
+    c = TestClient(hostd.build_app(b))
+    cfg = {"host_id": "xc", "node_id": "xc:8217", "kind": "imagegen", "port": 8217, "worker_port": 28217,
+           "argv": ["py", "-m", "w"], "cwd": "/w", "env": {}, "default_unit": "flux",
+           "units": [{"kind": "flux", "footprint": {"vram_bytes": 38e9}, "attributes": {"class": "imagegen"}},
+                     {"kind": "bare", "footprint": {"vram_bytes": 1}}]}
+    decls = declaration_from_config(cfg)
+    assert [d["names"] for d in decls] == [["flux"]] and decls[0]["launch"]["worker_port"] == 28217
+    r = c.post("/harmony/units", json=decls[0]).json()
+    assert r["names"] == ["flux"] and c.get("/harmony/units").json()["units"][0]["unit_id"] == r["unit_id"]
+    assert c.post("/harmony/units", json={"names": ["x"], "attributes": {}}).status_code == 400
