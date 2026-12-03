@@ -801,6 +801,14 @@ can fence the node at its host broker while it waits, so new work stops arriving
 
 The node drain is closed `done` after the restart answers, `cancelled` on any other exit.
 
+Or hand the whole restart to the broker (2026-12-03, the default now for process nodes):
+
+    harmony-llm-safe-restart --broker-acts http://127.0.0.1:8799 --node-url http://100.64.0.18:8210/livestack
+
+It opens a drain with action `restart`. The broker fences the node, waits for its work,
+restarts the service and verifies it. The client only prints the states and exits 0 on
+`done`.
+
 A node never asks the broker's `/fleet` (2026-12-03). `/fleet` probes every node's
 capability, and a process-node facade's capability asked `/fleet` whether its card was
 under an exclusive lease: on xc-tower-ubuntu the two fed each other until every broker

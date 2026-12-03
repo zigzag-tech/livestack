@@ -27,6 +27,10 @@ cut a FLUX painting on 2026-12-02.
 node drain, closed `done` after the restart, `cancelled` otherwise). It works for
 process-node facades too: they report a unit `busy` instead of a queue.
 
+`--broker-acts BROKER --node-url URL` hands the whole restart to the node's host broker (a
+drain with action restart: fence, wait for the node's work, restart its service, verify) and
+reports what it says. This is the default way to restart a process node now.
+
 Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart failed.
 """
 import argparse
@@ -188,9 +192,14 @@ def main(argv=None) -> int:
                          "(a node drain, e.g. http://127.0.0.1:8799); needs --node-url")
     ap.add_argument("--node-url", default=None,
                     help="the node's URL as its broker knows it (e.g. http://100.64.0.18:8210/livestack)")
+    ap.add_argument("--broker-acts", default=None, metavar="BROKER",
+                    help="have the node's host broker drain, restart and verify it (a drain with "
+                         "action restart); needs --node-url. The broker reports done/failed.")
     a = ap.parse_args(argv)
     if a.broker:
         return restart_broker(a)
+    if a.broker_acts:
+        return restart_by_broker(a)
     if not 0 <= a.wait_s <= MAX_WAIT_S:
         print(f"safe-restart: --wait-s must be between 0 and {MAX_WAIT_S:g}", file=sys.stderr)
         return 2
@@ -270,6 +279,52 @@ def _restart_node(a) -> int:
             time.sleep(1.0)
     print(f"safe-restart: restarted but /health did not answer within {a.ready_timeout_s:g}s",
           file=sys.stderr)
+    return 2
+
+
+def restart_by_broker(a) -> int:
+    """The drain client (openspec 2.5): the broker fences the node, waits for its work to
+    finish, restarts its service, verifies it and closes the drain. This only asks and waits."""
+    if not a.node_url:
+        print("safe-restart: --broker-acts needs --node-url", file=sys.stderr)
+        return 2
+    if a.check:
+        print("safe-restart: --check is not used with --broker-acts (the broker checks)", file=sys.stderr)
+        return 2
+    try:
+        rec = open_drain(a.broker_acts, {"scope": "node", "target": a.node_url, "action": "restart",
+                                         "reason": f"restart {a.unit}",
+                                         "deadline_s": max(1.0, min(3600.0, a.wait_s or 600.0)),
+                                         "ready_timeout_s": a.ready_timeout_s})
+    except urllib.error.HTTPError as e:
+        print(f"safe-restart: REFUSED by the broker: HTTP {e.code} {e.read()[:300].decode(errors='replace')}",
+              file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as e:
+        print(f"safe-restart: REFUSED, could not open a drain: {e}", file=sys.stderr)
+        return 2
+    print(f"safe-restart: the broker drains {a.node_url} (drain {rec['drain_id']}, service "
+          f"{rec.get('service')})", flush=True)
+    end = time.monotonic() + (a.wait_s or 600.0) + a.ready_timeout_s + 120
+    last = None
+    while time.monotonic() < end:
+        try:
+            rec = _get(a.broker_acts, f"/harmony/drain/{rec['drain_id']}", 30.0)
+        except (OSError, ValueError):
+            time.sleep(a.poll_s)
+            continue
+        if rec["state"] != last:
+            last = rec["state"]
+            print(f"safe-restart: {last}" + (f" ({rec.get('node_busy')})" if rec.get("node_busy") else ""),
+                  flush=True)
+        if rec["state"] == "done":
+            return 0
+        if rec["state"] in ("failed", "rolled_back", "timeout", "interrupted", "cancelled"):
+            print(f"safe-restart: {rec['state']}: {rec.get('why') or rec.get('blocked_by') or ''}",
+                  file=sys.stderr)
+            return 3 if rec["state"] == "timeout" else 2
+        time.sleep(a.poll_s)
+    print("safe-restart: the broker did not finish in time; the drain stays the broker's", file=sys.stderr)
     return 2
 
 

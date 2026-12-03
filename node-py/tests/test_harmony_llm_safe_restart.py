@@ -155,3 +155,18 @@ def test_a_fenced_restart_drains_the_node_at_its_broker_and_closes_the_drain(nod
     node.facade_in_flight = 1                      # busy: refused, and the fence is lifted
     assert _run(node, tmp_path, *fence) == (3, False)
     assert calls[-1] == ("DELETE", "http://broker/harmony/drain/n1?outcome=cancelled")
+
+
+def test_the_broker_can_carry_out_the_whole_restart(monkeypatch):
+    """openspec 2.5: safe_restart only asks the broker and reports what it says."""
+    asked = []
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: asked.append(body) or
+                        {"drain_id": "d1", "state": "fencing", "service": "n.service"})
+    states = iter(["fencing", "acting", "verifying", "done"])
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states)})
+    assert sr.main(["--broker-acts", "http://b", "--node-url", "http://n:1/livestack", "--unit", "n",
+                    "--poll-s", "0"]) == 0
+    assert asked[0]["action"] == "restart" and asked[0]["target"] == "http://n:1/livestack"
+    states = iter(["fencing", "rolled_back"])
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states), "why": "x"})
+    assert sr.main(["--broker-acts", "http://b", "--node-url", "http://n:1/livestack", "--poll-s", "0"]) == 2
