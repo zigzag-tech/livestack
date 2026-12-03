@@ -20,7 +20,8 @@ harmony_extraction_execution = "livestack_node.decisions.vllm_extraction_endpoin
 facade = ["fastapi>=0.100"]
 # The broker daemon (`python -m livestack_node.hostd`) serves the facade itself.
 broker = ["fastapi>=0.100", "uvicorn>=0.20"]
-dev = ["pytest>=7", "fastapi>=0.100", "httpx>=0.24", "jsonschema>=4"]
+# websockets: process_node proxies websocket sessions (its tests open real ones).
+dev = ["pytest>=7", "fastapi>=0.100", "httpx>=0.24", "jsonschema>=4", "websockets>=12"]
 # Typed-decision extras are mutually exclusive install surfaces. CUDA must not
 # pull MLX; Mac/MLX must not pull PyTorch or a CUDA runtime. Model artifact
 # hashes are pinned at qualification, not by these extras.

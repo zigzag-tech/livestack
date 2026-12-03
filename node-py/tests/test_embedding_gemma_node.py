@@ -16,6 +16,7 @@ import pytest
 pytest.importorskip("livestack_node")
 pytest.importorskip("fastapi")
 httpx = pytest.importorskip("httpx")
+pytest.importorskip("numpy")  # the embedding extra, not a core dep
 
 from livestack_node.embedding import serve_gemma  # noqa: E402
 
