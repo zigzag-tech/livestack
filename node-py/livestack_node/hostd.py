@@ -1156,6 +1156,11 @@ def build_app(broker: HostBroker):
             here = [v.get("launch") for r in (broker.catalog.view() if broker.catalog else [])
                     for v in (r.get("served_by") or {}).values()
                     if v.get("host") == broker.host_id and (v.get("launch") or {}).get("kind") == kind]
+        if not here and kind:
+            # The nodes' own live reports: a node whose units carry no attributes is not in the
+            # catalog, but it still says how it runs (xc-mac-studio's polytts, 2026-12-03).
+            here = [(getattr(p, "_snap", None) or {}).get("launch") for p in broker.peers
+                    if ((getattr(p, "_snap", None) or {}).get("launch") or {}).get("kind") == kind]
         cwd = next((l.get("cwd") for l in here if l and l.get("cwd")), None)
         return os.path.join(cwd, weights_path) if cwd else None
 
