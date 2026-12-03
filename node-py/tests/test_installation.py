@@ -50,3 +50,42 @@ def test_one_installation_on_two_cards_is_one_producer():
         == a["installationDigest"]
     full = hashlib.sha256(json.dumps(PINNED, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert configuration_sha256(PINNED) == full          # pinned: unchanged, the whole config
+
+
+def test_a_materialized_config_is_the_same_producer_as_its_template_on_any_card():
+    """The process node writes, per start, the template with the card it assigned, for a
+    worker that only reads pinned configs (drama3's installed polytts)."""
+    from livestack_node.installation import configuration_sha256
+    t = card_agnostic({**PINNED, "sourceIdentity": {"commit": "ee73", "harmonyCommit": "old",
+                                                     "runtimeAssetArchiveSha256": "a"}})
+    on0 = {**t, "cudaVisibleDevice": GPU0, "deviceId": "x/4bac2869", "assignedFrom": t["installationDigest"]}
+    on1 = {**t, "cudaVisibleDevice": GPU1, "deviceId": "x/a46c4c2e", "assignedFrom": t["installationDigest"]}
+    upgraded = {**on1, "sourceIdentity": {**t["sourceIdentity"], "harmonyCommit": "new",
+                                          "runtimeAssetArchiveSha256": "b"}}
+    assert configuration_sha256(t) == configuration_sha256(on0) == configuration_sha256(on1) \
+        == configuration_sha256(upgraded)
+    native = {**on1, "sourceIdentity": {**t["sourceIdentity"], "commit": "other"}}
+    assert configuration_sha256(native) != configuration_sha256(t)    # a native change is a new producer
+
+
+def test_the_process_node_materializes_the_assigned_card(tmp_path, monkeypatch):
+    import json
+    from livestack_node import process_node
+    from livestack_node.process_node import ProcessNode
+    monkeypatch.setenv("LIVESTACK_MACHINE_ID", "xc-tower-ubuntu")
+    monkeypatch.setattr(process_node.subprocess, "run", lambda *a, **k: type(
+        "R", (), {"stdout": f"{GPU0}, 24576, 24000\n{GPU1}, 24576, 1000\n"})())
+    template = tmp_path / "worker.json"
+    template.write_text(json.dumps(card_agnostic(PINNED)))
+    n = ProcessNode(dict(host_id="xc-tower-ubuntu-polytts-drama3", node_id="x:1", kind="polytts",
+                         device_candidates="auto", port=0, worker_port=1, argv=["true"], env={},
+                         default_unit="d", units=[{"kind": "d", "footprint": {"vram_bytes": 1}}],
+                         footprints_file="/nonexistent/fp.jsonl",
+                         assigned_worker_config={"template": str(template),
+                                                 "env": "POLYTTS_MANAGED_JOBS_CONFIG"}))
+    n.devices = ("xc-tower-ubuntu/4bac2869",)
+    env = n.assigned_worker_config()
+    written = json.loads(open(env["POLYTTS_MANAGED_JOBS_CONFIG"]).read())
+    assert written["cudaVisibleDevice"] == GPU0 and written["deviceId"] == "xc-tower-ubuntu/4bac2869"
+    assert written["assignedFrom"] == card_agnostic(PINNED)["installationDigest"]
+    bind_device(card_agnostic(PINNED), GPU0, GPU0)      # the template itself still verifies

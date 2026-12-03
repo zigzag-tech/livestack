@@ -33,13 +33,29 @@ def installation_digest(config: Mapping) -> str:
                                      ensure_ascii=False).encode()).hexdigest()
 
 
+# What Harmony's own revision changes in a source identity without changing what produces a
+# take (tts/jobs.py already lets retained history cross exactly these two).
+HARMONY_ONLY_SOURCE = ("harmonyCommit", "runtimeAssetArchiveSha256")
+# Set by the process node in the config it materializes for one start of a card-agnostic
+# installation (process_node `assigned_worker_config`): the installation digest it came from.
+ASSIGNED_FROM = "assignedFrom"
+
+
 def configuration_sha256(config: Mapping) -> str:
     """The configuration a job receipt names its producer by. Pinned: the whole config, as
-    before. Card-agnostic: everything but the device identity (the installation digest), so the
-    same installation on two cards, or two hosts, is ONE producer and its takes are the same
-    takes (histo's voice stage keys cached takes by this and refuses to mix producers)."""
-    if config.get("cudaVisibleDevice") == ASSIGNED:
-        return installation_digest(config)
+    before. Card-agnostic (a template saying "assigned", or a config the process node
+    materialized from one for the card it assigned): everything but the device identity and
+    Harmony's own revision, so the same installation on two cards, two hosts, or after a
+    Harmony upgrade is ONE producer and its takes are the same takes (histo's voice stage keys
+    cached takes by this and refuses to mix producers)."""
+    if config.get("cudaVisibleDevice") == ASSIGNED or config.get(ASSIGNED_FROM):
+        body = {k: v for k, v in config.items()
+                if k not in DEVICE_FIELDS and k not in (DIGEST_FIELD, ASSIGNED_FROM)}
+        source = body.get("sourceIdentity")
+        if isinstance(source, Mapping):
+            body["sourceIdentity"] = {k: v for k, v in source.items() if k not in HARMONY_ONLY_SOURCE}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False).encode()).hexdigest()
     return hashlib.sha256(json.dumps(dict(config), sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
 

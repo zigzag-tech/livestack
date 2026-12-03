@@ -578,13 +578,49 @@ class ProcessNode:
                 'LIVESTACK_DEVICE_BUDGETS': json.dumps(
                     {d: dict((budgets or {}).get(d) or {}) for d in devices})}
 
+    def assigned_worker_config(self):
+        """`{env var: path}` of the worker config materialized for this start, or {}.
+
+        A card-agnostic installation keeps its config as a template with
+        `"cudaVisibleDevice": "assigned"` (livestack_node.installation). A worker that only
+        knows pinned configs (drama3's installed polytts) refuses any card its config does not
+        name, so for each start this writes the template with the card the plan assigned
+        (`cudaVisibleDevice`, `deviceId`) and `assignedFrom` (the template's digest), and points
+        the worker's config variable at that copy. Its job receipts still name one producer
+        for every card (installation.configuration_sha256). Config:
+        `assigned_worker_config: {"template": PATH, "env": "POLYTTS_MANAGED_JOBS_CONFIG"}`."""
+        spec = self.config.get('assigned_worker_config')
+        if not spec:
+            return {}
+        if self.cards is None or len(self.devices) != 1:
+            raise RuntimeError('assigned_worker_config needs device_candidates and one card')
+        template = json.loads(Path(spec['template']).read_text())
+        if template.get('cudaVisibleDevice') != 'assigned':
+            raise RuntimeError('assigned_worker_config template must say cudaVisibleDevice "assigned"')
+        body = {k: v for k, v in template.items()
+                if k not in ('cudaVisibleDevice', 'deviceId', 'installationDigest')}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':'),
+                                           ensure_ascii=False).encode()).hexdigest()
+        if template.get('installationDigest') != digest:
+            raise RuntimeError('assigned_worker_config template digest does not match it')
+        device = self.devices[0]
+        out = {**template, 'cudaVisibleDevice': self.cards[device]['uuid'], 'deviceId': device,
+               'assignedFrom': digest}
+        path = Path(spec['template']).with_name(
+            Path(spec['template']).stem + '.assigned-' + device.rsplit('/', 1)[-1] + '.json')
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False) + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return {spec['env']: str(path)}
+
     async def _start(self, budgets=None):
         if self._alive():
             return
         if self.process is not None:
             await self._stop()
         env = {**os.environ, **self.config.get('env', {}),
-               **self.card_env(self.devices, budgets),
+               **self.card_env(self.devices, budgets), **self.assigned_worker_config(),
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
                'POLYASR_WARM_ON_START': '0', 'POLYTTS_WARM_ON_START': '0',
                'HARMONY_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
