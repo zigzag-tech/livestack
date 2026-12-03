@@ -90,6 +90,9 @@ Config via env:
                          timed on the reconcile loop and its own `links` row is
                          collected, so the fleet holds a measured MATRIX rather
                          than one broker's star. Unmeasured pairs have no opinion.
+    LIVESTACK_FLEET_BROKERS_FILE  one fleet list of `host_id=url` lines, the same on every
+                         host (default /etc/livestack/fleet-brokers), joined to
+                         LIVESTACK_LINK_PEERS; re-read when it changes; own line skipped.
     LIVESTACK_RELAYS     JSON of relay vantage points the fleet cannot measure
                          itself: {"<id>": {"region": "na", "links": {"<host>":
                          <ms>}}}. A caller with no links row ranks from
@@ -1002,12 +1005,30 @@ def build_app(broker: HostBroker):
                 answer = (place_here(unit_id, body) if bases.get(host, "") is None and host == broker.host_id
                           else _post_json(f"{bases[host]}/harmony/units/{unit_id}/place", body))
             except Exception as e:
-                answer = {"placed": False, "host": host, "refusal": f"unreachable: {e}"[:200]}
+                gap = _fleet_gap(host, e)
+                answer = {"placed": False, "host": host, "gap": gap["gap"],
+                          "refusal": f"{gap['gap']}: {gap['error']}"[:200]}
             tried.append(answer)
             if answer.get("placed"):
                 return {"placed": True, "host": host, "answer": answer, "tried": tried}
         return {"placed": False, "tried": tried,
                 "refusal": "no host took it" if tried else "no host fits it now"}
+
+    fleet_gaps_logged = set()
+
+    def _fleet_gap(host, e):
+        """A linked broker this host cannot see through, NAMED: `old-build` when it answers
+        404 (a build before the fleet endpoints, e.g. zz-tower0 and xc-mac-studio on
+        2026-12-02), `unreachable` otherwise. Logged once per host and kind, and returned in
+        every fleet view's `unreachable`, so a partial fleet view never reads as the fleet."""
+        old = getattr(e, "code", None) == 404
+        gap = {"host": host, "gap": "old-build" if old else "unreachable",
+               "error": ("its broker predates the fleet endpoints (HTTP 404); upgrade it"
+                         if old else str(e)[:200])}
+        if (host, gap["gap"]) not in fleet_gaps_logged:
+            fleet_gaps_logged.add((host, gap["gap"]))
+            print(f"[fleet] view gap: {host} {gap['gap']}: {gap['error']}", flush=True)
+        return gap
 
     @app.get("/harmony/placement")
     def placement_dry_run(unit_id: str):
@@ -1040,7 +1061,7 @@ def build_app(broker: HostBroker):
             try:
                 adverts.append(_http_json(base.rstrip("/") + "/harmony/capacity", timeout=5))
             except Exception as e:
-                unreachable.append({"host": named or base, "error": str(e)[:200]})
+                unreachable.append(_fleet_gap(named or base, e))
         return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
 
     @app.get("/harmony/units")
@@ -1060,7 +1081,7 @@ def build_app(broker: HostBroker):
                 catalogs.append(doc.get("units") or [])
                 hosts.append(doc.get("host") or named or base)
             except Exception as e:
-                unreachable.append({"host": named or base, "error": str(e)[:200]})
+                unreachable.append(_fleet_gap(named or base, e))
         return {"scope": "fleet", "hosts": hosts, "unreachable": unreachable,
                 "units": merge(catalogs)}
 

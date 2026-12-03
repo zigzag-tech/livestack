@@ -50,3 +50,8 @@ _ENGINES_ROOT = os.path.join(
     "examples", "harmony-llm")
 if _ENGINES_ROOT not in sys.path:
     sys.path.insert(0, _ENGINES_ROOT)
+
+
+# And for the fleet broker list (hostbroker.link_peers): it defaults to
+# /etc/livestack/fleet-brokers, which on a fleet host is the real fleet.
+os.environ.setdefault("LIVESTACK_FLEET_BROKERS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-brokers-for-tests"))

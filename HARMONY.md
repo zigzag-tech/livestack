@@ -2492,6 +2492,18 @@ host that does not serve the unit (its weights are not there) refuses. `POST
 host in order until one takes it, but only with `LIVESTACK_FLEET_PLACEMENT=on`; otherwise
 (the default) it returns the ranking and places nothing.
 
+Which hosts a fleet view sees (2026-12-03): every linked broker in `LIVESTACK_LINK_PEERS`
+plus one fleet list shared by all hosts, `LIVESTACK_FLEET_BROKERS_FILE` (default
+`/etc/livestack/fleet-brokers`, `host_id=url` lines; the source is xc-setup
+`config/harmony/fleet-brokers`, copied out by `scripts/harmony-fleet-brokers-sync.sh`).
+The file is re-read when it changes and a broker skips its own line, so a host joins by one
+line and a sync, with no restart. Per-host link lists went stale: xc-tower-ubuntu linked only
+zz-tower0 and xc-mac-studio, both on builds without the fleet endpoints, and a 5.6 h
+placement dry run from it ranked xc-tower-ubuntu against itself alone. A linked broker a
+view cannot see through is now a named gap in that view's `unreachable` (`"gap":
+"old-build"` on HTTP 404, otherwise `"unreachable"`), logged once per host as
+`[fleet] view gap`, so a partial view never reads as the whole fleet.
+
 ## Exclusive runs (ported from the zz-tower0 broker build, 2026-12-02)
 
 `python -m livestack_node.exclusive_run --device-id <card> --owner <who> -- <command>` takes

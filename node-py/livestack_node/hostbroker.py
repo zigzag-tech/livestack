@@ -544,7 +544,8 @@ class HostBroker:
         # to the other hosts and publishes it; the fleet broker collects them all.
         # `link_ms` is this broker's own row; `peer_links` is everyone else's.
         # An unmeasured pair has NO OPINION rather than a default.
-        self.link_peers: List[str] = []
+        self._link_peers: List[str] = []
+        self._fleet_file_seen: Tuple[float, List[str]] = (-1.0, [])
         self.link_ms: Dict[str, float] = {}
         self.peer_links: Dict[str, Dict[str, float]] = {}
         self.host_id: Optional[str] = None
@@ -2740,6 +2741,48 @@ class HostBroker:
         if self.ledger is None:
             return
         self.ledger.append(decision)
+
+    # THE OTHER HOST BROKERS: LIVESTACK_LINK_PEERS plus one fleet list every host shares.
+    #
+    # Each host's own LIVESTACK_LINK_PEERS went stale as hosts joined: on 2026-12-02
+    # xc-tower-ubuntu linked only zz-tower0 and xc-mac-studio, so its fleet views (and a
+    # 5.6 h placement dry-run record) never saw zz-whitby or zz-leaky. The fleet list
+    # (`LIVESTACK_FLEET_BROKERS_FILE`, default /etc/livestack/fleet-brokers: one
+    # `host_id=url` per line, `#` comments) is the same file on every host, re-read when it
+    # changes, so a host joins by editing one list and no broker restarts. A broker skips
+    # its own line.
+    @property
+    def link_peers(self) -> List[str]:
+        out, seen = [], set()
+        for entry in list(getattr(self, "_link_peers", [])) + self._fleet_file_entries():
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            base = base.strip().rstrip("/")
+            key = (named or base).strip()
+            if not base or key in seen or (named and named.strip() == getattr(self, "host_id", None)):
+                continue
+            seen.add(key)
+            out.append(f"{named.strip()}={base}" if named else base)
+        return out
+
+    @link_peers.setter
+    def link_peers(self, value: List[str]) -> None:
+        self._link_peers = list(value)
+
+    def _fleet_file_entries(self) -> List[str]:
+        path = os.environ.get("LIVESTACK_FLEET_BROKERS_FILE", "/etc/livestack/fleet-brokers")
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            return []
+        seen = getattr(self, "_fleet_file_seen", (-1.0, []))
+        if mtime != seen[0]:
+            try:
+                with open(path) as fh:
+                    lines = [l.split("#", 1)[0].strip() for l in fh]
+            except OSError:
+                return seen[1]
+            seen = self._fleet_file_seen = (mtime, [l for l in lines if l])
+        return seen[1]
 
     def _emit_transition(self, rec, old_state: str, new_state: str) -> None:
         """One `observe` record per membership TRANSITION — never per tick.
