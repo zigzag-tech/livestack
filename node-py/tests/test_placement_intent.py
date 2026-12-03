@@ -72,8 +72,13 @@ def test_a_refusal_moves_on_to_the_next_host(monkeypatch):
     remote_ad = {"host": "b", "engines": ["vllm"], "hosts": {},
                  "cards": [{"device": "b/0", "free": {"vram_bytes": 15 * GB}}]}
 
+    # b serves the unit too (a host with room that serves no node for it is not a fit)
+    remote = UnitCatalog()
+    remote.observe([("llm", Unit("llm", {"vram_bytes": 10 * GB}, engine="vllm",
+                                 attributes={"class": "llm"}), "b", "http://b:9000/livestack")])
+
     def get(url, timeout=5):
-        return {"host": "b", "units": []} if "/units" in url else remote_ad
+        return {"host": "b", "units": remote.view()} if "/units" in url else remote_ad
     monkeypatch.setattr(hostd, "_http_json", get)
     sent = []
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0:

@@ -2485,6 +2485,18 @@ other host with why not (no engine, no card its broker places on, no layout with
 the unit's figure for that layout, not enough host RAM). It asks no host to evict and
 places nothing; placement intents and the host's own refusals come next.
 
+A host fits only if a node there already serves the unit (2026-12-03). A host with room but
+no node for the unit gets `room: true` and its cost with a fetch, not a fit. A process unit
+names no engine, so before this the engine check never refused it: a three-host dry run
+from zz-leaky (2026-12-03, 488 rankings over 4.3 h) ranked xc-mac-studio's MLX card first
+for CUDA perception units, and zz-leaky, which serves none of them, first for sensenova
+16 times. Among hosts that serve a unit, the record's choices held: inkling_mini went to
+zz-whitby or zz-leaky (both serve it), FLUX and flash_next only ever to xc-tower-ubuntu,
+the one host that serves them. So placement could not have avoided their swaps there: that
+needs their weights and a node on a second host. First real placement, by hand, the same
+day: `POST /harmony/units/<inkling_mini_long>/place` on zz-leaky, granted, loaded (29.8 GB)
+and served a request.
+
 Placement intents (increment 4): `POST /harmony/units/<id>/place` asks THIS host's planner
 to make the unit resident; it is granted or refused with the planner's own reason, and a
 host that does not serve the unit (its weights are not there) refuses. `POST
