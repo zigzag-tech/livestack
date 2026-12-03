@@ -224,3 +224,43 @@ async def test_a_worker_that_does_not_answer_in_time_is_a_named_504(monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/v1/tts/jobs/j/artifacts/audio.wav")
     assert r.status_code == 504 and "proxy_timeout_s" in r.text and not n.holds
+
+
+@pytest.mark.anyio
+async def test_a_worker_that_admits_its_own_work_is_started_not_admitted(monkeypatch):
+    """xc-tower 2026-12-04: the perception service routes OCR requests to other nodes; the
+    facade admitting its default unit for each request warmed (and, with the snapshot missing,
+    failed) a model those requests never use."""
+    n = speech_node([{"kind": "ground_locateanything", "footprint": {"vram_bytes": 1}}])
+    n.config["worker_admits"] = True
+    started = []
+
+    async def post(url, json=None, headers=None, timeout=None):
+        raise AssertionError("a worker_admits request must not be admitted by the facade")
+    monkeypatch.setattr(n.http, "post", post)
+    alive = {"v": False}
+    monkeypatch.setattr(n, "_alive", lambda: alive["v"])
+
+    async def start(budgets=None):
+        started.append(1)
+        alive["v"] = True
+    monkeypatch.setattr(n, "_start", start)
+
+    class Streamed:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self):
+            yield b'{"outcome": "ok"}'
+
+        async def aclose(self):
+            pass
+
+    async def send(req, stream=True):
+        return Streamed()
+    monkeypatch.setattr(n.http, "send", send)
+    app = create_app(n)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/v1/perception", content=b'{"requirements": {"model": "zai-org/GLM-OCR"}}',
+                         headers={"content-type": "application/json"})
+    assert r.status_code == 200 and started == [1] and not n.holds
