@@ -267,7 +267,7 @@ def create_app(models: Optional[List[str]] = None, *, model_dirs: Optional[Dict[
 def main():
     import uvicorn
     port = int(os.environ.get("HARMONY_EMBED_PORT", "8220"))
-    uvicorn.run(create_app(port=port), host="0.0.0.0", port=port, workers=1)
+    uvicorn.run(create_app(port=port), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=port, workers=1)
 
 
 if __name__ == "__main__":

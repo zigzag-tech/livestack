@@ -375,7 +375,7 @@ def main():
     config = json.loads(Path(os.environ["HARMONY_MUSIC_CONFIG"]).read_text())
     if config["cudaVisibleDevice"] != "assigned":   # assigned: the process node set it
         os.environ["CUDA_VISIBLE_DEVICES"] = config["cudaVisibleDevice"]
-    uvicorn.run(create_app(config), host="0.0.0.0", port=config["port"], timeout_graceful_shutdown=None)
+    uvicorn.run(create_app(config), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config["port"], timeout_graceful_shutdown=None)
 
 
 if __name__ == "__main__":
