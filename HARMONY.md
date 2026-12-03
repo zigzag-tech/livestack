@@ -2497,6 +2497,17 @@ needs their weights and a node on a second host. First real placement, by hand, 
 day: `POST /harmony/units/<inkling_mini_long>/place` on zz-leaky, granted, loaded (29.8 GB)
 and served a request.
 
+A card kept for someone's work is never room (2026-12-03). The same dry run, after that fix,
+matched drama3 to zz-tower0, whose polytts node serves it on the 3090 the histo reader
+trains on between rounds. The ranker now refuses a card under a live exclusive lease (the
+advert carries `leased_by`) and a card in the fleet reservations,
+`LIVESTACK_FLEET_RESERVATIONS_FILE` (default `/etc/livestack/fleet-reservations.json`,
+`{"<device>": {"owner": "<who>", "for": "<what>"}}`; source xc-setup
+`config/harmony/fleet-reservations.json`, synced with the fleet broker list). The file is
+read by the RANKING broker, so it holds for a host whose own broker predates it. A host
+whose every card is kept reads `room: false`, `why_not: reserved_for_<owner>`. The node
+there still serves when the owner asks it directly; only placement leaves the card alone.
+
 Placement intents (increment 4): `POST /harmony/units/<id>/place` asks THIS host's planner
 to make the unit resident; it is granted or refused with the planner's own reason, and a
 host that does not serve the unit (its weights are not there) refuses. `POST

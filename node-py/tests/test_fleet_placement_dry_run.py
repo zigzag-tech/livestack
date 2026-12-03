@@ -76,3 +76,26 @@ def test_a_host_where_the_unit_is_resident_costs_nothing():
                                                 "residents": ["flux_2_dev_depth_int8"]}]},
         {"host": "y", "engines": [], "cards": [card("y/0", 48)]}])
     assert r[0]["host"] == "x" and r[0]["resident"] and r[0]["cost_s"] == 0.0
+
+
+def test_a_card_kept_for_training_or_under_an_exclusive_lease_is_not_room(tmp_path, monkeypatch):
+    """2026-12-03: drama3 ranked zz-tower0's on-demand training card as a fit, because its
+    node serves drama3 there between rounds. A reserved card is the owner's, even idle."""
+    import json
+    from livestack_node.fleet_placement import load_reservations
+    drama = {"unit_id": "d", "names": ["drama3"], "max_devices": 1, "identity": {"engine": ""},
+             "footprint": {"vram_bytes": 19.3 * GB},
+             "served_by": {"1": {"host": "tower0"}, "2": {"host": "xc"}, "3": {"host": "two"}}}
+    path = tmp_path / "fleet-reservations.json"
+    path.write_text(json.dumps({"tower0/047c": {"owner": "histo-reader", "for": "on-demand training"}}))
+    monkeypatch.setenv("LIVESTACK_FLEET_RESERVATIONS_FILE", str(path))
+    adverts = [{"host": "tower0", "engines": [], "cards": [card("tower0/047c", 23)]},
+               {"host": "xc", "engines": [], "cards": [card("xc/a", 23),
+                {**card("xc/b", 23), "leased": "exclusive", "leased_by": "operator"}]},
+               {"host": "two", "engines": [], "cards": [{**card("two/0", 24), "leased": "exclusive"}]}]
+    r = {e["host"]: e for e in rank(drama, adverts, reservations=load_reservations())}
+    assert [h for h, e in r.items() if e["fits"]] == ["xc"] and r["xc"]["devices"] == ["xc/a"]
+    assert r["tower0"]["room"] is False and r["tower0"]["why_not"] == "reserved_for_histo-reader"
+    assert r["two"]["why_not"] == "reserved_for_exclusive_lease"
+    monkeypatch.setenv("LIVESTACK_FLEET_RESERVATIONS_FILE", str(tmp_path / "none"))
+    assert load_reservations() == {}

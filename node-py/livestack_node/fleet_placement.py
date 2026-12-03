@@ -14,10 +14,14 @@ Cost, in seconds (lower is better):
   does not ask a host's planner what it would evict);
 * distance: the measured link from the broker ranking to that host, when known.
 A host is refused, with the reason, when it runs no engine the unit needs, has no card
-layout with room for the unit's figure for that layout, or lacks the host RAM.
+layout with room for the unit's figure for that layout, or lacks the host RAM. A card kept
+for someone (a live exclusive lease, or the fleet reservations file) is never room: a host
+whose every card is kept says `room: false`, `why_not: reserved_for_<owner>`.
 """
 from __future__ import annotations
 
+import json
+import os
 from typing import Dict, List, Mapping, Optional
 
 FETCH_S = 600.0       # an unmeasured fetch of a model's weights over the mesh
@@ -33,8 +37,36 @@ def _need(row: Mapping, cards: int) -> float:
     return _vram(by) if by else _vram(row.get("footprint"))
 
 
-def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, float]] = None) -> List[dict]:
-    """Every host in ``adverts`` for catalog ``row``: fits or not, why, layout, cost."""
+def load_reservations() -> Dict[str, str]:
+    """Cards reserved for someone's on-demand or exclusive work, fleet-wide: device id ->
+    owner, from `LIVESTACK_FLEET_RESERVATIONS_FILE` (default
+    /etc/livestack/fleet-reservations.json, `{"<device>": {"owner": "<who>", ...}}`), the
+    same file on every host. Read on each ranking; a missing or unreadable file is none."""
+    path = os.environ.get("LIVESTACK_FLEET_RESERVATIONS_FILE", "/etc/livestack/fleet-reservations.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {str(dev): str((v or {}).get("owner") or "unknown") for dev, v in (doc or {}).items()
+            if isinstance(v, dict)}
+
+
+def _reserved_for(card: Mapping, reservations: Mapping[str, str]) -> Optional[str]:
+    """Whose work a card is kept for, or None. A card under a live exclusive lease is its
+    holder's; a card in the fleet reservations is its owner's even between that owner's
+    runs. Placement never counts either as room: the node there may still serve when the
+    owner asks it directly (fleet policy: respect speech and training reservations)."""
+    if card.get("leased") not in (None, "shared"):
+        return str(card.get("leased_by") or "exclusive_lease")
+    return reservations.get(card.get("device"))
+
+
+def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, float]] = None,
+         reservations: Optional[Mapping[str, str]] = None) -> List[dict]:
+    """Every host in ``adverts`` for catalog ``row``: fits or not, why, layout, cost.
+    ``reservations`` (device -> owner) are cards kept for someone; see `_reserved_for`."""
+    reservations = reservations or {}
     engine = (row.get("identity") or {}).get("engine") or ""
     serving = {v.get("host") for v in (row.get("served_by") or {}).values()}
     ram_need = float((row.get("footprint") or {}).get("ram_bytes", 0.0) or 0.0)
@@ -47,15 +79,27 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
             entry["why_not"] = f"runs no {engine} engine"
             out.append(entry)
             continue
+        owners = {}
+        for c in ad.get("cards") or []:
+            who = _reserved_for(c, reservations)
+            if who:
+                owners[c["device"]] = who
+        open_cards = [c for c in ad.get("cards") or [] if c["device"] not in owners]
+        if owners and not open_cards:
+            # Every card here is kept for someone's on-demand or exclusive work.
+            entry.update(room=False, reserved=owners,
+                         why_not=" ".join(sorted({f"reserved_for_{w}" for w in owners.values()})))
+            out.append(entry)
+            continue
         names = set(row.get("names") or [])
-        resident = [c["device"] for c in ad.get("cards") or [] if names & set(c.get("residents") or [])]
+        resident = [c["device"] for c in open_cards if names & set(c.get("residents") or [])]
         if resident:
             # Already there: nothing to fetch, load or evict.
             entry.update(fits=True, resident=True, devices=resident, cards=len(resident),
                          cost_s=0.0, terms={"fetch_s": 0.0, "load_s": 0.0, "distance_s": 0.0})
             out.append(entry)
             continue
-        cards = sorted((c for c in ad.get("cards") or [] if not c.get("leased")),
+        cards = sorted(open_cards,
                        key=lambda c: -_vram(c.get("free")))
         if not cards:
             entry["why_not"] = "advertises no card its broker places on"
