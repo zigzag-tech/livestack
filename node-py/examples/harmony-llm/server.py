@@ -68,7 +68,8 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          route_row as _route_row,
                          send_routed as _send_routed, view_age_s as _view_age_s,
                          wants_fleet_route as _wants_fleet_route,
-                         with_recent as _with_recent)
+                         with_recent as _with_recent, absent_since as _absent_since,
+                         OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -1909,6 +1910,8 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
 def _outcome_for(status: int, detail: str = "") -> str:
     if status == 503 and "nothing satisfies" in detail:
         return "unsatisfied"
+    if status == 503 and detail.startswith("unreachable:"):
+        return "unreachable"
     if status in (502, 504):
         return "transport"
     return "refused"
@@ -2467,6 +2470,26 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                             expected_tokens=_expected_tokens(parsed_body), regions=regions,
                             **route_kind)
                 ctx["fleet_route"]["waited_for_remembered_s"] = round(time.time() - waited_from, 1)
+            # STILL NOTHING, BUT SOMETHING DID MEET IT: an outage, not a bad requirement.
+            # A unit the fleet declared within the last week and no longer shows is named,
+            # with when it was last seen, so a caller can tell "the host is gone" from "no
+            # such model" (xc-tower-ubuntu 2026-12-03: 20 minutes off the mesh read as
+            # "nothing satisfies" to histo's critic).
+            if not fleet_target:
+                lost, _ = _fleet_choose(
+                    _view_with_self(_with_recent(view, FLEET_URL, max_age_s=_OUTAGE_REMEMBER_S)),
+                    route_require, prefer, SELF_BASE,
+                    expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+                gone = _absent_since(view, FLEET_URL, lost) if lost else None
+                if gone:
+                    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(gone["last_seen"]))
+                    ctx["fleet_route"] = {**(ctx.get("fleet_route") or {}), "unreachable": gone}
+                    raise HTTPException(
+                        status_code=503, headers={"Retry-After": "30"},
+                        detail=(f"unreachable: {route_require} is met by "
+                                f"{', '.join(gone['units'])} on {gone['host']}, absent from the "
+                                f"fleet view since {since} ({gone['absent_s']:.0f}s): an outage, "
+                                f"not a requirement nothing meets"))
         if view is not None:
             age = _view_age_s(FLEET_URL)
             ctx["fleet_route"].update(

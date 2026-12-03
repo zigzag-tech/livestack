@@ -185,6 +185,40 @@ def _note_seen(url: str, view: dict, now: float) -> None:
             rows[peer] = {"at": now, "hid": hid, "node": n, "units": units}
 
 
+# How long a unit the fleet once declared is still named when it is gone: a need only it
+# meets is then refused as an OUTAGE ("unreachable since T"), not as a bad requirement.
+# xc-tower-ubuntu 2026-12-03: tailscaled was stopped for 20 minutes, flash_next fell out of
+# the 900 s memory, and histo's critic got "nothing satisfies" for a valid requirement.
+OUTAGE_REMEMBER_S = 7 * 86400.0
+
+
+def absent_since(view: "dict | None", url: str, target: str,
+                 now: "float | None" = None) -> "dict | None":
+    """For `target` (a peer URL chosen from a remembered view): its host, the units the fleet
+    declared for it that the live `view` does not show, and when they were last seen. None
+    when the live view shows everything remembered for it."""
+    now = time.time() if now is None else now
+    live: "dict[str, set]" = {}
+    for host in ((view or {}).get("hosts") or {}).values():
+        for n in (host or {}).get("nodes") or []:
+            live[str((n or {}).get("peer") or "")] = {
+                u.get("kind") for u in (n or {}).get("units") or [] if isinstance(u, dict)}
+    with _lock:
+        rows = dict(_seen.get(url) or {})
+    for peer, row in rows.items():
+        if not (_same(peer, target) or peer.startswith(target.rstrip("/"))
+                or target.startswith(peer.rstrip("/"))):
+            continue
+        gone = {k: at for k, (at, _u) in (row.get("units") or {}).items()
+                if k not in live.get(peer, set())}
+        if not gone:
+            return None
+        last = max(gone.values())
+        return {"host": row.get("hid"), "peer": peer, "units": sorted(gone),
+                "last_seen": last, "absent_s": round(now - last, 1)}
+    return None
+
+
 def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
                 now: "float | None" = None) -> "dict":
     """The view plus what the fleet DECLARED within `max_age_s` and does not show
