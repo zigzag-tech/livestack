@@ -126,6 +126,10 @@ def process_tree(pid):
 MEASURE_TOLERANCE_BYTES = 512 * 1048576
 
 
+UNITS_PROBE_ATTEMPTS = 3
+UNITS_PROBE_RETRY_S = 2.0
+
+
 def probe_units(config):
     """`config` with its declared `units` cut to the ones the worker says can load here.
 
@@ -143,8 +147,18 @@ def probe_units(config):
         return config
     env = {**os.environ, **config.get('env', {})}
     try:
-        done = subprocess.run(probe, env=env, cwd=config.get('cwd'), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=UNITS_PROBE_TIMEOUT_S)
+        # A probe that fails is tried again a few times before the declared rows stand: on
+        # xc-mac-studio (2026-12-03) the probe's interpreter died at start-up with EINTR
+        # while launchd was bootstrapping the job, and the node announced its units without
+        # the attributes the probe declares, which took them out of the fleet catalog.
+        for attempt in range(UNITS_PROBE_ATTEMPTS):
+            done = subprocess.run(probe, env=env, cwd=config.get('cwd'), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=UNITS_PROBE_TIMEOUT_S)
+            if not done.returncode:
+                break
+            if attempt + 1 < UNITS_PROBE_ATTEMPTS:
+                log.warning('units_probe exit %d (try %d); trying again', done.returncode, attempt + 1)
+                time.sleep(UNITS_PROBE_RETRY_S)
         if done.returncode:
             raise RuntimeError(f'exit {done.returncode}: {done.stderr.strip()[-300:]}')
         present = json.loads(done.stdout)
