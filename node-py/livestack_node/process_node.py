@@ -385,17 +385,14 @@ _SECRET_ENV = ('TOKEN', 'SECRET', 'PASSWORD', 'KEY', 'CREDENTIAL')
 
 
 def launch_recipe(config):
-    """How this node starts its worker, for the unit catalog: a process node for the same
-    units can be generated from it on another host (`catalog_node.py`). Ports and host
-    identity are left out (they are the new node's own); env values whose names look like
-    credentials are left out too."""
-    out = {'kind': config['kind'], 'argv': list(config.get('argv') or []), 'cwd': config.get('cwd'),
-           'env': {k: v for k, v in (config.get('env') or {}).items()
-                   if not any(word in k.upper() for word in _SECRET_ENV)}}
-    for key in ('port', 'worker_port', 'units_probe', 'idle_seconds', 'start_timeout', 'proxy_timeout_s', 'require_cgroup',
-                'caller_token_file', 'device_lease_owner'):
-        if key in config:
-            out[key] = config[key]
+    """How this node runs, for the unit catalog: its whole config except who and where it is
+    (host_id, node_id, port are the new node's own) and env values whose names look like
+    credentials. A host's config can be generated from it (`catalog_node.py --host-files`)
+    and must come out identical to the file the node read."""
+    out = {k: copy.deepcopy(v) for k, v in config.items() if k not in ('host_id', 'node_id', 'port')}
+    out['env'] = {k: v for k, v in (config.get('env') or {}).items()
+                  if not any(word in k.upper() for word in _SECRET_ENV)}
+    out['port_hint'] = config.get('port')
     return out
 
 
@@ -1194,7 +1191,7 @@ class ProcessNode:
                       residence_authority='owner',
                       # The systemd service this node runs as: what a drain's action restarts.
                       **({'service': own_service()} if own_service() else {}),
-                      launch=launch_recipe(self.config),
+                      launch=launch_recipe(getattr(self, 'source_config', None) or self.config),
                       device_id=self.devices[0],device_candidates=self.candidates(),
                       units=rows,process_mem=self.last_child_report.get('process_mem') or
                       {'allocated_bytes':0,'reserved_bytes':0},
@@ -1674,6 +1671,7 @@ def main():
     config_path=Path(sys.argv[1])
     if config_path.stat().st_size>1024*1024:raise ValueError('process_node_configuration_bound')
     config=json.loads(config_path.read_text())
+    source_config=copy.deepcopy(config)     # the file as written: what launch_recipe reports
     # A serving facade must never inherit a CUDA package path from its worker.
     if 'torch' in sys.modules or 'mlx.core' in sys.modules:
         raise RuntimeError('process_node_cpu_interpreter_required')
@@ -1686,9 +1684,11 @@ def main():
             listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             listener.bind((config.get('listen_host','0.0.0.0'),port))
             listener.listen(256);sockets.append(listener)
-        uvicorn.Server(uvicorn.Config(create_app(ProcessNode(config)),log_level='warning')).run(sockets=sockets)
+        node=ProcessNode(config); node.source_config=source_config
+        uvicorn.Server(uvicorn.Config(create_app(node),log_level='warning')).run(sockets=sockets)
     else:
-        uvicorn.run(create_app(ProcessNode(config)),host=config.get('listen_host','0.0.0.0'),port=config['port'],log_level='warning')
+        node=ProcessNode(config); node.source_config=source_config
+        uvicorn.run(create_app(node),host=config.get('listen_host','0.0.0.0'),port=config['port'],log_level='warning')
 
 
 if __name__=='__main__':main()
