@@ -1154,11 +1154,25 @@ class ProcessNode:
         if cold: self.last_warm_s = time.monotonic() - began
         return token
 
-    def finish(self, token):
+    def attach(self):
+        """A hold on the running worker WITHOUT asking Harmony for room, or None when no worker
+        runs. For reads of work already admitted (a managed job's status, artifacts, cancel):
+        the job took its own admission, and asking again on every poll re-warmed an evicted
+        unit to answer 'still running' (the pre-main drama3 facade did this; it was not landed
+        until 2026-12-04)."""
+        if not self._alive():
+            return None
+        token = uuid.uuid4().hex
+        self.holds[token] = asyncio.current_task()
+        return token
+
+    def finish(self, token, used=True):
         # Synchronous on purpose: it runs in `finally` blocks that may already
         # be cancelled, where an await (it once took self.lock, which the 2 s
         # sweep holds while it polls the worker) is cancelled before it returns.
-        if self.holds.pop(token, None) is not None:
+        # `used=False` (a read through `attach`) does not count as use: a poll must not keep
+        # an idle unit resident.
+        if self.holds.pop(token, None) is not None and used:
             self.last_used = self.last_served = time.monotonic()
 
     def voices(self):
@@ -1182,8 +1196,16 @@ class ProcessNode:
                 if not engine and data.get('voice_id'):
                     engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
                 if engine:
-                    if engine not in self.rows: raise HTTPException(400,'unknown speech engine')
-                    return engine
+                    # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
+                    # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
+                    # facade refused every take with 400 'unknown speech engine'; the facade it
+                    # replaced had this rule and it was never landed. A row may name its engine;
+                    # a one-unit node serves whatever its worker serves, so the worker judges.
+                    if engine in self.rows: return engine
+                    named = [k for k, row in self.rows.items() if (row or {}).get('engine') == engine]
+                    if len(named) == 1: return named[0]
+                    if len(self.rows) == 1: return self.config['default_unit']
+                    raise HTTPException(400,'unknown speech engine')
             except (ValueError,AttributeError): raise HTTPException(400,'invalid inference JSON') from None
         return self.config['default_unit']
 
@@ -1497,8 +1519,15 @@ def create_app(node):
             if len(body)+len(chunk)>maximum:raise HTTPException(413,'inference body exceeds limit')
             body.extend(chunk)
         unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
-        hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
-                              device_lease_ids=device_leases(request))
+        # A read of a managed job (its status, artifacts, cancel) rides the running worker:
+        # the job holds its own admission. Anything else, or no worker, is admitted.
+        read_only=request.method in ('GET','HEAD') and '/jobs/' in '/'+path or (
+            request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
+        hold=node.attach() if read_only else None
+        used=hold is None
+        if used:
+            hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
+                                  device_lease_ids=device_leases(request))
         sending=None
         try:
             headers={k:v for k,v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -1517,12 +1546,12 @@ def create_app(node):
             response=sending.result()
         except BaseException:
             if sending is not None:sending.cancel()
-            node.finish(hold);raise
+            node.finish(hold,used);raise
         async def stream():
             try:
                 async for data in response.aiter_raw():yield data
             finally:
-                node.finish(hold)
+                node.finish(hold,used)
                 await response.aclose()
         return StreamingResponse(stream(),status_code=response.status_code,
             headers={k:v for k,v in response.headers.items() if k.lower() not in HOP_HEADERS})

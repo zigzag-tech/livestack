@@ -103,3 +103,80 @@ def test_card_ids_come_from_the_machine_not_the_nodes_name(monkeypatch):
                          default_unit="d", units=[{"kind": "d", "footprint": {"vram_bytes": 1}}],
                          footprints_file="/nonexistent/fp.jsonl"))
     assert list(n.cards) == ["xc-tower-ubuntu/4bac2869"]
+
+
+def speech_node(units):
+    cfg = dict(host_id="h", node_id="h:8227", kind="polytts", device_id="h/gpu0", port=0,
+               worker_port=1, argv=["true"], env={}, default_unit=units[0]["kind"], units=units,
+               footprints_file="/nonexistent/fp.jsonl")
+    return ProcessNode(cfg)
+
+
+@pytest.mark.anyio
+async def test_a_take_naming_the_engine_reaches_admission_for_its_unit(monkeypatch):
+    """xc-tower 2026-12-04: drama3's facade on main refused every take with 400 'unknown speech
+    engine': the take names the engine (drama3), the node's unit is drama3_unconditioned."""
+    for units, want in (([{"kind": "drama3_unconditioned", "footprint": {"vram_bytes": 1}}], "drama3_unconditioned"),
+                        ([{"kind": "a", "footprint": {"vram_bytes": 1}, "engine": "drama3"},
+                          {"kind": "b", "footprint": {"vram_bytes": 1}, "engine": "qwen"}], "a")):
+        n = speech_node(units)
+        asked = []
+
+        class Resp:
+            def raise_for_status(self): pass
+            def json(self): return {"granted": False, "reason": "busy"}
+
+        async def post(url, json=None, headers=None, timeout=None):
+            asked.append(json)
+            return Resp()
+        monkeypatch.setattr(n.http, "post", post)
+        app = create_app(n)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            r = await c.post("/v1/tts/jobs", content=json.dumps({"engine": "drama3", "jobId": "j", "text": "x"}),
+                             headers={"content-type": "application/json"})
+        assert r.status_code == 503 and "unknown speech engine" not in r.text, r.text
+        assert asked and asked[0]["kind"] == want
+
+
+@pytest.mark.anyio
+async def test_an_engine_no_unit_of_a_many_unit_node_serves_is_still_a_400():
+    n = speech_node([{"kind": "qwen", "footprint": {"vram_bytes": 1}},
+                     {"kind": "voxcpm", "footprint": {"vram_bytes": 1}}])
+    app = create_app(n)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/v1/tts/jobs", content=json.dumps({"engine": "drama3"}),
+                         headers={"content-type": "application/json"})
+    assert r.status_code == 400 and "unknown speech engine" in r.text
+
+
+@pytest.mark.anyio
+async def test_a_job_status_poll_rides_the_running_worker_without_admission(monkeypatch):
+    """The pre-main drama3 facade read managed jobs (status, artifacts, cancel) without asking
+    Harmony for room; main asked on every poll, which re-warms an evicted unit."""
+    n = speech_node([{"kind": "drama3_unconditioned", "footprint": {"vram_bytes": 1}}])
+    asked = []
+
+    async def post(url, json=None, headers=None, timeout=None):
+        asked.append(json)
+        raise AssertionError("a status read must not be admitted")
+    monkeypatch.setattr(n.http, "post", post)
+    monkeypatch.setattr(n, "_alive", lambda: True)
+
+    class Streamed:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self):
+            yield b'{"jobId": "j", "state": "running"}'
+
+        async def aclose(self):
+            pass
+
+    async def send(req, stream=True):
+        return Streamed()
+    monkeypatch.setattr(n.http, "send", send)
+    app = create_app(n)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/v1/tts/jobs/j")
+    assert r.status_code == 200 and r.json()["state"] == "running" and asked == []
+    assert not n.holds
