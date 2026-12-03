@@ -1,0 +1,64 @@
+"""A process node generated from a unit catalog row (openspec 3.5): nodes report how they
+start their worker, the catalog keeps it per serving node, and a config for another host is
+written from the row, or refused with the paths that host lacks."""
+import json
+
+from livestack_node.catalog_node import config_for, main, pick_launch
+from livestack_node.planner import Unit
+from livestack_node.process_node import ProcessNode, launch_recipe
+from livestack_node.unit_catalog import UnitCatalog
+
+GB = 1_000_000_000
+
+
+def node_cfg(tmp_path):
+    return dict(host_id="a", node_id="a:8210", kind="imagegen", port=8210, worker_port=28210,
+                argv=[str(tmp_path / "python"), "-m", "worker"], cwd=str(tmp_path),
+                env={"HF_HOME": "/hf", "WORKER_TOKEN": "s3cret"}, default_unit="qwen_image",
+                units=[{"kind": "qwen_image", "footprint": {"vram_bytes": 20 * GB}}],
+                caller_token_file="/tok", footprints_file=str(tmp_path / "fp.jsonl"))
+
+
+def test_a_node_reports_its_recipe_without_credentials(tmp_path):
+    r = launch_recipe(node_cfg(tmp_path))
+    assert r["argv"][1:] == ["-m", "worker"] and r["worker_port"] == 28210 and r["port"] == 8210
+    assert r["env"] == {"HF_HOME": "/hf"} and r["caller_token_file"] == "/tok"
+
+
+def catalog_row(tmp_path):
+    cat = UnitCatalog()
+    unit = Unit("qwen_image", {"vram_bytes": 20 * GB}, attributes={"class": "imagegen", "task": "text_to_image"})
+    cat.observe([("qwen_image", unit, "a", "http://a:8210/livestack", launch_recipe(node_cfg(tmp_path)))])
+    return cat.view()[0]
+
+
+def test_a_config_for_another_host_is_written_from_the_row_and_runs(tmp_path):
+    (tmp_path / "python").write_text("")
+    row = catalog_row(tmp_path)
+    launch, kind, why = pick_launch(row, "b")
+    assert launch and kind == "qwen_image" and not why
+    cfg = config_for(row, "b", launch, kind, node_host="100.64.0.9")
+    assert cfg["host_id"] == "b" and cfg["node_id"] == "b:8210" and cfg["worker_port"] == 28210
+    assert cfg["units"][0]["attributes"]["class"] == "imagegen" and cfg["default_unit"] == "qwen_image"
+    assert cfg["announce_url"] == "http://100.64.0.9:8210/livestack" and "WORKER_TOKEN" not in cfg["env"]
+    cfg["footprints_file"] = str(tmp_path / "b.jsonl")
+    assert ProcessNode(cfg).rows["qwen_image"]["footprint"]["vram_bytes"] == 20 * GB
+
+
+def test_a_recipe_whose_paths_are_absent_here_is_refused_with_them(tmp_path):
+    row = catalog_row(tmp_path)                          # no interpreter written
+    launch, _, why = pick_launch(row, "b")
+    assert launch is None and str(tmp_path / "python") in why
+
+
+def test_the_command_writes_the_config(tmp_path, monkeypatch):
+    (tmp_path / "python").write_text("")
+    row = catalog_row(tmp_path)
+    import io
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda url, timeout=0: io.BytesIO(json.dumps({"units": [row]}).encode()))
+    out = tmp_path / "cfg.json"
+    assert main([row["unit_id"], "--host-id", "b", "--out", str(out), "--port", "8310"]) == 0
+    assert json.loads(out.read_text())["port"] == 8310
+    assert main(["nope", "--host-id", "b", "--out", str(out)]) == 2

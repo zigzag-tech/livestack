@@ -1396,9 +1396,13 @@ class HostBroker:
         if self.dispatch and self.catalog is not None:
             # The unit catalog (read-only, fleet placement increment 1): what this host serves.
             try:
+                # How each node starts its worker (`launch` in its residence report), so a
+                # catalog row can generate a process node elsewhere (catalog_node.py).
+                launches = {str(getattr(p, "base", "")).rstrip("/"):
+                            (getattr(p, "_snap", None) or {}).get("launch") for p in self.peers}
                 self.catalog.observe(
                     (kind, unit, discovered.get(self._peer_device.get(key)) or self.host_id or "",
-                     key)
+                     key, launches.get(str(key).rstrip("/")))
                     for (kind, key), unit in per_peer_units.items())
             except Exception as e:                      # never stops planning
                 self._log(f"[catalog] observe failed: {type(e).__name__}: {e}")
