@@ -445,10 +445,16 @@ def build_app(broker: HostBroker):
         if scope == "unit":
             kinds = [target]
         elif scope == "node":
+            # What the node reported to this broker (the roster), plus the catalog. The
+            # catalog alone missed polyasr's and polytts's units, which carry no attributes
+            # (xc-tower-ubuntu 2026-12-03: both fenced restarts refused with 404).
+            want = target.rstrip("/")
+            kinds = sorted({k for (k, key) in (getattr(broker, "peer_units", None) or {})
+                            if str(key).rstrip("/") == want})
             rows = broker.catalog.view() if getattr(broker, "catalog", None) is not None else []
-            kinds = [n for r in rows for n in r.get("names") or []
-                     if any(v.get("node", "").rstrip("/") == target.rstrip("/")
-                            for v in (r.get("served_by") or {}).values())]
+            kinds = sorted(set(kinds) | {n for r in rows for n in r.get("names") or []
+                                         if any(v.get("node", "").rstrip("/") == want
+                                                for v in (r.get("served_by") or {}).values())})
             if not kinds:
                 raise HTTPException(404, f"no unit is served by node {target!r}")
         else:

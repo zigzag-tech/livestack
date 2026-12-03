@@ -118,3 +118,14 @@ def test_device_leases_has_its_own_cheap_route(ledger, monkeypatch):
     c = _client(monkeypatch, broker)
     assert c.get("/harmony/device-leases").json() == {
         "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}]}
+
+
+def test_a_node_drain_also_finds_kinds_the_catalog_does_not_hold(ledger, monkeypatch):
+    """polyasr's units carry no attributes, so the catalog lists none of them."""
+    broker = _Broker(grant_after=0)
+    broker.peer_units = {("asr", "http://h:8766/livestack"): object(),
+                         ("align", "http://h:8766/livestack"): object(),
+                         ("flux", "http://h:8300/livestack"): object()}
+    c = _client(monkeypatch, broker)
+    d = c.post("/harmony/drain", json={"scope": "node", "target": "http://h:8766/livestack/"}).json()
+    assert d["kinds"] == ["align", "asr"]
