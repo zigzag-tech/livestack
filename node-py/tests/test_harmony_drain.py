@@ -16,9 +16,12 @@ from test_hostd_admit_wait import BODY, _Broker, _client  # noqa: E402
 
 
 def test_a_drain_waits_for_the_admission_in_progress_and_fences_new_ones(monkeypatch):
-    broker = _Broker(grant_after=10 ** 9)          # this admission waits for room
+    # An admission being planned (one only waiting for room is told to ask again instead).
+    broker = _Broker(grant_after=10 ** 9)
+    slow = broker.plan_and_apply
+    broker.plan_and_apply = lambda reqs, last: (time.sleep(0.6), slow(reqs, last))[1]
     c = _client(monkeypatch, broker)
-    waiting = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 0.6}))
+    waiting = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 0}))
     waiting.start()
     for _ in range(100):
         if c.get("/harmony/admissions").json()["in_progress"] == 1:
