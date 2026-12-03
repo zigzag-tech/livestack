@@ -1166,6 +1166,22 @@ class ProcessNode:
         self.holds[token] = asyncio.current_task()
         return token
 
+    async def start_without_admission(self):
+        """A hold on the worker, starting its PROCESS if needed, without asking Harmony for room.
+
+        For a worker that admits its own GPU work (`worker_admits: true`): xc-tower's
+        perception service routes most requests to other nodes (the OCR units) and asks the
+        broker itself only for what it runs locally. Admitting its default unit here for every
+        request warmed an 8 GB LocateAnything model that a routed OCR request never touches,
+        and when that model's snapshot was missing, all five OCR units were unreachable
+        (2026-12-04)."""
+        async with self.lock:
+            if not self._alive():
+                await self._start()
+        token = uuid.uuid4().hex
+        self.holds[token] = asyncio.current_task()
+        return token
+
     def finish(self, token, used=True):
         # Synchronous on purpose: it runs in `finally` blocks that may already
         # be cancelled, where an await (it once took self.lock, which the 2 s
@@ -1532,7 +1548,10 @@ def create_app(node):
             request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
         hold=node.attach() if read_only else None
         used=hold is None
-        if used:
+        if used and node.config.get('worker_admits'):
+            # The worker asks the broker for what it runs here; the facade only keeps it running.
+            hold=await node.start_without_admission()
+        elif used:
             hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
                                   device_lease_ids=device_leases(request))
         sending=None
