@@ -2754,11 +2754,11 @@ class HostBroker:
     @property
     def link_peers(self) -> List[str]:
         out, seen = [], set()
-        for entry in list(self._link_peers) + self._fleet_file_entries():
+        for entry in list(getattr(self, "_link_peers", [])) + self._fleet_file_entries():
             named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
             base = base.strip().rstrip("/")
             key = (named or base).strip()
-            if not base or key in seen or (named and named.strip() == self.host_id):
+            if not base or key in seen or (named and named.strip() == getattr(self, "host_id", None)):
                 continue
             seen.add(key)
             out.append(f"{named.strip()}={base}" if named else base)
@@ -2774,14 +2774,15 @@ class HostBroker:
             mtime = os.stat(path).st_mtime
         except OSError:
             return []
-        if mtime != self._fleet_file_seen[0]:
+        seen = getattr(self, "_fleet_file_seen", (-1.0, []))
+        if mtime != seen[0]:
             try:
                 with open(path) as fh:
                     lines = [l.split("#", 1)[0].strip() for l in fh]
             except OSError:
-                return self._fleet_file_seen[1]
-            self._fleet_file_seen = (mtime, [l for l in lines if l])
-        return self._fleet_file_seen[1]
+                return seen[1]
+            seen = self._fleet_file_seen = (mtime, [l for l in lines if l])
+        return seen[1]
 
     def _emit_transition(self, rec, old_state: str, new_state: str) -> None:
         """One `observe` record per membership TRANSITION — never per tick.
