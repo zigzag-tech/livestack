@@ -264,3 +264,20 @@ async def test_a_worker_that_admits_its_own_work_is_started_not_admitted(monkeyp
         r = await c.post("/v1/perception", content=b'{"requirements": {"model": "zai-org/GLM-OCR"}}',
                          headers={"content-type": "application/json"})
     assert r.status_code == 200 and started == [1] and not n.holds
+
+
+def test_a_revision_pinned_in_the_worker_env_is_lifted_into_the_unit():
+    """xc-tower 2026-12-04: LocateAnything-3B was pinned only as LOCATEANYTHING_REVISION, so the
+    catalog, and the fetch that heals a reaped snapshot, did not know which revision it was."""
+    from livestack_node.process_node import lift_env_revisions
+    sha = "c32291ca5e996f5a7a485845b4f57a233936bba0"
+    rows = [{"kind": "ground", "attributes": {"class": "perception", "model": "nvidia/LocateAnything-3B"}},
+            {"kind": "drama3", "attributes": {"class": "tts", "model": "fishaudio/drama-3"}},
+            {"kind": "pinned", "attributes": {"class": "tts", "model": "a/b", "revision": "keep"}},
+            {"kind": "other", "attributes": {"class": "llm", "model": "org/unrelated"}}]
+    lift_env_revisions(rows, {"LOCATEANYTHING_REVISION": sha, "POLYTTS_DRAMA3_MODEL_REVISION": "1" * 40,
+                              "SOMETHING_REVISION": "not-a-sha"})
+    assert rows[0]["attributes"]["revision"] == sha
+    assert rows[1]["attributes"]["revision"] == "1" * 40
+    assert rows[2]["attributes"]["revision"] == "keep"
+    assert "revision" not in rows[3]["attributes"]
