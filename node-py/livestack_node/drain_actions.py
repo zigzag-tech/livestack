@@ -32,6 +32,7 @@ from typing import Callable, List, Optional
 
 ACTIONS = ("restart", "stop", "switch-release")
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
+_LAUNCHD = re.compile(r"^launchd:[A-Za-z0-9_.-]+$")
 _DROPIN = re.compile(r"^[A-Za-z0-9_.-]+\.conf$")
 
 
@@ -123,7 +124,8 @@ class Runner:
                     raise RuntimeError("daemon-reload failed")
             except Exception as e:
                 return update(state="failed", why=f"writing the drop-in: {e}")
-        done = self.systemctl(["restart", unit])
+        done = (launchctl_restart(unit.split(":", 1)[1]) if unit.startswith("launchd:")
+                else self.systemctl(["restart", unit]))
         rec = update(state="verifying")
         ok = done.returncode == 0 and (self._verify(node_url, timeout) if node_url else True)
         if ok:
@@ -192,7 +194,51 @@ def node_busy(node_url: str, timeout: float = 5.0) -> List[str]:
 
 
 def valid_unit(name: str) -> bool:
-    return bool(_UNIT.match(name or ""))
+    """A systemd service (`x.service`) or a launchd job (`launchd:<label>`)."""
+    return bool(_UNIT.match(name or "") or _LAUNCHD.match(name or ""))
+
+
+def unsupported(service: str, action: str) -> Optional[str]:
+    """Why ``action`` cannot be carried out on ``service``, or None."""
+    if service.startswith("launchd:") and action != "restart":
+        return (f"{service} is a launchd job: only restart is carried out (launchctl kickstart); "
+                f"a launchd release switch edits its plist, which this broker does not do")
+    return None
+
+
+def launchctl_restart(label: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+                          capture_output=True, text=True, timeout=120)
+
+
+def service_listening_on(port: int) -> Optional[str]:
+    """The systemd service of the process listening on ``port`` here (Linux), or None. For a
+    node that predates reporting its own service: its listener's cgroup names it."""
+    try:
+        inodes = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            with open(table) as fh:
+                for line in list(fh)[1:]:
+                    f = line.split()
+                    if f[3] == "0A" and int(f[1].rsplit(":", 1)[1], 16) == port:
+                        inodes.add(f[9])
+        if not inodes:
+            return None
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    link = os.readlink(f"/proc/{pid}/fd/{fd}")
+                    if link.startswith("socket:[") and link[8:-1] in inodes:
+                        with open(f"/proc/{pid}/cgroup") as fh:
+                            last = fh.read().strip().splitlines()[-1].split("/")[-1]
+                        return last if _UNIT.match(last) else None
+            except OSError:
+                continue
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
 
 
 def valid_dropin(name: str) -> bool:

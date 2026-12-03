@@ -742,10 +742,15 @@ The broker carries out the action itself (2026-12-03, `drain_actions.py`). `POST
   restart and verify. If the node does not come up, the drop-in is removed and the old
   release restarted (`rolled_back`).
 
-The service acted on is the one the node reports (`service` in its residence, read from its
-cgroup), so an action reaches only a process that registered with this broker. A node that
-reports none (launchd on macOS, `attach`ed providers) is refused with 409: drain it without
-an action and act yourself.
+The service acted on is the one the node reports (`service` in its residence), so an action
+reaches only a process that registered with this broker.
+- **systemd:** a node reads its unit from its own cgroup.
+- **launchd:** a node reports `launchd:<label>` (from `XPC_SERVICE_NAME`). Only `restart` is
+  carried out there (`launchctl kickstart -k`). Stop and release switches are refused by name,
+  because a launchd release switch edits the plist.
+- **Older nodes:** for a local node that reports nothing (a process node older than service
+  reporting), the broker reads the service of the process listening on the node's port.
+- **Otherwise:** the drain is refused with 409 and says why.
 
 States run `fencing` → `drained` → `acting` → `verifying` → `done` | `failed` |
 `rolled_back`, and the fence holds until the end. A broker restarted mid-action records the
@@ -2561,6 +2566,10 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   by size and mtime under `path-manifests/`, and only for units a node on that host serves.
   `POST /harmony/units/<id>/fetch` copies them to the same path, every file verified before
   it is installed and matching files kept.
+- **Relative paths:** a `weights_path` may be relative to the serving node's working
+  directory (polytts declares qwen's checkpoint as `models/<checkpoint>`), which keeps the
+  unit's identity the same on every host. The source serves it by `unit_id`, and the receiver
+  puts it under the directory of a local node of the same worker kind.
 - **The cache:** a fetch that would leave less than `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB`
   evicts what earlier fetches created here (`weights-fetched.json`), least recently served
   first. It never evicts weights a unit on this host serves, and never anything a fetch did

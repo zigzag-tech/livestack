@@ -380,6 +380,21 @@ def build_app(broker: HostBroker):
     drain_runner = _drain_actions.Runner()
     drain_workers = {}
 
+    def _local_addresses() -> set:
+        import socket
+        out = {"127.0.0.1", "localhost", "::1"}
+        try:
+            out |= {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None)}
+        except OSError:
+            pass
+        try:
+            import subprocess as _sp
+            out |= set(_sp.run(["hostname", "-I"], capture_output=True, text=True,
+                               timeout=5).stdout.split())
+        except Exception:
+            pass
+        return out
+
     def _own_service() -> Optional[str]:
         try:
             with open("/proc/self/cgroup") as fh:
@@ -565,9 +580,21 @@ def build_app(broker: HostBroker):
                              if str(getattr(p, "base", "")).rstrip("/") == target.rstrip("/")), None)
                 service = ((getattr(peer, "_snap", None) or {}).get("service")
                            if peer is not None else None)
+                if not service and target:
+                    # A node from before service reporting: on this host, the process
+                    # listening on its port names its systemd service.
+                    u = urllib.parse.urlparse(target)
+                    if u.port and u.hostname in _local_addresses():
+                        service = _drain_actions.service_listening_on(u.port)
             if not service or not _drain_actions.valid_unit(service):
-                raise HTTPException(409, f"{target or 'this broker'} reports no systemd service to "
-                                         f"act on; drain without an action and act yourself")
+                raise HTTPException(409, f"{target or 'this broker'} names no service to act on: "
+                                         "it reports none (a process node older than service "
+                                         "reporting, or an attached provider) and no systemd "
+                                         "service listens on its port here; drain without an "
+                                         "action and restart it yourself")
+            why = _drain_actions.unsupported(service, action)
+            if why:
+                raise HTTPException(409, why)
             extra = {"action": action, "service": service,
                      "ready_timeout_s": float(payload.get("ready_timeout_s", 240))}
             if action == "switch-release":
@@ -1073,14 +1100,32 @@ def build_app(broker: HostBroker):
     fetch_jobs = FetchJobs()
     fetch_ledger = FetchLedger()
 
+    def _local_root(row, weights_path: str, kind: Optional[str] = None) -> Optional[str]:
+        """Where ``weights_path`` is on THIS host: as given when absolute; else under the
+        working directory of a node here that serves the row, or (``kind``) of any node here
+        that runs that worker kind (it is where the weights would go). Relative paths keep a
+        unit's identity the same on every host (polytts `models/<checkpoint>`)."""
+        if os.path.isabs(weights_path):
+            return weights_path
+        here = [v.get("launch") for v in (row.get("served_by") or {}).values()
+                if v.get("host") == broker.host_id and v.get("launch")]
+        if not here and kind:
+            here = [v.get("launch") for r in (broker.catalog.view() if broker.catalog else [])
+                    for v in (r.get("served_by") or {}).values()
+                    if v.get("host") == broker.host_id and (v.get("launch") or {}).get("kind") == kind]
+        cwd = next((l.get("cwd") for l in here if l and l.get("cwd")), None)
+        return os.path.join(cwd, weights_path) if cwd else None
+
     def _served_here():
-        """(Hugging Face models, weights paths) of the units a node on this host serves."""
+        """(Hugging Face models, weights paths on this host) of the units a node here serves."""
         models, roots = set(), set()
         for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
             if any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
                 a = (r.get("identity") or {}).get("attributes") or {}
                 if isinstance(a.get("weights_path"), str):
-                    roots.add(a["weights_path"])
+                    root = _local_root(r, a["weights_path"])
+                    if root:
+                        roots.add(root)
                 elif isinstance(a.get("model"), str) and "/" in a["model"]:
                     models.add(a["model"])
         return models, roots
@@ -1102,14 +1147,27 @@ def build_app(broker: HostBroker):
         if row is None:
             raise HTTPException(404, f"no catalog unit {unit_id!r}")
         a = row["identity"]["attributes"]
-        if isinstance(a.get("weights_path"), str) and os.path.isabs(a["weights_path"]):
+        if isinstance(a.get("weights_path"), str):
             return row, ("path", a["weights_path"])
         if not isinstance(a.get("model"), str) or "/" not in a["model"]:
             raise HTTPException(409, "the unit names neither a weights_path nor a Hugging Face model")
         return row, ("hf", a["model"], a.get("revision"))
 
+    def _root_param(root: Optional[str], unit_id: Optional[str]) -> str:
+        """The weights path asked for: ``root`` as given, or a catalog unit's, on this host."""
+        if unit_id:
+            row, spec = _weights_of(unit_id)
+            local = _local_root(row, spec[1]) if spec[0] == "path" else None
+            if not local:
+                raise HTTPException(404, "that unit's weights path is not on this host")
+            return local
+        if not root:
+            raise HTTPException(400, "root or unit_id is required")
+        return root
+
     @app.get("/harmony/weights/path-file")
-    def weights_path_file(root: str, path: str = ""):
+    def weights_path_file(root: Optional[str] = None, path: str = "", unit_id: Optional[str] = None):
+        root = _root_param(root, unit_id)
         _weights_on()
         from fastapi.responses import FileResponse
         from .weights import open_path_file
@@ -1120,12 +1178,14 @@ def build_app(broker: HostBroker):
 
     @app.get("/harmony/weights/manifest")
     def weights_manifest(model: Optional[str] = None, revision: Optional[str] = None,
-                         root: Optional[str] = None):
+                         root: Optional[str] = None, unit_id: Optional[str] = None):
         """What this host has of a model's weights (serving side of a fetch): a cached
         Hugging Face snapshot (`model`), or the files of a unit's `weights_path` (`root`),
         served only for units a node here serves."""
         _weights_on()
         from .weights import manifest, path_manifest
+        if unit_id is not None:
+            root = _root_param(None, unit_id)
         if root is not None:
             if root not in _served_here()[1]:
                 raise HTTPException(404, "not the weights path of a unit served here")
@@ -1170,8 +1230,15 @@ def build_app(broker: HostBroker):
         if not base:
             raise HTTPException(400, f"unknown source host {source!r}")
         if spec[0] == "path":
-            root = spec[1]
-            q = f"root={urllib.parse.quote(root)}"
+            # Where the weights go here: the same path, or (relative) under a local node of
+            # the kind that serves the unit at the source.
+            kind = next((((v.get("launch") or {}).get("kind")) for v in (row.get("served_by") or {}).values()
+                         if (v.get("launch") or {}).get("kind")), None)
+            root = _local_root(row, spec[1], kind)
+            if not root:
+                return {"started": False, "refusal": f"{spec[1]} is relative to a {kind or 'worker'} "
+                                                     f"node's directory, and no such node runs here"}
+            q = f"unit_id={unit_id}"
         else:
             model, revision = spec[1], spec[2]
             q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
@@ -1210,7 +1277,8 @@ def build_app(broker: HostBroker):
         print(f"[weights] fetching {what} from {source}: {need / 1e9:.2f} GB", flush=True)
 
         def run(progress):
-            out = (fetch_path(base, root, m["files"], progress=progress) if spec[0] == "path"
+            out = (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id)
+                   if spec[0] == "path"
                    else fetch(base, model, m["revision"], m["files"], progress=progress))
             if created:
                 fetch_ledger.record(key, where, m["bytes"])

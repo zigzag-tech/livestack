@@ -240,7 +240,7 @@ def open_path_file(root: str, rel: str, allowed_roots) -> Path:
 
 
 def fetch_path(source: str, root: str, files: list, *, progress=None, opener=None,
-               cancelled=lambda: False) -> dict:
+               cancelled=lambda: False, unit_id: Optional[str] = None) -> dict:
     """Copy a weights path from host broker ``source`` to the same path here, every file
     verified against its sha256 before it is installed; matching files are kept."""
     opener = opener or urllib.request.urlopen
@@ -257,8 +257,9 @@ def fetch_path(source: str, root: str, files: list, *, progress=None, opener=Non
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".incomplete")
         h = hashlib.sha256()
-        url = (f"{source.rstrip('/')}/harmony/weights/path-file?root={urllib.parse.quote(root)}"
-               f"&path={urllib.parse.quote(rel)}")
+        url = (f"{source.rstrip('/')}/harmony/weights/path-file?"
+               + (f"unit_id={unit_id}" if unit_id else f"root={urllib.parse.quote(root)}")
+               + f"&path={urllib.parse.quote(rel)}")
         with opener(url, timeout=60) as r, open(tmp, "wb") as out:
             while True:
                 if cancelled():
