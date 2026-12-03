@@ -693,7 +693,23 @@ deadline is `timeout` and lifts the fence without acting. `GET /harmony/admissio
 many are in progress. Both callers also ask again when the broker does not answer for a
 moment (its restart). Why: a hostd restart dropped an admission waiting inside it and a
 FLUX painting's round 3 got "Harmony admission unavailable". In-flight loads survive the
-restart (the ledger adopts them). Only scope `broker` exists so far; see the OpenSpec change.
+restart (the ledger adopts them).
+
+Scopes, durability and owners (2026-12-03, `drains.py`). `POST /harmony/drain {scope,
+target, reason, deadline_s, owner}`: scope `broker` (every admission), `unit` (target: a
+kind) or `node` (target: its URL; fences the kinds the catalog says it serves). A card
+drains through an exclusive lease. Records live in `drains.json` beside the decision
+ledger and survive a restart: a broker drain is closed by the restart it was for (`done`
+if it was `drained`, `interrupted` if the broker went down while admissions were still in
+progress); a unit or node drain keeps fencing across a broker restart, because the node it
+guards may be mid-restart too, until its requester closes it with `DELETE
+/harmony/drain/{id}?outcome=done` (or `cancelled`) or its deadline passes (`timeout`, with
+`blocked_by` naming the kind and owner still in flight). A fenced admission is answered with
+the `drain_id`. Owners are told: the owners of admissions in scope when the drain starts
+(`owner` in the body, or `X-Harmony-Owner`) get `drain-started`, and they plus every owner
+refused during it get `drain-ended`, through `LIVESTACK_DRAIN_NOTIFY_CMD` (one JSON
+document on stdin: event, drain, owners; unset, the broker only logs). Not yet: the broker
+acting itself (restart, release switch, verification) and ledger handoff in the drain record.
 
 ## Restarting harmony-llm: only through `safe_restart.py`
 

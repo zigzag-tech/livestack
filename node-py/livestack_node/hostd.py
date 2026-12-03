@@ -366,32 +366,50 @@ def build_app(broker: HostBroker):
     # the fence: it never acts. Loads in flight survive the restart (the ledger adopts
     # them from node reports).
     import threading as _threading
-    import uuid as _uuid
-    drains = {"active": None, "records": {}}
-    admissions = {"in_progress": 0}
+    from . import drains as _drains
+    drain_store = _drains.DrainStore()
+    admissions = {"in_progress": 0, "inflight": {}}
     admissions_lock = _threading.Lock()
+    for closed in drain_store.recover():
+        _drains.notify("drain-ended", closed, closed["notified"] + closed["refused_owners"])
+
+    def _in_scope(rec: dict) -> List[tuple]:
+        """Admissions in progress inside a drain's scope, as (kind, owner)."""
+        with admissions_lock:
+            now = list(admissions["inflight"].values())
+        return now if rec["scope"] == "broker" else [(k, o) for k, o in now if k in rec["kinds"]]
 
     def _drain_state(rec: dict) -> dict:
         if rec["state"] == "fencing":
-            if admissions["in_progress"] == 0:
-                rec["state"] = "drained"
+            busy = (admissions["in_progress"] if rec["scope"] == "broker"
+                    else len(_in_scope(rec)))
+            if busy == 0:
+                rec = drain_store.update(rec["drain_id"], state="drained")
             elif time.time() > rec["deadline"]:
-                rec["state"] = "timeout"
-                if drains["active"] == rec["drain_id"]:
-                    drains["active"] = None
-        return {**rec, "in_progress": admissions["in_progress"]}
+                rec = drain_store.update(rec["drain_id"], state="timeout",
+                                         blocked_by=[f"{k} for {o or 'unnamed owner'}"
+                                                     for k, o in _in_scope(rec)])
+                _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
+        in_progress = (admissions["in_progress"] if rec["scope"] == "broker"
+                       else len(_in_scope(rec)))
+        return {**rec, "in_progress": in_progress}
+
+    def _fenced(rec: dict, owner: Optional[str]) -> JSONResponse:
+        drain_store.note_refused(rec["drain_id"], owner)
+        what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
+        return JSONResponse({"granted": False, "draining": True, "retry_after_s": 5,
+                             "drain_id": rec["drain_id"],
+                             "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
+                                       f"(drain {rec['drain_id']}); ask again"},
+                            headers={"Retry-After": "5"})
 
     @app.middleware("http")
     async def _count_admissions(request: HTTPRequest, call_next):
         if request.url.path != "/admit":
             return await call_next(request)
-        active = drains["active"]
-        if active is not None and drains["records"][active]["state"] in ("fencing", "drained"):
-            rec = drains["records"][active]
-            return JSONResponse({"granted": False, "draining": True, "retry_after_s": 5,
-                                 "reason": f"host broker draining for {rec['reason'] or 'a restart'} "
-                                           f"(drain {active}); ask again"},
-                                headers={"Retry-After": "5"})
+        rec = drain_store.fence_for("")
+        if rec is not None and rec["scope"] == "broker":
+            return _fenced(rec, request.headers.get("x-harmony-owner"))
         with admissions_lock:
             admissions["in_progress"] += 1
         try:
@@ -403,48 +421,88 @@ def build_app(broker: HostBroker):
     @app.get("/harmony/admissions")
     def admissions_view():
         """Admissions this broker is handling right now (waiting for room included)."""
-        return {"in_progress": admissions["in_progress"], "draining": drains["active"]}
+        open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
+        return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
+                "drains": open_}
 
     @app.post("/harmony/drain")
     def drain_start(payload: dict = Body(default={})):
+        """Fence new admissions for a scope until those in progress finish (`drained`).
+        {scope: broker|unit|node, target, reason, deadline_s, owner}. Durable: see drains.py."""
         scope = payload.get("scope", "broker")
-        if scope != "broker":
-            raise HTTPException(400, "only scope 'broker' is implemented; a node drains through "
-                                     "its own safe-restart")
+        target = payload.get("target")
+        if scope not in _drains.SCOPES:
+            raise HTTPException(400, f"scope must be one of {', '.join(_drains.SCOPES)} "
+                                     "(a card drains through an exclusive lease)")
+        if scope != "broker" and not target:
+            raise HTTPException(400, f"scope {scope!r} needs a target")
         deadline_s = float(payload.get("deadline_s", 600))
         if not 0 < deadline_s <= 3600:
             raise HTTPException(400, "deadline_s must be in (0, 3600]")
-        if drains["active"] is not None:
-            return _drain_state(drains["records"][drains["active"]])
-        rec = {"drain_id": _uuid.uuid4().hex[:12], "scope": scope, "state": "fencing",
-               "reason": str(payload.get("reason") or ""), "started": time.time(),
-               "deadline": time.time() + deadline_s}
-        drains["records"][rec["drain_id"]] = rec
-        drains["active"] = rec["drain_id"]
-        print(f"[harmony] drain {rec['drain_id']} ({rec['reason'] or 'no reason given'}): "
-              f"fencing new admissions, {admissions['in_progress']} in progress", flush=True)
+        existing = drain_store.open_matching(scope, target if scope != "broker" else None)
+        if existing is not None:
+            return _drain_state(existing)
+        if scope == "unit":
+            kinds = [target]
+        elif scope == "node":
+            rows = broker.catalog.view() if getattr(broker, "catalog", None) is not None else []
+            kinds = [n for r in rows for n in r.get("names") or []
+                     if any(v.get("node", "").rstrip("/") == target.rstrip("/")
+                            for v in (r.get("served_by") or {}).values())]
+            if not kinds:
+                raise HTTPException(404, f"no unit is served by node {target!r}")
+        else:
+            kinds = []
+        rec = drain_store.start(scope, target if scope != "broker" else None, kinds,
+                                str(payload.get("reason") or ""), deadline_s, payload.get("owner"))
+        owners = sorted({o for _, o in _in_scope(rec) if o})
+        rec = drain_store.update(rec["drain_id"], notified=owners)
+        print(f"[harmony] drain {rec['drain_id']} {scope} {target or ''} "
+              f"({rec['reason'] or 'no reason given'}): fencing new admissions"
+              + (f" for {kinds}" if kinds else ""), flush=True)
+        _drains.notify("drain-started", rec, owners)
         return _drain_state(rec)
 
     @app.get("/harmony/drain/{drain_id}")
     def drain_status(drain_id: str):
-        rec = drains["records"].get(drain_id)
+        rec = drain_store.records.get(drain_id)
         if rec is None:
-            raise HTTPException(404, "unknown drain (a restarted broker starts with none)")
+            raise HTTPException(404, "unknown drain")
         return _drain_state(rec)
 
     @app.delete("/harmony/drain/{drain_id}")
-    def drain_cancel(drain_id: str):
-        rec = drains["records"].get(drain_id)
+    def drain_close(drain_id: str, outcome: str = "cancelled"):
+        """Close a drain: `outcome=done` once its requester has acted, else `cancelled`.
+        Owners told it started (and those refused during it) are told it ended."""
+        rec = drain_store.records.get(drain_id)
         if rec is None:
             raise HTTPException(404, "unknown drain")
-        if rec["state"] in ("fencing", "drained"):
-            rec["state"] = "cancelled"
-        if drains["active"] == drain_id:
-            drains["active"] = None
+        if outcome not in ("done", "cancelled"):
+            raise HTTPException(400, "outcome must be done or cancelled")
+        if rec["state"] in _drains.OPEN:
+            rec = drain_store.update(drain_id, state=outcome)
+            _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
         return _drain_state(rec)
 
     @app.post("/admit")
     def admit(http_request: HTTPRequest, payload: dict = Body(...), authorization: str = Header(None)):
+        # Unit and node drains fence by kind, which only the body names (the broker scope
+        # is fenced before the body is read, in `_count_admissions`).
+        kind = payload.get("kind") or ""
+        owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
+        rec = drain_store.fence_for(kind) if kind else None
+        if rec is not None and rec["scope"] != "broker":
+            return _fenced(rec, owner)
+        token = object()
+        with admissions_lock:
+            admissions["inflight"][token] = (kind, owner)
+        try:
+            return _admit(http_request, payload, authorization)
+        finally:
+            with admissions_lock:
+                admissions["inflight"].pop(token, None)
+
+    def _admit(http_request: HTTPRequest, payload: dict, authorization: Optional[str]):
         def caller_gone() -> bool:
             # A waiting caller that hung up (killed, or its own caller left)
             # must not keep a place in line or be granted a device for nobody.
