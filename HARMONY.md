@@ -2605,6 +2605,14 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   first. It never evicts weights a unit on this host serves, and never anything a fetch did
   not create. When even evicting all of it would not make room, the fetch is refused.
 
+Units can be declared (2026-12-03, openspec 3.1).
+- **Endpoint:** `POST /harmony/units {names, attributes (with class), engine, engine_rev,
+  footprint, max_devices, launch, requires_host}` on any broker, the fleet broker included
+  (which keeps a catalog of declared units). A declared unit is listed with `served_by`
+  empty until a node serves it; it then merges with what nodes report.
+- **Import:** `python -m livestack_node.unit_catalog --import <process-node config>...
+  --broker URL` declares the units of existing config files, with their launch recipes.
+
 A process node can be generated from a catalog row (2026-12-03, `catalog_node.py`).
 Process nodes report how they start their worker (`launch` in their residence: argv, cwd,
 worker port, env without credential-like names, probe and timeouts), and the catalog keeps

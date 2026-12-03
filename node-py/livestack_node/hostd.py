@@ -1447,6 +1447,18 @@ def build_app(broker: HostBroker):
                 unreachable.append(_fleet_gap(named or base, e))
         return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
 
+    @app.post("/harmony/units")
+    def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
+        """Declare a unit (openspec 3.1): {names, attributes (with class), engine,
+        engine_rev, footprint, max_devices, launch, requires_host}. Listed at once, served by
+        no node until one starts it; nothing is placed or loaded by declaring."""
+        if broker.catalog is None:
+            raise HTTPException(409, "this broker keeps no unit catalog")
+        try:
+            return broker.catalog.declare(payload, by=str(payload.get("by") or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
     @app.get("/harmony/units")
     def unit_catalog(scope: str = "host"):
         """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
@@ -2424,9 +2436,10 @@ def main():
     )
     broker.node_control_token = node_control_token
     broker.host_id = host_id
-    if dispatch:
-        from .unit_catalog import UnitCatalog, default_path
-        broker.catalog = UnitCatalog(default_path(host_id))
+    # Every broker keeps a catalog: a host broker observes its nodes into it; the fleet
+    # broker holds units declared to it (`POST /harmony/units`).
+    from .unit_catalog import UnitCatalog, default_path
+    broker.catalog = UnitCatalog(default_path(host_id if dispatch else f"fleet-{host_id}"))
     if dispatch:
         # Measured load times survive a restart (`reservations.py`); the rest of the
         # reservation ledger is rebuilt from what nodes report and cards read.
