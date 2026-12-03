@@ -67,7 +67,13 @@ def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]
     units = {}
     for kind, u in w["units"].items():
         units[kind] = Unit(**{**u, "residency": Residency(u["residency"]),
-                              "servable_on": frozenset(u.get("servable_on") or ())})
+                              "servable_on": frozenset(u.get("servable_on") or ()),
+                              # JSON keys are strings; the planner looks the figure up by card
+                              # COUNT (an int). Read back as "1", a measured 2.1 GB figure
+                              # fell back to the 6.4 GB declaration, and a grant on 17 GB of
+                              # measured free replayed as a defer (xc-tower 2026-12-04).
+                              "footprint_by_cards": {int(k): v for k, v in
+                                                     (u.get("footprint_by_cards") or {}).items()}})
     special = {
         "devices": lambda v: tuple(Device(**d) for d in v),
         "units": lambda v: units,

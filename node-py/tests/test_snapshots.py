@@ -97,7 +97,7 @@ def test_every_world_field_survives_a_round_trip():
     from livestack_node.planner import PlannerPolicy, Request
     dev = Device("h/g0", "h", capacity={"vram_bytes": 24e9}, reserved={"vram_bytes": 1e9})
     u = Unit("flux", {"vram_bytes": 20e9, "ram_bytes": 28e9}, attributes={"class": "imagegen"},
-             footprint_by_cards={"2": {"vram_bytes": 40e9}})
+             footprint_by_cards={2: {"vram_bytes": 40e9}})
     world = WorldState(
         devices=(dev,), units={"flux": u, "inkling": Unit("inkling", {"vram_bytes": 10e9})},
         placements=(Placement("inkling", "h/g0", loaded_at=1.0, last_busy_at=2.0),),
@@ -114,3 +114,22 @@ def test_every_world_field_survives_a_round_trip():
     for f in dataclasses.fields(WorldState):
         assert world_to_json(back)["world"][f.name] == world_to_json(world)["world"][f.name], f.name
     assert plan(back, pol).actions == plan(world, PlannerPolicy()).actions
+
+
+def test_a_measured_figure_per_card_count_survives_and_replays_the_same_plan():
+    """xc-tower 2026-12-04: footprint_by_cards came back keyed "1", the planner looks up 1, so a
+    unit measured at 2.1 GB was charged its 6.4 GB declaration and a grant replayed as a defer."""
+    from livestack_node.planner import Device, Placement, Request, Unit, WorldState, plan
+    from livestack_node.snapshots import plan_signature, world_from_json, world_to_json
+    GB = 1e9
+    dev = Device("gpu0", "h", {"vram_bytes": 25.7 * GB}, reserved={"vram_bytes": 2 * GB})
+    units = {k: Unit(k, {"vram_bytes": 6.4 * GB}, priority=30, footprint_by_cards={1: {"vram_bytes": 2.1 * GB}})
+             for k in ("a", "b", "c")}
+    units["new"] = Unit("new", {"vram_bytes": 3.2 * GB}, priority=30)
+    w = WorldState(devices=(dev,), units=units, now=100.0,
+                   placements=tuple(Placement(k, "gpu0", loaded_at=0.0, served=True, last_busy_at=99.5)
+                                    for k in ("a", "b", "c")),
+                   requests=(Request("r", "new", created_at=100.0),))
+    back, _ = world_from_json(world_to_json(w))
+    assert back.units["a"].footprint_by_cards == {1: {"vram_bytes": 2.1 * GB}}
+    assert plan_signature(plan(back)) == plan_signature(plan(w))
