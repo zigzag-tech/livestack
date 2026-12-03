@@ -78,7 +78,11 @@ def probe(node_url: str, timeout: float = 5.0) -> Optional[dict]:
             pass
         with urllib.request.urlopen(base + "/capability", timeout=timeout) as r:
             cap = json.loads(r.read())
-        return cap if cap.get("ready", True) else None
+        # `ready: false` with "no unit resident" is a node that is up and idle (a facade's
+        # `ready` means warm), not one that failed: a cold-started harmony-llm never warms on
+        # its own, and xc-tower-ubuntu's switch-release was rolled back for it (2026-12-04).
+        idle = cap.get("detail") == "no unit resident"
+        return cap if cap.get("ready", True) or idle else None
     except Exception:
         return None
 
