@@ -164,6 +164,13 @@ class PeerRecord:
     # authority for mia (`only sustained unreachability drops placements`),
     # and one successful snapshot clears the demotion back to fresh.
     degraded_since: Optional[float] = None
+    # A seed the broker GUESSED (hostd's localhost defaults, with no LIVESTACK_PEERS), not one an
+    # operator configured, and whether any snapshot ever answered. A guess that never answered
+    # is forgotten once it is `mia` (`prunable`) instead of being kept for the 24 h window and
+    # brought back by every restart: zz-tower0 listed the retired chipgen's 127.0.0.1:8844 as a
+    # refusing peer on every start (2026-12-04).
+    guessed: bool = False
+    ever_seen: bool = False
     # Fast re-probe cadence while event-degraded (None ⇒ the policy's
     # state-based cadence). Cleared with the demotion; never applied at mia.
     probe_override_s: Optional[float] = None
@@ -302,6 +309,7 @@ class PeerRoster:
         now = self._clock()
         rec.last_seen = now
         rec.last_probe = now
+        rec.ever_seen = True
         # Recovery clears an event-driven demotion along with everything else:
         # the fast re-probe cadence exists to FIND this moment, not to outlive it.
         rec.degraded_since = None
@@ -411,9 +419,13 @@ class PeerRoster:
         where the policy says so (`prune_seeds`). An unset window disables
         pruning entirely."""
         window = self.policy.prune_after_s
-        if window is None:
-            return []
         now = self._clock()
-        return [r.key for r in self._records.values()
-                if (r.source == SOURCE_REGISTERED or self.policy.prune_seeds)
-                and r.age(now) >= window]
+        # A guessed seed that never answered: gone at `mia`, whatever the prune window.
+        guesses = [r.key for r in self._records.values()
+                   if r.guessed and not r.ever_seen and r.age(now) >= self.policy.mia_after_s]
+        if window is None:
+            return guesses
+        return guesses + [r.key for r in self._records.values()
+                          if r.key not in guesses
+                          and (r.source == SOURCE_REGISTERED or self.policy.prune_seeds)
+                          and r.age(now) >= window]

@@ -2304,6 +2304,7 @@ def main():
         peer_urls = ["http://127.0.0.1:8766/livestack",   # polyasr
                      "http://127.0.0.1:8100/livestack",   # polytts
                      "http://127.0.0.1:8844/livestack"]   # chipgen
+    guessed_peers = [] if peers_env else list(peer_urls)
     import json
     device_config = {}
     dev_env = os.environ.get("LIVESTACK_DEVICES", "").strip()
@@ -2463,6 +2464,9 @@ def main():
         device_meters=json.loads(os.environ.get("LIVESTACK_DEVICE_METERS", "{}")),
     )
     broker.node_control_token = node_control_token
+    for url in guessed_peers:
+        # Defaults, not configuration: one that never answers is forgotten once mia.
+        broker.roster.seed(url.rstrip("/"), guessed=True)
     broker.host_id = host_id
     # Every broker keeps a catalog: a host broker observes its nodes into it; the fleet
     # broker holds units declared to it (`POST /harmony/units`).
