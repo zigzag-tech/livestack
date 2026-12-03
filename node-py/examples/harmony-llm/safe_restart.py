@@ -37,6 +37,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 MAX_WAIT_S = 3600.0
 
@@ -79,16 +80,43 @@ def _post(base: str, path: str, body: dict, timeout: float) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
+    """POST a drain; when the answer does not come back in time, find the drain by the token
+    in its reason (the broker may have opened it after the caller gave up) and return it,
+    so it is never left fencing with nobody to close it. Raises when there is none."""
+    token = uuid.uuid4().hex[:8]
+    body = {**body, "reason": f"{body.get('reason') or 'safe-restart'} [{token}]"}
+    try:
+        return _post(broker, "/harmony/drain", body, timeout)
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, ValueError) as first:
+        # 2026-12-03, xc-tower-ubuntu: a POST that timed out still opened its drain when the
+        # broker got to it, and four nodes stayed fenced for minutes.
+        end = time.monotonic() + 120.0
+        while time.monotonic() < end:
+            try:
+                for drain_id in _get(broker, "/harmony/admissions", timeout).get("drains") or []:
+                    rec = _get(broker, f"/harmony/drain/{drain_id}", timeout)
+                    if f"[{token}]" in (rec.get("reason") or ""):
+                        return rec
+            except (OSError, ValueError):
+                pass
+            time.sleep(5.0)
+        raise first
+
+
 def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tuple[bool, str]":
     """Drain the host broker at ``broker``: (True, drain_id or "") when nothing is waiting
     in it any more, (False, why) when that did not happen within ``wait_s``."""
     try:
-        rec = _post(broker, "/harmony/drain", {"scope": "broker", "deadline_s": max(1.0, wait_s),
-                                               "reason": reason}, 10.0)
+        rec = open_drain(broker, {"scope": "broker", "deadline_s": max(1.0, wait_s), "reason": reason})
     except urllib.error.HTTPError as e:
         if e.code != 404:
             return False, f"drain refused: HTTP {e.code}"
         rec = None                    # a broker without the drain endpoint
+    except (OSError, ValueError) as e:
+        return False, f"could not open a drain: {e}"
     deadline = time.monotonic() + wait_s
     try:
         while True:
@@ -175,9 +203,9 @@ def main(argv=None) -> int:
         # old finishes. The node drain defers new admissions for this node's kinds (callers
         # ask again within their budgets) until the restart is done or this client gives up.
         try:
-            drain = _post(a.fence, "/harmony/drain", {
+            drain = open_drain(a.fence, {
                 "scope": "node", "target": a.node_url, "reason": f"restart {a.unit}",
-                "deadline_s": min(3600.0, a.wait_s + a.quiet_s + a.ready_timeout_s + 60)}, 30.0)
+                "deadline_s": min(3600.0, a.wait_s + a.quiet_s + a.ready_timeout_s + 60)})
         except Exception as e:
             print(f"safe-restart: REFUSED, cannot fence {a.node_url} at {a.fence}: {e}", file=sys.stderr)
             return 2
