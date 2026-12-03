@@ -8,7 +8,7 @@ from livestack_node import attach, counting
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .admission import SAM21_UNIT, broker_admission_payload
+from .admission import deadline_wait_s, SAM21_UNIT, broker_admission_payload
 from .contract import PerceptionContractError
 from .sam21 import Sam21Adapter, Sam21Runtime
 from .serve import _post_json
@@ -52,7 +52,7 @@ def create_app():
             raise PerceptionContractError("unsupported", "SAM2.1 requires CUDA", 422)
         if request["task"]["type"] != "segmentation":
             raise PerceptionContractError("unsupported", "worker serves segmentation", 422)
-        result = _post_json(f"{broker}/admit", broker_admission_payload(request["requestId"], owner, SAM21_UNIT), broker_token)
+        result = _post_json(f"{broker}/admit", broker_admission_payload(request["requestId"], owner, SAM21_UNIT, wait_s=deadline_wait_s(request)), broker_token)
         if not result.get("granted"):
             raise PerceptionContractError("unavailable", result.get("reason", "Harmony refused capacity"), 503, retryable=True)
         return {"backend": "cuda", "device": result.get("device_id") or "cuda:0", "queue_ms": 0,

@@ -8,7 +8,7 @@ from livestack_node import attach, counting
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .admission import PADDLEOCR_V6_UNIT, broker_admission_payload
+from .admission import deadline_wait_s, PADDLEOCR_V6_UNIT, broker_admission_payload
 from .contract import PerceptionContractError
 from .paddleocr import PaddleOcrAdapter, PaddleOcrRuntime
 from .serve import _post_json
@@ -48,7 +48,7 @@ def create_app():
             raise PerceptionContractError("unsupported","PP-OCR requires CUDA",422)
         if request["task"]["type"] not in ("text_detection","text_recognition"):
             raise PerceptionContractError("unsupported","worker serves OCR",422)
-        result=_post_json(f"{broker}/admit",broker_admission_payload(request["requestId"],owner,PADDLEOCR_V6_UNIT),broker_token)
+        result=_post_json(f"{broker}/admit",broker_admission_payload(request["requestId"],owner,PADDLEOCR_V6_UNIT, wait_s=deadline_wait_s(request)),broker_token)
         if not result.get("granted"):
             raise PerceptionContractError("unavailable",result.get("reason","Harmony refused capacity"),503,retryable=True)
         return {"backend":"cuda","device":result.get("device_id") or "cuda:0","queue_ms":0,"lease_id":result.get("lease_id")}
