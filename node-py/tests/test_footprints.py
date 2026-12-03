@@ -110,3 +110,32 @@ def test_the_ledger_records_a_footprint_change_and_a_hold_that_disagrees_once_ea
     types_ = [e["type"] for e in b.reservations.events if e["type"].startswith("footprint")]
     assert types_ == ["footprint_discrepancy", "footprint"]          # now within tolerance
     assert b.reservations.events[-1]["to_bytes"] == 40 * GB
+
+
+def test_a_request_without_the_workers_credential_is_refused_before_admission(tmp_path):
+    """2026-12-03: one was admitted, loaded FLUX for five minutes, then got the worker's 401."""
+    import asyncio
+    import httpx
+    from livestack_node.process_node import create_app
+    token = tmp_path / "worker.token"
+    token.write_text("s3cret\n")
+    cfg = dict(host_id="h", node_id="h:9", kind="imagegen", device_id="h/a", port=0, worker_port=1,
+               argv=["true"], env={}, default_unit="flux", footprints_file=str(tmp_path / "fp.jsonl"),
+               caller_token_file=str(token), units=[{"kind": "flux", "footprint": {"vram_bytes": 1}}])
+    n = ProcessNode(cfg)
+    admitted = []
+
+    async def begin(unit, **kw):
+        admitted.append(unit)
+        raise RuntimeError("stop after admission")
+    n.begin = begin
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(n), raise_app_exceptions=False),
+                                     base_url="http://n") as c:
+            bad = await c.post("/v1/images/generations", json={"prompt": "x"})
+            good = await c.post("/v1/images/generations", json={"prompt": "x"},
+                                headers={"Authorization": "Bearer s3cret"})
+            return bad.status_code, good.status_code
+    bad, _ = asyncio.run(go())
+    assert bad == 401 and admitted == ["flux"]            # only the credentialed one was admitted
