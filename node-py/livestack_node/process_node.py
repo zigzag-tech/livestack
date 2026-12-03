@@ -749,10 +749,18 @@ class ProcessNode:
     def measure_vram(self):
         """{device_id: bytes} the worker's process tree holds on each card now, measured
         by the driver; {} when it cannot be read (no worker, no cards, no nvidia-smi)."""
-        if not self._alive() or self.cards is None:
+        if not self._alive():
+            return {}
+        if self.cards is None and len(self.devices) != 1:
             return {}
         try:
             pids = process_tree(self.process.pid)
+            if self.cards is None:
+                # A single-card node: whatever its worker holds on a GPU is on its one card.
+                # Before this, single-card nodes measured nothing, so qwen on zz-leaky (declared
+                # 8.7 GB, holding 8.97 GiB) never learned its footprint (2026-12-03).
+                total = sum(used for pid, used, _ in gpu_process_memory() if pid in pids)
+                return {self.devices[0]: total} if total else {}
             by_uuid = {c['uuid']: d for d, c in self.cards.items()}
             held = {}
             for pid, used, uuid_ in gpu_process_memory():

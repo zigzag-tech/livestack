@@ -139,3 +139,19 @@ def test_a_request_without_the_workers_credential_is_refused_before_admission(tm
             return bad.status_code, good.status_code
     bad, _ = asyncio.run(go())
     assert bad == 401 and admitted == ["flux"]            # only the credentialed one was admitted
+
+
+def test_a_single_card_node_measures_what_its_worker_holds(tmp_path, monkeypatch):
+    cfg = dict(host_id="h", node_id="h:7", kind="polytts", device_id="h/g0", port=0, worker_port=1,
+               argv=["true"], env={}, default_unit="qwen", footprints_file=str(tmp_path / "fp.jsonl"),
+               units=[{"kind": "qwen", "footprint": {"vram_bytes": 8_700_000_000}}])
+    n = ProcessNode(cfg)
+    assert n.cards is None and len(n.devices) == 1
+    n.resident = {"qwen"}
+    n.process = types.SimpleNamespace(pid=100, returncode=None)
+    monkeypatch.setattr(pn, "process_tree", lambda pid: {100, 101})
+    monkeypatch.setattr(pn, "gpu_process_memory", lambda: [(101, 8970 * MIB, "GPU-x"), (999, 22000 * MIB, "GPU-x")])
+    monkeypatch.setattr(n, "_alive", lambda: True)
+    n.note_measured_hold()
+    assert n.rows["qwen"]["footprint"]["vram_bytes"] == 8970 * MIB
+    assert n.rows["qwen"]["footprint_source"] == "measured-load"
