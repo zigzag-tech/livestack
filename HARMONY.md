@@ -713,6 +713,15 @@ acting itself (restart, release switch, verification) and ledger handoff in the 
 
 ## Restarting harmony-llm: only through `safe_restart.py`
 
+Process-node facades too (2026-12-03): they report each unit `busy` rather than a queue,
+which the guard now reads (before, it refused every one as unreadable). And a node restart
+can fence the node at its host broker while it waits, so new work stops arriving:
+
+    harmony-llm-safe-restart --base http://127.0.0.1:8210 --unit harmony-image --wait-s 600 \
+        --fence http://127.0.0.1:8799 --node-url http://100.64.0.18:8210/livestack
+
+The node drain is closed `done` after the restart answers, `cancelled` on any other exit.
+
 **Never `systemctl restart harmony-llm` by hand.** Use the guard:
 
     node-py/examples/harmony-llm/safe_restart.py [--wait-s 600] [--check]
