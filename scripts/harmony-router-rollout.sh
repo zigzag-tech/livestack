@@ -68,6 +68,16 @@ SERVING=(http://100.64.215.1:8188 http://100.64.239.1:8188)
 PEER_REPO="ubuntu@100.64.215.1:livestack"
 ORIGIN_URL="$(git -C "$REPO" remote get-url origin 2>/dev/null || echo git@github.com:zigzag-tech/livestack.git)"
 
+# The table above names no real host (this repository is shared). The machines you
+# actually run it against come from a private file that replaces HOSTS and the FLEETD_* /
+# SERVING / PEER_REPO settings: HARMONY_ROUTER_HOSTS_FILE, default
+# ~/.config/harmony-router/rollout-hosts.sh (bash, sourced).
+ROLLOUT_HOSTS_FILE="${HARMONY_ROUTER_HOSTS_FILE:-$HOME/.config/harmony-router/rollout-hosts.sh}"
+if [ -f "$ROLLOUT_HOSTS_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$ROLLOUT_HOSTS_FILE"
+fi
+
 STATUS=0; REV=""; FLEETD_REV=""; WANT=()
 while [ $# -gt 0 ]; do
   case "$1" in
