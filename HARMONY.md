@@ -2672,7 +2672,19 @@ it per serving node. `python -m livestack_node.catalog_node <unit_id> --host-id 
 (identity, largest footprint, per-layout figures), and the recipe from a node on this host
 or any node whose interpreter and working directory exist here. Otherwise it refuses and
 names the missing paths: install the engine and fetch the weights first. Credentials are not
-copied. The hand-written per-host unit files stay until every unit's row carries a recipe.
+copied.
+
+A host's unit files are generated from the catalog (2026-12-03, openspec 3.5).
+- **What nodes report:** a process node reports its whole config as its recipe, minus who
+  and where it is and env values with credential-like names. harmony-llm reports its unit
+  rows.
+- **Generate:** `python -m livestack_node.catalog_node --host-id <h> --host-files --out
+  <dir>` writes every process-node config (`node-<port>.json`) and `llm-units.json` from
+  the catalog.
+- **Check:** `--check <config dir>` compares them with the files in place.
+- **Switch over:** a host whose check is clean switches to the generated files, and its
+  files are no longer edited by hand. A credential has to live in a file the config names
+  (`*_token_file`), not in `env`, or the config cannot be regenerated.
 
 Speech units are in it since 2026-12-03. polytts's and polyasr's units carried no
 attributes, so the catalog, placement and the vocabulary did not list them. Each provider

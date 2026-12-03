@@ -18,8 +18,9 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
-from typing import Mapping, Optional, Tuple
+from typing import Dict, Mapping, Optional, Tuple
 
 
 def pick_launch(row: Mapping, host_id: str, exists=os.path.exists) -> Tuple[Optional[dict], Optional[str], str]:
@@ -41,39 +42,110 @@ def pick_launch(row: Mapping, host_id: str, exists=os.path.exists) -> Tuple[Opti
 
 def config_for(row: Mapping, host_id: str, launch: Mapping, kind: str, *, node_host: str,
                port: Optional[int] = None, broker_url: str = "http://127.0.0.1:8799") -> dict:
-    """A process-node config serving catalog ``row`` as ``kind`` with ``launch``."""
-    ident = row.get("identity") or {}
-    unit = {"kind": kind, "footprint": dict(row.get("footprint") or {}),
-            "attributes": dict(ident.get("attributes") or {})}
-    if ident.get("engine"):
-        unit["engine"] = ident["engine"]
-    if row.get("footprint_by_cards"):
-        unit["footprint_by_cards"] = row["footprint_by_cards"]
-    port = int(port or launch.get("port") or 0)
-    cfg = {"host_id": host_id, "node_id": f"{host_id}:{port}", "kind": launch["kind"], "port": port,
-           "worker_port": int(launch["worker_port"]), "argv": list(launch["argv"]),
-           "cwd": launch.get("cwd"), "env": dict(launch.get("env") or {}), "units": [unit],
-           "default_unit": kind, "broker_url": broker_url,
-           "announce_url": f"http://{node_host}:{port}/livestack",
-           "catalog_unit_id": row.get("unit_id")}
-    for key in ("units_probe", "idle_seconds", "start_timeout", "proxy_timeout_s", "require_cgroup",
-                "caller_token_file", "device_lease_owner"):
-        if key in launch:
-            cfg[key] = launch[key]
+    """A process-node config for ``host_id`` from a node's launch recipe (its whole config
+    minus identity). On another host the announce address is that host's."""
+    port = int(port or launch.get("port_hint") or launch.get("port") or 0)
+    cfg = {k: v for k, v in launch.items() if k not in ("port_hint",)}
+    cfg.update(host_id=host_id, node_id=f"{host_id}:{port}", port=port)
+    if cfg.get("announce_url"):
+        cfg["announce_url"] = f"http://{node_host}:{port}/livestack"
+    if not cfg.get("units"):
+        ident = row.get("identity") or {}
+        cfg["units"] = [{"kind": kind, "footprint": dict(row.get("footprint") or {}),
+                         "attributes": dict(ident.get("attributes") or {})}]
+        cfg.setdefault("default_unit", kind)
     return cfg
+
+
+def host_files(rows, host_id: str) -> Dict[str, object]:
+    """Every unit file of ``host_id`` regenerated from the catalog: one process-node config
+    per node (named for its port), and ``llm-units.json`` from a harmony-llm node's rows."""
+    nodes: Dict[str, Mapping] = {}
+    for r in rows:
+        for v in (r.get("served_by") or {}).values():
+            if v.get("host") == host_id and v.get("launch"):
+                nodes[str(v.get("node"))] = v["launch"]
+    out: Dict[str, object] = {}
+    for url, launch in sorted(nodes.items()):
+        port = urllib.parse.urlparse(url).port
+        if launch.get("kind") == "harmony-llm":
+            out["llm-units.json"] = launch.get("units") or []
+        elif launch.get("argv") and launch.get("worker_port") is not None:
+            cfg = config_for({}, host_id, launch, launch.get("default_unit") or "",
+                             node_host=urllib.parse.urlparse(url).hostname, port=port)
+            out[f"node-{port}.json"] = cfg
+    return out
+
+
+def compare(generated: Mapping[str, object], current: Mapping[str, object]) -> list:
+    """Differences between generated files and the files in place, by name and key."""
+    diffs = []
+    for name, want in generated.items():
+        have = current.get(name)
+        if have is None:
+            diffs.append(f"{name}: no file in place to compare")
+        elif have != want:
+            keys = (sorted(set(want) | set(have)) if isinstance(want, dict) and isinstance(have, dict)
+                    else ["(content)"])
+            changed = [k for k in keys if not isinstance(want, dict) or want.get(k) != have.get(k)]
+            diffs.append(f"{name}: differs in {changed}")
+    return diffs
+
+
+def current_files(config_dir: str, llm_units: Optional[str] = None) -> Dict[str, object]:
+    """The unit files in place, named as `host_files` names them (process-node configs by
+    port, harmony-llm's unit file as llm-units.json)."""
+    out: Dict[str, object] = {}
+    for name in sorted(os.listdir(config_dir)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            cfg = json.load(open(os.path.join(config_dir, name)))
+        except (OSError, ValueError):
+            continue
+        if isinstance(cfg, dict) and cfg.get("port") and cfg.get("argv") and "units" in cfg:
+            out[f"node-{cfg['port']}.json"] = cfg
+    if llm_units and os.path.exists(llm_units):
+        out["llm-units.json"] = json.load(open(llm_units))
+    return out
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("unit_id")
+    ap.add_argument("unit_id", nargs="?")
     ap.add_argument("--broker", default="http://127.0.0.1:8799")
     ap.add_argument("--host-id", required=True)
     ap.add_argument("--node-url-host", default=None, help="the address other hosts reach this node at")
     ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", help="a config file (one unit) or, with --host-files, a directory")
+    ap.add_argument("--host-files", action="store_true",
+                    help="every unit file of --host-id, regenerated from the catalog")
+    ap.add_argument("--check", metavar="CONFIG_DIR",
+                    help="with --host-files: compare with the process-node configs in place")
+    ap.add_argument("--llm-units", default="/etc/harmony/llm-units.json")
     a = ap.parse_args(argv)
     with urllib.request.urlopen(a.broker.rstrip("/") + "/harmony/units?scope=fleet", timeout=60) as r:
         rows = json.loads(r.read())["units"]
+    if a.host_files:
+        files = host_files(rows, a.host_id)
+        if a.check:
+            diffs = compare(files, current_files(a.check, a.llm_units))
+            for d in diffs:
+                print(f"catalog_node: {d}")
+            print(f"catalog_node: {len(files)} file(s) generated, {len(diffs)} differ")
+            return 0 if not diffs else 1
+        if not a.out:
+            print("catalog_node: --out DIR is required to write", file=sys.stderr)
+            return 2
+        os.makedirs(a.out, exist_ok=True)
+        for name, content in files.items():
+            with open(os.path.join(a.out, name), "w") as fh:
+                json.dump(content, fh, indent=2)
+        print(f"catalog_node: wrote {len(files)} file(s) to {a.out}")
+        return 0
+    if not a.unit_id or not a.out:
+        print("catalog_node: a unit id and --out are required", file=sys.stderr)
+        return 2
     row = next((r for r in rows if r["unit_id"] == a.unit_id), None)
     if row is None:
         print(f"catalog_node: no catalog unit {a.unit_id}", file=sys.stderr)
