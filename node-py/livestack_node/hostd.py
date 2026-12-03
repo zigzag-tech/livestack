@@ -418,7 +418,7 @@ def build_app(broker: HostBroker):
             try:
                 for rec in list(drain_store.records.values()):
                     if rec["state"] in ("fencing", "drained"):
-                        rec = _drain_state(rec)
+                        rec = _drain_state(rec, check_nodes=True)
                     if (rec["state"] == "drained" and rec.get("action")
                             and rec["drain_id"] not in drain_workers):
                         t = _threading.Thread(target=_act, args=(dict(rec),), daemon=True,
@@ -436,23 +436,54 @@ def build_app(broker: HostBroker):
             now = list(admissions["inflight"].values())
         return now if rec["scope"] == "broker" else [(k, o) for k, o in now if k in rec["kinds"]]
 
-    def _drain_state(rec: dict) -> dict:
+    def _scope_nodes(rec: dict) -> List[str]:
+        """The nodes a node or unit drain covers, by what they reported to this broker."""
+        if rec["scope"] == "node":
+            return [rec["target"]]
+        if rec["scope"] == "unit":
+            return sorted({str(key) for (k, key) in (getattr(broker, "peer_units", None) or {})
+                           if k in rec["kinds"] and str(key).startswith("http")})
+        return []
+
+    def _drain_state(rec: dict, check_nodes: bool = False) -> dict:
+        """A drain's state now. Its admissions are counted here; for a node or unit drain
+        the nodes' own in-flight work is asked only by the drain driver (``check_nodes``),
+        off the request path, and a drain is `drained` only when both are idle."""
         if rec["state"] == "fencing":
             busy = (admissions["in_progress"] if rec["scope"] == "broker"
                     else len(_in_scope(rec)))
-            if busy == 0:
-                rec = drain_store.update(rec["drain_id"], state="drained")
+            node_busy = []
+            if busy == 0 and rec["scope"] != "broker":
+                if not check_nodes:
+                    return {**rec, "in_progress": 0}
+                node_busy = [f"{url}: {why}" for url in _scope_nodes(rec)
+                             for why in _drain_actions.node_busy(url)]
+                if node_busy != rec.get("node_busy"):
+                    rec = drain_store.update(rec["drain_id"], node_busy=node_busy)
+            if busy == 0 and not node_busy:
+                rec = drain_store.update(rec["drain_id"], state="drained", node_busy=[])
             elif time.time() > rec["deadline"]:
                 rec = drain_store.update(rec["drain_id"], state="timeout",
                                          blocked_by=[f"{k} for {o or 'unnamed owner'}"
-                                                     for k, o in _in_scope(rec)])
+                                                     for k, o in _in_scope(rec)]
+                                         + list(rec.get("node_busy") or []))
                 _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
         in_progress = (admissions["in_progress"] if rec["scope"] == "broker"
                        else len(_in_scope(rec)))
         return {**rec, "in_progress": in_progress}
 
-    def _fenced(rec: dict, owner: Optional[str]) -> JSONResponse:
+    def _fenced(rec: dict, owner: Optional[str], kind: Optional[str] = None) -> JSONResponse:
         drain_store.note_refused(rec["drain_id"], owner)
+        emit = getattr(broker, "_emit", None)
+        if emit is not None and getattr(broker, "ledger", None) is not None:
+            # A fenced admission is a deferral like any other, and says which drain held it.
+            from .ledger import Decision
+            emit(Decision(emitter=broker.emitter, emitter_id=broker.emitter_id, decision="defer", kind=kind,
+                          candidates=[], chosen=None,
+                          request={"kind": kind, "owner": owner, "drain_id": rec["drain_id"]},
+                          reason=f"fenced by drain {rec['drain_id']} ({rec['scope']}"
+                                 f"{' ' + rec['target'] if rec.get('target') else ''}: "
+                                 f"{rec['reason'] or 'a restart'})"))
         what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
         return JSONResponse({"granted": False, "draining": True, "retry_after_s": 5,
                              "drain_id": rec["drain_id"],
@@ -586,7 +617,7 @@ def build_app(broker: HostBroker):
         owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
         rec = drain_store.fence_for(kind) if kind else None
         if rec is not None and rec["scope"] != "broker":
-            return _fenced(rec, owner)
+            return _fenced(rec, owner, kind)
         token = object()
         with admissions_lock:
             admissions["inflight"][token] = (kind, owner)
