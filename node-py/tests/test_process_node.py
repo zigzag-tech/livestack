@@ -665,6 +665,21 @@ class UnitsProbeTest(unittest.TestCase):
         self.assertEqual([r['kind'] for r in out['units']], ['voxcpm'])
         self.assertIn('trying again', logs)
 
+    def test_an_interpreter_interrupted_at_start_up_is_tried_longer(self):
+        """xc-mac-studio 2026-12-03: EINTR outlasted three quick tries; it gets six."""
+        import tempfile
+        from livestack_node import process_node
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(process_node, 'UNITS_PROBE_RETRY_S', 0):
+            count = Path(d) / 'n'
+            code = (f"import pathlib,sys;p=pathlib.Path({str(count)!r})\n"
+                    "n=int(p.read_text()) if p.exists() else 0;p.write_text(str(n+1))\n"
+                    "if n<4: sys.stderr.write('InterruptedError: [Errno 4] Interrupted system call');sys.exit(1)\n"
+                    "print('[\"voxcpm\"]')")
+            out, logs = self.probe(self.cfg(code))
+            self.assertEqual(count.read_text(), '5')
+        self.assertEqual([r['kind'] for r in out['units']], ['voxcpm'])
+
     def test_a_probe_that_leaves_no_unit_refuses_to_start(self):
         from livestack_node.process_node import probe_units
         with self.assertRaises(RuntimeError), self.assertLogs('livestack.process_node', 'WARNING'):

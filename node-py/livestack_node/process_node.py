@@ -128,6 +128,12 @@ MEASURE_TOLERANCE_BYTES = 512 * 1048576
 
 UNITS_PROBE_ATTEMPTS = 3
 UNITS_PROBE_RETRY_S = 2.0
+# An interpreter that dies in start-up with EINTR is retried longer, doubling the wait (2, 4, 8,
+# 16, 30 s): on xc-mac-studio a launchd job's first reads of an external volume (TCC's check of
+# a new process) failed with EINTR for over 4 s, through three 2 s retries, and a bootstrapped
+# test agent reproduced it on its first spawn only (2026-12-03).
+UNITS_PROBE_EINTR_ATTEMPTS = 6
+UNITS_PROBE_RETRY_MAX_S = 30.0
 
 
 def probe_units(config):
@@ -151,14 +157,21 @@ def probe_units(config):
         # xc-mac-studio (2026-12-03) the probe's interpreter died at start-up with EINTR
         # while launchd was bootstrapping the job, and the node announced its units without
         # the attributes the probe declares, which took them out of the fleet catalog.
-        for attempt in range(UNITS_PROBE_ATTEMPTS):
+        attempt, attempts = 0, UNITS_PROBE_ATTEMPTS
+        while True:
             done = subprocess.run(probe, env=env, cwd=config.get('cwd'), stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=UNITS_PROBE_TIMEOUT_S)
             if not done.returncode:
                 break
-            if attempt + 1 < UNITS_PROBE_ATTEMPTS:
-                log.warning('units_probe exit %d (try %d); trying again', done.returncode, attempt + 1)
-                time.sleep(UNITS_PROBE_RETRY_S)
+            if 'Interrupted system call' in (done.stderr or ''):
+                attempts = UNITS_PROBE_EINTR_ATTEMPTS
+            attempt += 1
+            if attempt >= attempts:
+                break
+            wait = min(UNITS_PROBE_RETRY_S * 2 ** (attempt - 1), UNITS_PROBE_RETRY_MAX_S)
+            log.warning('units_probe exit %d (try %d); trying again in %.0fs: %s', done.returncode,
+                        attempt, wait, (done.stderr or '').strip()[-120:])
+            time.sleep(wait)
         if done.returncode:
             raise RuntimeError(f'exit {done.returncode}: {done.stderr.strip()[-300:]}')
         present = json.loads(done.stdout)
