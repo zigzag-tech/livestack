@@ -23,6 +23,10 @@ restarted. A broker that predates the drain endpoint is waited on until
 `GET /harmony/admissions` reads 0 in progress. A restart that dropped waiting admissions
 cut a FLUX painting on 2026-12-02.
 
+`--fence BROKER --node-url URL` also fences the node at its host broker while waiting (a
+node drain, closed `done` after the restart, `cancelled` otherwise). It works for
+process-node facades too: they report a unit `busy` instead of a queue.
+
 Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart failed.
 """
 import argparse
@@ -52,6 +56,12 @@ def activity(base: str, timeout: float = 5.0) -> "list[str]":
         busy.append(f"{load['in_flight']} request(s) in flight through the facade")
     for u in _get(base, "/livestack/residence", timeout).get("units") or []:
         q = u.get("queue")
+        if not isinstance(q, dict) and isinstance(u.get("busy"), bool):
+            # A process-node facade reports a unit `busy` (its worker is serving) rather than
+            # a queue; its requests are already in the facade's own in-flight count above.
+            if u["busy"]:
+                busy.append(f"{u.get('kind')}: busy")
+            continue
         if not isinstance(q, dict):
             raise RuntimeError(f"unit {u.get('kind')!r} reports no queue")
         if int(q.get("in_flight") or 0) or int(q.get("waiting") or 0):
@@ -145,13 +155,54 @@ def main(argv=None) -> int:
     ap.add_argument("--broker", default=None,
                     help="restart the host broker at this URL (e.g. http://127.0.0.1:8799) "
                          "through its drain, instead of harmony-llm")
+    ap.add_argument("--fence", default=None, metavar="BROKER",
+                    help="while waiting, fence new admissions for this node at its host broker "
+                         "(a node drain, e.g. http://127.0.0.1:8799); needs --node-url")
+    ap.add_argument("--node-url", default=None,
+                    help="the node's URL as its broker knows it (e.g. http://100.64.0.18:8210/livestack)")
     a = ap.parse_args(argv)
     if a.broker:
         return restart_broker(a)
     if not 0 <= a.wait_s <= MAX_WAIT_S:
         print(f"safe-restart: --wait-s must be between 0 and {MAX_WAIT_S:g}", file=sys.stderr)
         return 2
+    if a.fence and not a.node_url:
+        print("safe-restart: --fence needs --node-url", file=sys.stderr)
+        return 2
+    drain = None
+    if a.fence:
+        # Without a fence a busy node may never go idle: new work keeps arriving while the
+        # old finishes. The node drain defers new admissions for this node's kinds (callers
+        # ask again within their budgets) until the restart is done or this client gives up.
+        try:
+            drain = _post(a.fence, "/harmony/drain", {
+                "scope": "node", "target": a.node_url, "reason": f"restart {a.unit}",
+                "deadline_s": min(3600.0, a.wait_s + a.quiet_s + a.ready_timeout_s + 60)}, 30.0)
+        except Exception as e:
+            print(f"safe-restart: REFUSED, cannot fence {a.node_url} at {a.fence}: {e}", file=sys.stderr)
+            return 2
+        print(f"safe-restart: node fenced at its broker (drain {drain['drain_id']}, kinds "
+              f"{drain.get('kinds')})", flush=True)
+    outcome = "cancelled"
+    try:
+        code = _restart_node(a)
+        if code == 0 and not a.check:
+            outcome = "done"
+        return code
+    finally:
+        if drain is not None:
+            try:
+                req = urllib.request.Request(
+                    f"{a.fence.rstrip('/')}/harmony/drain/{drain['drain_id']}?outcome={outcome}",
+                    method="DELETE")
+                urllib.request.urlopen(req, timeout=30).read()
+                print(f"safe-restart: fence lifted ({outcome})", flush=True)
+            except Exception as e:
+                print(f"safe-restart: could not lift drain {drain['drain_id']}: {e}; it lifts at "
+                      f"its deadline", file=sys.stderr, flush=True)
 
+
+def _restart_node(a) -> int:
     deadline = time.monotonic() + a.wait_s
     idle_since = None
     while True:

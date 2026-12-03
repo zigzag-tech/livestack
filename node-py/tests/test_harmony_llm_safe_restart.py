@@ -119,3 +119,39 @@ def test_the_real_server_publishes_the_fields_the_guard_reads(tmp_path, monkeypa
         q = c.get("/livestack/residence").json()["units"][0]["queue"]
         assert {"in_flight", "waiting"} <= set(q)
         assert "loading" in c.get("/health").json()["units"]["inkling_mini"]
+
+
+def test_a_process_node_facade_is_read_by_its_busy_flag(node, tmp_path):
+    """Process-node facades (xc-tower-ubuntu's OCR, perception, image, polytts, polyasr)
+    report each unit `busy` instead of a queue; every one was refused as unreadable."""
+    node.process = {"busy": False}
+    orig = node.body
+    node.body = lambda path: ({"units": [{"kind": "qwen_image", "busy": node.process["busy"]}]}
+                              if path == "/livestack/residence" else orig(path))
+    assert _run(node, tmp_path) == (0, True)
+    node.process["busy"] = True
+    (tmp_path / "restarted").unlink()
+    assert _run(node, tmp_path) == (3, False)
+
+
+def test_a_fenced_restart_drains_the_node_at_its_broker_and_closes_the_drain(node, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: calls.append(("POST", p, body["scope"], body["target"]))
+                        or {"drain_id": "n1", "kinds": ["inkling_mini"]})
+    real = sr.urllib.request.urlopen
+
+    def urlopen(req, timeout=0):
+        if getattr(req, "method", None) == "DELETE":
+            calls.append(("DELETE", req.full_url))
+            return type("R", (), {"read": lambda self: b"{}"})()
+        return real(req, timeout=timeout)
+    monkeypatch.setattr(sr.urllib.request, "urlopen", urlopen)
+    fence = ["--fence", "http://broker", "--node-url", "http://n:8188/livestack"]
+    assert _run(node, tmp_path, *fence) == (0, True)
+    assert calls == [("POST", "/harmony/drain", "node", "http://n:8188/livestack"),
+                     ("DELETE", "http://broker/harmony/drain/n1?outcome=done")]
+    calls.clear()
+    (tmp_path / "restarted").unlink()
+    node.facade_in_flight = 1                      # busy: refused, and the fence is lifted
+    assert _run(node, tmp_path, *fence) == (3, False)
+    assert calls[-1] == ("DELETE", "http://broker/harmony/drain/n1?outcome=cancelled")
