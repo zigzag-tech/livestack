@@ -286,6 +286,7 @@ FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip()
 WEIGHT_FETCH = os.environ.get("LIVESTACK_WEIGHT_FETCH", "off").strip().lower()
 # Free disk a fetch must leave on the cache's filesystem.
 WEIGHT_FETCH_MIN_FREE = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB", "20")) * 1e9
+DRAIN_TRANSFER_GRACE_S = float(os.environ.get("LIVESTACK_DRAIN_TRANSFER_GRACE_S", "60"))
 
 
 def build_app(broker: HostBroker):
@@ -465,7 +466,11 @@ def build_app(broker: HostBroker):
         the nodes' own in-flight work is asked only by the drain driver (``check_nodes``),
         off the request path, and a drain is `drained` only when both are idle."""
         if rec["state"] == "fencing":
-            busy = (admissions["in_progress"] + transfers["n"] if rec["scope"] == "broker"
+            # Outgoing weight transfers hold a broker drain only for a grace period: a
+            # receiver resumes a cut transfer (HTTP Range), so a 4 GB fetch over a slow link
+            # must not hold a restart for hours.
+            sending = (transfers["n"] if time.time() - rec["started"] < DRAIN_TRANSFER_GRACE_S else 0)
+            busy = (admissions["in_progress"] + sending if rec["scope"] == "broker"
                     else len(_in_scope(rec)))
             node_busy = []
             if busy == 0 and rec["scope"] != "broker":
@@ -1195,7 +1200,10 @@ def build_app(broker: HostBroker):
         """The weights path asked for: ``root`` as given, or a catalog unit's, on this host."""
         if unit_id:
             row, spec = _weights_of(unit_id)
-            local = _local_root(row, spec[1]) if spec[0] == "path" else None
+            # Served here, or (as a mirror) under a local node of the kind that serves it.
+            kind = next((((v.get("launch") or {}).get("kind")) for v in (row.get("served_by") or {}).values()
+                         if (v.get("launch") or {}).get("kind")), None)
+            local = _local_root(row, spec[1], kind) if spec[0] == "path" else None
             if not local:
                 raise HTTPException(404, "that unit's weights path is not on this host")
             return local
@@ -1205,12 +1213,14 @@ def build_app(broker: HostBroker):
 
     @app.get("/harmony/weights/path-file")
     def weights_path_file(root: Optional[str] = None, path: str = "", unit_id: Optional[str] = None):
+        by_unit = unit_id is not None
         root = _root_param(root, unit_id)
         _weights_on()
         from fastapi.responses import FileResponse
         from .weights import open_path_file
         try:
-            return FileResponse(open_path_file(root, path, _served_here()[1]))
+            # A unit's own path (by unit_id) is allowed: its bytes are checked by the receiver.
+            return FileResponse(open_path_file(root, path, _served_here()[1] | ({root} if by_unit else set())))
         except FileNotFoundError as e:
             raise HTTPException(404, str(e))
 
@@ -1267,6 +1277,14 @@ def build_app(broker: HostBroker):
         base = bases.get(source) or (source if source.startswith("http") else None)
         if not base:
             raise HTTPException(400, f"unknown source host {source!r}")
+        # Nearer copies to pull the bytes from (`via`): each file is checked against the
+        # manifest of `from`, so any host with the same bytes will do.
+        mirrors = []
+        for v in payload.get("via") or []:
+            mb = bases.get(str(v)) or (str(v) if str(v).startswith("http") else None)
+            if not mb:
+                raise HTTPException(400, f"unknown mirror host {v!r}")
+            mirrors.append(mb)
         if spec[0] == "path":
             # Where the weights go here: the same path, or (relative) under a local node of
             # the kind that serves the unit at the source.
@@ -1315,9 +1333,11 @@ def build_app(broker: HostBroker):
         print(f"[weights] fetching {what} from {source}: {need / 1e9:.2f} GB", flush=True)
 
         def run(progress):
-            out = (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id)
+            out = (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id,
+                              mirrors=mirrors)
                    if spec[0] == "path"
-                   else fetch(base, model, m["revision"], m["files"], progress=progress))
+                   else fetch(base, model, m["revision"], m["files"], progress=progress,
+                              mirrors=mirrors))
             if created:
                 fetch_ledger.record(key, where, m["bytes"])
             return out
