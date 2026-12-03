@@ -436,6 +436,9 @@ class StrataEngine(Engine):
             attrs["family"] = "qwen"
         for key in ("thinking", "tools"):
             attrs[key] = bool(attrs.get(key, False))
+        # Strata ignores `grammar`, `json_schema` and `structured_outputs`: a request that
+        # constrains its answer must not land here (request_language derives the need).
+        attrs["structured_output"] = False
         attrs["vision"] = self._config_has_vision(spec)
         if "context_len" not in attrs:
             attrs.pop("context_len", None)

@@ -163,3 +163,17 @@ def test_enable_thinking_false_chooses_the_same_unit_as_without_it(srv, monkeypa
         plain = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
         off = {**plain, "chat_template_kwargs": {"enable_thinking": False}}
         assert candidates(off) == candidates(plain) and candidates(plain)
+
+
+def test_a_constrained_answer_implies_structured_output(srv):
+    # A grammar, a json_schema or a JSON response_format is honoured only by an engine
+    # that enforces it; flash_next (Strata) ignores them and answered free text.
+    for body in ({"grammar": 'root ::= "x"'}, {"json_schema": {}},
+                 {"response_format": {"type": "json_object"}},
+                 {"response_format": {"type": "json_schema", "json_schema": {"schema": {}}}}):
+        assert srv._derived_requirements("chat/completions", body).get("structured_output") is True
+    # Not a constraint: plain text, an empty grammar, and vLLM's structured_outputs, which
+    # decision heads send to Strata on purpose and read from logprobs.
+    for body in ({}, {"grammar": ""}, {"response_format": {"type": "text"}},
+                 {"structured_outputs": {"choice": ["a", "b"]}}):
+        assert "structured_output" not in srv._derived_requirements("chat/completions", body)

@@ -255,4 +255,17 @@ def derived_requirements(path: str, body_json: dict) -> dict:
     tools = body_json.get("tools")
     if isinstance(tools, list) and tools and body_json.get("tool_choice") != "none":
         out["tools"] = True
+
+    # Structured output: a request that constrains its answer to a shape (a llama.cpp
+    # GBNF `grammar`, a `json_schema`, a JSON `response_format`) needs a unit whose engine
+    # ENFORCES it. One that ignores the field (Strata's flash_next) answers free text the
+    # caller then fails to parse -- the referent judge and the Overlord's answer step were
+    # routed there by `class=llm,params_b>=20` (2026-12-03). `structured_outputs` (vLLM's
+    # spelling) is deliberately NOT here: decision heads send `structured_outputs.choice`
+    # to Strata on purpose and read the label from logprobs (decisions/simple_jev.py).
+    rf = body_json.get("response_format")
+    if ((isinstance(body_json.get("grammar"), str) and body_json["grammar"].strip())
+            or body_json.get("json_schema") is not None
+            or (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"))):
+        out["structured_output"] = True
     return out

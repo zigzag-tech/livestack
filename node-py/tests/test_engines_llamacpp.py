@@ -157,3 +157,8 @@ def test_the_refusal_bound_is_half_what_the_stack_holds():
     assert max_unbroken_chars(SPEC) == (512 << 20) // (2 * STACK_BYTES_PER_CHAR)
     # Even the default 8 MiB process stack would hold the bound for a unit set that low.
     assert max_unbroken_chars({**SPEC, "stack_mb": 8}) < 26_000
+
+
+def test_llamacpp_enforces_structured_output():
+    # llama-server applies grammar / json_schema / response_format while sampling.
+    assert LlamaCppEngine().launch_attributes(SPEC)["structured_output"] is True

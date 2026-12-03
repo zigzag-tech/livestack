@@ -928,6 +928,17 @@ want to state the need anyway:
 (Inkling-2-Mini plus `mmproj-F16.gguf`) and `flash_next`. Verified 2026-12-02:
 an image request to `inkling_mini` got an accurate description in 2.9 s.
 
+### Structured output: `structured_output=true`
+
+A request whose answer must have a shape (a llama.cpp GBNF `grammar`, a `json_schema`,
+or `response_format` of type `json_object` / `json_schema`) needs a unit whose engine
+ENFORCES it. Harmony derives `structured_output=true` from those body fields, and a
+caller may also state it: `require:class=llm,params_b>=20,structured_output=true`.
+llama.cpp units derive `structured_output: true`; Strata units derive `false` (Strata
+ignores the fields, so `flash_next` answered such a request with free text). vLLM's
+`structured_outputs` field does NOT derive it: decision heads send
+`structured_outputs.choice` to Strata on purpose and score the label from logprobs.
+
 ### A multimodal embedder: `livestack_node.embedding.serve_gemma`
 
 EmbeddingGemma 2 (text, images, video frames; 768d truncatable to

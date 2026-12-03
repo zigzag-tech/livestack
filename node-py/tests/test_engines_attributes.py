@@ -97,6 +97,7 @@ def test_strata_never_invents_thinking_or_tools(tmp_path):
     assert attrs["thinking"] is False
     assert attrs["tools"] is False
     assert attrs["vision"] is False
+    assert attrs["structured_output"] is False  # Strata ignores grammar / json_schema
     # ...and a units-file declaration is honoured: only its operator knows what
     # the build serves. Not for vision: that is the run config's encoder
     # (tests/test_engines_strata.py), and there is no config here.

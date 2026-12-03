@@ -189,6 +189,10 @@ class LlamaCppEngine(Engine):
         attrs["tools"] = bool(attrs.get("tools", False)) and "--jinja" in toks
         mmproj = str(spec.get("mmproj") or "").strip()
         attrs["vision"] = bool(mmproj) and os.path.exists(mmproj)
+        # llama-server enforces `grammar`, `json_schema` and `response_format` while it
+        # samples. (Streaming a user grammar on a template that writes its own framing,
+        # Inkling 2, needs the llama.cpp user-grammar parser fix: xc-setup config/llamacpp/.)
+        attrs["structured_output"] = True
         attrs["max_concurrent"] = _slots(spec)
         if spec.get("max_model_len"):
             attrs["context_len"] = int(spec["max_model_len"])
