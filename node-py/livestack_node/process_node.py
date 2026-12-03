@@ -19,8 +19,11 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from collections import defaultdict, deque
+from typing import Dict, Iterable, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -247,12 +250,118 @@ def worker_host_bytes(pid: int) -> int:
 # How long a facade waits between asking again after a grant that did not warm.
 GRANT_RETRY_POLL_S = float(os.environ.get('LIVESTACK_GRANT_RETRY_POLL_S', '5'))
 
+# ---- measured footprints: the store (openspec harmony-fleet-units-measured-footprints-drain 1.1).
+# Kept in this file because a facade release is this one file.
+#
+# Measured footprints: what each unit held, per load, kept as samples (openspec
+# harmony-fleet-units-measured-footprints-drain, task 1.1).
+#
+# One append-only JSONL file per node. A sample is one load's peak (or a worker's stated
+# need on a refused grant), keyed by unit and SHAPE, the number of cards it was placed on:
+# a split pays a margin per card, so one figure for every layout is wrong for all but one.
+# A unit's figure for a shape is the largest of its last ``window`` samples, with the
+# per-card split, host RAM and pinned bytes of the samples too. It grows at once on a
+# larger sample and comes down only after ``window`` smaller ones, so a leak or a one-off
+# spike does not pin a unit forever, and one quiet load does not undo a real need.
+#
+# The file is bounded: past ``max_lines`` it is rewritten with the last ``window`` samples
+# of each (unit, shape). Corrupt lines are skipped.
+FOOTPRINT_WINDOW = int(os.environ.get("LIVESTACK_FOOTPRINT_WINDOW", "5"))
+FOOTPRINT_MAX_LINES = 2000
+
+
+class FootprintStore:
+    def __init__(self, path, window: int = FOOTPRINT_WINDOW, max_lines: int = FOOTPRINT_MAX_LINES):
+        self.path = Path(path)
+        self.window = max(1, int(window))
+        self.max_lines = max_lines
+        self._lock = threading.Lock()
+        self._samples: Dict[tuple, deque] = defaultdict(lambda: deque(maxlen=self.window))
+        self._lines = 0
+        try:
+            with open(self.path) as fh:
+                for line in fh:
+                    self._lines += 1
+                    try:
+                        s = json.loads(line)
+                        self._samples[(str(s["unit"]), int(s["shape"]))].append(s)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            pass
+
+    def append(self, unit: str, shape: int, *, vram_bytes: int = 0, per_card: Optional[Iterable[int]] = None,
+               ram_bytes: int = 0, pinned_bytes: int = 0, source: str = "measured-load",
+               declared: Optional[int] = None) -> bool:
+        """Record one sample; returns whether the unit's figure for this shape changed.
+        ``declared`` is the footprint the unit was declared with when the sample was taken:
+        a new declaration starts the unit's learning over (see `figure`)."""
+        s = {"at": time.time(), "unit": unit, "shape": int(shape), "vram_bytes": int(vram_bytes),
+             "per_card": [int(b) for b in (per_card or [])], "ram_bytes": int(ram_bytes),
+             "pinned_bytes": int(pinned_bytes), "source": source, "declared": declared}
+        with self._lock:
+            before = self.figure(unit, shape, declared)
+            self._samples[(unit, int(shape))].append(s)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a") as fh:
+                    fh.write(json.dumps(s) + "\n")
+                self._lines += 1
+                if self._lines > self.max_lines:
+                    self._compact()
+            except OSError:
+                pass
+            after = self.figure(unit, shape, declared)
+            key = lambda f: f and (f["vram_bytes"], f["ram_bytes"], f["pinned_bytes"])
+            return key(after) != key(before)
+
+    def _compact(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        rows = [s for q in self._samples.values() for s in q]
+        with open(tmp, "w") as fh:
+            for s in sorted(rows, key=lambda r: r["at"]):
+                fh.write(json.dumps(s) + "\n")
+        os.replace(tmp, self.path)
+        self._lines = len(rows)
+
+    def figure(self, unit: str, shape: int, declared: Optional[int] = None) -> Optional[dict]:
+        """The unit's footprint for ``shape`` cards: the largest of its last samples (those
+        taken under the current declaration when ``declared`` is given). Shape 0 is a need
+        stated without a layout."""
+        q = [s for s in self._samples.get((unit, int(shape))) or ()
+             if declared is None or s.get("declared") in (None, declared)]
+        if not q:
+            return None
+        top = max(q, key=lambda s: s["vram_bytes"])
+        out = {"vram_bytes": top["vram_bytes"], "per_card": list(top.get("per_card") or []),
+               "source": top.get("source", "measured-load"), "samples": len(q)}
+        for k in ("ram_bytes", "pinned_bytes"):
+            out[k] = max(int(s.get(k) or 0) for s in q)
+        return out
+
+    def shapes(self, unit: str, declared: Optional[int] = None) -> Dict[int, dict]:
+        out = {}
+        for (u, shape) in list(self._samples):
+            if u == unit:
+                f = self.figure(u, shape, declared)
+                if f:
+                    out[shape] = f
+        return out
+
+
 def needs_path(config):
-    """Where a node keeps the VRAM its worker said its units need (`learn_need`)."""
-    if config.get('needs_file'):
-        return Path(config['needs_file'])
-    name = str(config['node_id']).replace('/', '-').replace(':', '-')
+    """The per-node learned-needs file before the footprint store (2026-12-02). Read once,
+    to move its figures into the store, then renamed `*.migrated`."""
+    name = str(config.get('node_id') or config.get('kind')).replace('/', '-').replace(':', '-')
     return Path.home() / '.cache' / 'livestack' / f'needs-{name}.json'
+
+
+def footprints_path(config):
+    """Where a node keeps its measured footprints (`footprints.FootprintStore`)."""
+    if config.get('footprints_file'):
+        return Path(config['footprints_file'])
+    name = str(config.get('node_id') or config.get('kind')).replace('/', '-').replace(':', '-')
+    return Path.home() / '.cache' / 'livestack' / f'footprints-{name}.jsonl'
 
 
 def declared_vram(row):
@@ -281,18 +390,15 @@ class ProcessNode:
         # broker can tell a load still coming from one that ended without arriving.
         self.warming = None
         self.need_learned_at = 0.0
-        # VRAM a worker said a unit needs when it refused a grant (`learn_need`),
-        # kept across restarts while the declared footprint it corrected stands.
-        self.needs = {}
-        try:
-            for kind, entry in json.loads(needs_path(self.config).read_text()).items():
-                if kind in self.rows and entry.get('declared') == declared_vram(self.rows[kind]):
-                    self.needs[kind] = entry
-                    if int(entry.get('vram_bytes') or 0) > entry['declared']:
-                        with_need(self.rows[kind], entry['vram_bytes'],
-                                  entry.get('source', 'worker-need'))
-        except (OSError, ValueError, AttributeError, KeyError, TypeError):
-            pass
+        # What each unit was measured to hold, per load and card layout, and what a worker
+        # said it needs when it refused a grant (`footprints.py`). Samples taken under an
+        # older declaration do not count against a new one.
+        self.declared = {kind: declared_vram(row) for kind, row in self.rows.items()}
+        self.store = FootprintStore(footprints_path(self.config))
+        self._migrate_needs()
+        for kind in self.rows:
+            self._apply_learned(kind)
+        self._episode = None
         self.process = None
         self.resident = set()
         # One entry per admitted request, keyed by token, valued by the task
@@ -599,12 +705,14 @@ class ProcessNode:
             return {}
 
     def note_measured_hold(self):
-        """MEASURED FOOTPRINTS, first step (openspec harmony-fleet-units-measured-footprints-drain,
-        task 1.2/1.3): while a unit is resident, what its worker holds on each card is read from
-        the driver and kept as the per-card peak. The split's shares report that peak (never less
-        than the grant's share), and a total above the footprint raises it (`measured-load`,
-        kept like a learned need). FLUX depth declared 38 GB and held 41.5 GB across two cards
-        (2026-12-02): the 6.2 GiB it held beyond its share showed as a foreign tenant."""
+        """MEASURED FOOTPRINTS (openspec harmony-fleet-units-measured-footprints-drain, tasks
+        1.1-1.3): while a unit is resident, what its worker holds on each card is read from the
+        driver and kept as this load's per-card peak. The split's shares report that peak (never
+        less than the grant's share). A peak above the unit's figure for this card layout is a
+        sample at once (the footprint grows); otherwise the load's peak becomes one sample when
+        it ends (`_end_episode`), so a footprint comes down only after several smaller loads.
+        FLUX depth declared 38 GB and held 41.5 GB across two cards (2026-12-02): the 6.2 GiB it
+        held beyond its share showed as a foreign tenant."""
         if len(self.resident) != 1:
             return
         unit = next(iter(self.resident))
@@ -615,85 +723,115 @@ class ProcessNode:
         held = self.measure_vram()
         if not held:
             return
-        peak = getattr(self, 'hold_peak', {})
-        if getattr(self, '_peak_of', None) != (unit, tuple(self.devices)):
-            peak, self._peak_of = {}, (unit, tuple(self.devices))
+        self.held_now = (unit, held)
+        ep = self._episode_for(unit)
         for d, b in held.items():
-            peak[d] = max(peak.get(d, 0), b)
-        self.hold_peak = peak
+            ep['peak'][d] = max(ep['peak'].get(d, 0), b)
+        peak = ep['peak']
         if len(self.devices) > 1:
             self.shares = {d: {**dict(self.shares.get(d) or {}),
                                'vram_bytes': max(float((self.shares.get(d) or {}).get('vram_bytes', 0)),
                                                  float(peak.get(d, 0)))}
                            for d in self.devices}
         total = sum(peak.values())
-        self.note_shape(unit, len(self.devices), total, sorted(peak.values(), reverse=True))
-        if total > declared_vram(self.rows[unit]) + MEASURE_TOLERANCE_BYTES:
-            self.learn_need(unit, {'vram_bytes': total}, source='measured-load')
-
-    def _entry(self, unit):
-        """The unit's learned entry (created against its current declaration)."""
-        return self.needs.setdefault(unit, {'declared': declared_vram(self.rows[unit]),
-                                            'vram_bytes': declared_vram(self.rows[unit]),
-                                            'source': 'declared'})
-
-    def note_shape(self, unit, cards, total, per_card):
-        """Keep what the unit held on this many cards (its peak), keyed by layout: a split
-        pays a margin per card, so one figure for every layout is wrong for all but one."""
-        shapes = self._entry(unit).setdefault('shapes', {})
-        key = str(int(cards))
-        prev = shapes.get(key) or {}
-        if total > int(prev.get('vram_bytes') or 0) + MEASURE_TOLERANCE_BYTES or not prev:
-            shapes[key] = {'vram_bytes': int(total), 'per_card': [int(b) for b in per_card]}
-            self._save_needs()
+        fig = self.store.figure(unit, len(self.devices), self.declared[unit])
+        if fig is None or total > fig['vram_bytes'] + MEASURE_TOLERANCE_BYTES:
+            self._sample(unit, ep)
 
     def note_host_peak(self, unit, mem):
-        """Keep the unit's peak RESIDENT host memory (no swap) and its pinned bytes."""
-        e = self._entry(unit)
-        changed = False
-        for key, value in (('ram_bytes', mem['resident']), ('pinned_bytes', mem['pinned'])):
-            if value > int(e.get(key) or 0) + MEASURE_TOLERANCE_BYTES:
-                e[key] = int(value)
-                changed = True
-        if changed:
-            self._save_needs()
+        """This load's peak RESIDENT host memory (no swap) and pinned bytes; a peak above the
+        unit's figure is a sample at once."""
+        ep = self._episode_for(unit)
+        ep['ram'] = max(ep['ram'], int(mem['resident']))
+        ep['pinned'] = max(ep['pinned'], int(mem['pinned']))
+        fig = self.store.figure(unit, len(self.devices), self.declared[unit]) or {}
+        if (ep['ram'] > int(fig.get('ram_bytes') or 0) + MEASURE_TOLERANCE_BYTES or
+                ep['pinned'] > int(fig.get('pinned_bytes') or 0) + MEASURE_TOLERANCE_BYTES):
+            self._sample(unit, ep)
 
-    def _save_needs(self):
-        now = time.monotonic()
-        if now - getattr(self, '_needs_saved_at', 0.0) < 5:
-            self._needs_dirty = True
+    def _episode_for(self, unit):
+        """The load being measured: one unit on one card layout until it leaves."""
+        key = (unit, tuple(self.devices))
+        if self._episode is None or self._episode['key'] != key:
+            self._end_episode()
+            self._episode = {'key': key, 'peak': {}, 'ram': 0, 'pinned': 0, 'sampled': None}
+        return self._episode
+
+    def _end_episode(self):
+        """A load is over: its peak is one sample (unless it already was, unchanged)."""
+        ep, self._episode = self._episode, None
+        if ep is not None and (ep['peak'] or ep['ram']):
+            self._sample(ep['key'][0], ep, final=True)
+
+    def _sample(self, unit, ep, final=False):
+        cards = len(ep['key'][1])
+        vram = int(sum(ep['peak'].values()))
+        now = (vram, ep['ram'], ep['pinned'])
+        if final and ep['sampled'] == now:
             return
-        self._needs_saved_at, self._needs_dirty = now, False
+        ep['sampled'] = now
+        self.store.append(unit, cards, vram_bytes=vram,
+                          per_card=sorted(ep['peak'].values(), reverse=True),
+                          ram_bytes=ep['ram'], pinned_bytes=ep['pinned'],
+                          source='measured-load', declared=self.declared[unit])
+        self._apply_learned(unit)
+
+    def _apply_learned(self, unit):
+        """The unit's footprint: the largest figure over its layouts when above the
+        declaration, labelled with where it came from (`measured-load`, `worker-need`)."""
+        figs = self.store.shapes(unit, self.declared[unit])
+        top = max(figs.values(), key=lambda f: f['vram_bytes'], default=None)
+        row = self.rows[unit]
+        if top and top['vram_bytes'] > self.declared[unit] + (
+                0 if top['source'] == 'worker-need' else MEASURE_TOLERANCE_BYTES):
+            if top['vram_bytes'] > declared_vram(row):
+                log.warning('unit %s footprint %d bytes (%s; declared %d)', unit,
+                            top['vram_bytes'], top['source'], self.declared[unit])
+            with_need(row, top['vram_bytes'], top['source'])
+
+    def _migrate_needs(self):
+        """Move a pre-store `needs-<node>.json` into the store once (clean break after)."""
+        old = needs_path(self.config)
         try:
-            path = needs_path(self.config)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(self.needs))
-            os.replace(tmp, path)
-        except OSError as error:
-            log.warning('could not keep the learned need: %s', error)
+            entries = json.loads(old.read_text())
+        except (OSError, ValueError):
+            return
+        for kind, e in (entries or {}).items():
+            if kind not in self.rows or not isinstance(e, dict):
+                continue
+            declared = int(e.get('declared') or 0)
+            for cards, v in (e.get('shapes') or {}).items():
+                self.store.append(kind, int(cards), vram_bytes=int(v.get('vram_bytes') or 0),
+                                  per_card=v.get('per_card'), ram_bytes=int(e.get('ram_bytes') or 0),
+                                  pinned_bytes=int(e.get('pinned_bytes') or 0),
+                                  source='measured-load', declared=declared)
+            if int(e.get('vram_bytes') or 0) > declared:
+                self.store.append(kind, 0, vram_bytes=int(e['vram_bytes']),
+                                  ram_bytes=int(e.get('ram_bytes') or 0),
+                                  pinned_bytes=int(e.get('pinned_bytes') or 0),
+                                  source=e.get('source', 'worker-need'), declared=declared)
+        try:
+            old.rename(old.with_name(old.name + '.migrated'))
+        except OSError:
+            pass
 
     def learn_need(self, unit, needs, source='worker-need'):
-        """The worker refused a grant as too small and said what the unit needs: raise the
-        unit's footprint to it (never lower it), so the broker plans the next grant for the
-        real need, and remember it across restarts. Returns whether it rose.
+        """The worker refused a grant as too small and said what the unit needs: a sample of
+        this card layout, which raises the unit's footprint (never lowers it), so the broker
+        plans the next grant for the real need, kept across restarts. Returns whether it rose.
 
         xc-tower-ubuntu 2026-12-02: FLUX.2 depth declared 38 GB; its worker needs the 36.4 GB
         transformer plus a margin on each card. Every split planned for 38 GB was refused
         after a 7-minute load, and the retry was granted the same split again."""
         needed = int((needs or {}).get('vram_bytes') or 0)
-        row = self.rows[unit]
-        if needed <= declared_vram(row):
+        if needed <= declared_vram(self.rows[unit]):
             return False
-        declared = self.needs.get(unit, {}).get('declared', declared_vram(row))
-        with_need(row, needed, source)
-        self.needs[unit] = {**self.needs.get(unit, {}), 'declared': declared,
-                            'vram_bytes': needed, 'source': source}
+        self.store.append(unit, len(self.devices), vram_bytes=needed, source=source,
+                          declared=self.declared[unit])
+        self._apply_learned(unit)
         self.need_learned_at = time.monotonic()
         log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
-                    unit, needed, declared)
-        self._needs_saved_at = 0.0
-        self._save_needs()
+                    unit, needed, self.declared[unit])
         return True
 
     async def evict(self, unit, headers=None):
@@ -955,19 +1093,26 @@ class ProcessNode:
             if unit and mem['resident']:
                 self.note_host_peak(unit, mem)
             await asyncio.get_running_loop().run_in_executor(None, self.note_measured_hold)
-        if getattr(self, '_needs_dirty', False):
-            self._save_needs()
+        if not self.resident and not self.warming:
+            self._end_episode()
+            self.held_now = None
         rows=[]
         for name, original in self.rows.items():
             row = copy.deepcopy(original)
-            learned = self.needs.get(name, {})
-            with_host_ram(row, int(learned.get('ram_bytes') or 0))
-            if learned.get('pinned_bytes'):
-                row['pinned_bytes'] = int(learned['pinned_bytes'])
-            if learned.get('shapes'):
+            figs = self.store.shapes(name, self.declared[name])
+            with_host_ram(row, max((int(f.get('ram_bytes') or 0) for f in figs.values()), default=0))
+            pinned = max((int(f.get('pinned_bytes') or 0) for f in figs.values()), default=0)
+            if pinned:
+                row['pinned_bytes'] = pinned
+            if any(n > 0 for n in figs):
                 # The device footprint per card layout (planner `Unit.footprint_by_cards`).
-                row['footprint_by_cards'] = {n: {'vram_bytes': int(v['vram_bytes'])}
-                                             for n, v in learned['shapes'].items()}
+                row['footprint_by_cards'] = {str(n): {'vram_bytes': int(f['vram_bytes'])}
+                                             for n, f in figs.items() if n > 0}
+            held = getattr(self, 'held_now', None)
+            if held and held[0] == name and name in self.resident:
+                # What it holds on each card now, measured: the broker records a discrepancy
+                # event when this and the footprint disagree (`reservations`).
+                row['held'] = {d: int(b) for d, b in held[1].items()}
 
             row.update(residency=2,resident=name in self.resident,
                        loading=self.warming == name,

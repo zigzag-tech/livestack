@@ -16,7 +16,7 @@ def node(tmp_path, monkeypatch, held):
     cfg = dict(host_id="h", node_id="h:1", kind="imagegen", device_id="h/a", port=0,
                worker_port=1, argv=["true"], env={}, default_unit="flux",
                units=[{"kind": "flux", "footprint": {"vram_bytes": 38_000_000_000}}],
-               needs_file=str(tmp_path / "needs.json"))
+               footprints_file=str(tmp_path / "fp.jsonl"))
     n = ProcessNode(cfg)
     n.cards = CARDS
     n.devices = ("h/a", "h/b")
@@ -54,7 +54,7 @@ def test_the_proxy_timeout_is_the_configured_one(tmp_path):
     cfg = dict(host_id="h", node_id="h:2", kind="imagegen", device_id="h/a", port=0,
                worker_port=1, argv=["true"], env={}, default_unit="flux", proxy_timeout_s=7200,
                units=[{"kind": "flux", "footprint": {"vram_bytes": 1}}],
-               needs_file=str(tmp_path / "n.json"))
+               footprints_file=str(tmp_path / "fp.jsonl"))
     assert ProcessNode(cfg).http.timeout.read == 7200
 
 
@@ -63,8 +63,6 @@ def test_measurements_are_kept_per_card_layout_and_host_ram_with_them(tmp_path, 
     n, cfg = node(tmp_path, monkeypatch, held)
     n.note_measured_hold()
     n.note_host_peak("flux", {"resident": 24_000_000_000, "swap": 0, "pinned": 2_000_000_000})
-    n._needs_saved_at = 0.0
-    n._save_needs()
     again = ProcessNode(cfg)
     import asyncio
     monkeypatch.setattr(again, "_refresh", lambda: asyncio.sleep(0))

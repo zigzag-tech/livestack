@@ -288,8 +288,8 @@ The fix, in the engine:
   block per card.
 - **The process node learns it** (`ProcessNode.learn_need`): the unit's footprint is
   raised to the need (never lowered), labelled `footprint_source: worker-need`, and kept
-  in `~/.cache/livestack/needs-<node_id>.json` (config `needs_file`) for as long as the
-  declared footprint it corrected stands. The broker plans the next grant for it; a
+  as a sample in the node's footprint store (below) for as long as the declared footprint
+  it corrected stands. The broker plans the next grant for it; a
   request that cannot be given it waits (it does not evict higher-priority tenants).
 - **A grant planned before the need was learned is not loaded under.** `begin()` asks
   again and the retry window (`grant_retry_s`) re-arms from the moment the need was
@@ -401,10 +401,27 @@ the measured-footprints proposal.
 worker's process tree holds on each card from the driver (nvidia-smi per-process) while a
 unit is resident, keeps the per-card peak, reports it as the split's `shares` (never less
 than the grant's share), and raises the unit's footprint to the total when it exceeds the
-declaration (`footprint_source: measured-load`, kept in `needs-<node>.json` while the
+declaration (`footprint_source: measured-load`, kept in the footprint store while the
 declaration stands). FLUX depth declared 38 GB and held 41.5 GB; the 6.2 GiB beyond its
 share had been booked as a foreign tenant. The rest of the measured-footprints proposal
 (host RAM peak, pinned memory, shape keys) is open.
+
+**The footprint store and discrepancy events (2026-12-03).** A process node keeps its
+measurements as samples in `~/.cache/livestack/footprints-<node>.jsonl` (config
+`footprints_file`; `FootprintStore` in `process_node.py`, which ships as one file).
+- **Samples:** one per load (its peak per card, host RAM, pinned), keyed by unit and card
+  count, plus one at once whenever a load outgrows the figure, and one per refused grant's
+  stated need.
+- **Figures:** a unit's figure for a layout is the largest of its last
+  `LIVESTACK_FOOTPRINT_WINDOW` (5) samples. It grows on a larger sample and comes down only
+  after five smaller loads. Samples taken under an older declaration do not count.
+- **Bounds:** the file is compacted past 2000 lines. A node's old `needs-<node>.json` is
+  moved into the store once and renamed `.migrated`.
+- **Events:** the node reports each resident unit's measured `held` per card. The broker's
+  reservation ledger (`GET /harmony/ledger` events) records a `footprint` event when a
+  unit's footprint changes, and a `footprint_discrepancy` event, naming the unit, the card
+  and the difference, when what it holds and its footprint disagree beyond the ledger
+  tolerance (512 MiB). Each is recorded once per change, not on every plan.
 
 **Measured footprints, per layout, RAM without swap (2026-12-02).** The process node also
 keeps, per unit: its peak device footprint per card layout (`footprint_by_cards`, e.g. what
