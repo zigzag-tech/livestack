@@ -55,3 +55,4 @@ if _ENGINES_ROOT not in sys.path:
 # And for the fleet broker list (hostbroker.link_peers): it defaults to
 # /etc/livestack/fleet-brokers, which on a fleet host is the real fleet.
 os.environ.setdefault("LIVESTACK_FLEET_BROKERS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-brokers-for-tests"))
+os.environ.setdefault("LIVESTACK_FLEET_RESERVATIONS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-reservations-for-tests"))
