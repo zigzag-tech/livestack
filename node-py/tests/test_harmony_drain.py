@@ -33,9 +33,12 @@ def test_a_drain_waits_for_the_admission_in_progress_and_fences_new_ones(monkeyp
 
 
 def test_a_drain_past_its_deadline_times_out_and_lifts_the_fence(monkeypatch):
+    # An admission being planned (not one waiting for room, which a drain sends to ask again).
     broker = _Broker(grant_after=10 ** 9)
+    slow = broker.plan_and_apply
+    broker.plan_and_apply = lambda reqs, last: (time.sleep(1.0), slow(reqs, last))[1]
     c = _client(monkeypatch, broker)
-    t = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 1.0}))
+    t = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 0}))
     t.start()
     for _ in range(100):
         if c.get("/harmony/admissions").json()["in_progress"] == 1:

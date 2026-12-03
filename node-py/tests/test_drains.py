@@ -167,3 +167,17 @@ def test_a_fenced_admission_is_a_deferral_in_the_decision_ledger(ledger, monkeyp
     d = c.post("/harmony/drain", json={"scope": "unit", "target": "flux"}).json()
     c.post("/admit", json=PAINT)
     assert [(e.decision, e.kind, e.request["drain_id"]) for e in emitted] == [("defer", "flux", d["drain_id"])]
+
+
+def test_a_request_waiting_for_room_is_told_to_ask_again_when_a_drain_begins(ledger, monkeypatch):
+    """It is not work in progress; holding it would fence the whole host for its wait."""
+    broker = _Broker(grant_after=10 ** 9)
+    c = _client(monkeypatch, broker)
+    answer = {}
+    t = threading.Thread(target=lambda: answer.update(c.post("/admit", json={**PAINT, "wait_s": 60}).json()))
+    t.start()
+    _wait_inflight(c)
+    d = c.post("/harmony/drain", json={"scope": "broker", "reason": "release"}).json()
+    t.join(5)
+    assert answer["draining"] and answer["drain_id"] == d["drain_id"] and answer["retry_after_s"]
+    assert _wait_state(c, d["drain_id"], "drained") == "drained"
