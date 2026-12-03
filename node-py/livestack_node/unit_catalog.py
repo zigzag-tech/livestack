@@ -237,10 +237,23 @@ def main(argv=None) -> int:
     ap.add_argument("--import-llm-units", default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--node", default=None, help="the harmony-llm node's URL (…/livestack)")
+    ap.add_argument("--node-host", default=None,
+                    help="with --import and --host: the address other hosts reach these nodes at; "
+                         "each config is then declared as served by http://<node-host>:<port>/livestack "
+                         "on --host, so catalog_node --host-files generates its unit file")
     ap.add_argument("--broker", default="http://127.0.0.1:8799")
     a = ap.parse_args(argv)
     n = 0
-    decls = [(f, d) for f in a.files for d in declaration_from_config(json.loads(Path(f).read_text()))]
+    decls = []
+    for f in a.files:
+        cfg = json.loads(Path(f).read_text())
+        for d in declaration_from_config(cfg):
+            # Node-bound, like --import-llm-units: a facade that is not running (xc-tower-ubuntu's
+            # stopped user units, 2026-12-04) has no live recipe in the catalog, so without the
+            # binding --host-files had nothing to generate it from.
+            if a.host and a.node_host and cfg.get("port"):
+                d = {**d, "host": a.host, "node": f"http://{a.node_host}:{int(cfg['port'])}/livestack"}
+            decls.append((f, d))
     if a.import_llm_units:
         if not (a.host and a.node):
             raise SystemExit("--import-llm-units needs --host and --node")
