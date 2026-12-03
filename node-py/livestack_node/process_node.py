@@ -403,10 +403,15 @@ def own_service():
     launchd job it runs as (`launchd:<label>`, macOS sets XPC_SERVICE_NAME), or None."""
     try:
         with open('/proc/self/cgroup') as fh:
-            last = fh.read().strip().splitlines()[-1].split('/')[-1]
+            path = fh.read().strip().splitlines()[-1].split(':', 2)[-1]
+        last = path.split('/')[-1]
         if last.endswith('.service'):
+            # A unit under a user's manager says so: it is restarted through that manager.
+            if '/user@' in path:
+                import pwd
+                return f'user:{pwd.getpwuid(os.getuid()).pw_name}:{last}'
             return last
-    except OSError:
+    except (OSError, KeyError):
         pass
     label = os.environ.get('XPC_SERVICE_NAME', '')
     return (f'launchd:{label}' if label and '.' in label and not label.startswith('application.')

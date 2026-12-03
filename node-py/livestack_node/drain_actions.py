@@ -33,6 +33,7 @@ from typing import Callable, List, Optional
 ACTIONS = ("restart", "stop", "switch-release")
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:-]+\.service$")
 _LAUNCHD = re.compile(r"^launchd:[A-Za-z0-9_.-]+$")
+_USER_UNIT = re.compile(r"^user:([a-z_][a-z0-9_-]*):([A-Za-z0-9@_.:-]+\.service)$")
 _DROPIN = re.compile(r"^[A-Za-z0-9_.-]+\.conf$")
 
 
@@ -40,10 +41,18 @@ def systemctl(args: List[str]) -> subprocess.CompletedProcess:
     return subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True, timeout=120)
 
 
+def _dropin_dir(unit: str) -> str:
+    u = user_unit(unit)
+    if u:
+        import pwd
+        return os.path.join(pwd.getpwnam(u[0]).pw_dir, ".config/systemd/user", f"{u[1]}.d")
+    return f"/etc/systemd/system/{unit}.d"
+
+
 def read_dropin(unit: str, name: str) -> Optional[str]:
     """The drop-in's current content, or None when there is none."""
     try:
-        with open(f"/etc/systemd/system/{unit}.d/{name}") as fh:
+        with open(os.path.join(_dropin_dir(unit), name)) as fh:
             return fh.read()
     except OSError:
         return None
@@ -51,7 +60,7 @@ def read_dropin(unit: str, name: str) -> Optional[str]:
 
 def write_dropin(unit: str, name: str, content: Optional[str]) -> None:
     """Write (or, with ``content`` None, remove) a drop-in for ``unit`` as root."""
-    path = f"/etc/systemd/system/{unit}.d/{name}"
+    path = os.path.join(_dropin_dir(unit), name)
     if content is None:
         subprocess.run(["sudo", "-n", "rm", "-f", path], check=True, timeout=30)
         return
@@ -107,7 +116,7 @@ class Runner:
         timeout = float(rec.get("ready_timeout_s") or 240)
         rec = update(state="acting")
         if action == "stop":
-            done = self.systemctl(["stop", unit])
+            done = self.systemctl([*manager_args(unit), "stop", unit_name(unit)])
             if done.returncode != 0:
                 return update(state="failed", why=f"systemctl stop: {done.stderr.strip()[-300:]}")
             rec = update(state="verifying")
@@ -120,12 +129,12 @@ class Runner:
                 # deleting a release the service ran on.
                 previous = self.read_dropin(unit, rel["name"])
                 self.write_dropin(unit, rel["name"], rel["content"])
-                if self.systemctl(["daemon-reload"]).returncode != 0:
+                if self.systemctl([*manager_args(unit), "daemon-reload"]).returncode != 0:
                     raise RuntimeError("daemon-reload failed")
             except Exception as e:
                 return update(state="failed", why=f"writing the drop-in: {e}")
         done = (launchctl_restart(unit.split(":", 1)[1]) if unit.startswith("launchd:")
-                else self.systemctl(["restart", unit]))
+                else self.systemctl([*manager_args(unit), "restart", unit_name(unit)]))
         rec = update(state="verifying")
         ok = done.returncode == 0 and (self._verify(node_url, timeout) if node_url else True)
         if ok:
@@ -135,8 +144,8 @@ class Runner:
         if action == "switch-release":
             try:
                 self.write_dropin(unit, rec["release"]["name"], previous)
-                self.systemctl(["daemon-reload"])
-                self.systemctl(["restart", unit])
+                self.systemctl([*manager_args(unit), "daemon-reload"])
+                self.systemctl([*manager_args(unit), "restart", unit_name(unit)])
                 back = self._verify(node_url, timeout) if node_url else True
                 return update(state="rolled_back", why=why,
                               rollback="verified" if back else "not ready after rollback")
@@ -195,7 +204,24 @@ def node_busy(node_url: str, timeout: float = 5.0) -> List[str]:
 
 def valid_unit(name: str) -> bool:
     """A systemd service (`x.service`) or a launchd job (`launchd:<label>`)."""
-    return bool(_UNIT.match(name or "") or _LAUNCHD.match(name or ""))
+    return bool(_UNIT.match(name or "") or _LAUNCHD.match(name or "") or _USER_UNIT.match(name or ""))
+
+
+def user_unit(service: str):
+    """(user, unit) for a unit under a user's systemd manager (`user:<user>:<unit>`), or None."""
+    m = _USER_UNIT.match(service or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def manager_args(service: str) -> list:
+    """systemctl arguments that reach the manager running ``service``."""
+    u = user_unit(service)
+    return ["--user", f"--machine={u[0]}@"] if u else []
+
+
+def unit_name(service: str) -> str:
+    u = user_unit(service)
+    return u[1] if u else service
 
 
 def unsupported(service: str, action: str) -> Optional[str]:
@@ -232,8 +258,14 @@ def service_listening_on(port: int) -> Optional[str]:
                     link = os.readlink(f"/proc/{pid}/fd/{fd}")
                     if link.startswith("socket:[") and link[8:-1] in inodes:
                         with open(f"/proc/{pid}/cgroup") as fh:
-                            last = fh.read().strip().splitlines()[-1].split("/")[-1]
-                        return last if _UNIT.match(last) else None
+                            path = fh.read().strip().splitlines()[-1].split(":", 2)[-1]
+                        last = path.split("/")[-1]
+                        if not _UNIT.match(last):
+                            return None
+                        if "/user@" in path:
+                            import pwd
+                            return f"user:{pwd.getpwuid(os.stat(f'/proc/{pid}').st_uid).pw_name}:{last}"
+                        return last
             except OSError:
                 continue
     except (OSError, ValueError, IndexError):
