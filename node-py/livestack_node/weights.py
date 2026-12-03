@@ -177,3 +177,177 @@ class FetchJobs:
             job["ended_at"] = time.time()
         threading.Thread(target=body, daemon=True, name=f"fetch-{unit_id}").start()
         return job
+
+
+# ---- weights that are not a Hugging Face snapshot (openspec 3.4) ---------------------------
+#
+# A unit whose files live at a path (a GGUF file, a CosyVoice checkpoint directory, a local
+# models directory) declares it as the `weights_path` attribute. The source lists the files
+# with their sha256 (kept beside the cache, keyed by size and mtime, so a 20 GB file is not
+# hashed on every ask); the receiver streams each into the same path, verifies it, and keeps
+# files that already match.
+
+def _manifest_cache(root: str) -> Path:
+    key = hashlib.sha256(root.encode()).hexdigest()[:16]
+    d = os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack")
+    return Path(d) / "path-manifests" / f"{key}.json"
+
+
+def path_manifest(root: str) -> Optional[dict]:
+    """{kind: path, root, files: [{path, size, sha256}], bytes} for a file or directory."""
+    import json
+    top = Path(root)
+    if not top.exists():
+        return None
+    paths = [top] if top.is_file() else sorted(p for p in top.rglob("*") if p.is_file())
+    cache_file = _manifest_cache(root)
+    try:
+        cache = json.loads(cache_file.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    files = []
+    for p in paths:
+        rel = "" if p == top else str(p.relative_to(top))
+        st = p.stat()
+        hit = cache.get(rel)
+        if not (hit and hit["size"] == st.st_size and hit["mtime_ns"] == st.st_mtime_ns):
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(CHUNK), b""):
+                    h.update(chunk)
+            hit = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h.hexdigest()}
+            cache[rel] = hit
+        files.append({"path": rel, "size": hit["size"], "sha256": hit["sha256"]})
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(cache))
+    except OSError:
+        pass
+    return {"kind": "path", "root": root, "files": files, "bytes": sum(f["size"] for f in files)}
+
+
+def open_path_file(root: str, rel: str, allowed_roots) -> Path:
+    """A file of a declared weights path, refusing anything else."""
+    if root not in set(allowed_roots):
+        raise FileNotFoundError("not the weights path of a unit served here")
+    top = Path(root)
+    path = top if not rel else top / rel
+    if ".." in Path(rel).parts or not path.is_file():
+        raise FileNotFoundError("no such file")
+    if top.is_dir() and top.resolve() not in path.resolve().parents:
+        raise FileNotFoundError("outside the weights path")
+    return path
+
+
+def fetch_path(source: str, root: str, files: list, *, progress=None, opener=None,
+               cancelled=lambda: False) -> dict:
+    """Copy a weights path from host broker ``source`` to the same path here, every file
+    verified against its sha256 before it is installed; matching files are kept."""
+    opener = opener or urllib.request.urlopen
+    top = Path(root)
+    installed = kept = done = 0
+    for f in files:
+        rel, size, digest = f["path"], int(f["size"]), f["sha256"]
+        if ".." in Path(rel).parts or not _SHA256.fullmatch(digest):
+            raise ValueError(f"refusing {rel!r}")
+        dest = top if not rel else top / rel
+        if dest.is_file() and dest.stat().st_size == size and _sha256_of(dest) == digest:
+            kept += 1
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".incomplete")
+        h = hashlib.sha256()
+        url = (f"{source.rstrip('/')}/harmony/weights/path-file?root={urllib.parse.quote(root)}"
+               f"&path={urllib.parse.quote(rel)}")
+        with opener(url, timeout=60) as r, open(tmp, "wb") as out:
+            while True:
+                if cancelled():
+                    raise InterruptedError("fetch cancelled")
+                chunk = r.read(CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+                out.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done)
+        if h.hexdigest() != digest or tmp.stat().st_size != size:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"{rel or root}: content does not match its sha256; not installed")
+        os.replace(tmp, dest)
+        installed += 1
+    return {"installed": installed, "kept": kept, "bytes": done}
+
+
+def _sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---- the weight cache: what fetches put here, least recently served first out ------------
+
+class FetchLedger:
+    """Weights a fetch CREATED on this host (a Hugging Face repo or a weights path that was
+    not here before), with when each was fetched and last seen served here. Only these are
+    ever evicted, least recently served first, and never while a unit here serves them;
+    weights installed by hand are not in the ledger and are never touched."""
+
+    def __init__(self, path: Optional[Path] = None, clock=time.time):
+        import json
+        d = os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack")
+        self.path = Path(path or os.path.join(d, "weights-fetched.json"))
+        self.clock = clock
+        try:
+            self.entries: Dict[str, dict] = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            self.entries = {}
+
+    def _save(self) -> None:
+        import json
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.entries, sort_keys=True))
+        os.replace(tmp, self.path)
+
+    def record(self, key: str, where: str, nbytes: int) -> None:
+        now = self.clock()
+        self.entries[key] = {"where": where, "bytes": int(nbytes), "fetched_at": now, "used_at": now}
+        self._save()
+
+    def touch(self, keys) -> None:
+        now = self.clock()
+        changed = False
+        for k in keys:
+            if k in self.entries:
+                self.entries[k]["used_at"] = now
+                changed = True
+        if changed:
+            self._save()
+
+    def victims(self, need: int, protected) -> list:
+        """Entries to evict, least recently served first, until ``need`` bytes are freed;
+        [] when even all of them would not be enough."""
+        out, freed = [], 0
+        for key, e in sorted(self.entries.items(), key=lambda kv: kv[1]["used_at"]):
+            if freed >= need:
+                break
+            if key in protected:
+                continue
+            out.append(key)
+            freed += e["bytes"]
+        return out if freed >= need else []
+
+    def evict(self, key: str) -> int:
+        e = self.entries.pop(key, None)
+        if e is None:
+            return 0
+        where = Path(e["where"])
+        if where.is_dir():
+            shutil.rmtree(where, ignore_errors=True)
+        elif where.exists():
+            where.unlink()
+        self._save()
+        return e["bytes"]

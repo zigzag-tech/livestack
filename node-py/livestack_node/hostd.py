@@ -1069,27 +1069,72 @@ def build_app(broker: HostBroker):
         """
         return HTMLResponse(ui_page())
 
-    from .weights import FetchJobs
+    from .weights import FetchJobs, FetchLedger
     fetch_jobs = FetchJobs()
+    fetch_ledger = FetchLedger()
+
+    def _served_here():
+        """(Hugging Face models, weights paths) of the units a node on this host serves."""
+        models, roots = set(), set()
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                a = (r.get("identity") or {}).get("attributes") or {}
+                if isinstance(a.get("weights_path"), str):
+                    roots.add(a["weights_path"])
+                elif isinstance(a.get("model"), str) and "/" in a["model"]:
+                    models.add(a["model"])
+        return models, roots
+
+    def _in_use_keys():
+        models, roots = _served_here()
+        return ({k for k in fetch_ledger.entries
+                 if k.startswith("hf:") and k[3:].rsplit("@", 1)[0] in models}
+                | {f"path:{r}" for r in roots})
 
     def _weights_on():
         if WEIGHT_FETCH != "on":
             raise HTTPException(403, "weight fetch is off on this host (LIVESTACK_WEIGHT_FETCH)")
 
-    def _model_of(unit_id: str):
+    def _weights_of(unit_id: str):
+        """A catalog unit's weights: ("path", root) when it declares `weights_path`, else
+        ("hf", model, revision) for a Hugging Face model."""
         row = next((r for r in unit_catalog(scope="fleet")["units"] if r["unit_id"] == unit_id), None)
         if row is None:
             raise HTTPException(404, f"no catalog unit {unit_id!r}")
         a = row["identity"]["attributes"]
+        if isinstance(a.get("weights_path"), str) and os.path.isabs(a["weights_path"]):
+            return row, ("path", a["weights_path"])
         if not isinstance(a.get("model"), str) or "/" not in a["model"]:
-            raise HTTPException(409, "the unit names no Hugging Face model to fetch")
-        return row, a["model"], a.get("revision")
+            raise HTTPException(409, "the unit names neither a weights_path nor a Hugging Face model")
+        return row, ("hf", a["model"], a.get("revision"))
+
+    @app.get("/harmony/weights/path-file")
+    def weights_path_file(root: str, path: str = ""):
+        _weights_on()
+        from fastapi.responses import FileResponse
+        from .weights import open_path_file
+        try:
+            return FileResponse(open_path_file(root, path, _served_here()[1]))
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e))
 
     @app.get("/harmony/weights/manifest")
-    def weights_manifest(model: str, revision: Optional[str] = None):
-        """What this host has cached of a model (serving side of a fetch)."""
+    def weights_manifest(model: Optional[str] = None, revision: Optional[str] = None,
+                         root: Optional[str] = None):
+        """What this host has of a model's weights (serving side of a fetch): a cached
+        Hugging Face snapshot (`model`), or the files of a unit's `weights_path` (`root`),
+        served only for units a node here serves."""
         _weights_on()
-        from .weights import manifest
+        from .weights import manifest, path_manifest
+        if root is not None:
+            if root not in _served_here()[1]:
+                raise HTTPException(404, "not the weights path of a unit served here")
+            m = path_manifest(root)
+            if m is None:
+                raise HTTPException(404, "the weights path is not on this host")
+            return m
+        if not model:
+            raise HTTPException(400, "model or root is required")
         m = manifest(model, revision)
         if m is None:
             raise HTTPException(404, "this host has no cached snapshot of that model")
@@ -1113,8 +1158,9 @@ def build_app(broker: HostBroker):
         LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB of disk. Runs in the background:
         GET the same path for its state."""
         _weights_on()
-        from .weights import disk_room, fetch, manifest as local_manifest
-        row, model, revision = _model_of(unit_id)
+        from .weights import (disk_room, fetch, fetch_path, manifest as local_manifest,
+                              path_manifest as local_path_manifest, repo_dir)
+        row, spec = _weights_of(unit_id)
         source = str(payload.get("from") or "")
         bases = {}
         for entry in broker.link_peers:
@@ -1123,23 +1169,54 @@ def build_app(broker: HostBroker):
         base = bases.get(source) or (source if source.startswith("http") else None)
         if not base:
             raise HTTPException(400, f"unknown source host {source!r}")
-        q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
+        if spec[0] == "path":
+            root = spec[1]
+            q = f"root={urllib.parse.quote(root)}"
+        else:
+            model, revision = spec[1], spec[2]
+            q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
         try:
-            m = _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=30)
+            m = _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=600)
         except Exception as e:
             raise HTTPException(502, f"source has no manifest: {e}"[:300])
-        have = {f["blob"] for f in ((local_manifest(model, m["revision"]) or {}).get("files") or [])}
-        need = sum(f["size"] for f in m["files"] if f["blob"] not in have)
+        if spec[0] == "path":
+            mine = {(f["path"], f["sha256"]) for f in ((local_path_manifest(root) or {}).get("files") or [])}
+            need = sum(f["size"] for f in m["files"] if (f["path"], f["sha256"]) not in mine)
+            key, where, created = f"path:{root}", root, not os.path.exists(root)
+            what = root
+        else:
+            have = {f["blob"] for f in ((local_manifest(model, m["revision"]) or {}).get("files") or [])}
+            need = sum(f["size"] for f in m["files"] if f["blob"] not in have)
+            where = str(repo_dir(model))
+            key, created = f"hf:{model}@{m['revision']}", not os.path.exists(where)
+            what = f"{model}@{m['revision'][:12]}"
         room = disk_room()
+        evicted = []
         if room - need < WEIGHT_FETCH_MIN_FREE:
-            return {"started": False, "refusal": f"{need / 1e9:.1f} GB to fetch would leave "
-                                                 f"{(room - need) / 1e9:.1f} GB free "
-                                                 f"(minimum {WEIGHT_FETCH_MIN_FREE / 1e9:.0f} GB)"}
-        print(f"[weights] fetching {model}@{m['revision'][:12]} from {source}: "
-              f"{need / 1e9:.2f} GB", flush=True)
-        job = fetch_jobs.start(unit_id, lambda progress: fetch(
-            base, model, m["revision"], m["files"], progress=progress), need)
-        return {"started": True, "model": model, "revision": m["revision"], **job}
+            # The weight cache: free room by evicting what earlier fetches put here, least
+            # recently served first, never the weights of a unit a node here serves.
+            in_use = _in_use_keys()
+            fetch_ledger.touch(in_use)
+            victims = fetch_ledger.victims(WEIGHT_FETCH_MIN_FREE - (room - need), in_use | {key})
+            if not victims:
+                return {"started": False, "refusal": f"{need / 1e9:.1f} GB to fetch would leave "
+                                                     f"{(room - need) / 1e9:.1f} GB free "
+                                                     f"(minimum {WEIGHT_FETCH_MIN_FREE / 1e9:.0f} GB), "
+                                                     f"and no fetched weights here are free to evict"}
+            for v in victims:
+                print(f"[weights] evicting {v} (least recently served) for {what}", flush=True)
+                fetch_ledger.evict(v)
+                evicted.append(v)
+        print(f"[weights] fetching {what} from {source}: {need / 1e9:.2f} GB", flush=True)
+
+        def run(progress):
+            out = (fetch_path(base, root, m["files"], progress=progress) if spec[0] == "path"
+                   else fetch(base, model, m["revision"], m["files"], progress=progress))
+            if created:
+                fetch_ledger.record(key, where, m["bytes"])
+            return out
+        job = fetch_jobs.start(unit_id, run, need)
+        return {"started": True, "weights": what, "evicted": evicted, **job}
 
     @app.get("/harmony/units/{unit_id}/fetch")
     def fetch_state(unit_id: str):

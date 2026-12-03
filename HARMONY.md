@@ -2554,6 +2554,18 @@ attribute, `engines.can_think_off`). `thinking_off` is not part of a unit's iden
 
 ## The unit catalog (read-only, fleet placement increment 1, 2026-12-02)
 
+Weights that are not a Hugging Face snapshot, and the weight cache (2026-12-03). A unit
+whose files live at a path (a GGUF, a checkpoint directory) declares it as the
+`weights_path` attribute.
+- **Fetch:** `GET /harmony/weights/manifest?root=` lists its files with their sha256, cached
+  by size and mtime under `path-manifests/`, and only for units a node on that host serves.
+  `POST /harmony/units/<id>/fetch` copies them to the same path, every file verified before
+  it is installed and matching files kept.
+- **The cache:** a fetch that would leave less than `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB`
+  evicts what earlier fetches created here (`weights-fetched.json`), least recently served
+  first. It never evicts weights a unit on this host serves, and never anything a fetch did
+  not create. When even evicting all of it would not make room, the fetch is refused.
+
 A process node can be generated from a catalog row (2026-12-03, `catalog_node.py`).
 Process nodes report how they start their worker (`launch` in their residence: argv, cwd,
 worker port, env without credential-like names, probe and timeouts), and the catalog keeps
