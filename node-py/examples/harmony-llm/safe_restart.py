@@ -80,32 +80,45 @@ def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tup
             return False, f"drain refused: HTTP {e.code}"
         rec = None                    # a broker without the drain endpoint
     deadline = time.monotonic() + wait_s
-    while True:
-        if rec is not None:
-            rec = _get(broker, f"/harmony/drain/{rec['drain_id']}", 10.0)
-            if rec["state"] == "drained":
-                return True, rec["drain_id"]
-            if rec["state"] != "fencing":
-                return False, f"drain {rec['drain_id']} ended {rec['state']}"
-            busy = rec.get("in_progress")
-        else:
-            busy = int(_get(broker, "/harmony/admissions", 10.0).get("in_progress") or 0) \
-                if _has_admissions(broker) else None
-            if busy == 0:
-                return True, ""
-            if busy is None:
-                return False, "the broker reports neither a drain nor its admissions"
-        if time.monotonic() >= deadline:
-            if rec is not None:
-                try:
-                    req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{rec['drain_id']}",
-                                                 method="DELETE")
-                    urllib.request.urlopen(req, timeout=10).read()
-                except Exception:
-                    pass
-            return False, f"{busy} admission(s) still in progress after {wait_s:g}s"
-        print(f"safe-restart: draining the broker, {busy} admission(s) in progress", flush=True)
-        time.sleep(poll_s)
+    try:
+        while True:
+            try:
+                if rec is not None:
+                    rec = _get(broker, f"/harmony/drain/{rec['drain_id']}", 10.0)
+                    if rec["state"] == "drained":
+                        drained = rec["drain_id"]
+                        rec = None               # it is the restart's now; do not cancel it
+                        return True, drained
+                    if rec["state"] != "fencing":
+                        return False, f"drain {rec['drain_id']} ended {rec['state']}"
+                    busy = rec.get("in_progress")
+                else:
+                    busy = int(_get(broker, "/harmony/admissions", 10.0).get("in_progress") or 0) \
+                        if _has_admissions(broker) else None
+                    if busy == 0:
+                        return True, ""
+                    if busy is None:
+                        return False, "the broker reports neither a drain nor its admissions"
+            except (OSError, ValueError) as e:
+                # A slow answer is not a verdict. 2026-12-03, xc-tower-ubuntu at load 24: one
+                # 10 s read timeout ended this loop and left the broker fenced, every admission
+                # refused, until someone noticed six minutes later.
+                busy = f"unknown ({e.__class__.__name__})"
+            if time.monotonic() >= deadline:
+                return False, f"{busy} admission(s) still in progress after {wait_s:g}s"
+            print(f"safe-restart: draining the broker, {busy} admission(s) in progress", flush=True)
+            time.sleep(poll_s)
+    finally:
+        # Whatever ends the wait without handing a drained broker to the restart lifts the
+        # fence: a drain this client opened must never outlive it.
+        if rec is not None and rec.get("state") in ("fencing", "drained"):
+            try:
+                req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{rec['drain_id']}",
+                                             method="DELETE")
+                urllib.request.urlopen(req, timeout=30).read()
+            except Exception as e:
+                print(f"safe-restart: could not lift drain {rec['drain_id']}: {e}; it lifts at its "
+                      f"deadline", file=sys.stderr, flush=True)
 
 
 def _has_admissions(broker: str) -> bool:
