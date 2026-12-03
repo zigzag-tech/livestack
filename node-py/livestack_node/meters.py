@@ -13,7 +13,45 @@ Meters never raise: a node must keep serving even if memory introspection breaks
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+import subprocess
 from typing import Callable, Optional
+
+
+def nvidia_smi_meter(gpu_uuid: str, device_id: Optional[str] = None) -> Callable[[], Optional[dict]]:
+    """Free/total of one card read from the driver with ``nvidia-smi``, without creating a
+    CUDA context in this process.
+
+    For a control process that runs on the CPU but speaks for a card (harmony-llm, whose
+    engine is a separate vLLM or llama.cpp process): every torch reading of free memory
+    opens a context on the card, a few hundred MB of the memory it was asked to measure.
+    The card is named by its physical UUID (``LIVESTACK_NVML_GPU_UUID``), and the reading
+    is used only when ``device_id``'s suffix is that UUID's hashed id (as
+    ``resolve_device_id`` derives it): an id that names another card gets no number. A
+    failed read reports nothing; it never falls back to torch. Ran on zz-whitby and
+    zz-leaky as a hand patch from 2026-10-19 until it landed here."""
+    valid = bool(re.fullmatch(r"GPU-[0-9a-fA-F-]{36}", gpu_uuid or ""))
+    suffix = (device_id or "").rsplit("/", 1)[-1]
+    matches = valid and suffix == hashlib.sha256(gpu_uuid[4:].encode()).hexdigest()[:8]
+
+    def meter() -> Optional[dict]:
+        if not matches:
+            return None
+        try:
+            raw = subprocess.check_output(
+                ["nvidia-smi", "-i", gpu_uuid, "--query-gpu=memory.total,memory.free",
+                 "--format=csv,noheader,nounits"],
+                text=True, timeout=3, stderr=subprocess.DEVNULL)
+            total, free = (int(v) for v in raw.strip().split(","))
+            if total <= 0 or not 0 <= free <= total:
+                return None
+            return {"capacity": {"vram_bytes": total * 1048576},
+                    "free": {"vram_bytes": free * 1048576}}
+        except Exception:
+            return None
+    return meter
 
 
 def cuda_meter(device: Optional[int] = None) -> Callable[[], Optional[dict]]:
@@ -78,6 +116,10 @@ def cuda_self_meter(device: int = 0) -> Callable[[], Optional[dict]]:
             import torch
             if not torch.cuda.is_available():
                 return None
+            if not torch.cuda.is_initialized():
+                # Nothing held, and reading the allocator would create the context it reports.
+                return {"allocated_bytes": 0, "reserved_bytes": 0, "fragmented_bytes": 0,
+                        "reclaimable_bytes": 0}
             reserved = int(torch.cuda.memory_reserved(device))
             allocated = int(torch.cuda.memory_allocated(device))
             stats = torch.cuda.memory_stats(device) or {}
@@ -218,7 +260,13 @@ def auto_meter(device_id: Optional[str] = None,
     the shape of that failure is a plausible number, not an error. A meter that
     is measuring the wrong card is worse than no meter, because a consumer reads
     silence as "no opinion" and a wrong number as fact.
+
+    ``LIVESTACK_NVML_GPU_UUID`` set means a control process that must not open a context:
+    the meter is :func:`nvidia_smi_meter` and torch is never imported.
     """
+    uuid = (os.environ.get("LIVESTACK_NVML_GPU_UUID") or "").strip()
+    if uuid:
+        return nvidia_smi_meter(uuid, device_id)
     try:
         import torch
         if torch.cuda.is_available():
