@@ -77,6 +77,35 @@ def machine_name():
     return (os.environ.get('LIVESTACK_MACHINE_ID') or '').strip() or socket.gethostname()
 
 
+def lift_env_revisions(rows, env):
+    """A unit naming a Hugging Face `model` and no `revision` takes the revision its worker is
+    pinned to in the environment, so the catalog (and the self-healing fetch, which fetches by
+    model@revision) knows it: xc-tower-ubuntu's LocateAnything-3B was pinned only as
+    LOCATEANYTHING_REVISION in its unit, and when its snapshot was reaped nothing in Harmony
+    knew which revision to fetch back (2026-12-04).
+
+    A variable matches when its name ends in REVISION, its value is a 40-hex commit, and the
+    word before (LOCATEANYTHING in LOCATEANYTHING_REVISION, DRAMA3 in POLYTTS_DRAMA3_MODEL_REVISION)
+    is part of the model's name. Exactly one match is lifted; none or several change nothing."""
+    import re as _re
+    norm = lambda t: _re.sub(r'[^a-z0-9]', '', t.lower())
+    for row in rows:
+        attrs = row.get('attributes') or {}
+        model = attrs.get('model')
+        if not isinstance(model, str) or '/' not in model or attrs.get('revision'):
+            continue
+        name = norm(model.split('/', 1)[1])
+        found = set()
+        for key, value in env.items():
+            if not key.upper().endswith('REVISION') or not _re.fullmatch(r'[0-9a-f]{40}', str(value)):
+                continue
+            words = [w for w in _re.split(r'_+', key.upper()) if w not in ('REVISION', 'MODEL', '')]
+            if words and norm(words[-1]) and norm(words[-1]) in name:
+                found.add(str(value))
+        if len(found) == 1:
+            row['attributes'] = {**attrs, 'revision': found.pop()}
+
+
 def gpu_inventory(machine):
     """Every NVIDIA card on this host: `[{"id", "uuid", "capacity", "free"}]`, read with
     nvidia-smi (no CUDA context in the facade). The id is Harmony's device id for that card,
@@ -468,6 +497,7 @@ class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
         self.rows = {row['kind']: copy.deepcopy(row) for row in config['units']}
+        lift_env_revisions(self.rows.values(), {**os.environ, **config.get('env', {})})
         if not self.rows or config['default_unit'] not in self.rows:
             raise ValueError('process_node_declared_default_required')
         # The unit whose warm is running now; reported per row as `loading`, so the
