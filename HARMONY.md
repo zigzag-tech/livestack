@@ -725,8 +725,29 @@ guards may be mid-restart too, until its requester closes it with `DELETE
 the `drain_id`. Owners are told: the owners of admissions in scope when the drain starts
 (`owner` in the body, or `X-Harmony-Owner`) get `drain-started`, and they plus every owner
 refused during it get `drain-ended`, through `LIVESTACK_DRAIN_NOTIFY_CMD` (one JSON
-document on stdin: event, drain, owners; unset, the broker only logs). Not yet: the broker
-acting itself (restart, release switch, verification) and ledger handoff in the drain record.
+document on stdin: event, drain, owners; unset, the broker only logs).
+
+The broker carries out the action itself (2026-12-03, `drain_actions.py`). `POST
+/harmony/drain {scope: node, target, action, ...}`:
+- `restart`: restart the node's service, then wait until its `/health` answers and its
+  capability is ready.
+- `stop`: stop it, and wait until it no longer answers.
+- `switch-release` with `release: {name: <x>.conf, content}`: write that drop-in, reload,
+  restart and verify. If the node does not come up, the drop-in is removed and the old
+  release restarted (`rolled_back`).
+
+The service acted on is the one the node reports (`service` in its residence, read from its
+cgroup), so an action reaches only a process that registered with this broker. A node that
+reports none (launchd on macOS, `attach`ed providers) is refused with 409: drain it without
+an action and act yourself.
+
+States run `fencing` → `drained` → `acting` → `verifying` → `done` | `failed` |
+`rolled_back`, and the fence holds until the end. A broker restarted mid-action records the
+node drain `interrupted`.
+
+`{scope: broker, action: restart}` restarts the broker itself once drained. It first writes
+its reservations and releasing evictions into the drain record (`handoff`); the broker that
+starts reloads them before its first plan and records the drain `done`.
 
 ## Restarting harmony-llm: only through `safe_restart.py`
 

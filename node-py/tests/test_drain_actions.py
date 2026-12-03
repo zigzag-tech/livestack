@@ -1,0 +1,120 @@
+"""Drain actions carried out by the broker (openspec harmony-drain-restart 2.3) and the
+broker's ledger handoff across its own restart (2.4)."""
+import types
+
+import pytest
+
+from livestack_node import drain_actions as da
+from livestack_node.reservations import ReservationLedger
+
+
+class FakeSystemd:
+    def __init__(self, restart_ok=True):
+        self.calls, self.dropins, self.restart_ok = [], {}, restart_ok
+
+    def systemctl(self, args):
+        self.calls.append(args)
+        ok = self.restart_ok or args[0] != "restart"
+        return types.SimpleNamespace(returncode=0 if ok else 1, stderr="" if ok else "boom")
+
+    def write_dropin(self, unit, name, content):
+        self.calls.append(["dropin", name, content is not None])
+        if content is None:
+            self.dropins.pop(name, None)
+        else:
+            self.dropins[name] = content
+
+
+def run(rec, fake, up):
+    states = []
+
+    def update(**kw):
+        rec.update(kw)
+        states.append(kw.get("state"))
+        return dict(rec)
+    r = da.Runner(systemctl=fake.systemctl, write_dropin=fake.write_dropin, probe=lambda url: up(),
+                  sleep=lambda s: None, clock=iter(range(0, 10000, 30)).__next__)
+    return r.run(rec, update), states
+
+
+def test_restart_acts_then_verifies_the_node_answers():
+    fake = FakeSystemd()
+    out, states = run({"action": "restart", "service": "n.service", "target": "http://n:1/livestack",
+                       "ready_timeout_s": 60}, fake, lambda: {"ready": True})
+    assert out["state"] == "done" and states == ["acting", "verifying", "done"]
+    assert fake.calls == [["restart", "n.service"]]
+
+
+def test_a_release_switch_that_does_not_come_up_is_rolled_back():
+    fake = FakeSystemd()
+    rec = {"action": "switch-release", "service": "n.service", "target": "http://n:1/livestack",
+           "ready_timeout_s": 60, "release": {"name": "zz-new.conf", "content": "[Service]\n"}}
+    answers = iter([None, None, None, {"ready": True}])          # new release never ready
+    out, _ = run(rec, fake, lambda: next(answers, {"ready": True}))
+    assert out["state"] == "rolled_back" and out["rollback"] == "verified"
+    assert "zz-new.conf" not in fake.dropins
+    assert [c for c in fake.calls if c[0] == "restart"] == [["restart", "n.service"]] * 2
+
+
+def test_stop_is_verified_by_the_node_no_longer_answering():
+    fake = FakeSystemd()
+    out, _ = run({"action": "stop", "service": "n.service", "target": "http://n:1/livestack",
+                  "ready_timeout_s": 60}, fake, lambda: None)
+    assert out["state"] == "done" and fake.calls == [["stop", "n.service"]]
+
+
+def test_a_broker_hands_its_in_flight_ledger_to_the_next_one():
+    old = ReservationLedger(log=lambda m: None)
+    old.reserve("flux", "g0", {"vram_bytes": 20e9})
+    old.release("inkling", "g1", {"vram_bytes": 22e9}, now=5.0)
+    handoff = da.ledger_handoff(old)
+    new = ReservationLedger(log=lambda m: None)
+    assert da.load_handoff(new, handoff, now=100.0) == 2
+    assert new.reserved[("flux", "g0")] == {"vram_bytes": 20e9}
+    assert new.releasing[("inkling", "g1")]["bytes"] == {"vram_bytes": 22e9}
+
+
+def test_a_node_drain_with_an_action_is_carried_out_by_the_broker(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from test_hostd_admit_wait import _Broker, _client
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("LIVESTACK_DRAIN_POLL_S", "0.02")
+    fake = FakeSystemd()
+    monkeypatch.setattr(da, "systemctl", fake.systemctl)
+    monkeypatch.setattr(da, "probe", lambda url, timeout=5.0: {"ready": True})
+    b = _Broker(grant_after=0)
+    b.peer_units = {("flux", "http://n:1/livestack"): object()}
+    b.peers = [types.SimpleNamespace(base="http://n:1/livestack",
+                                     _snap={"service": "harmony-flux.service", "units": []})]
+    c = _client(monkeypatch, b)
+    d = c.post("/harmony/drain", json={"scope": "node", "target": "http://n:1/livestack",
+                                       "action": "restart", "reason": "new release"}).json()
+    assert d["service"] == "harmony-flux.service"
+    import time
+    for _ in range(300):
+        if c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "done":
+            break
+        time.sleep(0.02)
+    assert c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "done"
+    assert fake.calls == [["restart", "harmony-flux.service"]]
+    # A node that reports no service cannot be acted on; nothing else can be named.
+    b.peers[0]._snap = {"units": []}
+    assert c.post("/harmony/drain", json={"scope": "node", "target": "http://n:1/livestack",
+                                          "action": "restart"}).status_code == 409
+
+
+def test_a_broker_that_restarted_itself_reloads_its_handoff_before_planning(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from livestack_node.drains import DrainStore
+    from test_hostd_admit_wait import _Broker, _client
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    store = DrainStore()
+    rec = store.start("broker", None, [], "release", 600, None, action="restart",
+                      service="livestack-hostd.service")
+    store.update(rec["drain_id"], state="acting",
+                 handoff={"reserved": [["flux", "g0", {"vram_bytes": 20e9}]], "releasing": []})
+    b = _Broker(grant_after=0)
+    b.reservations = ReservationLedger(log=lambda m: None)
+    c = _client(monkeypatch, b)                                   # the broker that starts next
+    assert b.reservations.reserved[("flux", "g0")] == {"vram_bytes": 20e9}
+    assert c.get(f"/harmony/drain/{rec['drain_id']}").json()["state"] == "done"
