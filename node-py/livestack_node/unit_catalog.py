@@ -63,10 +63,12 @@ class UnitCatalog:
                 self.rows = {}
 
     def observe(self, units: Iterable[tuple]) -> None:
-        """Record units as nodes report them: ``(kind, unit, host_id, node)`` tuples."""
+        """Record units as nodes report them: ``(kind, unit, host_id, node[, launch])``
+        tuples; ``launch`` is how that node starts its worker, when it says."""
         now = self._clock()
         with self._lock:
-            for kind, unit, host_id, node in units:
+            for kind, unit, host_id, node, *more in units:
+                launch = more[0] if more else None
                 ident = identity_of(unit)
                 if not ident["attributes"].get("class"):
                     continue                      # unlabelled: not a catalog entry
@@ -89,7 +91,8 @@ class UnitCatalog:
                     row["footprint_by_cards"] = {**row.get("footprint_by_cards", {}), **by}
                 row["max_devices"] = int(getattr(unit, "max_devices", 1) or 1)
                 row["served_by"][f"{host_id}|{node}"] = {"host": host_id, "node": node,
-                                                         "kind": kind, "last_seen": now}
+                                                         "kind": kind, "last_seen": now,
+                                                         **({"launch": launch} if launch else {})}
                 row["last_seen"] = now
             if len(self.rows) > MAX_ROWS:            # bounded: drop the longest unseen
                 for uid in sorted(self.rows, key=lambda u: self.rows[u].get("last_seen", 0))[
@@ -103,7 +106,8 @@ class UnitCatalog:
         text = json.dumps(self.rows, sort_keys=True)
         # Rewritten only when a fact other than a last-seen time changed.
         shape = json.dumps({u: {k: v for k, v in r.items() if k not in ("last_seen", "served_by")}
-                            | {"served_by": sorted(r.get("served_by", {}))}
+                            | {"served_by": sorted((k, json.dumps(v.get("launch"), sort_keys=True))
+                                                   for k, v in r.get("served_by", {}).items())}
                             for u, r in self.rows.items()}, sort_keys=True)
         if shape == self._saved and self.path.exists():
             return

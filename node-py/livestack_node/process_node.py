@@ -356,6 +356,24 @@ def needs_path(config):
     return Path.home() / '.cache' / 'livestack' / f'needs-{name}.json'
 
 
+_SECRET_ENV = ('TOKEN', 'SECRET', 'PASSWORD', 'KEY', 'CREDENTIAL')
+
+
+def launch_recipe(config):
+    """How this node starts its worker, for the unit catalog: a process node for the same
+    units can be generated from it on another host (`catalog_node.py`). Ports and host
+    identity are left out (they are the new node's own); env values whose names look like
+    credentials are left out too."""
+    out = {'kind': config['kind'], 'argv': list(config.get('argv') or []), 'cwd': config.get('cwd'),
+           'env': {k: v for k, v in (config.get('env') or {}).items()
+                   if not any(word in k.upper() for word in _SECRET_ENV)}}
+    for key in ('port', 'worker_port', 'units_probe', 'idle_seconds', 'start_timeout', 'proxy_timeout_s', 'require_cgroup',
+                'caller_token_file', 'device_lease_owner'):
+        if key in config:
+            out[key] = config[key]
+    return out
+
+
 def own_service():
     """This process's systemd service (`<name>.service`) from its cgroup, or None."""
     try:
@@ -1138,6 +1156,7 @@ class ProcessNode:
                       residence_authority='owner',
                       # The systemd service this node runs as: what a drain's action restarts.
                       **({'service': own_service()} if own_service() else {}),
+                      launch=launch_recipe(self.config),
                       device_id=self.devices[0],device_candidates=self.candidates(),
                       units=rows,process_mem=self.last_child_report.get('process_mem') or
                       {'allocated_bytes':0,'reserved_bytes':0},

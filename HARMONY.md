@@ -2554,6 +2554,16 @@ attribute, `engines.can_think_off`). `thinking_off` is not part of a unit's iden
 
 ## The unit catalog (read-only, fleet placement increment 1, 2026-12-02)
 
+A process node can be generated from a catalog row (2026-12-03, `catalog_node.py`).
+Process nodes report how they start their worker (`launch` in their residence: argv, cwd,
+worker port, env without credential-like names, probe and timeouts), and the catalog keeps
+it per serving node. `python -m livestack_node.catalog_node <unit_id> --host-id <h> --out
+<cfg.json>` then writes a node config for this host. The unit row comes from the catalog
+(identity, largest footprint, per-layout figures), and the recipe from a node on this host
+or any node whose interpreter and working directory exist here. Otherwise it refuses and
+names the missing paths: install the engine and fetch the weights first. Credentials are not
+copied. The hand-written per-host unit files stay until every unit's row carries a recipe.
+
 Speech units are in it since 2026-12-03. polytts's and polyasr's units carried no
 attributes, so the catalog, placement and the vocabulary did not list them. Each provider
 now declares them once, at the source: polytts `engines.py` `UNIT_ATTRIBUTES` (`class:
