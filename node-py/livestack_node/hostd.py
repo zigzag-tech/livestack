@@ -484,12 +484,14 @@ def build_app(broker: HostBroker):
                           reason=f"fenced by drain {rec['drain_id']} ({rec['scope']}"
                                  f"{' ' + rec['target'] if rec.get('target') else ''}: "
                                  f"{rec['reason'] or 'a restart'})"))
+        return JSONResponse(_fence_answer(rec), headers={"Retry-After": "5"})
+
+    def _fence_answer(rec: dict) -> dict:
         what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
-        return JSONResponse({"granted": False, "draining": True, "retry_after_s": 5,
-                             "drain_id": rec["drain_id"],
-                             "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
-                                       f"(drain {rec['drain_id']}); ask again"},
-                            headers={"Retry-After": "5"})
+        return {"granted": False, "draining": True, "retry_after_s": 5,
+                "drain_id": rec["drain_id"],
+                "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
+                          f"(drain {rec['drain_id']}); ask again"}
 
     @app.middleware("http")
     async def _count_admissions(request: HTTPRequest, call_next):
@@ -875,6 +877,14 @@ def build_app(broker: HostBroker):
                 if caller_gone():
                     return {"granted": False, "device_id": None, "plan": {},
                             "reason": "caller_gone", "defer_reason": None}
+                fence = drain_store.fence_for(kind or "")
+                if fence is not None:
+                    # A request still waiting for room is not work in progress: a drain that
+                    # began meanwhile tells it to ask again (callers do, within their budget)
+                    # rather than holding every admission on the host for its whole wait.
+                    # 2026-12-03: a FLUX painting waiting with harmony_wait_s 3600 would have
+                    # kept xc-tower-ubuntu's broker drain fencing for an hour.
+                    return _fence_answer(fence)
                 time.sleep(min(ADMIT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
 
     # `:path`, because a fleet lease id names its device and a hosted device

@@ -753,6 +753,11 @@ does not answer in time counts as busy. What still runs is in the drain's `node_
 `blocked_by` on timeout. Every fenced admission is a `defer` in the decision ledger with its
 `drain_id`.
 
+A request still waiting inside the broker for room (`wait_s`) is not work in progress: when a
+drain covering its kind begins, it is answered `draining` with `retry_after_s` and asks
+again within its budget. Otherwise a FLUX painting waiting with `harmony_wait_s: 3600` would
+keep a broker drain, and so every admission on the host, fenced for an hour.
+
 `{scope: broker, action: restart}` restarts the broker itself once drained. It first writes
 its reservations and releasing evictions into the drain record (`handoff`); the broker that
 starts reloads them before its first plan and records the drain `done`.
