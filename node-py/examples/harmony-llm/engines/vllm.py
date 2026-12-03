@@ -123,8 +123,21 @@ def max_concurrent(spec: dict) -> int:
     return n if n > 0 else DEFAULT_MAX_NUM_SEQS
 
 
+def _driver_reading() -> "dict | None":
+    """With LIVESTACK_NVML_GPU_UUID set, the card read through the driver (no CUDA context in
+    this control process); None when the variable is unset."""
+    uuid = (os.environ.get("LIVESTACK_NVML_GPU_UUID") or "").strip()
+    if not uuid:
+        return None
+    from livestack_node.meters import nvidia_smi_meter
+    return nvidia_smi_meter(uuid, os.environ.get("LIVESTACK_DEVICE_ID"))() or {}
+
+
 def device_total_bytes() -> float:
     """Total VRAM of the card this node speaks for, or 0 when unknowable."""
+    reading = _driver_reading()
+    if reading is not None:
+        return float((reading.get("capacity") or {}).get("vram_bytes") or 0)
     try:
         import torch
         if torch.cuda.is_available():
@@ -136,6 +149,9 @@ def device_total_bytes() -> float:
 
 def device_free_bytes() -> float:
     """Free VRAM on the card this node speaks for right now, or 0 when unknowable."""
+    reading = _driver_reading()
+    if reading is not None:
+        return float((reading.get("free") or {}).get("vram_bytes") or 0)
     try:
         import torch
         if torch.cuda.is_available():
