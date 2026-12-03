@@ -36,6 +36,12 @@ class RemotePerceptionAdapter:
             "X-Harmony-Realm": grant["realm"],
             "X-Harmony-Owner": grant["owner"],
         }
+        # The routed node admits this request itself: hand it the caller's deadline as its wait
+        # budget, or it refuses at once behind another unit's serve grace (xc-tower 2026-12-04:
+        # three of five OCR probes refused in 1-2 s behind DeepSeek-OCR's grace, deadline 600 s).
+        deadline_ms = ((request.get("limits") or {}).get("deadlineMs"))
+        if isinstance(deadline_ms, (int, float)) and deadline_ms > 0:
+            headers["X-Harmony-Wait-S"] = str(max(1, min(3600, int(deadline_ms / 1000))))
         target, path = transport.split_target(self.url)
         finished = threading.Event()
         def propagate_cancel():
