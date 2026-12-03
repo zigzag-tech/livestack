@@ -145,15 +145,25 @@ def probe_units(config):
         if done.returncode:
             raise RuntimeError(f'exit {done.returncode}: {done.stderr.strip()[-300:]}')
         present = json.loads(done.stdout)
-        if not isinstance(present, list) or not all(isinstance(kind, str) for kind in present):
+        if not isinstance(present, list) or not all(
+                isinstance(kind, str) or (isinstance(kind, dict) and isinstance(kind.get('kind'), str))
+                for kind in present):
             raise ValueError('not a JSON list of unit kinds')
+        # A probe may print rows, {kind, attributes}: what the provider declares its units
+        # ARE (polytts `engines.py --declare`, polyasr `harmony_units.py`). Their attributes
+        # are merged into the declared rows, the config's own keys winning, so the fleet sees
+        # them without a hand-copied attributes block on every host.
+        declared = {k['kind']: dict(k.get('attributes') or {}) for k in present if isinstance(k, dict)}
+        present = [k['kind'] if isinstance(k, dict) else k for k in present]
     except Exception as error:
         log.warning('units_probe failed (%s: %s); keeping the declared units',
                     type(error).__name__, str(error)[:300])
         return config
-    kept = [row for row in config['units'] if row['kind'] in present]
+    kept = [({**row, 'attributes': {**declared[row['kind']], **(row.get('attributes') or {})}}
+             if declared.get(row['kind']) else row)
+            for row in config['units'] if row['kind'] in present]
     for row in config['units']:
-        if row not in kept:
+        if row['kind'] not in present:
             log.warning('unit %s not offered: units_probe says it cannot load on this host (%s)',
                         row['kind'], done.stderr.strip()[-300:] or 'no reason given')
     if not kept:

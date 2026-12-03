@@ -2497,6 +2497,16 @@ attribute, `engines.can_think_off`). `thinking_off` is not part of a unit's iden
 
 ## The unit catalog (read-only, fleet placement increment 1, 2026-12-02)
 
+Speech units are in it since 2026-12-03. polytts's and polyasr's units carried no
+attributes, so the catalog, placement and the vocabulary did not list them. Each provider
+now declares them once, at the source: polytts `engines.py` `UNIT_ATTRIBUTES` (`class:
+speech`, `task: text_to_speech`, `family: <engine>`), polyasr `harmony_units.py` (`class:
+speech`, `task: speech_to_text | forced_alignment | speaker_diarization`). A provider that
+attaches directly passes them to its `ManagedUnit`s. A process-node facade gets them from
+its `units_probe`, which may print rows `{kind, attributes}` (`python engines.py --declare`,
+`python harmony_units.py`). It merges them into the config's rows, with the config's own
+keys winning.
+
 `GET /harmony/units` on a host broker lists every unit its nodes serve, once per unit by
 what it IS (`unit_catalog.identity_of`: attributes minus per-node capacity and derived
 capabilities, plus engine and engine revision; `unit_id` is its hash), with the names it is
