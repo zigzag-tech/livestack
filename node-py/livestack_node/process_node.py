@@ -743,7 +743,10 @@ class ProcessNode:
         if self.config.get('device_busy_check', True) is False or self._alive():
             return None
         now = time.monotonic()
-        if now - self._busy[0] >= 3:
+        # One lookup at a time: callers arriving while it runs get the last answer (a slow
+        # broker must not collect a pile of these; see the broker's `_capability_of`).
+        if now - self._busy[0] >= 3 and not getattr(self, '_busy_probing', False):
+            self._busy_probing = True
             value = None
             try:
                 broker = self.config.get('broker_url', 'http://127.0.0.1:8799').rstrip('/').split(',')[0]
@@ -761,6 +764,7 @@ class ProcessNode:
                         value = f"device held exclusively by {lease.get('owner','another workload')}"
                         break
             except Exception: value = None
+            finally: self._busy_probing = False
             self._busy = (now, value)
         return self._busy[1]
 
