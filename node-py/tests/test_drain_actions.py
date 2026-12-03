@@ -176,3 +176,26 @@ def test_a_user_unit_is_acted_on_through_its_users_manager():
                   "target": "http://n:8227/livestack", "ready_timeout_s": 60}, fake, lambda: {"ready": True})
     assert out["state"] == "done"
     assert fake.calls == [["--user", "--machine=ubuntu@", "restart", "harmony-polytts-drama3-unconditioned.service"]]
+
+
+def test_an_idle_node_counts_as_up_a_failed_readiness_probe_does_not(monkeypatch):
+    """A facade's `ready` means warm: a cold harmony-llm answers `ready: false, no unit
+    resident` until something loads, and its switch-release was rolled back for it
+    (xc-tower-ubuntu 2026-12-04). A readiness probe that failed is still not up."""
+    import io
+    import json as _json
+
+    class R(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    for cap, up in (({"ready": False, "detail": "no unit resident"}, True),
+                    ({"ready": True, "detail": "resident"}, True),
+                    ({"ready": False, "detail": "readiness probe failed: boom"}, False)):
+        monkeypatch.setattr(da.urllib.request, "urlopen",
+                            lambda url, timeout=None, cap=cap: R(b"ok" if url.endswith("/health")
+                                                                 else _json.dumps(cap).encode()))
+        assert (da.probe("http://n:8188/livestack") is not None) is up, cap
