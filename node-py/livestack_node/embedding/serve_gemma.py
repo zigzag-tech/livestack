@@ -400,7 +400,7 @@ def create_app(*, port: Optional[int] = None):
 def main():
     import uvicorn
     port = int(os.environ.get("HARMONY_GEMMA_PORT", "8230"))
-    uvicorn.run(create_app(port=port), host="0.0.0.0", port=port, workers=1)
+    uvicorn.run(create_app(port=port), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=port, workers=1)
 
 
 if __name__ == "__main__":

@@ -98,7 +98,7 @@ def create_app():
 
 def main():
     import uvicorn
-    uvicorn.run(create_app(), host="0.0.0.0",
+    uvicorn.run(create_app(), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"),
                 port=int(os.environ.get("HARMONY_PERCEPTION_PORT", "8201")), workers=1)
 
 
