@@ -165,13 +165,19 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
             class R:
                 def raise_for_status(self): pass
                 def json(self): return {'device_leases':[lease]}
-            async def get(*_a, **_k): return R()
+                status_code = 200
+            asked = []
+            async def get(url, *_a, **_k):
+                asked.append(url)
+                return R()
             self.node.http.get = get
             self.node._busy = (-10.0, None)
             cap = await self.node.capability()
             self.assertFalse(cap['ready'])
             self.assertIn('harmony-image', cap['detail'])
             self.assertIn('harmony-image', cap['device_busy'])
+            # never /fleet: /fleet probes every node's capability, which asked /fleet again
+            self.assertTrue(asked and all(u.endswith('/harmony/device-leases') for u in asked))
             health = await c.get('/health')
             self.assertEqual(health.status_code, 503)
             self.assertEqual(health.json()['status'], 'device_busy')

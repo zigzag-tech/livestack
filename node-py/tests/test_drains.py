@@ -109,3 +109,12 @@ def test_a_node_drain_fences_the_kinds_that_node_serves(ledger, monkeypatch):
     assert c.post("/admit", json=PAINT).json()["draining"] and c.post("/admit", json=TALK).json()["granted"]
     assert c.post("/harmony/drain", json={"scope": "node", "target": "http://nobody"}).status_code == 404
     assert c.post("/harmony/drain", json={"scope": "card", "target": "h/0"}).status_code == 400
+
+
+def test_device_leases_has_its_own_cheap_route(ledger, monkeypatch):
+    broker = _Broker(grant_after=0)
+    broker.exclusive_store = type("S", (), {"active": lambda self: [{"device_id": "g0", "state": "exclusive",
+                                                                      "owner": "trainer"}]})()
+    c = _client(monkeypatch, broker)
+    assert c.get("/harmony/device-leases").json() == {
+        "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}]}

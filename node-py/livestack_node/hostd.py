@@ -419,14 +419,14 @@ def build_app(broker: HostBroker):
                 admissions["in_progress"] -= 1
 
     @app.get("/harmony/admissions")
-    def admissions_view():
+    async def admissions_view():
         """Admissions this broker is handling right now (waiting for room included)."""
         open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
         return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
                 "drains": open_}
 
     @app.post("/harmony/drain")
-    def drain_start(payload: dict = Body(default={})):
+    async def drain_start(payload: dict = Body(default={})):
         """Fence new admissions for a scope until those in progress finish (`drained`).
         {scope: broker|unit|node, target, reason, deadline_s, owner}. Durable: see drains.py."""
         scope = payload.get("scope", "broker")
@@ -464,16 +464,18 @@ def build_app(broker: HostBroker):
         return _drain_state(rec)
 
     @app.get("/harmony/drain/{drain_id}")
-    def drain_status(drain_id: str):
+    async def drain_status(drain_id: str):
         rec = drain_store.records.get(drain_id)
         if rec is None:
             raise HTTPException(404, "unknown drain")
         return _drain_state(rec)
 
     @app.delete("/harmony/drain/{drain_id}")
-    def drain_close(drain_id: str, outcome: str = "cancelled"):
+    async def drain_close(drain_id: str, outcome: str = "cancelled"):
         """Close a drain: `outcome=done` once its requester has acted, else `cancelled`.
-        Owners told it started (and those refused during it) are told it ended."""
+        Owners told it started (and those refused during it) are told it ended. The drain
+        endpoints are async: a drain must answer exactly when the broker is busiest
+        (2026-12-03: sync ones waited behind a full thread pool and stranded four fences)."""
         rec = drain_store.records.get(drain_id)
         if rec is None:
             raise HTTPException(404, "unknown drain")
@@ -875,6 +877,13 @@ def build_app(broker: HostBroker):
         return {"host_id": broker.host_id,
                 "peers": broker.membership_snapshot(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()}}
+
+    @app.get("/harmony/device-leases")
+    async def device_leases_view():
+        """The active exclusive device leases, and nothing else: what a node asks to know
+        whether its card is held. Async and one SQLite read, so it answers even when every
+        worker thread is busy (unlike `/fleet`, which probes every node)."""
+        return {"device_leases": broker.exclusive_store.active()}
 
     @app.get("/status")
     def status():
