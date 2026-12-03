@@ -93,9 +93,13 @@ class UnitCatalog:
                 if by:
                     row["footprint_by_cards"] = {**row.get("footprint_by_cards", {}), **by}
                 row["max_devices"] = int(getattr(unit, "max_devices", 1) or 1)
+                prev = row["served_by"].get(f"{host_id}|{node}") or {}
+                # A node that reports no recipe keeps the one declared for it (harmony-llm's
+                # unit file, imported with --import-llm-units).
+                kept = {} if launch else {k: prev[k] for k in ("launch", "declared") if k in prev}
                 row["served_by"][f"{host_id}|{node}"] = {"host": host_id, "node": node,
                                                          "kind": kind, "last_seen": now,
-                                                         **({"launch": launch} if launch else {})}
+                                                         **({"launch": launch} if launch else kept)}
                 row["last_seen"] = now
             if len(self.rows) > MAX_ROWS:            # bounded: drop the longest unseen
                 for uid in sorted(self.rows, key=lambda u: self.rows[u].get("last_seen", 0))[

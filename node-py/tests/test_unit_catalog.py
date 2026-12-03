@@ -131,3 +131,8 @@ def test_a_harmony_llm_unit_file_round_trips_through_the_catalog():
     for d in declarations_from_llm_units(rows, "w", "http://w:8188/livestack"):
         cat.declare(d)
     assert host_files(cat.view(), "w") == {"llm-units.json": rows}
+    from livestack_node.planner import Unit
+    cat.observe([("inkling_mini", Unit("inkling_mini", {"vram_bytes": 1}, engine="llamacpp",
+                                        attributes={"class": "llm", "family": "inkling"}),
+                  "w", "http://w:8188/livestack")])                 # the node reports no recipe
+    assert host_files(cat.view(), "w") == {"llm-units.json": rows}
