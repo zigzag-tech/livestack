@@ -92,3 +92,16 @@ def test_a_hosts_files_are_regenerated_from_the_catalog_and_checked_against_the_
         "node-8210.json: differs in ['idle_seconds']"]
     (d / "harmony-image.json").write_text(json.dumps(secret))     # WORKER_TOKEN in env
     assert "env" in compare(files, current_files(str(d), str(tmp_path / "llm-units.json")))[0]
+
+
+def test_a_node_listed_under_two_addresses_is_generated_from_its_latest_report(tmp_path):
+    from livestack_node.catalog_node import host_files
+    new = node_cfg(tmp_path)
+    old = {**new, "idle_seconds": 1}
+    rows = [{"unit_id": "u", "served_by": {
+        "a|http://127.0.0.1:8210/livestack": {"host": "a", "node": "http://127.0.0.1:8210/livestack",
+                                              "last_seen": 1.0, "launch": launch_recipe(old)},
+        "a|http://10.0.0.1:8210/livestack": {"host": "a", "node": "http://10.0.0.1:8210/livestack",
+                                             "last_seen": 2.0, "launch": launch_recipe(new)}}}]
+    assert "idle_seconds" not in host_files(rows, "a")["node-8210.json"] or \
+        host_files(rows, "a")["node-8210.json"].get("idle_seconds") == new.get("idle_seconds")

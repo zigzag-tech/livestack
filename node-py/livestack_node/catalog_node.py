@@ -60,14 +60,19 @@ def config_for(row: Mapping, host_id: str, launch: Mapping, kind: str, *, node_h
 def host_files(rows, host_id: str) -> Dict[str, object]:
     """Every unit file of ``host_id`` regenerated from the catalog: one process-node config
     per node (named for its port), and ``llm-units.json`` from a harmony-llm node's rows."""
-    nodes: Dict[str, Mapping] = {}
+    # One node per port: a node reached under two addresses (its mesh URL and a localhost
+    # seed) is listed twice, and the alias can carry an older recipe; the most recently
+    # seen entry is the node as it runs now.
+    by_port: Dict[int, tuple] = {}
     for r in rows:
         for v in (r.get("served_by") or {}).values():
             if v.get("host") == host_id and v.get("launch"):
-                nodes[str(v.get("node"))] = v["launch"]
+                port = urllib.parse.urlparse(str(v.get("node"))).port
+                seen = float(v.get("last_seen") or 0)
+                if port and (port not in by_port or seen > by_port[port][0]):
+                    by_port[port] = (seen, str(v.get("node")), v["launch"])
     out: Dict[str, object] = {}
-    for url, launch in sorted(nodes.items()):
-        port = urllib.parse.urlparse(url).port
+    for port, (_, url, launch) in sorted(by_port.items()):
         if launch.get("kind") == "harmony-llm":
             out["llm-units.json"] = launch.get("units") or []
         elif launch.get("argv") and launch.get("worker_port") is not None:
