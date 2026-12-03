@@ -25,6 +25,7 @@ from fastapi import Body, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 
 from livestack_node.client import admit
+from livestack_node.installation import configuration_sha256
 
 
 
@@ -297,7 +298,7 @@ def install_managed_tts_jobs(app, config, *, manager, coordinator, gpu, busy, va
             path.mkdir()
             receipt = {"jobId": body["jobId"], "requestSha256": key, "incarnation": incarnation,
                 "unitKind": kinds.get(body["engine"], body["engine"]),
-                "source": config["sourceIdentity"], "modelManifestSha256": config["modelManifestSha256"], "configurationSha256": digest(config),
+                "source": config["sourceIdentity"], "modelManifestSha256": config["modelManifestSha256"], "configurationSha256": configuration_sha256(config),
                 "acceptedAt": time.time(), "fleetAuthorizationClaimed": False}
             atomic_json(path / "request.json", body)
             atomic_json(path / "receipt.json", receipt)
