@@ -279,8 +279,27 @@ def test_a_unit_served_every_20_s_yields_one_batch_window_after_a_request_began_
                                requests=(Request("r", "flux", created_at=waiting_since,
                                                  wait_budget_s=1800.0),)),
                     PlannerPolicy(batch_window_s=300.0))
-    assert not ask(1900.0).of(Evict), "inside one batch window: the critic stream keeps it"
+    grace = max(FLASH.serve_grace_s, 0.0) or 300.0
+    assert not ask(2000.0 - min(grace, 300.0) + 5).of(Evict), "inside its grace: the stream keeps it"
     assert [e.kind for e in ask(1699.0).of(Evict)] == ["flash_next"], "then the card switches"
+
+
+def test_a_waiter_gets_the_card_once_it_has_waited_the_units_reload():
+    """xc-tower 2026-12-04: drama3 behind a flash_next stream that never paused. flash_next
+    reloads in 50 s; a request that has waited longer than that gets the card, well inside
+    the 300 s batch window."""
+    busy_often = Placement("flash_next", "gpu1", loaded_at=1000.0, served=True, last_busy_at=1999.0)
+    units = {"flash_next": FLASH, "flux": FLUXL}
+
+    def ask(waiting_since):
+        return plan(WorldState(devices=(CARD,), units=units, placements=(busy_often,), now=2000.0,
+                               requests=(Request("r", "flux", created_at=waiting_since,
+                                                 wait_budget_s=600.0),),
+                               load_s={"flash_next": 50.0}),
+                    PlannerPolicy(batch_window_s=300.0))
+    patience = max(50.0, FLASH.serve_grace_s)
+    assert not ask(2000.0 - patience + 5).of(Evict)
+    assert [e.kind for e in ask(2000.0 - patience - 5).of(Evict)] == ["flash_next"]
 
 
 def test_a_split_after_an_exclusive_victim_is_not_given_more_than_the_card_less_its_reserve():

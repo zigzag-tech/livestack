@@ -1039,9 +1039,17 @@ def _protection(world: "_World", p: Placement, u: Unit,
     # unit served every 20 s otherwise kept a two-card painting waiting forever
     # (flash_next critic calls vs FLUX depth, 2026-12-02 10:32). Its floor and an
     # arriving load are not renewable and still hold.
+    #
+    # ...and sooner when reloading it is cheaper than that: once the request has waited
+    # as long as the unit takes to reload (or its serve grace, if longer), keeping it
+    # costs the waiter more than evicting costs the stream (ski rental, from the waiter's
+    # side). xc-tower-ubuntu 2026-12-04: drama3 was refused "flash_next served 1s ago and is
+    # kept 60s" by a router stream that never paused; flash_next reloads in ~50 s.
     since = getattr(world, "req_since", None)
     if since is not None and not arriving:
-        cap = max(since + pol.batch_window_s, floor_until)
+        patience = min(pol.batch_window_s, max(reload_s, u.serve_grace_s)) if (
+            reload_s or u.serve_grace_s) else pol.batch_window_s
+        cap = max(since + patience, floor_until)
         if now >= cap:
             return None
         if cap < until:

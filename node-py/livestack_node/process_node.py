@@ -68,6 +68,15 @@ def host_health_hold(path):
 UNITS_PROBE_TIMEOUT_S = 30
 
 
+def machine_name():
+    """The machine a card belongs to: `LIVESTACK_MACHINE_ID`, else the hostname. Never a
+    node's chosen `host_id` (096328b4): xc-tower-ubuntu's user-unit facades call themselves
+    `xc-tower-ubuntu-polytts-...`, and their cards would be ids no other node or broker
+    uses."""
+    import socket
+    return (os.environ.get('LIVESTACK_MACHINE_ID') or '').strip() or socket.gethostname()
+
+
 def gpu_inventory(machine):
     """Every NVIDIA card on this host: `[{"id", "uuid", "capacity", "free"}]`, read with
     nvidia-smi (no CUDA context in the facade). The id is Harmony's device id for that card,
@@ -513,7 +522,7 @@ class ProcessNode:
             if 'CUDA_VISIBLE_DEVICES' in config.get('env', {}):
                 raise ValueError('process_node_device_candidates_with_pinned_cuda_devices')
             declared = config['device_candidates']
-            self.cards = ({c['id']: c for c in gpu_inventory(config['host_id'])}
+            self.cards = ({c['id']: c for c in gpu_inventory(machine_name())}
                           if declared == 'auto' else {c['id']: dict(c) for c in declared})
             if not self.cards:
                 raise ValueError('process_node_no_candidate_devices')
@@ -1238,7 +1247,7 @@ class ProcessNode:
         if self.config.get('device_candidates') == 'auto':
             try:
                 inventory = await asyncio.get_running_loop().run_in_executor(
-                    None, gpu_inventory, self.config['host_id'])
+                    None, gpu_inventory, machine_name())
                 value = {c['id']: {'capacity': c['capacity'], 'free': c['free']}
                          for c in inventory if c['id'] in self.cards}
             except Exception:
@@ -1411,13 +1420,18 @@ def create_app(node):
             raise HTTPException(400,'malformed device lease header')
         return ids
 
-    def patience(body,content_type):
-        # `harmony_wait_s` in a JSON request body: how long the caller can wait for the
-        # device (0..3600 s). Dropped, a FLUX painting asked with 3600 s was refused at
-        # once whenever the cards were briefly busy.
-        if 'json' not in content_type:return 0
-        try:value=float(json.loads(body).get('harmony_wait_s') or 0)
-        except (ValueError,TypeError,AttributeError):return 0
+    def patience(body,content_type,headers=None):
+        # `harmony_wait_s` in a JSON request body, or the `X-Harmony-Wait-S` header (any
+        # method: a GET carries no body): how long the caller can wait for the device
+        # (0..3600 s). Dropped, a FLUX painting asked with 3600 s was refused at once
+        # whenever the cards were briefly busy; and a drama3 capabilities GET sent with the
+        # header was refused at once behind flash_next's serve grace (xc-tower 2026-12-04).
+        value=0.0
+        try:value=float((headers or {}).get('x-harmony-wait-s') or 0)
+        except (ValueError,TypeError):value=0.0
+        if 'json' in content_type:
+            try:value=max(value,float(json.loads(body).get('harmony_wait_s') or 0))
+            except (ValueError,TypeError,AttributeError):pass
         return max(0,min(value,3600))
 
     caller_token_file=node.config.get('caller_token_file')
@@ -1447,7 +1461,7 @@ def create_app(node):
             if len(body)+len(chunk)>maximum:raise HTTPException(413,'inference body exceeds limit')
             body.extend(chunk)
         unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
-        hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type','')),
+        hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
                               device_lease_ids=device_leases(request))
         sending=None
         try:
