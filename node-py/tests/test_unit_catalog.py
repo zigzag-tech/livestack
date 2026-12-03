@@ -171,3 +171,23 @@ def test_a_stopped_facade_imported_with_its_host_gets_its_unit_file(tmp_path, mo
     files = host_files(cat.view(), "xc")
     assert list(files) == ["node-8224.json"]
     assert files["node-8224.json"]["worker_port"] == 28224
+
+
+def test_a_redeclared_recipe_regenerates_while_the_node_still_reports_the_old_one():
+    """xc-tower 2026-12-04: drama3 re-declared on both cards; the running node kept reporting
+    its one-card config every few seconds and host_files regenerated that."""
+    from livestack_node.catalog_node import host_files
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog
+    clock = [100.0]
+    cat = UnitCatalog(clock=lambda: clock[0])
+    old = {"argv": ["py"], "worker_port": 28227, "port": 8227, "device_id": "x/a46c4c2e"}
+    new = {"argv": ["py"], "worker_port": 28227, "port": 8227, "device_candidates": "auto"}
+    unit = Unit("drama3", {"vram_bytes": 1}, attributes={"class": "speech"})
+    node = "http://100.64.0.18:8227/livestack"
+    cat.observe([("drama3", unit, "x", node, old)])
+    cat.declare({"names": ["drama3"], "attributes": {"class": "speech"}, "host": "x",
+                 "node": node, "launch": new})
+    clock[0] = 200.0
+    cat.observe([("drama3", unit, "x", node, old)])          # still running the old file
+    assert host_files(cat.view(), "x")["node-8227.json"]["device_candidates"] == "auto"

@@ -97,9 +97,12 @@ class UnitCatalog:
                 # A node that reports no recipe keeps the one declared for it (harmony-llm's
                 # unit file, imported with --import-llm-units).
                 kept = {} if launch else {k: prev[k] for k in ("launch", "declared") if k in prev}
+                # A declared recipe outlives the node's own reports: it is what the unit file
+                # is generated from (see catalog_node.host_files).
+                kept.update({k: prev[k] for k in ("declared_launch", "declared_at") if k in prev})
                 row["served_by"][f"{host_id}|{node}"] = {"host": host_id, "node": node,
                                                          "kind": kind, "last_seen": now,
-                                                         **({"launch": launch} if launch else kept)}
+                                                         **kept, **({"launch": launch} if launch else {})}
                 row["last_seen"] = now
             if len(self.rows) > MAX_ROWS:            # bounded: drop the longest unseen
                 for uid in sorted(self.rows, key=lambda u: self.rows[u].get("last_seen", 0))[
@@ -164,8 +167,8 @@ class UnitCatalog:
                 key = f"{decl['host']}|{decl['node']}"
                 cur = row["served_by"].get(key) or {"host": decl["host"], "node": decl["node"],
                                                    "kind": names[0]}
-                cur.update(launch=decl["launch"], declared=True, last_seen=max(
-                    float(cur.get("last_seen") or 0), now))
+                cur.update(launch=decl["launch"], declared=True, declared_launch=decl["launch"],
+                           declared_at=now, last_seen=max(float(cur.get("last_seen") or 0), now))
                 row["served_by"][key] = cur
             row.setdefault("last_seen", now)
             self._save()
