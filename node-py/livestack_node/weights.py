@@ -19,6 +19,7 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -92,16 +93,18 @@ def _hasher(blob: str):
 
 def fetch(source: str, model: str, revision: str, files: list, *, hub: Optional[Path] = None,
           progress: Optional[Callable[[int], None]] = None,
-          opener=None, cancelled=lambda: False) -> dict:
-    """Copy a snapshot's files from host broker ``source`` into this host's cache. Each blob
-    is verified against its content name before it is installed; existing verified blobs are
-    kept. Returns {installed, kept, bytes}."""
+          opener=None, cancelled=lambda: False, mirrors=(), sleep=time.sleep) -> dict:
+    """Copy a snapshot's files from host broker ``source`` (or a nearer one in ``mirrors``
+    that has the same blobs) into this host's cache. Each blob is verified against its
+    content name before it is installed; existing verified blobs are kept; a cut transfer
+    resumes from what arrived (HTTP Range). Returns {installed, kept, bytes}."""
     opener = opener or urllib.request.urlopen
     repo = repo_dir(model, hub)
     (repo / "blobs").mkdir(parents=True, exist_ok=True)
     snap = repo / "snapshots" / revision
     snap.mkdir(parents=True, exist_ok=True)
     installed = kept = done = 0
+    sources = [*mirrors, source]
     for f in files:
         blob, rel, size = f["blob"], f["path"], int(f["size"])
         if not (_SHA256.fullmatch(blob) or _SHA1.fullmatch(blob)) or ".." in Path(rel).parts:
@@ -109,28 +112,20 @@ def fetch(source: str, model: str, revision: str, files: list, *, hub: Optional[
         dest = repo / "blobs" / blob
         if not (dest.is_file() and dest.stat().st_size == size):
             tmp = dest.with_suffix(".incomplete")
+            if tmp.exists() and tmp.stat().st_size > size:
+                tmp.unlink()
+
+            def url_for(src, rel=rel):
+                return (f"{src.rstrip('/')}/harmony/weights/file?model={urllib.parse.quote(model)}"
+                        f"&revision={revision}&path={urllib.parse.quote(rel)}")
+            done += _pull(url_for, tmp, size, opener=opener, sources=sources, progress=progress,
+                          done=done, cancelled=cancelled, sleep=sleep)
             h, git = _hasher(blob)
             if git:
                 h.update(f"blob {size}\0".encode())
-            url = (f"{source.rstrip('/')}/harmony/weights/file?model={urllib.parse.quote(model)}"
-                   f"&revision={revision}&path={urllib.parse.quote(rel)}")
-            with opener(url, timeout=60) as r, open(tmp, "wb") as out:
-                while True:
-                    if cancelled():
-                        raise InterruptedError("fetch cancelled")
-                    chunk = r.read(CHUNK)
-                    if not chunk:
-                        break
+            with open(tmp, "rb") as fh:
+                for chunk in iter(lambda: fh.read(CHUNK), b""):
                     h.update(chunk)
-                    out.write(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done)
-            if tmp.stat().st_size != size:
-                got = tmp.stat().st_size
-                tmp.unlink(missing_ok=True)
-                raise ValueError(f"{rel}: transfer interrupted after {got} of {size} bytes; not installed "
-                                 f"(ask again: verified blobs are kept)")
             if h.hexdigest() != blob:
                 tmp.unlink(missing_ok=True)
                 raise ValueError(f"{rel}: content does not match its blob name; not installed")
@@ -244,13 +239,76 @@ def open_path_file(root: str, rel: str, allowed_roots) -> Path:
     return path
 
 
+RETRIES = int(os.environ.get("LIVESTACK_WEIGHT_FETCH_RETRIES", "30"))
+RETRY_S = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_RETRY_S", "5"))
+
+
+def _pull(url_for, tmp: Path, size: int, *, opener, sources, progress, done, cancelled, sleep) -> int:
+    """Bring ``tmp`` to ``size`` bytes from the first source that answers, resuming from what
+    it already holds (HTTP Range) and retrying through restarts of either end. Returns the
+    bytes added. A source that refuses or keeps failing is passed over for the next."""
+    added = 0
+    tries = 0
+    i = 0
+    while True:
+        have = tmp.stat().st_size if tmp.exists() else 0
+        if have >= size:
+            return added
+        if cancelled():
+            raise InterruptedError("fetch cancelled")
+        src = sources[i % len(sources)]
+        req = urllib.request.Request(url_for(src), headers={"Range": f"bytes={have}-"}) if have else url_for(src)
+        try:
+            with opener(req, timeout=60) as r:
+                status = getattr(r, "status", 200)
+                if have and status != 206:
+                    have = 0                      # the source ignored the range: start over
+                with open(tmp, "ab" if have else "wb") as out:
+                    while True:
+                        if cancelled():
+                            raise InterruptedError("fetch cancelled")
+                        chunk = r.read(CHUNK)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        added += len(chunk)
+                        if progress:
+                            progress(done + added)
+        except InterruptedError:
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 403, 409, 416):
+                i += 1                            # this source has no such file: the next one
+                if i >= len(sources) * 2:
+                    raise ValueError(f"no source has it ({e.code})")
+                continue
+            tries += 1
+        except (OSError, ValueError):
+            tries += 1                            # a cut connection or a restarting source
+        else:
+            if (tmp.stat().st_size if tmp.exists() else 0) < size:
+                tries += 1
+        if tries > RETRIES:
+            got = tmp.stat().st_size if tmp.exists() else 0
+            raise ValueError(f"transfer interrupted after {got} of {size} bytes, {tries} tries; "
+                             f"the partial file is kept and the next fetch resumes it")
+        if tries:
+            i += 1 if len(sources) > 1 else 0
+            sleep(RETRY_S)
+
+
 def fetch_path(source: str, root: str, files: list, *, progress=None, opener=None,
-               cancelled=lambda: False, unit_id: Optional[str] = None) -> dict:
-    """Copy a weights path from host broker ``source`` to the same path here, every file
-    verified against its sha256 before it is installed; matching files are kept."""
+               cancelled=lambda: False, unit_id: Optional[str] = None,
+               mirrors=(), sleep=time.sleep) -> dict:
+    """Copy a weights path to the same path here, every file verified against its sha256 (as
+    ``source``, the unit's own host, lists it) before it is installed; matching files are
+    kept. ``mirrors`` are nearer brokers asked first for each file: any copy with the same
+    bytes will do, because the bytes are checked against the manifest, not trusted from the
+    host that sent them. A cut transfer resumes from its verified prefix (HTTP Range)."""
     opener = opener or urllib.request.urlopen
     top = Path(root)
     installed = kept = done = 0
+    sources = [*mirrors, source]
     for f in files:
         rel, size, digest = f["path"], int(f["size"]), f["sha256"]
         if ".." in Path(rel).parts or not _SHA256.fullmatch(digest):
@@ -261,28 +319,16 @@ def fetch_path(source: str, root: str, files: list, *, progress=None, opener=Non
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".incomplete")
-        h = hashlib.sha256()
-        url = (f"{source.rstrip('/')}/harmony/weights/path-file?"
-               + (f"unit_id={unit_id}" if unit_id else f"root={urllib.parse.quote(root)}")
-               + f"&path={urllib.parse.quote(rel)}")
-        with opener(url, timeout=60) as r, open(tmp, "wb") as out:
-            while True:
-                if cancelled():
-                    raise InterruptedError("fetch cancelled")
-                chunk = r.read(CHUNK)
-                if not chunk:
-                    break
-                h.update(chunk)
-                out.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done)
-        got = tmp.stat().st_size
-        if got != size:
-            tmp.unlink(missing_ok=True)
-            raise ValueError(f"{rel or root}: transfer interrupted after {got} of {size} bytes; "
-                             f"not installed (ask again: verified files are kept)")
-        if h.hexdigest() != digest:
+        if tmp.exists() and tmp.stat().st_size > size:
+            tmp.unlink()
+
+        def url_for(src, rel=rel):
+            return (f"{src.rstrip('/')}/harmony/weights/path-file?"
+                    + (f"unit_id={unit_id}" if unit_id else f"root={urllib.parse.quote(root)}")
+                    + f"&path={urllib.parse.quote(rel)}")
+        done += _pull(url_for, tmp, size, opener=opener, sources=sources, progress=progress,
+                      done=done, cancelled=cancelled, sleep=sleep)
+        if _sha256_of(tmp) != digest:
             tmp.unlink(missing_ok=True)
             raise ValueError(f"{rel or root}: content does not match its sha256; not installed")
         os.replace(tmp, dest)

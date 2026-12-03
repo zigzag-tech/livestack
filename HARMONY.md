@@ -2595,11 +2595,16 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   directory (polytts declares qwen's checkpoint as `models/<checkpoint>`), which keeps the
   unit's identity the same on every host. The source serves it by `unit_id`, and the receiver
   puts it under the directory of a local node of the same worker kind.
-- **Transfers hold a drain:** weight files a broker is still sending count as work in
-  progress for its drain (`transfers` in `/harmony/admissions` and the drain). A
-  drain-restart of xc-tower-ubuntu had cut zz-leaky's 4.5 GB fetch at 2.1 GB. The receiver's
-  check refused the partial file, and a cut stream is now reported as `transfer interrupted
-  after N of M bytes`; asking again keeps the verified files.
+- **Resume, mirrors, and drains:** a cut transfer keeps what arrived (`.incomplete`) and
+  resumes with an HTTP Range request. It retries through restarts of either end
+  (`LIVESTACK_WEIGHT_FETCH_RETRIES`, `_RETRY_S`), and a later fetch picks up the same prefix.
+  A fetch may name nearer copies, `{"from": <the unit's host>, "via": [<mirrors>]}`; they
+  are asked first for each file, because every file is checked against the manifest of
+  `from`, not trusted from the host that sent it. Weight files a broker is still sending
+  hold its drain only for `LIVESTACK_DRAIN_TRANSFER_GRACE_S` (60 s); after that the restart
+  goes ahead and the receiver resumes. 2026-12-03: a drain-restart of xc-tower-ubuntu had
+  cut zz-leaky's 4.5 GB fetch at 2.1 GB, which then started over at 0.35 MB/s across the
+  border, while a byte-identical copy sat on xc-mac-studio a few milliseconds from zz-leaky.
 - **The cache:** a fetch that would leave less than `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB`
   evicts what earlier fetches created here (`weights-fetched.json`), least recently served
   first. It never evicts weights a unit on this host serves, and never anything a fetch did

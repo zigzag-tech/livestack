@@ -11,6 +11,12 @@ import pytest
 from livestack_node import weights
 
 
+
+@pytest.fixture(autouse=True)
+def _no_waiting_between_retries(monkeypatch):
+    monkeypatch.setattr(weights, "RETRY_S", 0.0)
+    monkeypatch.setattr(weights, "RETRIES", 3)
+
 def make_snapshot(hub: Path, model="org/m", rev="a" * 40, files=None):
     repo = hub / ("models--" + model.replace("/", "--"))
     (repo / "blobs").mkdir(parents=True)
@@ -304,3 +310,31 @@ def test_a_broker_drain_waits_for_a_weight_file_it_is_still_sending(tmp_path, mo
         time.sleep(0.02)
     assert get(f"/harmony/drain/{d['drain_id']}")["state"] == "drained"
     server.should_exit = True
+
+
+def test_a_cut_transfer_resumes_from_its_prefix_and_a_mirror_serves_first(tmp_path):
+    """2026-12-03: a 4.5 GB fetch cut at 2.1 GB started over; a nearer copy was ignored."""
+    src = tmp_path / "src"
+    src.mkdir()
+    data = bytes(range(256)) * 400
+    (src / "w.bin").write_bytes(data)
+    m = weights.path_manifest(str(src))
+    asked = []
+
+    class Resp(io.BytesIO):
+        status = 200
+    def flaky(req, timeout=60):
+        url = getattr(req, "full_url", req)
+        rng = getattr(req, "headers", {}).get("Range")
+        asked.append((url.split("/harmony")[0], rng))
+        if url.startswith("http://mirror"):
+            raise weights.urllib.error.HTTPError(url, 404, "no", None, None)
+        if rng:
+            r = Resp(data[int(rng.split("=")[1].rstrip("-")):]); r.status = 206
+            return r
+        return Resp(data[:30000])                          # the first stream is cut short
+    dst = tmp_path / "dst"
+    out = weights.fetch_path("http://src", str(dst), m["files"], opener=flaky, mirrors=["http://mirror"])
+    assert out["installed"] == 1 and (dst / "w.bin").read_bytes() == data
+    assert asked[0][0] == "http://mirror"                  # the nearer copy is asked first
+    assert ("http://src", "bytes=30000-") in asked         # resumed, not restarted
