@@ -2309,6 +2309,11 @@ class HostBroker:
             self._note_demand([replace(semantic[g.request_id], kind=g.kind)
                                for g in p.of(Grant) if g.request_id in semantic], world.now)
             self._emit_plan(world, p)
+            for ev in p.of(Evict):
+                if getattr(ev, "caused_by", "") == "footprint_exceeded" and \
+                        getattr(self, "reservations", None) is not None:
+                    self.reservations.event("footprint_exceeded", ev.device_id, ev.reason,
+                                            unit=ev.kind)
             if not self.dispatch:
                 # Observe-only. The plan is still computed, recorded and returned —
                 # that is the product of a fleet broker — but nothing is sent to a

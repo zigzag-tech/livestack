@@ -1192,6 +1192,25 @@ def _residency_floor_blocker(world: _World, device_id: str, need: Res,
     return _protection(world, p, units[p.kind], pol, requester_kind)
 
 
+ARRIVAL_WINDOW_S = 300.0
+
+
+def _recent_arrival(world: _World, device_id: str, now: float, pol: PlannerPolicy) -> Optional[Placement]:
+    """The resident unit that arrived last on ``device_id``, if it arrived within
+    ARRIVAL_WINDOW_S and other units were there before it: the load that pushed the card
+    over budget. None when the card holds one unit or nothing arrived lately."""
+    here = [p for p in world.resident[device_id].values()
+            if world.w.units[p.kind].residency != Residency.HARD_PIN]
+    if len(world.resident[device_id]) < 2 or not here:
+        return None
+    last = max(here, key=lambda p: p.loaded_at)
+    others = [p for p in world.resident[device_id].values() if p.kind != last.kind]
+    if now - last.loaded_at > ARRIVAL_WINDOW_S or not others or \
+            all(o.loaded_at >= last.loaded_at for o in others):
+        return None
+    return last
+
+
 def _shed_victim(world: _World, device_id: str, pol: PlannerPolicy,
                  wanted: "Optional[set]" = None) -> Optional[Placement]:
     """The single least-important evictable resident unit on a device, used to
@@ -1697,8 +1716,26 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         if d.hosted:
             continue    # no bytes to reclaim, and its units are not evictable
         guard = 0
+        # THE LOAD THAT WAS WRONG PAYS. Pressure right after a load means that load holds
+        # more than it declared: it is shed (`footprint_exceeded`), and no established
+        # resident is evicted to make up for it. zz-leaky 2026-12-03: a qwen TTS load
+        # declared 8.7 GB, held 8.97 GiB, and the relief evicted inkling_mini, which was
+        # serving five histo stories. The node records the real figure it measured, so the
+        # next grant plans for it.
+        arrival = _recent_arrival(W, d.id, world.now, pol)
         while any(v < -_EPS for v in W.free(d.id).values()) and guard < 64:
             guard += 1
+            if arrival is not None and arrival.kind in W.resident[d.id]:
+                if world.now - arrival.loaded_at < world.units[arrival.kind].min_residency_s:
+                    break    # anti-thrash: inside its floor nothing is shed, the others least of all
+                deficit = -min(W.free(d.id).values())
+                W.evict(arrival.kind, d.id,
+                        f"footprint_exceeded: {arrival.kind} loaded "
+                        f"{world.now - arrival.loaded_at:.0f}s ago holds about "
+                        f"{deficit / 1e9:.2f} GB more than it declared; it is shed, not the "
+                        f"units already here", caused_by="footprint_exceeded")
+                arrival = None
+                continue
             victim = _shed_victim(W, d.id, pol, wanted_kinds)
             if victim is None:
                 break

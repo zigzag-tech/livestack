@@ -2610,6 +2610,16 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   first. It never evicts weights a unit on this host serves, and never anything a fetch did
   not create. When even evicting all of it would not make room, the fetch is refused.
 
+**The load that was wrong pays (2026-12-03).** Over-budget pressure right after a load (the
+last unit to arrive on a card that held others, within 300 s) means that load holds more than
+it declared. Once past its own residency floor it is shed with `footprint_exceeded` (also a
+reservation-ledger event); the units already resident are not evicted to make room for it.
+Without such an arrival, pressure is relieved as before (least important first). On zz-leaky
+the relief had evicted inkling_mini, serving five histo stories, because a qwen TTS load
+declared 8.7 GB and held 8.97 GiB. Note the planner's priority numbers: lower is more
+important, and inkling_mini is declared 110 against qwen's 30, so by priority alone
+inkling_mini ranked below the TTS unit.
+
 ### Live qualifications, 2026-12-03
 
 **FLUX depth on xc-tower-ubuntu (no fetch: the only host with two cards that hold it).**
