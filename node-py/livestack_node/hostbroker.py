@@ -1469,10 +1469,59 @@ class HostBroker:
                 h = self.reservations.held(d.id, measured=bool(meas))
                 if h:
                     held[d.id] = h
+            self._footprint_events()
             return replace(world, held=held, load_s=dict(self.reservations.load_s))
         except Exception as e:                  # the ledger must never stop planning
             self._log(f"[ledger] reconcile failed: {type(e).__name__}: {e}")
             return world
+
+    def _footprint_events(self) -> None:
+        """Ledger events from what the nodes report (openspec 1.1/1.4). `footprint`: a
+        unit's footprint changed (a new measured or stated sample). `footprint_discrepancy`:
+        a resident unit holds more or less than its footprint, by more than the ledger
+        tolerance, on the cards its node measured (`held`). Each is recorded once per change,
+        not on every plan."""
+        seen = self.__dict__.setdefault("_footprint_seen", {})
+        apart = self.__dict__.setdefault("_footprint_apart", {})
+        tol = self.reservations.tolerance_bytes
+        for peer in list(self.peers):
+            snap = getattr(peer, "_snap", None) or {}
+            where = getattr(peer, "base", None) or str(id(peer))
+            for row in snap.get("units") or []:
+                kind = row.get("kind")
+                fp = row.get("footprint")
+                fp = float((fp or {}).get("vram_bytes", 0) if isinstance(fp, dict) else (fp or 0))
+                device = row.get("device_id") or snap.get("device_id") or ""
+                key = (where, kind)
+                prev = seen.get(key)
+                seen[key] = fp
+                if prev is not None and abs(prev - fp) > 1:
+                    self.reservations.event(
+                        "footprint", device,
+                        f"{kind}: {prev / 1e9:.2f} -> {fp / 1e9:.2f} GB "
+                        f"({row.get('footprint_source', 'declared')})",
+                        unit=kind, from_bytes=prev, to_bytes=fp,
+                        source=row.get("footprint_source", "declared"))
+                held = row.get("held") if row.get("resident") else None
+                if not held or not fp:
+                    apart.pop(key, None)
+                    continue
+                total = float(sum(held.values()))
+                diff = total - fp
+                if abs(diff) <= tol:
+                    apart.pop(key, None)
+                    continue
+                last = apart.get(key)
+                if last is not None and (last > 0) == (diff > 0) and abs(last - diff) <= tol:
+                    continue
+                apart[key] = diff
+                top = max(held, key=held.get)
+                self.reservations.event(
+                    "footprint_discrepancy", top,
+                    f"{kind} holds {total / 1e9:.2f} GB, footprint {fp / 1e9:.2f} GB "
+                    f"({diff / 1e9:+.2f} GB)",
+                    unit=kind, held={d: float(b) for d, b in held.items()},
+                    footprint_bytes=fp, difference_bytes=diff)
 
     # -- demand ----------------------------------------------------------------
     #

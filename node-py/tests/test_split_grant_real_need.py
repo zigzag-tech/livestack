@@ -109,7 +109,7 @@ class LearnedNeedTest(unittest.IsolatedAsyncioTestCase):
                         argv=[sys.executable, str(script), str(port)], env={},
                         units=[{'kind': 'flux', 'footprint': {'vram_bytes': 3000}, 'attributes': {}}],
                         default_unit='flux', idle_seconds=60, start_timeout=5, stop_timeout=2,
-                        needs_file=str(Path(self.temp.name) / 'needs.json'))
+                        footprints_file=str(Path(self.temp.name) / 'fp.jsonl'))
         self.node = ProcessNode(self.cfg)
         self.addAsyncCleanup(self.node.close)
 

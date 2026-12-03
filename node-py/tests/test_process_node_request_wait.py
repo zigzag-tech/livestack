@@ -16,7 +16,7 @@ def node(**extra):
     cfg = dict(host_id="h", node_id="h:1", kind="imagegen", device_id="h/gpu0", port=0,
                worker_port=1, argv=["true"], env={}, default_unit="flux",
                units=[{"kind": "flux", "footprint": {"vram_bytes": 1}}],
-               needs_file="/nonexistent/needs.json", **extra)
+               footprints_file="/nonexistent/fp.jsonl", **extra)
     return ProcessNode(cfg)
 
 
