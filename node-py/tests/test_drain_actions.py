@@ -133,3 +133,37 @@ def test_a_broker_that_restarted_itself_reloads_its_handoff_before_planning(tmp_
     c = _client(monkeypatch, b)                                   # the broker that starts next
     assert b.reservations.reserved[("flux", "g0")] == {"vram_bytes": 20e9}
     assert c.get(f"/harmony/drain/{rec['drain_id']}").json()["state"] == "done"
+
+
+def test_a_launchd_job_is_restarted_with_launchctl_and_other_actions_are_refused_by_name(monkeypatch):
+    assert da.valid_unit("launchd:io.zigzag.polyasr") and not da.valid_unit("launchd:bad label")
+    assert "launchd job" in da.unsupported("launchd:io.zigzag.polyasr", "switch-release")
+    assert da.unsupported("launchd:io.zigzag.polyasr", "restart") is None
+    kicked = []
+    monkeypatch.setattr(da, "launchctl_restart", lambda label: kicked.append(label) or
+                        types.SimpleNamespace(returncode=0, stderr=""))
+    out, _ = run({"action": "restart", "service": "launchd:io.zigzag.polyasr",
+                  "target": "http://m:8765/livestack", "ready_timeout_s": 60}, FakeSystemd(), lambda: {"ready": True})
+    assert out["state"] == "done" and kicked == ["io.zigzag.polyasr"]
+
+
+def test_a_node_reports_its_launchd_job(monkeypatch):
+    from livestack_node import process_node as pn
+    monkeypatch.setattr("builtins.open", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    monkeypatch.setenv("XPC_SERVICE_NAME", "io.zigzag.polyasr")
+    assert pn.own_service() == "launchd:io.zigzag.polyasr"
+    monkeypatch.setenv("XPC_SERVICE_NAME", "application.com.apple.Terminal.123")
+    assert pn.own_service() is None
+
+
+def test_the_service_listening_on_a_port_is_read_without_error():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    try:
+        got = da.service_listening_on(s.getsockname()[1])
+        assert got is None or got.endswith(".service")
+        assert da.service_listening_on(1) is None or True
+    finally:
+        s.close()

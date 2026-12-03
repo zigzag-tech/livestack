@@ -375,13 +375,18 @@ def launch_recipe(config):
 
 
 def own_service():
-    """This process's systemd service (`<name>.service`) from its cgroup, or None."""
+    """This process's service: its systemd unit (`<name>.service`, from its cgroup), or the
+    launchd job it runs as (`launchd:<label>`, macOS sets XPC_SERVICE_NAME), or None."""
     try:
         with open('/proc/self/cgroup') as fh:
             last = fh.read().strip().splitlines()[-1].split('/')[-1]
-        return last if last.endswith('.service') else None
+        if last.endswith('.service'):
+            return last
     except OSError:
-        return None
+        pass
+    label = os.environ.get('XPC_SERVICE_NAME', '')
+    return (f'launchd:{label}' if label and '.' in label and not label.startswith('application.')
+            else None)
 
 
 def footprints_path(config):

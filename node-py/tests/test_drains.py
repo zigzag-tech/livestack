@@ -43,8 +43,11 @@ def _wait_inflight(c, n=1):
 
 def test_a_unit_drain_fences_only_its_kind_and_waits_for_it(ledger, monkeypatch):
     broker = _Broker(grant_after=10 ** 9)
+    slow = broker.plan_and_apply
+    broker.plan_and_apply = lambda reqs, last: (time.sleep(0.6) if reqs[0].kind == "flux" else None,
+                                                slow(reqs, last))[1]
     c = _client(monkeypatch, broker)
-    painting = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0.6}))
+    painting = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0}))
     painting.start()
     _wait_inflight(c)
     d = c.post("/harmony/drain", json={"scope": "unit", "target": "flux", "reason": "new release"}).json()
@@ -72,9 +75,12 @@ def test_a_unit_drain_survives_a_broker_restart_and_a_broker_drain_is_closed_by_
 
 
 def test_a_broker_that_went_down_mid_drain_records_it_interrupted(ledger, monkeypatch):
+    # An admission being planned (a waiting one is sent to ask again and would not hold it).
     broker = _Broker(grant_after=10 ** 9)
+    slow = broker.plan_and_apply
+    broker.plan_and_apply = lambda reqs, last: (time.sleep(0.8), slow(reqs, last))[1]
     c = _client(monkeypatch, broker)
-    t = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0.5}))
+    t = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0}))
     t.start()
     _wait_inflight(c)
     d = c.post("/harmony/drain", json={"scope": "broker"}).json()
@@ -88,8 +94,10 @@ def test_owners_in_scope_are_told_when_it_starts_and_when_it_ends(ledger, monkey
     out = tmp_path / "told.jsonl"
     monkeypatch.setenv("LIVESTACK_DRAIN_NOTIFY_CMD", f"cat >> {out}; echo >> {out}")
     broker = _Broker(grant_after=10 ** 9)
+    slow = broker.plan_and_apply
+    broker.plan_and_apply = lambda reqs, last: (time.sleep(0.5), slow(reqs, last))[1]
     c = _client(monkeypatch, broker)
-    t = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0.5}))
+    t = threading.Thread(target=lambda: c.post("/admit", json={**PAINT, "wait_s": 0}))
     t.start()
     _wait_inflight(c)
     d = c.post("/harmony/drain", json={"scope": "unit", "target": "flux", "reason": "release"}).json()

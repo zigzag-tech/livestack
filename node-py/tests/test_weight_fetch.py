@@ -198,3 +198,50 @@ def test_the_cache_evicts_least_recently_served_fetched_weights_never_in_use_one
     assert led.evict(f"path:{tmp_path / 'old'}") == 10 * 2**30 and not (tmp_path / "old").exists()
     assert set(weights.FetchLedger(tmp_path / "ledger.json").entries) == {
         f"path:{tmp_path / 'mid'}", f"path:{tmp_path / 'new'}"}
+
+
+def test_a_relative_weights_path_lands_under_the_local_node_of_the_same_kind(tmp_path, monkeypatch):
+    """polytts `models/<checkpoint>`: the same identity on every host, a different directory."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog
+    from test_hostd_admit_wait import _Broker
+
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path / "ledger"))
+    src = tmp_path / "src" / "polytts"
+    (src / "models" / "ckpt").mkdir(parents=True)
+    (src / "models" / "ckpt" / "model.safetensors").write_bytes(b"q" * 2048)
+    dst = tmp_path / "dst" / "polytts"
+    dst.mkdir(parents=True)
+    attrs = {"class": "speech", "task": "text_to_speech", "family": "qwen", "weights_path": "models/ckpt"}
+    voice = {"class": "speech", "task": "text_to_speech", "family": "voxcpm"}
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_ms, b.link_peers = "dst", {}, ["src=http://src:8799"]
+    b.catalog = UnitCatalog()
+    b.catalog.observe([
+        ("qwen", Unit("qwen", {"vram_bytes": 1}, attributes=attrs), "src", "http://src:8100/livestack",
+         {"kind": "polytts", "cwd": str(src), "argv": ["py"]}),
+        ("voxcpm", Unit("voxcpm", {"vram_bytes": 1}, attributes=voice), "dst", "http://dst:8100/livestack",
+         {"kind": "polytts", "cwd": str(dst), "argv": ["py"]})])
+    m = weights.path_manifest(str(src / "models" / "ckpt"))
+    monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5: m if "manifest" in url
+                        else {"host": "src", "units": b.catalog.view()})
+
+    def opener(url, timeout=60):
+        from urllib.parse import parse_qs, urlparse
+        rel = parse_qs(urlparse(url).query).get("path", [""])[0]
+        return io.BytesIO((src / "models" / "ckpt" / rel).read_bytes())
+    monkeypatch.setattr(weights.urllib.request, "urlopen", opener)
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 0.0)
+    c = TestClient(hostd.build_app(b))
+    uid = next(u["unit_id"] for u in c.get("/harmony/units").json()["units"] if "qwen" in u["names"])
+    assert c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()["started"]
+    for _ in range(100):
+        if c.get(f"/harmony/units/{uid}/fetch").json()["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert (dst / "models" / "ckpt" / "model.safetensors").read_bytes() == b"q" * 2048
+    assert f"path:{dst / 'models' / 'ckpt'}" in weights.FetchLedger().entries
