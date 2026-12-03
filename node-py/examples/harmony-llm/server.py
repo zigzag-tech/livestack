@@ -1137,11 +1137,19 @@ def _fleet_inventory() -> dict:
     return {"units": {n: _inventory_for(n) for n in SPECS}, "host": _HARDWARE}
 
 
+def _launch_recipe() -> dict:
+    """How this node runs its units, for the unit catalog (livestack catalog_node.py writes a
+    host's unit file from it): the unit rows exactly as declared, the interpreter and the
+    directory. Rows hold no credentials (tokens live in the environment, not here)."""
+    return {"kind": "harmony-llm", "argv": [_sys.executable, os.path.abspath(_sys.argv[0])],
+            "cwd": os.getcwd(), "units": json.loads(_UNITS_ENV) if _UNITS_ENV else []}
+
+
 manager, residence = attach(
     app, host_id=HOST_ID, kind=NODE_KIND, units=_UNITS,
     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
     gpu_call=_gpu_call, port=NODE_PORT, readiness=_readiness,
-    in_flight=_busy, inventory=_fleet_inventory,
+    in_flight=_busy, inventory=_fleet_inventory, launch=_launch_recipe,
 )
 
 
