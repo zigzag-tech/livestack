@@ -38,3 +38,15 @@ def test_an_assigned_installation_needs_exactly_the_one_card_it_was_given():
             bind_device(cfg, visible, GPU0)
     with pytest.raises(RuntimeError, match="not the card"):
         bind_device(cfg, GPU1, GPU0)
+
+
+def test_one_installation_on_two_cards_is_one_producer():
+    """histo keys cached takes by the receipt's configurationSha256 and refuses to mix
+    producers: a card-agnostic installation names the same one on any card or host."""
+    import hashlib, json
+    from livestack_node.installation import configuration_sha256
+    a = card_agnostic(PINNED)
+    assert configuration_sha256({**a, "deviceId": "zz-tower0/2aef6b61"}) == configuration_sha256(a) \
+        == a["installationDigest"]
+    full = hashlib.sha256(json.dumps(PINNED, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert configuration_sha256(PINNED) == full          # pinned: unchanged, the whole config

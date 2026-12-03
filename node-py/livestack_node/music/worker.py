@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse
 from livestack_node import attach, counting
 from livestack_node.client import admit
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
+from livestack_node.installation import configuration_sha256
 
 
 def digest(value):
@@ -307,7 +308,7 @@ def create_app(config):
             path = root / body["jobId"]
             path.mkdir()
             receipt = {"jobId": body["jobId"], "requestSha256": key, "incarnation": incarnation,
-                "source": config["sourceIdentity"], "configurationSha256": digest(config),
+                "source": config["sourceIdentity"], "configurationSha256": configuration_sha256(config),
                 "acceptedAt": time.time(), "fleetAuthorizationClaimed": False}
             atomic_json(path / "request.json", body)
             atomic_json(path / "receipt.json", receipt)

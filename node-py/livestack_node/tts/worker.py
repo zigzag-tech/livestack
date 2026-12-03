@@ -43,6 +43,7 @@ def atomic_json(path, value):
 
 
 from .protocol import validate_request
+from livestack_node.installation import configuration_sha256
 
 
 def create_app(config):
@@ -300,7 +301,7 @@ def create_app(config):
             path = root / body["jobId"]
             path.mkdir()
             receipt = {"jobId": body["jobId"], "requestSha256": key, "incarnation": incarnation,
-                "source": config["sourceIdentity"], "modelManifestSha256": config["modelManifestSha256"], "configurationSha256": digest(config),
+                "source": config["sourceIdentity"], "modelManifestSha256": config["modelManifestSha256"], "configurationSha256": configuration_sha256(config),
                 "acceptedAt": time.time(), "fleetAuthorizationClaimed": False}
             atomic_json(path / "request.json", body)
             atomic_json(path / "receipt.json", receipt)

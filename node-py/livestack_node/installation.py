@@ -33,6 +33,17 @@ def installation_digest(config: Mapping) -> str:
                                      ensure_ascii=False).encode()).hexdigest()
 
 
+def configuration_sha256(config: Mapping) -> str:
+    """The configuration a job receipt names its producer by. Pinned: the whole config, as
+    before. Card-agnostic: everything but the device identity (the installation digest), so the
+    same installation on two cards, or two hosts, is ONE producer and its takes are the same
+    takes (histo's voice stage keys cached takes by this and refuses to mix producers)."""
+    if config.get("cudaVisibleDevice") == ASSIGNED:
+        return installation_digest(config)
+    return hashlib.sha256(json.dumps(dict(config), sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
 def card_agnostic(config: Mapping) -> dict:
     """The same installation, made card-agnostic: device identity dropped, `cudaVisibleDevice`
     "assigned", and the digest recomputed over the rest."""
