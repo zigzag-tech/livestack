@@ -136,3 +136,38 @@ def test_a_harmony_llm_unit_file_round_trips_through_the_catalog():
                                         attributes={"class": "llm", "family": "inkling"}),
                   "w", "http://w:8188/livestack")])                 # the node reports no recipe
     assert host_files(cat.view(), "w") == {"llm-units.json": rows}
+
+
+def test_a_stopped_facade_imported_with_its_host_gets_its_unit_file(tmp_path, monkeypatch):
+    """xc-tower-ubuntu 2026-12-04: four stopped user-unit facades had no live recipe in the
+    catalog, so --import alone gave --host-files nothing to generate them from. Imported with
+    --host and --node-host, each is declared as served by its node and regenerated."""
+    import json
+    from livestack_node import unit_catalog
+    from livestack_node.catalog_node import host_files
+    from livestack_node.unit_catalog import UnitCatalog
+    cfg = {"host_id": "xc", "node_id": "xc:8224", "kind": "polytts", "port": 8224, "worker_port": 28224,
+           "argv": ["py", "server.py"], "cwd": "/w", "env": {}, "default_unit": "indextts25",
+           "units": [{"kind": "indextts25", "footprint": {"vram_bytes": 6e9},
+                      "attributes": {"class": "speech", "task": "text_to_speech"}}]}
+    f = tmp_path / "facade.json"
+    f.write_text(json.dumps(cfg))
+    cat, sent = UnitCatalog(), []
+
+    class Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def read(self):
+            return json.dumps(self.body).encode()
+
+    def urlopen(req, timeout=None):
+        decl = json.loads(req.data)
+        sent.append(decl)
+        return Resp(cat.declare(decl))
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    unit_catalog.main(["--import", str(f), "--host", "xc", "--node-host", "100.64.0.18"])
+    assert sent[0]["node"] == "http://100.64.0.18:8224/livestack" and sent[0]["host"] == "xc"
+    files = host_files(cat.view(), "xc")
+    assert list(files) == ["node-8224.json"]
+    assert files["node-8224.json"]["worker_port"] == 28224
