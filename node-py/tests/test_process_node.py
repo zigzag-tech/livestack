@@ -643,6 +643,20 @@ class UnitsProbeTest(unittest.TestCase):
         cfg['units'][0]['attributes'] = {'class': 'operator'}          # the config's own keys win
         self.assertEqual(self.probe(cfg)[0]['units'][0]['attributes'], {'class': 'operator'})
 
+    def test_a_probe_that_fails_once_is_tried_again(self):
+        """xc-mac-studio 2026-12-03: the probe died at start-up with EINTR once."""
+        import tempfile
+        from livestack_node import process_node
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(process_node, 'UNITS_PROBE_RETRY_S', 0):
+            mark = Path(d) / 'tried'
+            code = (f"import pathlib,sys;p=pathlib.Path({str(mark)!r})\n"
+                    "if not p.exists(): p.touch(); sys.exit(1)\n"
+                    "print('[\"voxcpm\"]')")
+            out, logs = self.probe(self.cfg(code))
+        self.assertEqual([r['kind'] for r in out['units']], ['voxcpm'])
+        self.assertIn('trying again', logs)
+
     def test_a_probe_that_leaves_no_unit_refuses_to_start(self):
         from livestack_node.process_node import probe_units
         with self.assertRaises(RuntimeError), self.assertLogs('livestack.process_node', 'WARNING'):
