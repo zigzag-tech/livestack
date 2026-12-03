@@ -87,3 +87,30 @@ def test_every_plan_row_points_at_a_snapshot_that_replays(tmp_path):
 def test_a_row_without_a_snapshot_is_counted_not_matched(tmp_path):
     out = replay([{"decision": "load", "kind": "x", "ts": 1.0}], SnapshotStore(str(tmp_path)))
     assert out["rows_without_snapshot"] == 1 and out["matched"] == 0
+
+
+def test_every_world_field_survives_a_round_trip():
+    """2026-12-03: host RAM, leases, held bytes and load times were written and never read
+    back, so replays of host-RAM deferrals came out as grants. Every field is set here, so a
+    new WorldState field without a way back fails this test."""
+    import dataclasses
+    from livestack_node.planner import PlannerPolicy, Request
+    dev = Device("h/g0", "h", capacity={"vram_bytes": 24e9}, reserved={"vram_bytes": 1e9})
+    u = Unit("flux", {"vram_bytes": 20e9, "ram_bytes": 28e9}, attributes={"class": "imagegen"},
+             footprint_by_cards={"2": {"vram_bytes": 40e9}})
+    world = WorldState(
+        devices=(dev,), units={"flux": u, "inkling": Unit("inkling", {"vram_bytes": 10e9})},
+        placements=(Placement("inkling", "h/g0", loaded_at=1.0, last_busy_at=2.0),),
+        requests=(Request(id="r1", kind="flux", owner="o", created_at=3.0),),
+        now=10.0, last_evicted_at={"inkling": 4.0}, demand={"flux": 2.0},
+        measured_free={"h/g0": {"vram_bytes": 3e9}}, hosts={"h": {"ram_bytes": 12e9}},
+        host_reserve={"h": {"ram_bytes": 1e9}}, device_leases={"h/g0": {"state": "shared"}},
+        held={"h/g0": {"vram_bytes": 2e9}}, load_s={"flux": 509.0})
+    unset = [f.name for f in dataclasses.fields(WorldState)
+             if getattr(world, f.name) == (f.default if f.default is not dataclasses.MISSING
+                                           else f.default_factory() if f.default_factory is not dataclasses.MISSING else object())]
+    assert unset == [], f"set every field in this test: {unset}"
+    back, pol = world_from_json(world_to_json(world, PlannerPolicy()))
+    for f in dataclasses.fields(WorldState):
+        assert world_to_json(back)["world"][f.name] == world_to_json(world)["world"][f.name], f.name
+    assert plan(back, pol).actions == plan(world, PlannerPolicy()).actions

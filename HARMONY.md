@@ -704,6 +704,23 @@ So the guarantee is now: **Harmony prevents over-subscription, detects
 unexplained memory, and asks the one process that can release it to do so.** What
 it still cannot do is stop a process from leaking in the first place.
 
+## Replay fidelity, and the deploy gate (2026-12-03)
+
+`python -m livestack_node.replay_plan --name decisions-<host> --since <s>` re-runs every
+recorded plan on its stored snapshot. Replaying the build that made the decisions must
+reproduce them exactly. Until 2026-12-03 it did not: `snapshots.world_from_json` wrote every
+WorldState field but read back eight. Host RAM pools and reserve, device leases, the ledger's
+held bytes and load times were lost, so a plan that deferred flash_next on host RAM replayed
+as a grant (83 of 426 plans on xc-tower-ubuntu). Every field now comes back, and
+`test_snapshots.test_every_world_field_survives_a_round_trip` fails when a field is added
+without a way back. After the fix, xc-tower-ubuntu replays the last hour (501 plans) and the
+last 6 hours (1538) with 0 mismatches.
+
+**The deploy gate:** before a broker is restarted onto a new build, replay every decision the
+running build made since it started (`--since` = its uptime) with the running build. It must
+show 0 mismatches. Then replay the same decisions with the new build. Any difference there
+is a behaviour change, and must be the intended one.
+
 ## Restarting the host broker: drain it first (2026-12-02)
 
     node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600

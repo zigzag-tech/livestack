@@ -55,22 +55,30 @@ def snapshot_hash(payload: dict) -> str:
 
 
 def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]:
+    """The exact inverse of `world_to_json`: EVERY WorldState field comes back.
+
+    2026-12-03, xc-tower-ubuntu: this read back eight fields and dropped the rest (host RAM
+    pools and reserve, device leases, the ledger's held bytes, load times), so a plan that
+    deferred flash_next on host RAM replayed as a grant, and 83 of 426 recorded plans
+    "mismatched" when replayed on the very build that made them.
+    `test_snapshots.test_every_world_field_survives_a_round_trip` fails when a field is
+    added to WorldState without a way back here."""
     w = payload["world"]
     units = {}
     for kind, u in w["units"].items():
         units[kind] = Unit(**{**u, "residency": Residency(u["residency"]),
                               "servable_on": frozenset(u.get("servable_on") or ())})
-    world = WorldState(
-        devices=tuple(Device(**d) for d in w["devices"]),
-        units=units,
-        placements=tuple(Placement(**{**p, "span": tuple(p.get("span") or ())})
-                         for p in w["placements"]),
-        requests=tuple(Request(**r) for r in w["requests"]),
-        now=w["now"],
-        last_evicted_at=w["last_evicted_at"],
-        demand=w["demand"],
-        measured_free=w["measured_free"],
-    )
+    special = {
+        "devices": lambda v: tuple(Device(**d) for d in v),
+        "units": lambda v: units,
+        "placements": lambda v: tuple(Placement(**{**p, "span": tuple(p.get("span") or ())}) for p in v),
+        "requests": lambda v: tuple(Request(**r) for r in v),
+    }
+    kwargs = {}
+    for f in dataclasses.fields(WorldState):
+        if f.name in w:
+            kwargs[f.name] = special.get(f.name, lambda v: v)(w[f.name])
+    world = WorldState(**kwargs)
     pol = payload.get("policy")
     return world, (PlannerPolicy(**pol) if pol is not None else None)
 
