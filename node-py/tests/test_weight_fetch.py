@@ -364,3 +364,19 @@ def test_a_mirror_finds_the_directory_from_its_nodes_live_reports(tmp_path, monk
     uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
     r = c.get(f"/harmony/weights/path-file?unit_id={uid}&path=w.bin")
     assert r.status_code == 200 and r.content == b"w" * 100
+
+
+def test_served_weights_are_marked_kept_for_disk_cleaners(tmp_path):
+    """xc-tower 2026-12-02: a served unit's pinned snapshot (gated LocateAnything-3B) was reaped
+    as an idle cache. Harmony marks what it serves with diskreap's keep marker."""
+    from livestack_node.weights import KEEP_MARKER, mark_kept, repo_dir
+    hub = tmp_path / "hub"
+    repo = repo_dir("nvidia/LocateAnything-3B", hub)
+    (repo / "snapshots" / "c32291ca").mkdir(parents=True)
+    root = tmp_path / "models" / "qwen"
+    root.mkdir(parents=True)
+    missing = tmp_path / "absent"
+    assert mark_kept([repo, root, missing], "Harmony: served") == [str(repo), str(root)]
+    assert (repo / KEEP_MARKER).read_text().startswith("Harmony") and (root / KEEP_MARKER).exists()
+    assert mark_kept([repo], "again") == []                      # idempotent
+    assert not missing.exists()

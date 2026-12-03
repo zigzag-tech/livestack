@@ -283,6 +283,7 @@ def _post_json(url: str, body: dict, timeout: float = 30.0) -> dict:
 FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip().lower()
 # Weight fetch (increment 5) serves and fetches only when this is "on"; nothing fetches on
 # its own even then (a fetch is asked for by hand).
+KEEP_WEIGHTS_EVERY_S = float(os.environ.get("LIVESTACK_KEEP_WEIGHTS_EVERY_S", "600"))
 WEIGHT_FETCH = os.environ.get("LIVESTACK_WEIGHT_FETCH", "off").strip().lower()
 # Free disk a fetch must leave on the cache's filesystem.
 WEIGHT_FETCH_MIN_FREE = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB", "20")) * 1e9
@@ -1178,6 +1179,27 @@ def build_app(broker: HostBroker):
                 elif isinstance(a.get("model"), str) and "/" in a["model"]:
                     models.add(a["model"])
         return models, roots
+
+    def _keep_served_weights():
+        """Mark the weights of every unit a node here serves so disk cleaners keep them."""
+        from .weights import mark_kept, repo_dir
+        models, roots = _served_here()
+        return mark_kept([repo_dir(m) for m in sorted(models)] + sorted(roots),
+                         f"Harmony: weights of a unit served on {broker.host_id}; do not reap "
+                         f"(livestack weights.mark_kept)")
+
+    def _keep_loop():
+        while True:
+            try:
+                marked = _keep_served_weights()
+                if marked:
+                    print(f"[harmony] marked served weights kept: {marked}", flush=True)
+            except Exception as e:
+                print(f"[harmony] keep-marking served weights failed: {e}", flush=True)
+            time.sleep(KEEP_WEIGHTS_EVERY_S)
+
+    if getattr(broker, "catalog", None) is not None and KEEP_WEIGHTS_EVERY_S > 0:
+        _threading.Thread(target=_keep_loop, daemon=True, name="keep-served-weights").start()
 
     def _in_use_keys():
         models, roots = _served_here()

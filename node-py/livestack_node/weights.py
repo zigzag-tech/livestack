@@ -39,6 +39,29 @@ def repo_dir(model: str, hub: Optional[Path] = None) -> Path:
     return (hub or hub_dir()) / ("models--" + model.replace("/", "--"))
 
 
+KEEP_MARKER = ".diskreap-keep"
+
+
+def mark_kept(dirs, note: str) -> list:
+    """Put a cleaner's keep marker (`.diskreap-keep`, which diskreap honours per Hugging Face
+    repo and per directory tree) in each existing directory; returns the ones newly marked.
+
+    The weights of units a host serves are not a re-downloadable cache: xc-tower-ubuntu's
+    pinned LocateAnything-3B snapshot (a gated repo) was reaped as idle on 2026-12-02 and
+    every perception warm failed until it was fetched again by hand."""
+    marked = []
+    for d in dirs:
+        d = Path(d)
+        f = d / KEEP_MARKER
+        if d.is_dir() and not f.exists():
+            try:
+                f.write_text(note + "\n")
+                marked.append(str(d))
+            except OSError:
+                pass
+    return marked
+
+
 def snapshot(model: str, revision: Optional[str], hub: Optional[Path] = None) -> Optional[Path]:
     """The snapshot directory for model@revision (or the cached refs/main), or None."""
     repo = repo_dir(model, hub)
