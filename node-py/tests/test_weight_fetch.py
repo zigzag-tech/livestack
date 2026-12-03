@@ -58,7 +58,7 @@ def test_a_file_that_does_not_match_its_blob_name_is_never_installed(tmp_path):
 
     def lying(url, timeout=60):
         return io.BytesIO(b"tampered")
-    with pytest.raises(ValueError, match="does not match"):
+    with pytest.raises(ValueError, match="does not match|interrupted"):
         weights.fetch("http://src", "org/m", m["revision"], m["files"], hub=dst, opener=lying)
     assert not any((dst / "models--org--m" / "blobs").glob("[0-9a-f]*[0-9a-f]"))
 
@@ -170,7 +170,13 @@ def test_a_weights_path_is_listed_with_sha256_copied_to_the_same_path_and_verifi
     out = weights.fetch_path("http://src", str(dst), m["files"], opener=opener)
     assert out["installed"] == 2 and (dst / "sub" / "conf.yaml").read_bytes() == b"a: 1"
     assert weights.fetch_path("http://src", str(dst), m["files"], opener=opener)["kept"] == 2
-    with pytest.raises(ValueError, match="sha256"):
+    sizes = {f["path"]: f["size"] for f in m["files"]}
+    with pytest.raises(ValueError, match="sha256"):                # same size, other bytes
+        weights.fetch_path("http://src", str(tmp_path / "x"), m["files"],
+                           opener=lambda url, timeout=60: io.BytesIO(
+                               b"t" * sizes[__import__("urllib.parse").parse.parse_qs(
+                                   __import__("urllib.parse").parse.urlparse(url).query).get("path", [""])[0]]))
+    with pytest.raises(ValueError, match="interrupted after 8 of"):  # a cut stream says so
         weights.fetch_path("http://src", str(tmp_path / "x"), m["files"],
                            opener=lambda url, timeout=60: io.BytesIO(b"tampered"))
     assert not (tmp_path / "x" / "model.pt").exists()
@@ -245,3 +251,56 @@ def test_a_relative_weights_path_lands_under_the_local_node_of_the_same_kind(tmp
         time.sleep(0.02)
     assert (dst / "models" / "ckpt" / "model.safetensors").read_bytes() == b"q" * 2048
     assert f"path:{dst / 'models' / 'ckpt'}" in weights.FetchLedger().entries
+
+
+def test_a_broker_drain_waits_for_a_weight_file_it_is_still_sending(tmp_path, monkeypatch):
+    """2026-12-03: a drain-restart of the source cut a 4.5 GB fetch at 2.1 GB."""
+    pytest.importorskip("fastapi")
+    import socket
+    import threading
+    import urllib.request
+    import uvicorn
+    from fastapi.responses import StreamingResponse
+    from livestack_node import hostd
+    from test_hostd_admit_wait import _Broker
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("LIVESTACK_DRAIN_POLL_S", "0.02")
+    app = hostd.build_app(_Broker(grant_after=0))
+    release = threading.Event()
+
+    def chunks():
+        yield b"x" * 1024
+        release.wait(10)
+        yield b"y" * 1024
+    app.add_api_route("/harmony/weights/file-slow", lambda: StreamingResponse(chunks()))
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True).start()
+    while not server.started:
+        time.sleep(0.01)
+    base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    got = {}
+    t = threading.Thread(target=lambda: got.update(n=len(urllib.request.urlopen(base + "/harmony/weights/file-slow").read())))
+    t.start()
+    import json as _json
+    def get(path, method="GET", body=None):
+        req = urllib.request.Request(base + path, method=method, data=body,
+                                     headers={"content-type": "application/json"})
+        return _json.loads(urllib.request.urlopen(req, timeout=10).read())
+    for _ in range(200):
+        if get("/harmony/admissions")["transfers"] == 1:
+            break
+        time.sleep(0.01)
+    d = get("/harmony/drain", "POST", b'{"scope": "broker"}')
+    time.sleep(0.2)
+    assert get(f"/harmony/drain/{d['drain_id']}")["state"] == "fencing"
+    release.set()
+    t.join(5)
+    assert got["n"] == 2048
+    for _ in range(200):
+        if get(f"/harmony/drain/{d['drain_id']}")["state"] == "drained":
+            break
+        time.sleep(0.02)
+    assert get(f"/harmony/drain/{d['drain_id']}")["state"] == "drained"
+    server.should_exit = True

@@ -126,7 +126,12 @@ def fetch(source: str, model: str, revision: str, files: list, *, hub: Optional[
                     done += len(chunk)
                     if progress:
                         progress(done)
-            if h.hexdigest() != blob or tmp.stat().st_size != size:
+            if tmp.stat().st_size != size:
+                got = tmp.stat().st_size
+                tmp.unlink(missing_ok=True)
+                raise ValueError(f"{rel}: transfer interrupted after {got} of {size} bytes; not installed "
+                                 f"(ask again: verified blobs are kept)")
+            if h.hexdigest() != blob:
                 tmp.unlink(missing_ok=True)
                 raise ValueError(f"{rel}: content does not match its blob name; not installed")
             os.replace(tmp, dest)
@@ -272,7 +277,12 @@ def fetch_path(source: str, root: str, files: list, *, progress=None, opener=Non
                 done += len(chunk)
                 if progress:
                     progress(done)
-        if h.hexdigest() != digest or tmp.stat().st_size != size:
+        got = tmp.stat().st_size
+        if got != size:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"{rel or root}: transfer interrupted after {got} of {size} bytes; "
+                             f"not installed (ask again: verified files are kept)")
+        if h.hexdigest() != digest:
             tmp.unlink(missing_ok=True)
             raise ValueError(f"{rel or root}: content does not match its sha256; not installed")
         os.replace(tmp, dest)

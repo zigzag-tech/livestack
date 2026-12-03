@@ -465,7 +465,7 @@ def build_app(broker: HostBroker):
         the nodes' own in-flight work is asked only by the drain driver (``check_nodes``),
         off the request path, and a drain is `drained` only when both are idle."""
         if rec["state"] == "fencing":
-            busy = (admissions["in_progress"] if rec["scope"] == "broker"
+            busy = (admissions["in_progress"] + transfers["n"] if rec["scope"] == "broker"
                     else len(_in_scope(rec)))
             node_busy = []
             if busy == 0 and rec["scope"] != "broker":
@@ -483,9 +483,10 @@ def build_app(broker: HostBroker):
                                                      for k, o in _in_scope(rec)]
                                          + list(rec.get("node_busy") or []))
                 _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
-        in_progress = (admissions["in_progress"] if rec["scope"] == "broker"
+        in_progress = (admissions["in_progress"] + transfers["n"] if rec["scope"] == "broker"
                        else len(_in_scope(rec)))
-        return {**rec, "in_progress": in_progress}
+        return {**rec, "in_progress": in_progress,
+                **({"transfers": transfers["n"]} if rec["scope"] == "broker" else {})}
 
     def _fenced(rec: dict, owner: Optional[str], kind: Optional[str] = None) -> JSONResponse:
         drain_store.note_refused(rec["drain_id"], owner)
@@ -508,6 +509,43 @@ def build_app(broker: HostBroker):
                 "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
                           f"(drain {rec['drain_id']}); ask again"}
 
+    # Weight files this broker is sending to another host are work in progress too: a broker
+    # drain waits for them. 2026-12-03, a drain-restart of xc-tower-ubuntu cut zz-leaky's
+    # 4.5 GB fetch at 2.1 GB (the receiver's sha256 check refused the partial file). Counted
+    # in a raw ASGI wrapper, because a streamed file is still being sent after the handler
+    # returns.
+    transfers = {"n": 0}
+    transfers_lock = _threading.Lock()
+
+    class _CountTransfers:
+        def __init__(self, inner):
+            self.inner = inner
+
+        async def __call__(self, scope, receive, send):
+            path = scope.get("path", "") if scope.get("type") == "http" else ""
+            if not path.startswith(("/harmony/weights/file", "/harmony/weights/path-file")):
+                return await self.inner(scope, receive, send)
+            with transfers_lock:
+                transfers["n"] += 1
+            done = {"v": False}
+
+            async def counted(message):
+                if (message.get("type") == "http.response.body" and not message.get("more_body")
+                        and not done["v"]):
+                    done["v"] = True
+                    with transfers_lock:
+                        transfers["n"] -= 1
+                await send(message)
+            try:
+                await self.inner(scope, receive, counted)
+            finally:
+                if not done["v"]:
+                    done["v"] = True
+                    with transfers_lock:
+                        transfers["n"] -= 1
+
+    app.add_middleware(lambda inner: _CountTransfers(inner))
+
     @app.middleware("http")
     async def _count_admissions(request: HTTPRequest, call_next):
         if request.url.path != "/admit":
@@ -528,7 +566,7 @@ def build_app(broker: HostBroker):
         """Admissions this broker is handling right now (waiting for room included)."""
         open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
         return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
-                "drains": open_}
+                "drains": open_, "transfers": transfers["n"]}
 
     @app.post("/harmony/drain")
     async def drain_start(payload: dict = Body(default={})):
