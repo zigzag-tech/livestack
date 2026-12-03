@@ -338,3 +338,29 @@ def test_a_cut_transfer_resumes_from_its_prefix_and_a_mirror_serves_first(tmp_pa
     assert out["installed"] == 1 and (dst / "w.bin").read_bytes() == data
     assert asked[0][0] == "http://mirror"                  # the nearer copy is asked first
     assert ("http://src", "bytes=30000-") in asked         # resumed, not restarted
+
+
+def test_a_mirror_finds_the_directory_from_its_nodes_live_reports(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    import types
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog
+    from test_hostd_admit_wait import _Broker
+    mine = tmp_path / "mac" / "polytts"
+    (mine / "models" / "ckpt").mkdir(parents=True)
+    (mine / "models" / "ckpt" / "w.bin").write_bytes(b"w" * 100)
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_ms, b.link_peers = "mac", {}, []
+    b.catalog = UnitCatalog()
+    b.catalog.observe([("qwen", Unit("qwen", {"vram_bytes": 1}, attributes={
+        "class": "speech", "weights_path": "models/ckpt"}), "xc", "http://xc:8100/livestack",
+        {"kind": "polytts", "cwd": "/elsewhere"})])
+    b.peers = [types.SimpleNamespace(base="http://mac:8100/livestack",
+                                     _snap={"launch": {"kind": "polytts", "cwd": str(mine)}, "units": []})]
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
+    c = TestClient(hostd.build_app(b))
+    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
+    r = c.get(f"/harmony/weights/path-file?unit_id={uid}&path=w.bin")
+    assert r.status_code == 200 and r.content == b"w" * 100
