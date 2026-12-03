@@ -71,6 +71,43 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
     assert ran == [["sudo", "-n", "systemctl", "restart", "livestack-hostd"]]
 
 
+
+def _safe_restart():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "safe_restart_under_test",
+        Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "safe_restart.py")
+    sr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sr)
+    return sr
+
+
+def test_a_slow_status_read_does_not_end_the_drain_and_a_failed_one_lifts_its_fence(monkeypatch):
+    """2026-12-03, xc-tower-ubuntu at load 24: one read timeout ended safe-restart's wait and
+    left the broker fenced (every admission refused) for six minutes."""
+    import urllib.request
+    sr = _safe_restart()
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: {"drain_id": "d1", "state": "fencing"})
+    answers = iter([TimeoutError("timed out"), "drained"])
+
+    def get(b, p, t):
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return {"drain_id": "d1", "state": a, "in_progress": 0}
+    monkeypatch.setattr(sr, "_get", get)
+    deleted = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: deleted.append(req.full_url))
+    assert sr.drain_broker("http://b", 5, 0, "t") == (True, "d1") and deleted == []
+
+    def always_slow(b, p, t):
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(sr, "_get", always_slow)
+    ok, why = sr.drain_broker("http://b", 0.05, 0.01, "t")
+    assert not ok and "unknown (TimeoutError)" in why
+    assert deleted == ["http://b/harmony/drain/d1"]           # the fence is lifted
+
 from test_split_grant_real_need import LearnedNeedTest  # noqa: E402
 
 
