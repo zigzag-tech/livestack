@@ -889,6 +889,33 @@ def test_a_need_nothing_ever_declared_meets_is_refused_at_once(srv, node, monkey
         t.close()
 
 
+def test_a_need_met_only_by_a_node_gone_past_the_memory_is_an_outage_not_unsatisfied(srv, node, monkeypatch):
+    """xc-tower-ubuntu 2026-12-03: tailscaled stopped for 20 minutes, flash_next fell out of
+    the 900 s memory, and a valid requirement got "nothing satisfies". It now names the unit,
+    its host and since when, so the caller can tell an outage from a bad requirement."""
+    t = _Target([("200", {"ok": 1})])
+    url = "http://fleet.invalid:8801"
+    try:
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, {"generated_at": 0, "hosts": {"xc-tower-ubuntu": {"nodes": [flash]}}},
+                               time.time() - 1200)
+        monkeypatch.setattr(srv, "_fleet_view", lambda u: {"generated_at": time.time(), "hosts": {}})
+        started = time.time()
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=300)
+        assert r.status_code == 503 and time.time() - started < 5, r.text
+        detail = r.json()["detail"]
+        assert detail.startswith("unreachable:") and "flash_next" in detail and "xc-tower-ubuntu" in detail
+        assert "nothing satisfies" not in detail and r.headers.get("retry-after") == "30"
+        assert srv._outcome_for(503, detail) == "unreachable"
+        assert t.got == []
+    finally:
+        fleet_route._seen.pop(url, None)
+        t.close()
+
+
 def test_with_recent_adds_only_missing_nodes_seen_within_the_window():
     url = "http://fleet.test:1"
     a = _node("a", "na", True)
