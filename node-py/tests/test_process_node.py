@@ -630,6 +630,19 @@ class UnitsProbeTest(unittest.TestCase):
         cfg = dict(self.cfg(''), units_probe=['/nonexistent/probe'])
         self.assertEqual(self.probe(cfg)[0], cfg)
 
+    def test_a_probe_that_prints_rows_gives_the_declared_units_their_attributes(self):
+        """polytts `engines.py --declare` / polyasr `harmony_units.py`: the provider says what
+        its units are, so the fleet catalog sees speech units (2026-12-03: it saw none)."""
+        out, logs = self.probe(self.cfg(
+            "import json;print(json.dumps([{'kind':'voxcpm','attributes':{'class':'speech','task':'tts'}}]))",
+        ))
+        self.assertEqual(out['units'], [{'kind':'voxcpm','footprint':{'vram_bytes':6},
+                                         'attributes':{'class':'speech','task':'tts'}}])
+        self.assertIn('unit dots not offered', logs)
+        cfg = self.cfg("import json;print(json.dumps([{'kind':'voxcpm','attributes':{'class':'speech'}}]))")
+        cfg['units'][0]['attributes'] = {'class': 'operator'}          # the config's own keys win
+        self.assertEqual(self.probe(cfg)[0]['units'][0]['attributes'], {'class': 'operator'})
+
     def test_a_probe_that_leaves_no_unit_refuses_to_start(self):
         from livestack_node.process_node import probe_units
         with self.assertRaises(RuntimeError), self.assertLogs('livestack.process_node', 'WARNING'):
