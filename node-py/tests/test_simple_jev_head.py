@@ -4,8 +4,10 @@ import asyncio
 import base64
 import json
 
-import numpy as np
 import pytest
+
+# Perception/decision extras, not core deps: skip where they are not installed.
+np = pytest.importorskip("numpy")
 
 from livestack_node.decisions.simple_jev import SimpleJevError, classify
 
