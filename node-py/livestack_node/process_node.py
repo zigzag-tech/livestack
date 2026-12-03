@@ -393,6 +393,8 @@ def launch_recipe(config):
     out['env'] = {k: v for k, v in (config.get('env') or {}).items()
                   if not any(word in k.upper() for word in _SECRET_ENV)}
     out['port_hint'] = config.get('port')
+    out['host_id_hint'] = config.get('host_id')    # a node may name itself (xc-tower-ubuntu-glm-ocr)
+    out['node_id_hint'] = config.get('node_id')
     return out
 
 

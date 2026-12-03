@@ -45,7 +45,7 @@ def config_for(row: Mapping, host_id: str, launch: Mapping, kind: str, *, node_h
     """A process-node config for ``host_id`` from a node's launch recipe (its whole config
     minus identity). On another host the announce address is that host's."""
     port = int(port or launch.get("port_hint") or launch.get("port") or 0)
-    cfg = {k: v for k, v in launch.items() if k not in ("port_hint",)}
+    cfg = {k: v for k, v in launch.items() if k not in ("port_hint", "host_id_hint", "node_id_hint")}
     cfg.update(host_id=host_id, node_id=f"{host_id}:{port}", port=port)
     if cfg.get("announce_url"):
         cfg["announce_url"] = f"http://{node_host}:{port}/livestack"
@@ -73,6 +73,9 @@ def host_files(rows, host_id: str) -> Dict[str, object]:
         elif launch.get("argv") and launch.get("worker_port") is not None:
             cfg = config_for({}, host_id, launch, launch.get("default_unit") or "",
                              node_host=urllib.parse.urlparse(url).hostname, port=port)
+            # The same host: the node keeps the name it gave itself, and its own node id.
+            own = launch.get("host_id_hint") or host_id
+            cfg.update(host_id=own, node_id=launch.get("node_id_hint") or f"{own}:{port}")
             out[f"node-{port}.json"] = cfg
     return out
 
@@ -82,6 +85,9 @@ def compare(generated: Mapping[str, object], current: Mapping[str, object]) -> l
     diffs = []
     for name, want in generated.items():
         have = current.get(name)
+        if name.startswith("node-") and isinstance(have, list):   # candidates for one port
+            have = min(have, key=lambda c: sum(1 for k in set(want) | set(c)
+                                                 if want.get(k) != c.get(k))) if have else None
         if have is None:
             diffs.append(f"{name}: no file in place to compare")
         elif have != want:
@@ -104,7 +110,9 @@ def current_files(config_dir: str, llm_units: Optional[str] = None) -> Dict[str,
         except (OSError, ValueError):
             continue
         if isinstance(cfg, dict) and cfg.get("port") and cfg.get("argv") and "units" in cfg:
-            out[f"node-{cfg['port']}.json"] = cfg
+            # Several files may name one port (retired configs kept beside live ones); all
+            # are candidates and `compare` takes the one that matches best.
+            out.setdefault(f"node-{cfg['port']}.json", []).append(cfg)
     if llm_units and os.path.exists(llm_units):
         out["llm-units.json"] = json.load(open(llm_units))
     return out
