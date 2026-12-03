@@ -167,3 +167,12 @@ def test_the_service_listening_on_a_port_is_read_without_error():
         assert da.service_listening_on(1) is None or True
     finally:
         s.close()
+
+
+def test_a_user_unit_is_acted_on_through_its_users_manager():
+    assert da.valid_unit("user:ubuntu:harmony-polytts-drama3-unconditioned.service")
+    fake = FakeSystemd()
+    out, _ = run({"action": "restart", "service": "user:ubuntu:harmony-polytts-drama3-unconditioned.service",
+                  "target": "http://n:8227/livestack", "ready_timeout_s": 60}, fake, lambda: {"ready": True})
+    assert out["state"] == "done"
+    assert fake.calls == [["--user", "--machine=ubuntu@", "restart", "harmony-polytts-drama3-unconditioned.service"]]
