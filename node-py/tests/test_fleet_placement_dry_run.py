@@ -26,10 +26,12 @@ def test_the_host_that_serves_it_ranks_first_and_a_card_short_host_is_refused_wi
          "hosts": {"tight": {"ram_bytes": 10 * GB}}},
     ]
     r = rank(FLUX, adverts, {"twins": 40.0})
-    assert [e["host"] for e in r if e["fits"]] == ["xc-tower-ubuntu", "twins"]
+    assert [e["host"] for e in r if e["fits"]] == ["xc-tower-ubuntu"]
     first = r[0]
     assert first["cards"] == 2 and first["terms"] == {"fetch_s": 0.0, "load_s": 509.0, "distance_s": 0.0}
     twins = next(e for e in r if e["host"] == "twins")
+    # room, but no node there serves it: not a fit (2026-12-03, an MLX host ranked first)
+    assert not twins["fits"] and twins["room"] and "serves no node" in twins["why_not"]
     assert twins["terms"]["fetch_s"] == FETCH_S and twins["terms"]["load_s"] == LOAD_S
     why = {e["host"]: e.get("why_not", "") for e in r if not e["fits"]}
     assert "25.0 GB free" in why["whitby"] and "40.2 GB (2 cards)" in why["whitby"]

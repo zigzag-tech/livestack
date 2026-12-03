@@ -6,8 +6,9 @@ no host can be asked to start a unit it does not serve. The ranking exists so it
 can be read, and argued with, before anything acts on them.
 
 Cost, in seconds (lower is better):
-* a host that already serves the unit has its weights: no fetch; any other host must fetch
-  them (`FETCH_S` until the weight cache measures it);
+* a host that already serves the unit has its weights: no fetch. Any other host does not
+  fit (no node there runs the unit); its row says it has room and what it would cost with
+  a fetch (`FETCH_S` until the weight cache measures it);
 * its load time (the host's measured `load_s` for the unit when known, else `LOAD_S`);
 * evictions: a host fits the unit in what is FREE now, or it is refused here (a dry run
   does not ask a host's planner what it would evict);
@@ -91,6 +92,15 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
         entry.update(fits=True, cards=k, devices=devices, need_bytes=need,
                      cost_s=round(fetch + load + dist, 1),
                      terms={"fetch_s": fetch, "load_s": load, "distance_s": round(dist, 3)})
+        if host not in serving:
+            # Room is not a place to run it. No node there serves the unit, and nothing yet
+            # starts one: a placement intent on that host is refused. A 2026-12-03 dry run
+            # ranked xc-mac-studio's MLX card first for CUDA perception units, because a
+            # process unit names no engine to refuse on. The cost stays, for when weights
+            # are fetched and a node started there by hand.
+            entry.update(fits=False, room=True,
+                         why_not=f"has room ({k} card{'s' if k > 1 else ''}) but serves no node "
+                                 f"for it; fetch its weights and start one there first")
         out.append(entry)
     out.sort(key=lambda e: (not e["fits"], e.get("cost_s", 0.0), str(e["host"])))
     return out
