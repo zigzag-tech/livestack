@@ -17,6 +17,9 @@ class FakeSystemd:
         ok = self.restart_ok or args[0] != "restart"
         return types.SimpleNamespace(returncode=0 if ok else 1, stderr="" if ok else "boom")
 
+    def read_dropin(self, unit, name):
+        return self.dropins.get(name)
+
     def write_dropin(self, unit, name, content):
         self.calls.append(["dropin", name, content is not None])
         if content is None:
@@ -32,7 +35,8 @@ def run(rec, fake, up):
         rec.update(kw)
         states.append(kw.get("state"))
         return dict(rec)
-    r = da.Runner(systemctl=fake.systemctl, write_dropin=fake.write_dropin, probe=lambda url: up(),
+    r = da.Runner(systemctl=fake.systemctl, write_dropin=fake.write_dropin, read_dropin=fake.read_dropin,
+                  probe=lambda url: up(),
                   sleep=lambda s: None, clock=iter(range(0, 10000, 30)).__next__)
     return r.run(rec, update), states
 
@@ -54,6 +58,16 @@ def test_a_release_switch_that_does_not_come_up_is_rolled_back():
     assert out["state"] == "rolled_back" and out["rollback"] == "verified"
     assert "zz-new.conf" not in fake.dropins
     assert [c for c in fake.calls if c[0] == "restart"] == [["restart", "n.service"]] * 2
+
+
+def test_a_rollback_puts_back_the_drop_in_it_replaced():
+    fake = FakeSystemd()
+    fake.dropins["zz-main.conf"] = "[Service]\nExecStart=old\n"
+    rec = {"action": "switch-release", "service": "n.service", "target": "http://n:1/livestack",
+           "ready_timeout_s": 60, "release": {"name": "zz-main.conf", "content": "[Service]\nExecStart=new\n"}}
+    answers = iter([None, None, None, {"ready": True}])
+    out, _ = run(rec, fake, lambda: next(answers, {"ready": True}))
+    assert out["state"] == "rolled_back" and fake.dropins["zz-main.conf"] == "[Service]\nExecStart=old\n"
 
 
 def test_stop_is_verified_by_the_node_no_longer_answering():

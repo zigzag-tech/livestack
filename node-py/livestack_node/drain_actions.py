@@ -7,8 +7,9 @@ A drain with an ``action`` is carried out by the host broker itself: the request
   capability is ready within ``ready_timeout_s``).
 * ``stop``: stop the node's service; verified when it no longer answers.
 * ``switch-release``: write ``release.content`` as the drop-in ``release.name`` for the node's
-  service, reload systemd, restart, verify; when verification fails the drop-in is removed
-  again and the service restarted on what it ran before (``rolled_back``).
+  service, reload systemd, restart, verify; when verification fails the drop-in is put back
+  as it was (or removed, if it was new) and the service restarted on what it ran before
+  (``rolled_back``).
 
 The service is the one the node reported it runs as (``service`` in its residence report,
 read from its own cgroup). The broker acts on nothing else, so an action can only reach a
@@ -36,6 +37,15 @@ _DROPIN = re.compile(r"^[A-Za-z0-9_.-]+\.conf$")
 
 def systemctl(args: List[str]) -> subprocess.CompletedProcess:
     return subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True, timeout=120)
+
+
+def read_dropin(unit: str, name: str) -> Optional[str]:
+    """The drop-in's current content, or None when there is none."""
+    try:
+        with open(f"/etc/systemd/system/{unit}.d/{name}") as fh:
+            return fh.read()
+    except OSError:
+        return None
 
 
 def write_dropin(unit: str, name: str, content: Optional[str]) -> None:
@@ -69,8 +79,9 @@ class Runner:
 
     def __init__(self, systemctl: Optional[Callable] = None, write_dropin: Optional[Callable] = None,
                  probe: Optional[Callable] = None, sleep: Callable = time.sleep,
-                 clock: Callable = time.monotonic):
-        self._fns = {"systemctl": systemctl, "write_dropin": write_dropin, "probe": probe}
+                 clock: Callable = time.monotonic, read_dropin: Optional[Callable] = None):
+        self._fns = {"systemctl": systemctl, "write_dropin": write_dropin, "probe": probe,
+                     "read_dropin": read_dropin}
         self.sleep, self.clock = sleep, clock
 
     def __getattr__(self, name):
@@ -104,6 +115,9 @@ class Runner:
         if action == "switch-release":
             rel = rec["release"]
             try:
+                # What the drop-in said before, so a rollback puts it back rather than
+                # deleting a release the service ran on.
+                previous = self.read_dropin(unit, rel["name"])
                 self.write_dropin(unit, rel["name"], rel["content"])
                 if self.systemctl(["daemon-reload"]).returncode != 0:
                     raise RuntimeError("daemon-reload failed")
@@ -118,7 +132,7 @@ class Runner:
                else f"not ready within {timeout:g}s")
         if action == "switch-release":
             try:
-                self.write_dropin(unit, rec["release"]["name"], None)
+                self.write_dropin(unit, rec["release"]["name"], previous)
                 self.systemctl(["daemon-reload"])
                 self.systemctl(["restart", unit])
                 back = self._verify(node_url, timeout) if node_url else True
