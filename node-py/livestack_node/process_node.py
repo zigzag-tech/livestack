@@ -170,7 +170,8 @@ def probe_units(config):
         # ARE (polytts `engines.py --declare`, polyasr `harmony_units.py`). Their attributes
         # are merged into the declared rows, the config's own keys winning, so the fleet sees
         # them without a hand-copied attributes block on every host.
-        declared = {k['kind']: dict(k.get('attributes') or {}) for k in present if isinstance(k, dict)}
+        rows_declared = [k for k in present if isinstance(k, dict)]
+        declared = {k['kind']: dict(k.get('attributes') or {}) for k in rows_declared}
         present = [k['kind'] if isinstance(k, dict) else k for k in present]
     except Exception as error:
         log.warning('units_probe failed (%s: %s); keeping the declared units',
@@ -179,6 +180,16 @@ def probe_units(config):
     kept = [({**row, 'attributes': {**declared[row['kind']], **(row.get('attributes') or {})}}
              if declared.get(row['kind']) else row)
             for row in config['units'] if row['kind'] in present]
+    # A unit the provider declares in full (kind, attributes, footprint) that the config
+    # does not list is offered too: the provider, not a per-host file, says what it serves
+    # (zz-leaky 2026-12-03: qwen's weights were fetched, its config listed only voxcpm).
+    listed = {row['kind'] for row in config['units']}
+    for k in rows_declared:
+        if k['kind'] not in listed and isinstance(k.get('footprint'), dict) and k.get('attributes'):
+            kept.append({'kind': k['kind'], 'footprint': dict(k['footprint']),
+                         'attributes': dict(k['attributes']), 'footprint_source': 'declared'})
+            log.warning('unit %s offered: the provider declares it and the config does not list it',
+                        k['kind'])
     for row in config['units']:
         if row['kind'] not in present:
             log.warning('unit %s not offered: units_probe says it cannot load on this host (%s)',
