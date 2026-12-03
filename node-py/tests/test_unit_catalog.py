@@ -117,3 +117,17 @@ def test_the_endpoint_and_the_importer_declare_units(tmp_path, monkeypatch):
     r = c.post("/harmony/units", json=decls[0]).json()
     assert r["names"] == ["flux"] and c.get("/harmony/units").json()["units"][0]["unit_id"] == r["unit_id"]
     assert c.post("/harmony/units", json={"names": ["x"], "attributes": {}}).status_code == 400
+
+
+def test_a_harmony_llm_unit_file_round_trips_through_the_catalog():
+    """openspec 3.5: llm-units.json is declared once and generated back identically."""
+    from livestack_node.catalog_node import host_files
+    from livestack_node.unit_catalog import UnitCatalog, declarations_from_llm_units
+    rows = [{"name": "inkling_mini", "model": "m", "port": 8192, "footprint_gb": 22, "ram_gb": 12,
+             "engine": "llamacpp", "attributes": {"class": "llm", "family": "inkling"}},
+            {"name": "embed_multi", "model": "e", "port": 8193, "footprint_gb": 3,
+             "attributes": {"class": "embed"}}]
+    cat = UnitCatalog()
+    for d in declarations_from_llm_units(rows, "w", "http://w:8188/livestack"):
+        cat.declare(d)
+    assert host_files(cat.view(), "w") == {"llm-units.json": rows}

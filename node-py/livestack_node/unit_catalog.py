@@ -154,6 +154,15 @@ class UnitCatalog:
                 row["max_devices"] = int(decl["max_devices"])
             row["declared"] = {"at": now, "by": by,
                                **{k: decl[k] for k in ("launch", "requires_host") if decl.get(k)}}
+            if decl.get("host") and decl.get("node") and decl.get("launch"):
+                # Declared as served by a node on a host, with how that node runs: the record a
+                # host's unit file is generated from (catalog_node --host-files).
+                key = f"{decl['host']}|{decl['node']}"
+                cur = row["served_by"].get(key) or {"host": decl["host"], "node": decl["node"],
+                                                   "kind": names[0]}
+                cur.update(launch=decl["launch"], declared=True, last_seen=max(
+                    float(cur.get("last_seen") or 0), now))
+                row["served_by"][key] = cur
             row.setdefault("last_seen", now)
             self._save()
             return dict(row)
@@ -202,23 +211,44 @@ def declaration_from_config(cfg: Mapping) -> list:
     return out
 
 
+def declarations_from_llm_units(rows: list, host: str, node: str) -> list:
+    """Declarations for a harmony-llm unit file: every unit, served by ``node`` on ``host``,
+    with the whole file as that node's launch recipe (so the file can be regenerated)."""
+    launch = {"kind": "harmony-llm", "units": rows}
+    return [{"names": [r["name"]], "attributes": dict(r.get("attributes") or {}),
+             "engine": r.get("engine") or "vllm", "engine_rev": r.get("engine_rev") or "",
+             "footprint": {"vram_bytes": float(r.get("footprint_gb") or 0) * (1 << 30),
+                           **({"ram_bytes": float(r["ram_gb"]) * (1 << 30)} if r.get("ram_gb") else {})},
+             "host": host, "node": node, "launch": launch}
+            for r in rows if (r.get("attributes") or {}).get("class")]
+
+
 def main(argv=None) -> int:
-    """python -m livestack_node.unit_catalog --import <config.json>... --broker URL"""
+    """python -m livestack_node.unit_catalog --import <config.json>... --broker URL
+    python -m livestack_node.unit_catalog --import-llm-units <file> --host H --node URL --broker URL"""
     import argparse
     import urllib.request
     ap = argparse.ArgumentParser(description="Declare the units of process-node config files.")
-    ap.add_argument("--import", dest="files", nargs="+", required=True)
+    ap.add_argument("--import", dest="files", nargs="+", default=[])
+    ap.add_argument("--import-llm-units", default=None)
+    ap.add_argument("--host", default=None)
+    ap.add_argument("--node", default=None, help="the harmony-llm node's URL (…/livestack)")
     ap.add_argument("--broker", default="http://127.0.0.1:8799")
     a = ap.parse_args(argv)
     n = 0
-    for f in a.files:
-        for decl in declaration_from_config(json.loads(Path(f).read_text())):
-            req = urllib.request.Request(a.broker.rstrip("/") + "/harmony/units",
-                                         data=json.dumps(decl).encode(),
-                                         headers={"content-type": "application/json"}, method="POST")
-            row = json.loads(urllib.request.urlopen(req, timeout=30).read())
-            print(f"{f}: {decl['names']} -> {row['unit_id']}")
-            n += 1
+    decls = [(f, d) for f in a.files for d in declaration_from_config(json.loads(Path(f).read_text()))]
+    if a.import_llm_units:
+        if not (a.host and a.node):
+            raise SystemExit("--import-llm-units needs --host and --node")
+        decls += [(a.import_llm_units, d) for d in declarations_from_llm_units(
+            json.loads(Path(a.import_llm_units).read_text()), a.host, a.node)]
+    for f, decl in decls:
+        req = urllib.request.Request(a.broker.rstrip("/") + "/harmony/units",
+                                     data=json.dumps(decl).encode(),
+                                     headers={"content-type": "application/json"}, method="POST")
+        row = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        print(f"{f}: {decl['names']} -> {row['unit_id']}")
+        n += 1
     print(f"declared {n} unit(s)")
     return 0
 
