@@ -20,7 +20,17 @@ TALK = {"kind": "inkling", "owner": "agent:a_talker"}
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("LIVESTACK_DRAIN_POLL_S", "0.02")
     return tmp_path
+
+
+def _wait_state(c, drain_id, state):
+    for _ in range(300):
+        got = c.get(f"/harmony/drain/{drain_id}").json()["state"]
+        if got == state:
+            return got
+        time.sleep(0.02)
+    return got
 
 
 def _wait_inflight(c, n=1):
@@ -43,7 +53,7 @@ def test_a_unit_drain_fences_only_its_kind_and_waits_for_it(ledger, monkeypatch)
     assert fenced["draining"] and fenced["drain_id"] == d["drain_id"] and fenced["retry_after_s"]
     assert "draining" not in c.post("/admit", json=TALK).json()       # another kind passes
     painting.join(5)
-    assert c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "drained"
+    assert _wait_state(c, d["drain_id"], "drained") == "drained"
     done = c.delete(f"/harmony/drain/{d['drain_id']}?outcome=done").json()
     assert done["state"] == "done" and "draining" not in c.post("/admit", json=PAINT).json()
 
@@ -53,6 +63,7 @@ def test_a_unit_drain_survives_a_broker_restart_and_a_broker_drain_is_closed_by_
     unit = c.post("/harmony/drain", json={"scope": "unit", "target": "flux"}).json()
     whole = c.post("/harmony/drain", json={"scope": "broker", "reason": "release"}).json()
     assert c.get(f"/harmony/drain/{whole['drain_id']}").json()["state"] == "drained"
+    assert _wait_state(c, unit["drain_id"], "drained") == "drained"
     c2 = _client(monkeypatch, _Broker(grant_after=0))                  # the restarted broker
     assert c2.get(f"/harmony/drain/{whole['drain_id']}").json()["state"] == "done"
     assert c2.get(f"/harmony/drain/{unit['drain_id']}").json()["state"] == "drained"
@@ -129,3 +140,30 @@ def test_a_node_drain_also_finds_kinds_the_catalog_does_not_hold(ledger, monkeyp
     c = _client(monkeypatch, broker)
     d = c.post("/harmony/drain", json={"scope": "node", "target": "http://h:8766/livestack/"}).json()
     assert d["kinds"] == ["align", "asr"]
+
+
+def test_a_node_drain_waits_for_work_already_admitted_on_the_node(ledger, monkeypatch):
+    """A painting admitted minutes ago holds no admission at the broker; the node knows."""
+    from livestack_node import drain_actions as da
+    busy = {"now": ["1 request(s) in flight"]}
+    monkeypatch.setattr(da, "node_busy", lambda url, timeout=5.0: list(busy["now"]))
+    broker = _Broker(grant_after=0)
+    broker.peer_units = {("flux", "http://h:8300/livestack"): object()}
+    c = _client(monkeypatch, broker)
+    d = c.post("/harmony/drain", json={"scope": "node", "target": "http://h:8300/livestack"}).json()
+    time.sleep(0.2)
+    rec = c.get(f"/harmony/drain/{d['drain_id']}").json()
+    assert rec["state"] == "fencing" and rec["node_busy"] == ["http://h:8300/livestack: 1 request(s) in flight"]
+    busy["now"] = []
+    assert _wait_state(c, d["drain_id"], "drained") == "drained"
+
+
+def test_a_fenced_admission_is_a_deferral_in_the_decision_ledger(ledger, monkeypatch):
+    broker = _Broker(grant_after=0)
+    emitted = []
+    broker.ledger, broker.emitter, broker.emitter_id = object(), "host", "h"
+    broker._emit = emitted.append
+    c = _client(monkeypatch, broker)
+    d = c.post("/harmony/drain", json={"scope": "unit", "target": "flux"}).json()
+    c.post("/admit", json=PAINT)
+    assert [(e.decision, e.kind, e.request["drain_id"]) for e in emitted] == [("defer", "flux", d["drain_id"])]

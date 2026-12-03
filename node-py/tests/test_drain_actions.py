@@ -82,6 +82,7 @@ def test_a_node_drain_with_an_action_is_carried_out_by_the_broker(tmp_path, monk
     fake = FakeSystemd()
     monkeypatch.setattr(da, "systemctl", fake.systemctl)
     monkeypatch.setattr(da, "probe", lambda url, timeout=5.0: {"ready": True})
+    monkeypatch.setattr(da, "node_busy", lambda url, timeout=5.0: [])
     b = _Broker(grant_after=0)
     b.peer_units = {("flux", "http://n:1/livestack"): object()}
     b.peers = [types.SimpleNamespace(base="http://n:1/livestack",

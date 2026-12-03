@@ -745,6 +745,14 @@ States run `fencing` → `drained` → `acting` → `verifying` → `done` | `fa
 `rolled_back`, and the fence holds until the end. A broker restarted mid-action records the
 node drain `interrupted`.
 
+A node or unit drain is `drained` only when the nodes in its scope are idle by their own
+counters too (`load.in_flight`, units `busy`/`loading`), asked by the drain driver off the
+request path. A painting admitted minutes ago holds no admission at the broker, and a
+restart would otherwise cut it. A node that refuses the connection counts as idle; one that
+does not answer in time counts as busy. What still runs is in the drain's `node_busy`, and in
+`blocked_by` on timeout. Every fenced admission is a `defer` in the decision ledger with its
+`drain_id`.
+
 `{scope: broker, action: restart}` restarts the broker itself once drained. It first writes
 its reservations and releasing evictions into the drain record (`handoff`); the broker that
 starts reloads them before its first plan and records the drain `done`.

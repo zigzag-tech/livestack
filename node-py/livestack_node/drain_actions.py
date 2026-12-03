@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from typing import Callable, List, Optional
 
@@ -146,6 +147,34 @@ def load_handoff(ledger, handoff: dict, now: float) -> int:
             ledger.releasing[(kind, device)] = {"bytes": dict(res), "at": now}
         n += 1
     return n
+
+
+def node_busy(node_url: str, timeout: float = 5.0) -> List[str]:
+    """What a node is still doing, from its own counters: requests in flight through it and
+    units busy. A drain is not over while an admitted request still runs there (a painting
+    admitted minutes ago holds no admission at the broker). A node that refuses the
+    connection is doing nothing; one that does not answer in time counts as busy."""
+    base = node_url.rstrip("/")
+    try:
+        with urllib.request.urlopen(base + "/capability", timeout=timeout) as r:
+            cap = json.loads(r.read())
+        with urllib.request.urlopen(base + "/residence", timeout=timeout) as r:
+            res = json.loads(r.read())
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ConnectionRefusedError):
+            return []
+        return [f"unreadable: {e}"]
+    except Exception as e:
+        return [f"unreadable: {e}"]
+    busy = []
+    n = int(((cap.get("load") or {}).get("in_flight")) or 0)
+    if n:
+        busy.append(f"{n} request(s) in flight")
+    for u in res.get("units") or []:
+        q = u.get("queue") if isinstance(u.get("queue"), dict) else {}
+        if u.get("busy") or int(q.get("in_flight") or 0) or int(q.get("waiting") or 0) or u.get("loading"):
+            busy.append(f"{u.get('kind')} busy")
+    return busy
 
 
 def valid_unit(name: str) -> bool:
