@@ -56,3 +56,5 @@ if _ENGINES_ROOT not in sys.path:
 # /etc/livestack/fleet-brokers, which on a fleet host is the real fleet.
 os.environ.setdefault("LIVESTACK_FLEET_BROKERS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-brokers-for-tests"))
 os.environ.setdefault("LIVESTACK_FLEET_RESERVATIONS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-reservations-for-tests"))
+# Tests never mark real weight directories kept (hostd keep-served-weights loop).
+os.environ.setdefault("LIVESTACK_KEEP_WEIGHTS_EVERY_S", "0")
