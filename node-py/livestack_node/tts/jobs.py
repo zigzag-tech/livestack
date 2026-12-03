@@ -27,6 +27,19 @@ from fastapi.responses import FileResponse
 from livestack_node.client import admit
 
 
+
+def expected_device(config):
+    """The Harmony device id this worker runs on: the installed `deviceId`, or, for a
+    card-agnostic installation (livestack_node.installation), the id of the card it was
+    assigned, as resolve_device_id derives it (machine + sha256 of the card's UUID)."""
+    if config.get("deviceId"):
+        return config["deviceId"]
+    import hashlib
+    import os
+    from livestack_node.facade import _machine_name
+    card = (os.environ.get("CUDA_VISIBLE_DEVICES") or "").split(",")[0].strip().removeprefix("GPU-")
+    return f"{_machine_name('')}/{hashlib.sha256(card.encode()).hexdigest()[:8]}"
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -197,7 +210,7 @@ def install_managed_tts_jobs(app, config, *, manager, coordinator, gpu, busy, va
                         # never an unknown submission, generation or warm ack.
                         if event.wait(30):
                             raise InterruptedError("Cancelled while awaiting actual capacity")
-                    if grant.get("degraded") or grant.get("device_id") != config["deviceId"] or grant.get("kind") != unit_kind:
+                    if grant.get("degraded") or grant.get("device_id") != expected_device(config) or grant.get("kind") != unit_kind:
                         raise RuntimeError("Concrete exact local Harmony admission refused")
                     admitted = True
                     if event.is_set():

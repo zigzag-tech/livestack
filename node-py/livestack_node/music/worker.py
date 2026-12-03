@@ -88,7 +88,10 @@ def create_app(config):
     from concurrent.futures import ThreadPoolExecutor
 
     actual_uuid = str(torch.cuda.get_device_properties(0).uuid)
-    if actual_uuid.removeprefix("GPU-") != config["cudaVisibleDevice"].removeprefix("GPU-"):
+    if config["cudaVisibleDevice"] == "assigned":
+        from livestack_node.installation import bind_device
+        bind_device(config, os.environ.get("CUDA_VISIBLE_DEVICES"), actual_uuid)
+    elif actual_uuid.removeprefix("GPU-") != config["cudaVisibleDevice"].removeprefix("GPU-"):
         raise ValueError("Actual CUDA UUID differs from the installed physical device")
 
     # All CUDA work, including warm/evict, uses the same actual GPU thread.
@@ -369,7 +372,8 @@ def create_app(config):
 def main():
     import uvicorn
     config = json.loads(Path(os.environ["HARMONY_MUSIC_CONFIG"]).read_text())
-    os.environ["CUDA_VISIBLE_DEVICES"] = config["cudaVisibleDevice"]
+    if config["cudaVisibleDevice"] != "assigned":   # assigned: the process node set it
+        os.environ["CUDA_VISIBLE_DEVICES"] = config["cudaVisibleDevice"]
     uvicorn.run(create_app(config), host="0.0.0.0", port=config["port"], timeout_graceful_shutdown=None)
 
 
