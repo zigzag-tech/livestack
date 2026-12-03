@@ -108,3 +108,93 @@ def test_the_endpoints_are_off_by_default_and_fetch_by_hand_when_on(tmp_path, mo
     monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 1e18)
     refused = c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()
     assert not refused["started"] and "minimum" in refused["refusal"]
+
+
+def test_a_fetch_without_room_evicts_earlier_fetched_weights_not_in_use(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.planner import Unit
+    from livestack_node.unit_catalog import UnitCatalog
+    from test_hostd_admit_wait import _Broker
+
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path / "ledger"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "dst"))
+    src = tmp_path / "src"
+    make_snapshot(src)
+    stale = tmp_path / "stale-weights"
+    stale.mkdir()
+    (stale / "w.gguf").write_bytes(b"x")
+    weights.FetchLedger().record(f"path:{stale}", str(stale), 50 * 10**9)    # fetched earlier
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_ms, b.link_peers = "dst", {}, ["src=http://src:8799"]
+    b.catalog = UnitCatalog()
+    b.catalog.observe([("m", Unit("m", {"vram_bytes": 1}, attributes={"class": "llm", "model": "org/m"}),
+                        "src", "n")])
+    monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5:
+                        weights.manifest("org/m", None, src) if "manifest" in url
+                        else {"host": "src", "units": b.catalog.view()})
+    monkeypatch.setattr(weights.urllib.request, "urlopen", opener_for(src))
+    monkeypatch.setattr(weights, "disk_room", lambda hub=None: 10 * 10**9)
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
+    monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 20 * 10**9)
+    c = TestClient(hostd.build_app(b))
+    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
+    started = c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()
+    assert started["started"] and started["evicted"] == [f"path:{stale}"] and not stale.exists()
+    for _ in range(100):
+        if c.get(f"/harmony/units/{uid}/fetch").json()["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert "hf:org/m@" + "a" * 40 in weights.FetchLedger().entries          # recorded for later
+
+
+# -- weights that are not a Hugging Face snapshot, and the weight cache (openspec 3.4) ---------
+
+def test_a_weights_path_is_listed_with_sha256_copied_to_the_same_path_and_verified(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    src = tmp_path / "src" / "cosyvoice"
+    (src / "sub").mkdir(parents=True)
+    (src / "model.pt").write_bytes(b"w" * 3000)
+    (src / "sub" / "conf.yaml").write_bytes(b"a: 1")
+    m = weights.path_manifest(str(src))
+    assert m["kind"] == "path" and {f["path"] for f in m["files"]} == {"model.pt", "sub/conf.yaml"}
+    assert weights.path_manifest(str(src))["files"] == m["files"]          # cached, same answer
+    dst = tmp_path / "dst" / "cosyvoice"
+
+    def opener(url, timeout=60):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(url).query)
+        return io.BytesIO(weights.open_path_file(str(src), q.get("path", [""])[0], [str(src)]).read_bytes())
+    out = weights.fetch_path("http://src", str(dst), m["files"], opener=opener)
+    assert out["installed"] == 2 and (dst / "sub" / "conf.yaml").read_bytes() == b"a: 1"
+    assert weights.fetch_path("http://src", str(dst), m["files"], opener=opener)["kept"] == 2
+    with pytest.raises(ValueError, match="sha256"):
+        weights.fetch_path("http://src", str(tmp_path / "x"), m["files"],
+                           opener=lambda url, timeout=60: io.BytesIO(b"tampered"))
+    assert not (tmp_path / "x" / "model.pt").exists()
+    with pytest.raises(FileNotFoundError):
+        weights.open_path_file(str(src), "../../etc/passwd", [str(src)])
+    with pytest.raises(FileNotFoundError):
+        weights.open_path_file("/etc", "passwd", [str(src)])        # not a declared weights path
+
+
+def test_the_cache_evicts_least_recently_served_fetched_weights_never_in_use_ones(tmp_path):
+    now = [100.0]
+    led = weights.FetchLedger(tmp_path / "ledger.json", clock=lambda: now[0])
+    for i, name in enumerate(["old", "mid", "new"]):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "w").write_bytes(b"x")
+        now[0] = 100.0 + i
+        led.record(f"path:{d}", str(d), 10 * 2**30)
+    assert led.victims(15 * 2**30, protected={f"path:{tmp_path / 'old'}"}) == [
+        f"path:{tmp_path / 'mid'}", f"path:{tmp_path / 'new'}"]
+    now[0] = 200.0
+    led.touch([f"path:{tmp_path / 'mid'}"])                      # served again: most recent
+    assert led.victims(5 * 2**30, protected=set()) == [f"path:{tmp_path / 'old'}"]
+    assert led.victims(100 * 2**30, protected=set()) == []        # not enough even with all
+    assert led.evict(f"path:{tmp_path / 'old'}") == 10 * 2**30 and not (tmp_path / "old").exists()
+    assert set(weights.FetchLedger(tmp_path / "ledger.json").entries) == {
+        f"path:{tmp_path / 'mid'}", f"path:{tmp_path / 'new'}"}
