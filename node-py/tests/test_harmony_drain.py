@@ -108,6 +108,20 @@ def test_a_slow_status_read_does_not_end_the_drain_and_a_failed_one_lifts_its_fe
     assert not ok and "unknown (TimeoutError)" in why
     assert deleted == ["http://b/harmony/drain/d1"]           # the fence is lifted
 
+
+def test_a_drain_post_that_times_out_is_found_by_its_token_and_adopted(monkeypatch):
+    sr = _safe_restart()
+    opened = {}
+
+    def post(b, p, body, t):
+        opened["reason"] = body["reason"]          # the broker opens it, the caller times out
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(sr, "_post", post)
+    monkeypatch.setattr(sr.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drains": ["late"]} if p == "/harmony/admissions"
+                        else {"drain_id": "late", "state": "drained", "reason": opened["reason"]})
+    assert sr.drain_broker("http://b", 5, 0, "t") == (True, "late")
+
 from test_split_grant_real_need import LearnedNeedTest  # noqa: E402
 
 
