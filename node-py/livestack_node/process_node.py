@@ -746,9 +746,14 @@ class ProcessNode:
         if now - self._busy[0] >= 3:
             value = None
             try:
-                broker = self.config.get('broker_url', 'http://127.0.0.1:8799')
-                r = await self.http.get(broker.rstrip('/').split(',')[0]+'/fleet',
+                broker = self.config.get('broker_url', 'http://127.0.0.1:8799').rstrip('/').split(',')[0]
+                # The broker's own lease list, never `/fleet`: `/fleet` probes every node's
+                # capability, which asked `/fleet` again. On xc-tower-ubuntu, 2026-12-03, that
+                # loop held every broker worker thread and drains and admissions waited minutes.
+                r = await self.http.get(broker+'/harmony/device-leases',
                                         headers=self._broker_headers(), timeout=3)
+                if r.status_code == 404:   # a broker older than the endpoint
+                    r = await self.http.get(broker+'/fleet', headers=self._broker_headers(), timeout=3)
                 r.raise_for_status()
                 for lease in r.json().get('device_leases', []):
                     if (lease.get('device_id') in self.devices and

@@ -722,6 +722,15 @@ can fence the node at its host broker while it waits, so new work stops arriving
 
 The node drain is closed `done` after the restart answers, `cancelled` on any other exit.
 
+A node never asks the broker's `/fleet` (2026-12-03). `/fleet` probes every node's
+capability, and a process-node facade's capability asked `/fleet` whether its card was
+under an exclusive lease: on xc-tower-ubuntu the two fed each other until every broker
+worker thread waited on a 3 s probe, `/harmony/admissions` took 40-60 s and four node
+drains were opened by requests whose callers had already timed out. Nodes now read
+`GET /harmony/device-leases` (async, one SQLite read; `/fleet` only from a broker older
+than it), and the drain and admissions endpoints are async, so they answer when the
+broker is busiest.
+
 **Never `systemctl restart harmony-llm` by hand.** Use the guard:
 
     node-py/examples/harmony-llm/safe_restart.py [--wait-s 600] [--check]
