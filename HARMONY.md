@@ -2587,6 +2587,11 @@ whose files live at a path (a GGUF, a checkpoint directory) declares it as the
   directory (polytts declares qwen's checkpoint as `models/<checkpoint>`), which keeps the
   unit's identity the same on every host. The source serves it by `unit_id`, and the receiver
   puts it under the directory of a local node of the same worker kind.
+- **Transfers hold a drain:** weight files a broker is still sending count as work in
+  progress for its drain (`transfers` in `/harmony/admissions` and the drain). A
+  drain-restart of xc-tower-ubuntu had cut zz-leaky's 4.5 GB fetch at 2.1 GB. The receiver's
+  check refused the partial file, and a cut stream is now reported as `transfer interrupted
+  after N of M bytes`; asking again keeps the verified files.
 - **The cache:** a fetch that would leave less than `LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB`
   evicts what earlier fetches created here (`weights-fetched.json`), least recently served
   first. It never evicts weights a unit on this host serves, and never anything a fetch did
