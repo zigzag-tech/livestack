@@ -1346,9 +1346,27 @@ def create_app(node):
         except (ValueError,TypeError,AttributeError):return 0
         return max(0,min(value,3600))
 
+    caller_token_file=node.config.get('caller_token_file')
+
+    def caller_allowed(request):
+        """When the worker behind this node requires a bearer credential, the node checks it
+        before asking Harmony for room (`caller_token_file`, the worker's own token file):
+        2026-12-03, a FLUX depth request without one was admitted, loaded the 40 GB unit for
+        five minutes, and only then got the worker's 401."""
+        if not caller_token_file:
+            return True
+        try:
+            token=Path(caller_token_file).read_text().strip()
+        except OSError:
+            return True        # unreadable here: the worker still decides
+        import secrets
+        return secrets.compare_digest(request.headers.get('authorization',''),f'Bearer {token}')
+
     @app.api_route('/{path:path}',methods=['GET','POST','PUT','DELETE','PATCH'])
     async def proxy(path:str,request:Request):
         if path.startswith('livestack/'):raise HTTPException(404,'unknown Harmony control route')
+        if request.method!='GET' and not caller_allowed(request):
+            raise HTTPException(401,'credential required (checked before admission)')
         maximum=node.config.get('max_request_bytes',128*1024*1024)
         body=bytearray()
         async for chunk in request.stream():

@@ -406,6 +406,12 @@ declaration stands). FLUX depth declared 38 GB and held 41.5 GB; the 6.2 GiB bey
 share had been booked as a foreign tenant. The rest of the measured-footprints proposal
 (host RAM peak, pinned memory, shape keys) is open.
 
+**A credential is checked before a load (2026-12-03).** A facade whose worker requires a
+bearer token names that token file as `caller_token_file`, and requests without it are
+answered 401 before Harmony is asked for room. The FLUX depth qualification's first request
+carried no worker credential; it was admitted and loaded the 40 GB unit for five minutes
+before the worker's 401.
+
 **The footprint store and discrepancy events (2026-12-03).** A process node keeps its
 measurements as samples in `~/.cache/livestack/footprints-<node>.jsonl` (config
 `footprints_file`; `FootprintStore` in `process_node.py`, which ships as one file).
