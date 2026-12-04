@@ -87,3 +87,38 @@ def test_a_refusal_moves_on_to_the_next_host(monkeypatch):
     r = c.post("/harmony/placement/place", json={"unit_id": uid(c)}).json()
     assert r["placed"] and r["host"] == "b"
     assert [t["host"] for t in r["tried"]] == ["a", "b"] and sent[0].startswith("http://b:8799/")
+
+
+def test_a_host_whose_weights_are_gone_is_asked_to_fetch_them_not_to_place(monkeypatch, tmp_path):
+    """OpenSpec 3.3: b's node serves the unit but its advert says the weights are not there, so
+    the fleet call asks b to fetch them from a (whose advert lists them) and places elsewhere."""
+    weights_dir = tmp_path / "w"
+    weights_dir.mkdir()
+    b = Broker("defer")
+    b.link_peers = ["b=http://b:8799"]
+    unit = Unit("llm", {"vram_bytes": 10 * GB}, engine="vllm",
+                attributes={"class": "llm", "weights_path": str(weights_dir)})
+    b.catalog = UnitCatalog()
+    b.catalog.observe([("llm", unit, "a", "n")])
+    monkeypatch.setattr(hostd, "FLEET_PLACEMENT", "on")
+    remote = UnitCatalog()
+    remote.observe([("llm", unit, "b", "http://b:9000/livestack")])
+    uid_ = remote.view()[0]["unit_id"]
+    remote_ad = {"host": "b", "engines": ["vllm"], "hosts": {},
+                 "cards": [{"device": "b/0", "free": {"vram_bytes": 30 * GB}}],
+                 "weights": [{"unit_id": uid_, "weights": f"path:{weights_dir}", "present": False}]}
+
+    def get(url, timeout=5):
+        return {"host": "b", "units": remote.view()} if "/units" in url else remote_ad
+    monkeypatch.setattr(hostd, "_http_json", get)
+    sent = []
+    monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0:
+                        sent.append((url, body)) or {"started": True})
+    c = TestClient(hostd.build_app(b))
+    mine = c.get("/harmony/capacity").json()
+    assert mine["weights"] == [{"unit_id": uid_, "names": ["llm"], "weights": f"path:{weights_dir}",
+                                "present": True}]
+    r = c.post("/harmony/placement/place", json={"unit_id": uid_}).json()
+    fetch = [t for t in r["tried"] if t.get("fetching_from")]
+    assert fetch and fetch[0]["host"] == "b" and fetch[0]["fetching_from"] == "a"
+    assert sent == [(f"http://b:8799/harmony/units/{uid_}/fetch", {"from": "a"})]

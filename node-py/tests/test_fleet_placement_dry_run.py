@@ -99,3 +99,24 @@ def test_a_card_kept_for_training_or_under_an_exclusive_lease_is_not_room(tmp_pa
     assert r["two"]["why_not"] == "reserved_for_exclusive_lease"
     monkeypatch.setenv("LIVESTACK_FLEET_RESERVATIONS_FILE", str(tmp_path / "none"))
     assert load_reservations() == {}
+
+
+def test_a_serving_host_whose_weights_are_gone_is_fetched_to_from_one_that_has_them():
+    """OpenSpec 3.2/3.3: the advert lists the weight cache; a host whose node serves the unit but
+    lacks its weights costs a fetch and names where to fetch from."""
+    row = {**FLUX, "served_by": {"x|n": {"host": "xc-tower-ubuntu"}, "y|n": {"host": "other"}}}
+    adverts = [
+        {"host": "xc-tower-ubuntu", "engines": [], "cards": [card("a", 23.8), card("b", 23.3)],
+         "hosts": {"xc-tower-ubuntu": {"ram_bytes": 30 * GB}},
+         "weights": [{"unit_id": "f", "weights": "path:/w", "present": False}]},
+        {"host": "other", "engines": [], "cards": [card("o/0", 10)],
+         "hosts": {"other": {"ram_bytes": 30 * GB}},
+         "weights": [{"unit_id": "f", "weights": "path:/w", "present": True}]},
+    ]
+    r = {e["host"]: e for e in rank(row, adverts)}
+    x = r["xc-tower-ubuntu"]
+    assert x["fits"] and x["weights_missing"] and x["weights_from"] == ["other"]
+    assert x["terms"]["fetch_s"] == FETCH_S
+    adverts[0]["weights"][0]["present"] = True
+    x = {e["host"]: e for e in rank(row, adverts)}["xc-tower-ubuntu"]
+    assert not x.get("weights_missing") and x["terms"]["fetch_s"] == 0.0

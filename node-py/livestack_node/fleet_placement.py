@@ -129,7 +129,12 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
             out.append(entry)
             continue
         k, need, devices = layout
-        fetch = 0.0 if host in serving else FETCH_S
+        # The advert's weight cache (OpenSpec 3.2): a node here may serve the unit while its
+        # weights are gone (reaped, never copied); that host is fetched to, not placed on.
+        listed = {w.get("unit_id"): w for w in ad.get("weights") or []}
+        mine = listed.get(row.get("unit_id"))
+        missing = bool(mine and not mine.get("present"))
+        fetch = 0.0 if host in serving and not missing else FETCH_S
         measured = ad.get("load_s") or {}
         load = next((float(measured[n]) for n in row.get("names") or [] if n in measured), LOAD_S)
         dist = float((link_ms or {}).get(host, 0.0)) / 1000.0
@@ -145,6 +150,11 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
             entry.update(fits=False, room=True,
                          why_not=f"has room ({k} card{'s' if k > 1 else ''}) but serves no node "
                                  f"for it; fetch its weights and start one there first")
+        if missing and entry.get("fits"):
+            entry.update(weights_missing=True, weights_from=sorted(
+                a.get("host") for a in adverts
+                if any(w.get("unit_id") == row.get("unit_id") and w.get("present")
+                       for w in a.get("weights") or [])))
         out.append(entry)
     out.sort(key=lambda e: (not e["fits"], e.get("cost_s", 0.0), str(e["host"])))
     return out
