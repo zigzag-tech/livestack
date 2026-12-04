@@ -150,3 +150,44 @@ def test_every_answer_names_its_request(monkeypatch):
     client = _client(monkeypatch, _Broker(grant_after=10**9))
     assert client.post("/admit", json={**BODY, "id": "r-x"}).json()["request_id"] == "r-x"
     assert client.post("/admit", json=BODY).json()["request_id"]
+
+
+@pytest.mark.parametrize("how", ["body", "header"])
+def test_harmony_wait_s_and_the_header_hold_the_request_like_wait_s(monkeypatch, how):
+    # 2026-12-04: histo's ASR admits sent harmony_wait_s 900 and X-Harmony-Wait-S, /admit read
+    # only wait_s, and each was refused on its first pass.
+    broker = _Broker(grant_after=3)
+    client = _client(monkeypatch, broker)
+    if how == "body":
+        r = client.post("/admit", json={**BODY, "harmony_wait_s": 5})
+    else:
+        r = client.post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "5"})
+    assert r.json()["granted"] is True
+    assert broker.passes == 4
+
+
+def test_a_malformed_wait_header_is_refused(monkeypatch):
+    broker = _Broker(grant_after=0)
+    r = _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "soon"})
+    assert r.status_code == 400 and "X-Harmony-Wait-S" in r.json()["detail"]
+    assert broker.passes == 0
+
+
+class _BudgetBroker(_Broker):
+    """Records the wait budget each planning pass is given."""
+
+    def __init__(self):
+        super().__init__(grant_after=1)
+        self.budgets = []
+
+    def plan_and_apply(self, requests, _last):
+        self.budgets.append(requests[0].wait_budget_s)
+        return super().plan_and_apply(requests, _last)
+
+
+def test_the_waiters_budget_reaches_the_planner(monkeypatch):
+    # The planner's waiter-fairness rule (a protected holder stands aside once the waiter has
+    # waited its reload) weighs the request's remaining budget: a header wait must arrive there.
+    broker = _BudgetBroker()
+    _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "30"})
+    assert broker.budgets and all(b and 0 < b <= 30 for b in broker.budgets)
