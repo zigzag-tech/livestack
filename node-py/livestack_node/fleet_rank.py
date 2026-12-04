@@ -215,6 +215,44 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
     return None
 
 
+def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
+    """Why the node's device cannot load the unit serving `kind` now, or None.
+
+    Uses only what the view measures: the device's free memory (`device_mem`,
+    published by the node) plus the footprints of idle residents on the SAME
+    device whose priority yields to the unit (the planner would evict them).
+    No measurement, or the unit already resident, is no opinion (None): a guess
+    must never remove a candidate.
+    """
+    free = ((node.get("device_mem") or {}).get("free") or {}).get("vram_bytes")
+    if not isinstance(free, (int, float)):
+        return None
+    units = [u for u in node.get("units") or [] if isinstance(u, dict)]
+    serving = [u for u in units
+               if (u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind] or units
+    if not serving or any(u.get("resident") for u in serving):
+        return None
+    unit = min(serving, key=lambda u: u.get("priority", 100))
+    need = (unit.get("footprint") or {}).get("vram_bytes")
+    if not isinstance(need, (int, float)) or need <= 0:
+        return None
+    prio, device = unit.get("priority", 100), node.get("device_id")
+    reclaim = 0.0
+    for host in (view.get("hosts") or {}).values():
+        for other in (host or {}).get("nodes") or []:
+            if not device or other.get("device_id") != device:
+                continue
+            for u in other.get("units") or []:
+                if (isinstance(u, dict) and u.get("resident") and not u.get("busy")
+                        and u.get("priority", 100) > prio):
+                    reclaim += float((u.get("footprint") or {}).get("vram_bytes") or 0)
+    if free + reclaim >= need:
+        return None
+    gb = 1e9
+    return (f"free {free / gb:.1f} GB + evictable {reclaim / gb:.1f} GB "
+            f"< {need / gb:.1f} GB for {unit.get('kind')}")
+
+
 def _host_region(host: dict) -> Optional[str]:
     """A host's region, as its nodes declare it (the first that says).
 
@@ -528,6 +566,17 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 rows.append(RankedTarget(
                     outcome="filtered",
                     reason=f"filtered: device busy ({str(node['device_busy'])[:120]})",
+                    **common))
+                continue
+            short = cannot_fit(view, node, kind)
+            if short:
+                # The device cannot hold the unit now, even if every lower-priority
+                # idle resident on it left: a load would be refused, so the node is
+                # not a cold fallback either. 2026-12-04: zz-tower0's card was held
+                # by a training run and every cn dictation was refused there first.
+                rows.append(RankedTarget(
+                    outcome="filtered",
+                    reason=f"filtered: device cannot fit {kind} now ({short})",
                     **common))
                 continue
             if not node.get("ready"):
