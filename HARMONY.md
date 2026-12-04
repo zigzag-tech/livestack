@@ -471,8 +471,10 @@ over budget the moment it was resident, and step 0 shed it at 10:30:03).
 Tests: `node-py/tests/test_reservation_ledger.py` (08:01-08:15, 07:00, 05:16, 09:10 and
 10:30-10:32 cases).
 The larger items (fleet-level unit placement, footprints learned from measured loads, a
-drain-and-restart operation) are proposed in
-`openspec/changes/harmony-fleet-units-measured-footprints-drain/`.
+drain-and-restart operation) were built under
+`openspec/changes/archive/2026-12-04-harmony-fleet-units-measured-footprints-drain/` (specs now in
+`openspec/specs/fleet-unit-placement`, `measured-footprints`, `harmony-drain-restart`); the content store
+as a weight source continues in `openspec/changes/harmony-weight-cache-content-store/`.
 
 ## Context-awareness: it plans against *measured* reality
 
