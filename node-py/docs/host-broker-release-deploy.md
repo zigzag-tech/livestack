@@ -349,3 +349,30 @@ pane-ask `hostId` are separate; restore them from their backups.
   without waiting for the repaint: requests the other nodes could not place were routed to its inkling, uncapped.
 - 31adad91 is on all three: the unit loader had dropped `thinking_off`, so nothing was translated until then. Verified
   through whitby's Harmony on the 10k-character story prompt: 1705 tokens and 58 s (12000 tokens, no answer, before).
+
+## Deployed: dictation outage fixes (cf1b55df, dfd68ba0, 44109100, f1c12078), 2026-12-04
+
+Incident: from 01:28Z the fleet broker on xc-tower-ubuntu (`livestack-fleetd`, :8801) could not
+accept connections (`OSError: [Errno 24] Too many open files`): 338 `mesh-peer-loop` threads, one
+epoll fd and one socketpair each, against a 1024-fd limit (`py-spy dump` showed every one parked in
+`_LoopThread._run`). The cn speech router's only fleet view was that broker, so after its 300 s
+stale window every dictation was refused (`no fleet view`). Before that, on 2026-12-03, about one
+cn dictation in five ended `upstream_closed_after_commit`: the zz-tower0 facade acked audio while
+admitting, then was refused a device (an exclusive training lease) and closed 1013, and the router
+had already committed on the ack.
+
+- fleetd: `span-fleetd-b3677b0c-hostclaim-peerclose` = the pinned release + cf1b55df (the broker
+  closes the MeshPeers it drops). Drop-in `zzzzzzz-peer-close.conf`; roll back by deleting it.
+- cn speech router: `deploy-router.sh f1c12078` (dfd68ba0: an ack is not admission, a refusal
+  after acks re-places the session and replays its audio; f1c12078: a close after the final is a
+  served session).
+- polyasr facades on zz-tower0, zz-joe, zz-leaky, zz-whitby: `releases/main-061c9fdd-keepwarm-44109100`
+  = main 061c9fdd's `process_node.py` + 44109100 (keep-warm adapts to the observed gaps between
+  served sessions; still not a pin). zz-tower0 (was `4d15a23c331a22bd`) and zz-joe (was
+  `fbac0514e0a36419`) ran November backports that advertised a cold or exclusively leased worker as
+  warm, so placement sent every cn session to them first; the forward release reports
+  `device_busy` and honest residency. A facade started with `30-mesh.conf` needs `mesh_outbound_py/`
+  beside `process_node.py` (copied unchanged from the previous release), or it exits 3 at startup.
+  Drop-ins `zzz-keepwarm-44109100.conf` (zz-tower0, zz-joe) and `zzzzzzzzzzzz-keepwarm-44109100.conf`
+  (zz-leaky, zz-whitby); roll back by deleting the drop-in.
+- Not moved: xc-tower-ubuntu polyasr :8767 (`49879c50`) and xc-mac-studio.
