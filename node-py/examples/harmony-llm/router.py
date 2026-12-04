@@ -26,6 +26,7 @@ names the vantage; HARMONY_ROUTER_HOST/PORT default 127.0.0.1:8188).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import socket
@@ -609,6 +610,22 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
                     media_type=resp.headers.get("content-type", "application/json"))
 
 
+def header_wait_s(raw) -> float:
+    """The caller's `X-Harmony-Wait-S`, forwarded to the node it lands on, which queues within
+    it: the router waits for it too. A multipart upload (transcription, alignment) has no JSON
+    body to carry `harmony_max_wait_s`, so before this the router cut a speech request at its
+    default 300 s budget plus margin while the node was still honouring the caller's wait."""
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("X-Harmony-Wait-S must be a number of seconds") from None
+    if not math.isfinite(value) or not 0 <= value <= 3600:
+        raise ValueError("X-Harmony-Wait-S must be from 0 to 3600")
+    return value
+
+
 async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     if path not in ROUTABLE:
         raise HTTPException(
@@ -622,7 +639,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         except Exception:
             body = None
     try:
-        budget = wait_budget(body)
+        budget = max(wait_budget(body), header_wait_s(request.headers.get("x-harmony-wait-s")))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     requirement, prefer, kind = _plan(path, body)
