@@ -110,6 +110,7 @@ Config via env:
 from __future__ import annotations
 
 import json
+import uuid
 import urllib.parse
 from pathlib import Path
 import os
@@ -698,14 +699,21 @@ def build_app(broker: HostBroker):
         # is fenced before the body is read, in `_count_admissions`).
         kind = payload.get("kind") or ""
         owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
+        # Every answer names the request it answers, so a refusal can be traced through
+        # the broker's journal and decisions (2026-12-04: a FLUX painting was refused with
+        # nothing to look up).
+        payload.setdefault("id", f"{kind or 'req'}-{uuid.uuid4().hex[:12]}")
+
+        def named(out):
+            return {**out, "request_id": payload["id"]} if isinstance(out, dict) else out
         rec = drain_store.fence_for(kind) if kind else None
         if rec is not None and rec["scope"] != "broker":
-            return _fenced(rec, owner, kind)
+            return named(_fenced(rec, owner, kind))
         token = object()
         with admissions_lock:
             admissions["inflight"][token] = (kind, owner)
         try:
-            return _admit(http_request, payload, authorization)
+            return named(_admit(http_request, payload, authorization))
         finally:
             with admissions_lock:
                 admissions["inflight"].pop(token, None)
@@ -862,6 +870,18 @@ def build_app(broker: HostBroker):
             except Exception as e:  # a peer down etc. — degrade: let the caller proceed
                 if device_lease_id is not None:
                     return {"granted": False, "reason": str(e), "device_id": req.selector.get("device_id")}
+                if wait_s > 0:
+                    # A request that can wait is not answered by a fault in one planning
+                    # pass: it stays in line and is planned again (the wait loop below), and
+                    # only a fault that outlasts its window is its answer. 2026-12-04 on
+                    # xc-tower-ubuntu: making room for a FLUX painting (harmony_wait_s 3600)
+                    # evicted inkling_mini while it was serving, the evict timed out after
+                    # 60 s, and the painting was answered "degraded" and refused at once.
+                    print(f"[hostbroker] admit {req.id} kind={kind or None}: planning raised "
+                          f"{type(e).__name__}: {e} -- the request keeps waiting", flush=True)
+                    return {"granted": False, "device_id": None, "plan": {},
+                            "reason": f"planning failed: {type(e).__name__}: {e}",
+                            "defer_reason": f"planning failed: {type(e).__name__}: {e}"}
                 # Said out loud: an answer that lets the caller proceed without
                 # arbitration left no trace here, so a node's 503 during a cold
                 # load had nothing to be traced to (xc-tower-ubuntu 2026-12-02).

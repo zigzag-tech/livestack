@@ -111,3 +111,54 @@ def test_rest_peer_keeps_the_prior_when_the_report_did_not_parse():
     u = _Peer([_residence(measured={"measured": "unknown", "unmatched": ["kv_cache_size"]})]).units()["llm_general"]
     assert u.footprint == {"vram_bytes": 22_548_578_304}
     assert u.admission_footprint == {} and u.footprint_source == "declared"
+
+
+# xc-tower-ubuntu 2026-12-04 23:18 EST: card 0 held flash_next (measured 23.54e9 B,
+# strata-startup) with 1.44e9 B measured free; a Real-ESRGAN upscale arrived, declared
+# at 0.6e9 B. The whole 2 GB reserve came back with it, the newcomer "did not fit", and
+# flash_next (the critic for four story runs) was evicted: a 50 s reload for 0.36 GB.
+CARD0, FLASH, FREE0 = 25_769_803_776, 23_542_628_352, 1_444_937_728
+GPU0 = "xc-tower-ubuntu/4bac2869"
+
+
+def tower(upscale, measured_free=FREE0):
+    flash = Unit("flash_next", {"vram_bytes": FLASH}, priority=110, residency=Residency.UNPINNED,
+                 footprint_source="strata-startup")
+    return WorldState(
+        devices=(Device(GPU0, "xc-tower-ubuntu", capacity={"vram_bytes": CARD0},
+                        reserved={"vram_bytes": RESERVE}),),
+        units={"flash_next": flash, "upscale_realesrgan": upscale},
+        placements=(Placement("flash_next", GPU0, loaded_at=0),),
+        requests=(Request("r1", "upscale_realesrgan", created_at=9_990.0),),
+        measured_free={GPU0: {"vram_bytes": measured_free}}, now=10_000.0)
+
+
+def upscaler(**kw):
+    return Unit("upscale_realesrgan", {"vram_bytes": 600_000_000}, priority=30,
+                residency=Residency.UNPINNED, footprint_source="declared", **kw)
+
+
+def test_a_small_declared_unit_with_measured_room_evicts_nothing():
+    p = plan(tower(upscaler()))
+    assert not p.of(Evict), p.summary()
+    assert [g.device_id for g in p.of(Grant)] == [GPU0]
+
+
+def test_a_unit_measured_for_its_layout_charges_no_reserve():
+    p = plan(tower(upscaler(footprint_by_cards={1: {"vram_bytes": 364_904_448}})))
+    assert not p.of(Evict), p.summary()
+    assert p.of(Grant)
+
+
+def test_negative_control_without_the_room_it_still_makes_room():
+    # The same newcomer on a card whose measured free shows foreign memory taking the
+    # slack: the room is not there, so the planner still frees it.
+    p = plan(tower(upscaler(), measured_free=300_000_000))
+    assert [e.kind for e in p.of(Evict)] == ["flash_next"], p.summary()
+
+
+def test_a_figure_for_another_layout_does_not_count_as_measured():
+    # FLUX measured split over 2 cards is still declared on 1: the reserve stays.
+    u = upscaler(footprint_by_cards={2: {"vram_bytes": 300_000_000}})
+    from livestack_node.planner import _measured
+    assert not _measured(u, 1) and _measured(u, 2)

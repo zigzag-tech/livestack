@@ -87,6 +87,9 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.node.capability())['resident'], [])
 
     async def test_denied_or_degraded_admission_never_starts_worker(self):
+        import livestack_node.process_node as pn
+        pn.GRANT_RETRY_POLL_S = 0.01
+        self.node.config['grant_retry_s'] = 0.05   # a degraded answer is asked again within it
         for decision in [{'granted':False}, {'granted':True,'degraded':'broker fault'}]:
             async def admit(_unit, answer=decision): return answer
             self.node.admit = admit
@@ -132,6 +135,37 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(asks), 2)
         self.assertIn('asr', self.node.resident)
         self.node.finish(token)
+
+    async def test_a_degraded_answer_is_asked_again_while_the_caller_can_wait(self):
+        # xc-tower-ubuntu 2026-12-04: the broker's planning faulted (an evict it made for a
+        # FLUX painting timed out) and it answered degraded; the facade refused a painting
+        # that could wait an hour. It asks again within the window and is served.
+        import livestack_node.process_node as pn
+        pn.GRANT_RETRY_POLL_S = 0.01
+        answers = [{'granted':True,'degraded':'TimeoutError: timed out','device_id':None},
+                   {'granted':True,'device_id':self.cfg['device_id']}]
+        ids = []
+        async def admit(unit, *a):
+            ids.append(pn._ADMIT_ID.get())
+            return answers.pop(0)
+        self.node.admit = admit
+        token = await self.node.begin('asr', wait_s=60)
+        self.assertEqual(answers, [])
+        self.assertEqual(len(set(ids)), 1)        # one request id for every ask
+        self.assertIn('asr', self.node.resident)
+        self.node.finish(token)
+
+    async def test_a_refusal_names_the_request_the_broker_saw(self):
+        import livestack_node.process_node as pn
+        seen = []
+        async def admit(unit, *a):
+            seen.append(pn._ADMIT_ID.get())
+            return {'granted':False,'reason':'the planner could not place it on any device'}
+        self.node.admit = admit
+        with self.assertRaises(Exception) as caught:
+            await self.node.begin('asr')
+        detail = str(getattr(caught.exception, 'detail', caught.exception))
+        self.assertIn(f'(request {seen[0]})', detail)
 
     async def test_a_grant_that_never_warms_is_a_503_once_the_window_ends(self):
         import livestack_node.process_node as pn
@@ -530,8 +564,10 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
                     try:ws.receive_json()
                     except WebSocketDisconnect as exc:got['close']=(exc.code,exc.reason)
         await asyncio.to_thread(request)
-        self.assertEqual(got['frame'],{'type':'error','error':'Harmony did not grant this device'})
-        self.assertEqual(got['close'],(1013,'Harmony did not grant this device'))
+        self.assertEqual(got['frame']['type'],'error')
+        self.assertTrue(got['frame']['error'].startswith('Harmony did not grant this device (request '))
+        self.assertEqual(got['close'][0],1013)
+        self.assertTrue(got['close'][1].startswith('Harmony did not grant this device (request '))
         self.assertEqual(self.node.active,0)
 
     async def test_disconnect_before_audio_releases_the_grant(self):
