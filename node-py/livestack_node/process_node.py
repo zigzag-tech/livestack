@@ -8,7 +8,7 @@ No accelerator library is imported by this process.
 """
 from __future__ import annotations
 
-import asyncio
+import asyncio, contextvars
 import collections
 from contextlib import asynccontextmanager
 import copy
@@ -323,6 +323,11 @@ def worker_host_bytes(pid: int) -> int:
     return worker_host_memory(pid)['resident']
 
 
+
+# The id `begin` gives one request's asks to the broker (`admit` sends it), so every
+# refusal can name it. A context variable, not a parameter: `admit` is overridden as
+# `admit(unit)` by callers and tests.
+_ADMIT_ID = contextvars.ContextVar('harmony_admit_id', default=None)
 
 # How long a facade waits between asking again after a grant that did not warm.
 GRANT_RETRY_POLL_S = float(os.environ.get('LIVESTACK_GRANT_RETRY_POLL_S', '5'))
@@ -1110,7 +1115,7 @@ class ProcessNode:
         # `admit_wait_s` (a residency floor lapses in seconds).
         wait_s = float(wait_s or self.config.get('admit_wait_s', 0) or 0)
         payload = {'kind':unit,'owner':'inference:'+self.config['node_id'],
-                   'id':uuid.uuid4().hex, **({'wait_s':wait_s} if wait_s > 0 else {})}
+                   'id':_ADMIT_ID.get() or uuid.uuid4().hex, **({'wait_s':wait_s} if wait_s > 0 else {})}
         if device_lease_ids:
             # The caller holds whole-device leases for this unit (an image ingress); the
             # broker admits only their owner onto those devices, so admit as that owner.
@@ -1118,7 +1123,7 @@ class ProcessNode:
         response = await self.http.post(broker.rstrip('/')+'/admit', json=payload,
             headers=headers,timeout=self.config.get('warm_timeout',600)+wait_s)
         response.raise_for_status()
-        return response.json()
+        return {'request_id': payload['id'], **response.json()}
 
     async def begin(self, unit, owner=None, wait_s=0, device_lease_ids=None):
         """Admit one request; returns the hold token to hand to `finish`.
@@ -1141,6 +1146,10 @@ class ProcessNode:
         deadline = time.monotonic() + max(float(self.config.get('grant_retry_s', 300) or 0),
                                           float(wait_s or 0))
         failure = None
+        # One id for every ask this request makes, named in each refusal so it can be
+        # found in the broker's journal and decisions.
+        rid = uuid.uuid4().hex
+        _ADMIT_ID.set(rid)
         while True:
             asked = time.monotonic()
             try: decision = await (self.admit(unit, wait_s, device_lease_ids)
@@ -1153,7 +1162,7 @@ class ProcessNode:
                     # "Harmony admission unavailable" this way.
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue
-                raise HTTPException(503,'Harmony admission unavailable') from None
+                raise HTTPException(503,f'Harmony admission unavailable (request {rid})') from None
             granted = tuple(decision.get('devices') or (decision.get('device_id'),))
             if (decision.get('granted') is not True or decision.get('degraded') or
                     granted[0] != decision.get('device_id') or not self.owns(granted)):
@@ -1164,13 +1173,20 @@ class ProcessNode:
                 if failure is not None and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue                    # still making room after a failed warm
+                if decision.get('degraded') and time.monotonic() < deadline:
+                    # The broker could not plan this pass (a fault, not a refusal: on
+                    # 2026-12-04 an evict made for a FLUX painting timed out) and said so.
+                    # Ask again within the window rather than refuse a caller that can wait.
+                    await asyncio.sleep(GRANT_RETRY_POLL_S)
+                    continue
                 if decision.get('retry_after_s') and time.monotonic() < deadline:
                     # The broker is draining for a restart: it says when to ask again.
                     await asyncio.sleep(min(float(decision['retry_after_s']), 30.0))
                     continue
                 # The planner's own words, so a client (and the journal) can tell
                 # "image job holds the GPU" from "model failed to load".
-                raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else ''),
+                raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else '')
+                                    +f' (request {rid})',
                                     headers={'Retry-After':'30'})
             async with self.lock:
                 if self.need_learned_at > asked:
@@ -1205,7 +1221,7 @@ class ProcessNode:
                     self.last_used = time.monotonic()
                     break
             if time.monotonic() >= deadline:
-                raise HTTPException(503,'Harmony grant did not warm this provider')
+                raise HTTPException(503,f'Harmony grant did not warm this provider (request {rid})')
             log.warning('grant did not warm this provider; asking the broker again (%.0fs left)',
                         deadline - time.monotonic())
             await asyncio.sleep(GRANT_RETRY_POLL_S)
