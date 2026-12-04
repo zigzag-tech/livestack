@@ -232,7 +232,8 @@ def create_app(config=None, call=json_call):
     @app.post("/v1/images/generations")
     async def generate(http_request: Request, body: dict = Body(...),
                        authorization: str | None = Header(None),
-                       x_harmony_owner: str | None = Header(None)):
+                       x_harmony_owner: str | None = Header(None),
+                       x_request_id: str | None = Header(None)):
         # A caller that hangs up must not keep GPUs: its leases are released and
         # its work is not started (or is cut, which the worker's facade sees).
         # Observed 2026-11-03 on node-a: histo's chain was killed while
@@ -253,12 +254,24 @@ def create_app(config=None, call=json_call):
         wait_s = body.get("harmony_wait_s", 0)
         wait_s = wait_s if type(wait_s) in (int, float) and 0 <= wait_s <= 3600 else 0
         limit = config.get("total_timeout_s") or wait_s + 2 * request_timeout + 300
+        # One id for the whole request: the fleet admission is made under it and every refusal
+        # names it, so a 503 can be traced in the brokers' decisions (2026-12-04: a finished FLUX
+        # painting was refused with nothing to look up).
+        rid = (x_request_id or "").strip()[:64] or f"image-{secrets.token_hex(12)}"
         try:
-            return await asyncio.wait_for(
-                run_in_threadpool(serve, body, authorization, x_harmony_owner, cancel), limit)
+            result = await asyncio.wait_for(
+                run_in_threadpool(serve, body, authorization, x_harmony_owner, cancel, rid), limit)
+            result.setdefault("harmony", {})["request_id"] = rid
+            return result
         except asyncio.TimeoutError:
             cancel.cancel()
-            raise HTTPException(504, f"image request exceeded its {limit:g} s limit") from None
+            raise HTTPException(504, f"image request exceeded its {limit:g} s limit (request {rid})",
+                                headers={"X-Request-Id": rid}) from None
+        except HTTPException as e:
+            if e.status_code >= 500:
+                raise HTTPException(e.status_code, f"{e.detail} (request {rid})",
+                                    headers={**(e.headers or {}), "X-Request-Id": rid}) from e
+            raise
         finally:
             watcher.cancel()
 
@@ -275,7 +288,7 @@ def create_app(config=None, call=json_call):
             raise HTTPException(e.status, e.detail) from e
         return owner, principal.name
 
-    def serve(body, authorization, requested_owner, cancel):
+    def serve(body, authorization, requested_owner, cancel, rid=None):
         owner, principal = caller(authorization, requested_owner)
         try:
             request = validate_request(body)
@@ -298,6 +311,7 @@ def create_app(config=None, call=json_call):
                 "requires": request["harmony_requires"],
                 "wait_s": wait_s,
                 "owner": owner if config.get("admit_as_caller") else config.get("owner", "acct_harmony-image"),
+                **({"id": rid} if rid else {}),
             }
             grant = call(config["fleet"], "POST", "/admit", admission, token=fleet_token,
                          timeout=wait_s + 60, cancel=cancel)
