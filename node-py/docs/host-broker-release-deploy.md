@@ -376,3 +376,16 @@ had already committed on the ack.
   Drop-ins `zzz-keepwarm-44109100.conf` (zz-tower0, zz-joe) and `zzzzzzzzzzzz-keepwarm-44109100.conf`
   (zz-leaky, zz-whitby); roll back by deleting the drop-in.
 - Not moved: xc-tower-ubuntu polyasr :8767 (`49879c50`) and xc-mac-studio.
+
+Follow-up the same day (b25bcc74, 0007916a):
+- `fleet_rank.warm_for`: a node whose units all report `resident: false` is cold, and a classed
+  speech node is warm for its own kind (`polyasr`) when one of its units is resident. Before, an
+  unclassed cold facade counted as warm and a classed one was never warm, so cn dictation went to
+  zz-joe in Canada ahead of the cn nodes, whose region distances were measured (zz-tower0 and
+  xc-mac-studio hostd link probes: zz-leaky 10/32 ms, xc-mac-studio 9 ms) while zz-joe's was not.
+- cn speech router: `HARMONY_LLM_FLEET_URL=http://100.64.0.18:8801,http://100.64.0.21:8801`
+  (env backup `env.bak.*.fleet-fallback`), deployed `deploy-router.sh 0007916a`. A lost source
+  logs `router_fleet_source` with state `degraded` / `no_fleet_view`.
+- xc-tower-ubuntu polyasr (:8766/:8767, one facade) and xc-mac-studio polyasr (:8765, plist
+  backup `io.zigzag.polyasr.plist.bak-before-main-061c9fdd-keepwarm-44109100`) moved to
+  `main-061c9fdd-keepwarm-44109100`, restarted while idle.
