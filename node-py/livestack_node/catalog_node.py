@@ -92,7 +92,35 @@ def host_files(rows, host_id: str) -> Dict[str, object]:
             own = launch.get("host_id_hint") or host_id
             cfg.update(host_id=own, node_id=launch.get("node_id_hint") or f"{own}:{port}")
             out[f"node-{port}.json"] = cfg
+    _refuse_conflicting_exclusivity(out)
     return out
+
+
+class CatalogConflict(ValueError):
+    """The catalog declares one unit two incompatible ways on one host."""
+
+
+def _refuse_conflicting_exclusivity(files: Mapping[str, object]) -> None:
+    """A unit served by two nodes of one host must declare `exclusive_device` the same way on
+    both. The host broker folds the nodes' copies of a unit into one and a whole-device claim
+    wins (hostbroker `merge`), so one stale copy makes the unit exclusive on every card: on
+    xc-tower-ubuntu (2026-12-04) flash_next was fixed on GPU0's node but still exclusive in
+    GPU1's file, and a small load evicted it from GPU0. Generation fails, naming both files."""
+    seen: Dict[str, Dict[bool, list]] = {}
+    for name, content in files.items():
+        units = content if isinstance(content, list) else (content or {}).get("units") or []
+        for u in units:
+            if not isinstance(u, dict):
+                continue
+            kind = u.get("name") or u.get("kind")
+            if kind:
+                seen.setdefault(kind, {}).setdefault(bool(u.get("exclusive_device")), []).append(name)
+    clashes = [f"{kind}: exclusive_device true in {', '.join(v[True])}, false in {', '.join(v[False])}"
+               for kind, v in sorted(seen.items()) if len(v) == 2]
+    if clashes:
+        raise CatalogConflict("units declared with conflicting exclusive_device on one host "
+                              "(the broker would make them exclusive everywhere): "
+                              + "; ".join(clashes))
 
 
 def compare(generated: Mapping[str, object], current: Mapping[str, object]) -> list:
@@ -150,7 +178,11 @@ def main(argv=None) -> int:
     with urllib.request.urlopen(a.broker.rstrip("/") + "/harmony/units?scope=fleet", timeout=60) as r:
         rows = json.loads(r.read())["units"]
     if a.host_files:
-        files = host_files(rows, a.host_id)
+        try:
+            files = host_files(rows, a.host_id)
+        except CatalogConflict as e:
+            print(f"catalog_node: {e}", file=sys.stderr)
+            return 2
         if a.check:
             diffs = compare(files, current_files(a.check, a.llm_units))
             for d in diffs:
