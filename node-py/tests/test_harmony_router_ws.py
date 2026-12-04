@@ -475,3 +475,19 @@ def test_a_close_after_the_final_is_a_served_session_not_a_refusal(world, router
     while not rows and time.time() < deadline:
         time.sleep(0.05)
     assert rows and rows[-1]["outcome"] == "ok", rows
+
+
+def test_a_lost_fleet_source_falls_back_to_the_next_and_says_so(router, monkeypatch, capfd):
+    views = {"http://primary.invalid:8801": None,
+             "http://fallback.invalid:8801": {"generated_at": time.time(), "hosts": {}}}
+    monkeypatch.setattr(router, "FLEET_URL", "http://primary.invalid:8801, http://fallback.invalid:8801")
+    monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: views[url])
+    monkeypatch.setattr(router, "_fleet_state", {"active": None, "lost": ()})
+    url, view = router._active_view()
+    assert url == "http://fallback.invalid:8801" and view is not None
+    assert router.ACTIVE_FLEET_URL == url
+    out = capfd.readouterr().out
+    assert '"router_fleet_source"' in out and '"degraded"' in out and "primary.invalid" in out
+    views["http://fallback.invalid:8801"] = None
+    assert router._active_view() == (None, None)
+    assert '"no_fleet_view"' in capfd.readouterr().out

@@ -56,6 +56,38 @@ from livestack_node.preferences import (PreferenceError, parse_preference_list) 
 
 ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
 FLEET_URL = os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
+# A comma list names fallbacks, in order: the first source with a usable view serves.
+# One source was a single point of failure: 2026-12-04 the cn speech router's only
+# fleet broker hit EMFILE and every dictation was refused for two hours.
+def _fleet_urls():
+    return [u.strip() for u in FLEET_URL.split(",") if u.strip()]
+
+
+ACTIVE_FLEET_URL = (_fleet_urls() or [""])[0]
+_fleet_state = {"active": None, "lost": ()}
+
+
+def _active_view():
+    """(url, view) from the first fleet source with a usable view, or (None, None).
+    A change of source, or a source lost or regained, is logged once as a named
+    `router_fleet_source` event, never silently."""
+    global ACTIVE_FLEET_URL
+    chosen, view, lost = None, None, []
+    for url in _fleet_urls():
+        v = fr.fleet_view(url)
+        if v is not None and chosen is None:
+            chosen, view = url, v
+        elif v is None:
+            lost.append(url)
+    state = (chosen, tuple(lost))
+    if state != (_fleet_state["active"], _fleet_state["lost"]):
+        _fleet_state.update(active=chosen, lost=tuple(lost))
+        print(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
+                          "state": ("ok" if not lost else "degraded" if chosen else "no_fleet_view"),
+                          "active": chosen, "lost": lost}), flush=True)
+    if chosen:
+        ACTIVE_FLEET_URL = chosen
+    return chosen, view
 REGION = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
 BIND_HOST = os.environ.get("HARMONY_ROUTER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
@@ -213,9 +245,10 @@ async def _close_upstream():
 
 @app.on_event("startup")
 async def _start_view_refresher():
-    if VIEW_REFRESH_S > 0 and FLEET_URL:
-        fr.start_refresher(FLEET_URL, VIEW_REFRESH_S,
-                           float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S))))
+    if VIEW_REFRESH_S > 0:
+        for url in _fleet_urls():
+            fr.start_refresher(url, VIEW_REFRESH_S,
+                               float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S))))
 
 
 def _revision() -> str:
@@ -256,7 +289,10 @@ def health():
         return body
     if not PUBLIC_ALL:
         body["health_kind"] = HEALTH_KIND
-    view = fr.fleet_view(FLEET_URL) if FLEET_URL else None
+    _src, view = _active_view()
+    if not PUBLIC_ALL:
+        body["fleet_source"] = _fleet_state["active"]
+        body["fleet_sources_lost"] = list(_fleet_state["lost"])
     if view is None:
         if PUBLIC_ALL:
             _log_public_error("health", "health", 503, "unavailable", "no fleet view (unreachable or stale)")
@@ -323,11 +359,11 @@ def _regions(request: Request, body):
 def _view():
     if not FLEET_URL:
         raise HTTPException(status_code=503, detail="harmony-router: HARMONY_LLM_FLEET_URL is not set")
-    view = fr.fleet_view(FLEET_URL)
+    _src, view = _active_view()
     if view is None:
         raise HTTPException(
             status_code=503,
-            detail=f"harmony-router: no fleet view from {FLEET_URL} (unreachable, and the last "
+            detail=f"harmony-router: no fleet view from {', '.join(_fleet_urls())} (unreachable, and the last "
                    f"good view is older than {fr.STALE_MAX_S:.0f}s)")
     return view
 
@@ -361,7 +397,7 @@ async def route_explain(request: Request):
     _tgt, rec = fr.choose(_view(), requirement, prefer, SELF_BASE, kind=kind,
                           expected_tokens=_expected_tokens(body), regions=regions)
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
-    _record(ctx, FLEET_URL, rec, "router", source)
+    _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     return JSONResponse({"router": ROUTER_ID, "revision": REVISION, "requirement": requirement,
                          "prefer": prefer, "fleet": rec})
 
@@ -442,7 +478,7 @@ async def _prewarm_one(rid: str, target: str, query: str) -> None:
             elif typ == "error":
                 outcome = "refused"
                 _prewarm_last.pop(target, None)         # a refusal is not a reason to wait 30 s
-                fr.mark_busy(FLEET_URL, target)
+                fr.mark_busy(ACTIVE_FLEET_URL, target)
                 _log_public_error(rid, "prewarm", 503, "unavailable", {"target": target, "frame": str(msg)[:300]})
                 break
     except Exception as e:  # noqa: BLE001 - a hint never raises; the cause goes to the journal
@@ -598,7 +634,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     tokens = _expected_tokens(body)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
                             expected_tokens=tokens, regions=regions)
-    _record(ctx, FLEET_URL, rec, "router", source)
+    _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     if not target:
         raise HTTPException(status_code=503,
                             detail=f"harmony-router: no {kind} target"
@@ -624,8 +660,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             router_id=ROUTER_ID, request_id=ctx["request_id"], method=request.method,
             path=path, body=raw, headers=headers, params=dict(request.query_params),
             timeout=timeout, attempts=attempts,
-            on_stale=lambda t: fr.mark_cold(FLEET_URL, t),
-            on_busy=lambda t: fr.mark_busy(FLEET_URL, t),
+            on_stale=lambda t: fr.mark_cold(ACTIVE_FLEET_URL, t),
+            on_busy=lambda t: fr.mark_busy(ACTIVE_FLEET_URL, t),
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
             retry_unavailable=speech, client=_upstream())
@@ -999,7 +1035,7 @@ async def ws_transcribe(ws: WebSocket):
             attempts.append({"target": target, "expect": "cold", "result": f"refused: {str(refused)[:160]}"})
             reason = str(refused)
             if any(w in reason.lower() for w in ("did not grant", "busy", "held")):
-                fr.mark_busy(FLEET_URL, target)
+                fr.mark_busy(ACTIVE_FLEET_URL, target)
             if committed and not replayable:
                 break
             if n >= max_attempts:

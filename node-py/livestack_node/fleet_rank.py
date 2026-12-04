@@ -267,10 +267,28 @@ def warm_for(node: dict, kind: str,
     units = node.get("units")
     if not isinstance(units, list) or not units:
         return None
+    flags = [u.get("resident") for u in units if isinstance(u, dict)]
+    if flags and all(f is False for f in flags):
+        # Every unit says it is NOT resident: the node holds nothing, so it is not
+        # warm for anything, classed or not. Treating this as "unknown, so warm"
+        # ranked a cold, unclassed polyasr facade (zz-joe, Canada) ahead of honest
+        # cold cn nodes for every cn dictation, 2026-12-04.
+        return False
     classed = [u for u in units
                if isinstance(u, dict) and (u.get("attributes") or {}).get("class")]
     if not classed:
         return None                      # nothing to judge on; today's behaviour
+    if (kind in (node.get("kinds") or []) and
+            not any((u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind
+                    for u in classed)):
+        # `kind` is the NODE's own kind (`polyasr`), a vocabulary its units do not
+        # use (they are `asr`/`align`, class `speech`). Without this, a classed
+        # speech node was never warm for `polyasr`, resident or not, so it lost to
+        # any node that published no class at all.
+        return any(u.get("resident")
+                   and all(_clause_meets(u.get("attributes") or {}, key, want)
+                           for key, want in (require or {}).items())
+                   for u in classed)
     # `kind` is a class (`llm`) or a unit's own name (`flash_next`), the same
     # two vocabularies `_serves` accepts; a unit asked for by name is warm when
     # that unit is resident.

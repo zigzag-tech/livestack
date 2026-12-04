@@ -91,3 +91,30 @@ def test_distance_still_decides_between_two_warm_nodes():
     r = rank(view(node("http://near", LLM_WARM, probe=5.0),
                   node("http://far", LLM_WARM, probe=900.0)), "llm", now=1000.0)
     assert r["chosen"] == "http://near", r["reason"]
+
+
+# --- speech nodes: the node's own kind, and "nothing resident" -----------------
+def speech_node(peer, resident, classed=True, probe=10.0):
+    units = [{"kind": k, "resident": resident and k == "asr",
+              **({"attributes": {"class": "speech"}} if classed else {})}
+             for k in ("asr", "align", "diarize")]
+    n = node(peer, units, probe=probe)
+    n["kinds"] = ["polyasr"]
+    return n
+
+
+def test_a_classed_speech_node_is_warm_for_its_own_kind_when_its_unit_is_resident():
+    assert warm_for(speech_node("http://s", True), "polyasr") is True
+    assert warm_for(speech_node("http://s", False), "polyasr") is False
+
+
+def test_a_node_whose_units_all_say_not_resident_is_cold_even_without_class():
+    assert warm_for(speech_node("http://u", False, classed=False), "polyasr") is False
+
+
+def test_a_cold_unclassed_node_no_longer_outranks_a_nearer_cold_classed_one():
+    # 2026-12-04: a far, cold, unclassed facade was "unknown, so warm" and won every
+    # cn dictation over a near, cold, classed one.
+    r = rank(view(speech_node("http://far-unclassed", False, classed=False, probe=None),
+                  speech_node("http://near-classed", False, probe=20.0)), "polyasr", now=1000.0)
+    assert r["chosen"] == "http://near-classed", r["reason"]
