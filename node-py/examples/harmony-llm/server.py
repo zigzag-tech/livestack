@@ -1265,6 +1265,16 @@ register_pane_ask_runtime_installer(app, host_id=HOST_ID, device_id=DEVICE_ID_SE
 # So: reconcile against the processes we started, and tell the manager to drop
 # what is gone. Cheap (a poll of Popen.poll()), and it runs regardless of whether
 # anything is asking, because the wrong answer is what a planner reads.
+def _reap(name: str):
+    """Drop a unit whose engine is gone. Under `_gpu_call`, so the lock order is the one
+    every path keeps: node `_lock`, then the manager's `_guard`. The reaper used to call
+    `manager.request_evict` bare (guard, then `_lock` inside `_free`), the reverse of every
+    `_gpu_call`: xc-tower-ubuntu 2026-12-04, the reaper held the guard waiting for `_lock`
+    while an ensure held `_lock` waiting for the guard, and the node stopped answering
+    (`/livestack/capability` timing out) with its in-flight counts frozen for over an hour."""
+    return _gpu_call(lambda: manager.request_evict(name))
+
+
 def _reap_dead_units():
     while True:
         time.sleep(float(os.environ.get("HARMONY_LLM_REAP_SECONDS", "20")))
@@ -1280,10 +1290,7 @@ def _reap_dead_units():
                       flush=True)
                 _procs.pop(name, None)
                 try:
-                    # Keep lock order manager -> GPU, the same as `ensure`.
-                    # Taking `_lock` first here while an ensure holds the
-                    # manager guard and waits for `_lock` deadlocks both paths.
-                    manager.request_evict(name)
+                    _reap(name)
                 except Exception as e:            # never let the reaper die
                     # Print the TYPE too. This handler swallowed a NameError
                     # (`gpu_call` for `_gpu_call`) once every 20s for hours: the
