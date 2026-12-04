@@ -27,9 +27,11 @@ def test_each_layout_is_planned_with_its_own_measured_figure():
 
 
 def test_a_layout_measured_too_big_for_one_card_is_never_placed_on_one():
+    # Measured above what the card holds. (A one-card figure under the capacity is a
+    # measured footprint, activation inside, and charges no reserve: planner `reserve`.)
     small = Unit("s", {"vram_bytes": 20 * GB}, priority=30, max_devices=2,
                  per_device_min={"vram_bytes": 6 * GB},
-                 footprint_by_cards={1: {"vram_bytes": 24.5 * GB}})
+                 footprint_by_cards={1: {"vram_bytes": 26.0 * GB}})
     p = plan(WorldState(devices=(A,), units={"s": small}, now=1.0,
                         requests=(Request("r", "s", created_at=1.0),)))
     assert not p.of(Grant) and p.of(Defer)

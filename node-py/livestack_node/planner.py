@@ -648,7 +648,10 @@ class _World:
         units = [self.w.units[k] for k in self.resident[device_id]]
         if for_unit is not None and for_unit.kind not in self.resident[device_id]:
             units.append(for_unit)
-        declared = [u for u in units if not _measured(u)]
+        # A resident is measured for the layout it occupies (its span), the newcomer
+        # for one card (a split is planned against per-card budgets elsewhere).
+        declared = [u for u in units
+                    if not _measured(u, len(self.span_of(u.kind, device_id)) or 1)]
         if units and not declared:
             return {}
         if not units:
@@ -943,10 +946,11 @@ def _can_serve(unit: Unit, d: Device) -> bool:
 MEASURED_SOURCES = frozenset({"vllm-startup", "strata-startup", "allocator"})
 
 
-def _measured(unit: Unit) -> bool:
-    """Is the unit's figure measured, activation included? An engine's own report, or
-    a node's measured figure for a card layout (`footprint_by_cards`)."""
-    return unit.footprint_source in MEASURED_SOURCES or bool(unit.footprint_by_cards)
+def _measured(unit: Unit, cards: int = 1) -> bool:
+    """Is the unit's figure for this layout measured, activation included? An engine's
+    own report, or a node's measured figure for ``cards`` cards (`footprint_by_cards`)."""
+    return (unit.footprint_source in MEASURED_SOURCES
+            or bool((unit.footprint_by_cards or {}).get(cards)))
 
 
 def _admission_need(unit: Unit, cards: Optional[int] = None) -> Res:

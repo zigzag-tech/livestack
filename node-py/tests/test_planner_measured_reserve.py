@@ -155,3 +155,10 @@ def test_negative_control_without_the_room_it_still_makes_room():
     # slack: the room is not there, so the planner still frees it.
     p = plan(tower(upscaler(), measured_free=300_000_000))
     assert [e.kind for e in p.of(Evict)] == ["flash_next"], p.summary()
+
+
+def test_a_figure_for_another_layout_does_not_count_as_measured():
+    # FLUX measured split over 2 cards is still declared on 1: the reserve stays.
+    u = upscaler(footprint_by_cards={2: {"vram_bytes": 300_000_000}})
+    from livestack_node.planner import _measured
+    assert not _measured(u, 1) and _measured(u, 2)
