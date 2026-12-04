@@ -15,6 +15,9 @@ WorkingDirectory=%h/.local/share/harmony-speech-router/current/node-py/examples/
 ExecStart=%h/.local/share/harmony-speech-router/venv/bin/python router.py
 Restart=always
 RestartSec=5
+# A stop closes open connections after HARMONY_ROUTER_GRACEFUL_S (15 s, router.py); this bounds it.
+KillMode=mixed
+TimeoutStopSec=25
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

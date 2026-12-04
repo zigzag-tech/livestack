@@ -810,3 +810,15 @@ def test_models_lists_every_routable_unit_with_its_nodes_architecture(router, mo
     assert got["flash_next"]["architecture"]["input_modalities"] == ["text"]          # derived
     assert got["embed_multi"]["architecture"]["output_modalities"] == ["embedding"]
     assert got["inkling_mini"]["harmony"]["attributes"]["vision"] is True
+
+
+def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
+    # 2026-12-04: zz-tower2's router waited for keep-alive clients for minutes after a restart
+    # ("Waiting for connections to close") and cut histo's run; the unit allowed 600 s.
+    import re
+    cfg = router.server_config("127.0.0.1")
+    assert cfg.timeout_graceful_shutdown == router.GRACEFUL_S == 15.0
+    for unit in ("router/harmony-router.service", "speech-router/harmony-speech-router.service"):
+        text = (HERE / "systemd" / unit).read_text()
+        stop = float(re.search(r"^TimeoutStopSec=(\d+)", text, re.M).group(1))
+        assert router.GRACEFUL_S < stop <= router.GRACEFUL_S + 15, unit

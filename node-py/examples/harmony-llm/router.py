@@ -1171,12 +1171,25 @@ def bind_sockets(hosts: list[str], port: int) -> list[socket.socket]:
     return socks
 
 
+# How long a stopping router waits for open connections before it closes them. Unbounded,
+# uvicorn waits for every keep-alive client to hang up: zz-tower2's router sat in
+# "Waiting for connections to close" refusing new work for minutes after a restart on
+# 2026-12-04 (17:00 CST) and cut histo's v28 run. The unit's TimeoutStopSec sits just above.
+GRACEFUL_S = float(os.environ.get("HARMONY_ROUTER_GRACEFUL_S", "15"))
+
+
+def server_config(host=None):
+    import uvicorn
+    return uvicorn.Config(app, host=host or "127.0.0.1", port=PORT, server_header=False,
+                          timeout_graceful_shutdown=GRACEFUL_S)
+
+
 if __name__ == "__main__":
     import uvicorn
     print(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
           f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}", flush=True)
     _hosts = bind_hosts(BIND_HOST)
     if len(_hosts) == 1:
-        uvicorn.run(app, host=_hosts[0], port=PORT, server_header=False)
+        uvicorn.Server(server_config(_hosts[0])).run()
     else:
-        uvicorn.Server(uvicorn.Config(app, server_header=False)).run(sockets=bind_sockets(_hosts, PORT))
+        uvicorn.Server(server_config()).run(sockets=bind_sockets(_hosts, PORT))
