@@ -1556,6 +1556,20 @@ def build_app(broker: HostBroker):
             bases[named or base] = base.rstrip("/")
         for cand in [c for c in ranking["ranked"] if c["fits"]]:
             host = cand["host"]
+            if cand.get("weights_missing"):
+                # Its node serves the unit but its weights are not there (OpenSpec 3.3): have it
+                # fetch them from a host that has them, and place elsewhere meanwhile.
+                source = next(iter(cand.get("weights_from") or []), None)
+                body = {"from": source}
+                try:
+                    answer = (_start_fetch(unit_id, body) if host == broker.host_id
+                              else _post_json(f"{bases[host]}/harmony/units/{unit_id}/fetch", body))
+                    tried.append({"placed": False, "host": host, "fetching_from": source,
+                                  "fetch": answer})
+                except Exception as e:
+                    tried.append({"placed": False, "host": host,
+                                  "refusal": f"weights missing; fetch from {source} failed: {e}"[:200]})
+                continue
             body = {"owner": payload.get("owner"), "wait_s": payload.get("wait_s")}
             try:
                 answer = (place_here(unit_id, body) if bases.get(host, "") is None and host == broker.host_id
@@ -1603,12 +1617,36 @@ def build_app(broker: HostBroker):
         return {"dry_run": True, "unit": row, "ranked": ranked,
                 "unreachable": caps["unreachable"]}
 
+    def _weights_here():
+        """The weight cache's contents, for the advert (OpenSpec 3.2): every unit a node here
+        serves that declares its weights (a weights_path, or a Hugging Face model at a pinned
+        revision), with whether they are on this host now. The ranker reads it (3.3): a host
+        whose node serves the unit but lacks its weights is fetched to, from one that has them."""
+        from .weights import snapshot
+        out = []
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if not any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                continue
+            a = (r.get("identity") or {}).get("attributes") or {}
+            if isinstance(a.get("weights_path"), str):
+                root = _local_root(r, a["weights_path"])
+                key, present = f"path:{a['weights_path']}", bool(root and os.path.exists(root))
+            elif isinstance(a.get("model"), str) and "/" in a["model"] and a.get("revision"):
+                key = f"hf:{a['model']}@{a['revision']}"
+                present = snapshot(a["model"], a["revision"]) is not None
+            else:
+                continue
+            out.append({"unit_id": r["unit_id"], "names": r.get("names") or [], "weights": key,
+                        "present": present})
+        return out
+
     @app.get("/harmony/capacity")
     def capacity(scope: str = "host"):
         """What each host could take (READ-ONLY; fleet placement increment 2): cards with the
         ledger's placed/held/foreign/free, host RAM, engines, residents. `scope=fleet` adds
         every linked host broker's advert; nothing is placed from it."""
         mine = broker.capacity_advert()
+        mine["weights"] = _weights_here()
         if scope != "fleet":
             return mine
         adverts, unreachable = [mine], []
