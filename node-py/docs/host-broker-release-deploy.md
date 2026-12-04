@@ -389,3 +389,9 @@ Follow-up the same day (b25bcc74, 0007916a):
 - xc-tower-ubuntu polyasr (:8766/:8767, one facade) and xc-mac-studio polyasr (:8765, plist
   backup `io.zigzag.polyasr.plist.bak-before-main-061c9fdd-keepwarm-44109100`) moved to
   `main-061c9fdd-keepwarm-44109100`, restarted while idle.
+- Capacity-aware placement (325143e2, router c96f389d): facades publish device memory; a cold node
+  whose device cannot hold the unit (free + idle lower-priority residents) is filtered with the
+  numbers. Facades on zz-tower0, zz-joe, zz-leaky, zz-whitby and xc-tower-ubuntu moved to
+  `main-061c9fdd-keepwarm-devmem-325143e2` while idle (xc-mac-studio publishes no CUDA memory, so it
+  stays on the keep-warm release). fleetd's `-peerclose` release also carries eeb59ca6 (forwards
+  `device_busy`), so an exclusively leased card is filtered rather than held as the cold fallback.
