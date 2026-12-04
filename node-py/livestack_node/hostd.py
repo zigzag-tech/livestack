@@ -786,12 +786,24 @@ def build_app(broker: HostBroker):
                       # from an anonymous caller to LIFT an owner — it only
                       # annotates whichever owner the credential path resolved.
                       owner_asserted=bool(payload.get("owner_asserted")))
-        try:
-            wait_s = float(payload.get("wait_s", 0) or 0)
-        except (TypeError, ValueError):
-            raise HTTPException(400, "'wait_s' must be a number of seconds")
-        if not 0 <= wait_s <= ADMIT_WAIT_MAX_S:
-            raise HTTPException(400, f"'wait_s' must be between 0 and {ADMIT_WAIT_MAX_S:g}")
+        # How long the caller can wait, by any of the names Harmony accepts elsewhere
+        # (a facade reads `harmony_wait_s` and the `X-Harmony-Wait-S` header): the
+        # largest wins. 2026-12-04: histo's ASR admits sent `harmony_wait_s` 900 and the
+        # header, this read only `wait_s`, and every one was planned once and refused at
+        # once, so the waiter-fairness rule never weighed them against flash_next.
+        wait_s = 0.0
+        for name, raw in (("wait_s", payload.get("wait_s")),
+                          ("harmony_wait_s", payload.get("harmony_wait_s")),
+                          ("X-Harmony-Wait-S", http_request.headers.get("x-harmony-wait-s"))):
+            if raw is None or raw == "":
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"'{name}' must be a number of seconds")
+            if isinstance(raw, bool) or not 0 <= value <= ADMIT_WAIT_MAX_S:
+                raise HTTPException(400, f"'{name}' must be between 0 and {ADMIT_WAIT_MAX_S:g}")
+            wait_s = max(wait_s, value)
         exclusive = payload.get("exclusive_device", False)
         if type(exclusive) is not bool:
             raise HTTPException(400, "exclusive_device must be a boolean")
@@ -1689,6 +1701,17 @@ def build_app(broker: HostBroker):
             return broker.catalog.declare(payload, by=str(payload.get("by") or ""))
         except ValueError as e:
             raise HTTPException(400, str(e))
+
+    @app.delete("/harmony/units/{unit_id}")
+    def retire_unit(unit_id: str):
+        """Retire a unit from this host's catalog (stop the node serving it first). 2026-12-04:
+        the Real-ESRGAN upscaler on xc-tower-ubuntu had no callers and was retired; without
+        this its rows stayed and catalog_node regenerated its unit file."""
+        if broker.catalog is None:
+            raise HTTPException(409, "this broker keeps no unit catalog")
+        if not broker.catalog.retire(unit_id):
+            raise HTTPException(404, f"no unit {unit_id} in this catalog")
+        return {"retired": unit_id}
 
     @app.get("/harmony/units")
     def unit_catalog(scope: str = "host"):

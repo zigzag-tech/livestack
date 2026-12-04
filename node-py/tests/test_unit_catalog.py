@@ -204,3 +204,53 @@ def test_a_second_harmony_llm_node_on_a_host_gets_its_own_unit_file():
             cat.declare(d)
     files = host_files(cat.view(), "x")
     assert files == {"llm-units.json": a, "llm-units-8178.json": b}
+
+
+def test_a_retired_unit_leaves_the_catalog_and_its_unit_file_is_not_generated(tmp_path):
+    # 2026-12-04: the Real-ESRGAN upscaler on xc-tower-ubuntu had no callers; its declared row
+    # kept regenerating node-8218.json until it could be retired.
+    import pytest
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from livestack_node.catalog_node import host_files
+    from livestack_node.unit_catalog import declaration_from_config
+    from test_hostd_admit_wait import _Broker
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_peers, b.link_ms = "xc", [], {}
+    b.catalog = UnitCatalog(tmp_path / "catalog.json")
+    c = TestClient(hostd.build_app(b))
+    cfg = {"host_id": "xc", "node_id": "xc:8218", "kind": "imagegen", "port": 8218, "worker_port": 28218,
+           "argv": ["py", "-m", "w"], "cwd": "/w", "env": {}, "default_unit": "up",
+           "units": [{"kind": "up", "footprint": {"vram_bytes": 6e8},
+                      "attributes": {"class": "imagegen", "task": "upscale"}}]}
+    decl = {**declaration_from_config(cfg)[0], "host": "xc", "node": "http://xc:8218/livestack"}
+    uid = c.post("/harmony/units", json=decl).json()["unit_id"]
+    assert host_files(b.catalog.view(), "xc")
+    assert c.delete(f"/harmony/units/{uid}").json() == {"retired": uid}
+    assert c.get("/harmony/units").json()["units"] == []
+    assert not host_files(b.catalog.view(), "xc")
+    assert UnitCatalog(tmp_path / "catalog.json").rows == {}         # persisted
+    assert c.delete(f"/harmony/units/{uid}").status_code == 404
+
+
+def test_generation_refuses_a_unit_declared_exclusive_on_one_node_and_not_another():
+    # xc-tower-ubuntu 2026-12-04: flash_next's exclusive_device was removed from GPU0's node but
+    # not GPU1's; the broker's merge kept it exclusive and a 0.6 GB load evicted it.
+    import pytest
+    from livestack_node.catalog_node import CatalogConflict, host_files
+    from livestack_node.unit_catalog import declarations_from_llm_units
+    flash = {"name": "flash_next", "engine": "strata", "footprint_gb": 22,
+             "attributes": {"class": "llm", "model": "q"}}
+    cat = UnitCatalog()
+    for port, row in ((8188, {**flash, "exclusive_device": True}), (8178, flash)):
+        for d in declarations_from_llm_units([row], "xc", f"http://xc:{port}/livestack"):
+            cat.declare(d)
+    with pytest.raises(CatalogConflict) as e:
+        host_files(cat.view(), "xc")
+    assert "flash_next" in str(e.value) and "llm-units.json" in str(e.value) and "llm-units-8178.json" in str(e.value)
+    agreed = UnitCatalog()
+    for port in (8188, 8178):
+        for d in declarations_from_llm_units([flash], "xc", f"http://xc:{port}/livestack"):
+            agreed.declare(d)
+    assert set(host_files(agreed.view(), "xc")) == {"llm-units.json", "llm-units-8178.json"}

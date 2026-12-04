@@ -58,6 +58,7 @@ def test_identical_states_share_one_file_and_the_cap_evicts_oldest(tmp_path):
     h1, h2 = s.put(_world()), s.put(_world())
     assert h1 == h2 and len(os.listdir(tmp_path)) == 1
     small = SnapshotStore(str(tmp_path / "small"), max_bytes=1)
+    small.PRUNE_EVERY_S = 0           # prune on every write here: the cap is under test
     small.put(_world())
     other = WorldState(devices=_world().devices, units=_world().units, now=200.0)
     small.put(other)
@@ -133,3 +134,32 @@ def test_a_measured_figure_per_card_count_survives_and_replays_the_same_plan():
     back, _ = world_from_json(world_to_json(w))
     assert back.units["a"].footprint_by_cards == {1: {"vram_bytes": 2.1 * GB}}
     assert plan_signature(plan(back)) == plan_signature(plan(w))
+
+
+def _worlds(n):
+    return [WorldState(devices=_world().devices, units=_world().units, now=float(i)) for i in range(n)]
+
+
+def test_the_store_is_bounded_by_file_count_too(tmp_path):
+    # zz-joe 2026-12-04: 345,971 small snapshots stayed under the byte cap and were never pruned.
+    s = SnapshotStore(str(tmp_path), max_bytes=10**12, max_files=3)
+    s.PRUNE_EVERY_S = 0
+    for w in _worlds(6):
+        s.put(w)
+    assert len(os.listdir(tmp_path)) == 3
+
+
+def test_pruning_runs_at_most_once_a_minute_not_on_every_write(tmp_path, monkeypatch):
+    # A prune lists and stats every file inside the plan an /admit waits on; on zz-joe each
+    # admit spent over two minutes there.
+    s = SnapshotStore(str(tmp_path), max_bytes=10**12)
+    listed = []
+    real = os.listdir
+
+    def counting(path):
+        listed.append(path)
+        return real(path)
+    monkeypatch.setattr(os, "listdir", counting)
+    for w in _worlds(5):
+        s.put(w)
+    assert len(listed) == 1

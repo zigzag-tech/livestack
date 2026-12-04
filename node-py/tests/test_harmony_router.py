@@ -756,3 +756,13 @@ def test_router_answers_on_every_named_address_and_no_other(router):
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+def test_the_wait_header_sets_the_routers_budget_for_a_body_that_cannot_carry_one(router):
+    # 2026-12-04: a multipart transcription sent X-Harmony-Wait-S 900; the node honoured it, the
+    # router cut the request at its default budget.
+    assert router.header_wait_s("900") == 900.0
+    assert router.header_wait_s(None) == 0.0
+    for bad in ("soon", "-1", "3601", "nan"):
+        with pytest.raises(ValueError):
+            router.header_wait_s(bad)

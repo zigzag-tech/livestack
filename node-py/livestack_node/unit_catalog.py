@@ -174,6 +174,16 @@ class UnitCatalog:
             self._save()
             return dict(row)
 
+    def retire(self, uid: str) -> bool:
+        """Remove a unit from the catalog: no placement ranks it and no unit file is generated
+        from it. A node that still serves it lists it again on its next report, so stop the
+        node first. False when the catalog has no such unit."""
+        with self._lock:
+            if self.rows.pop(uid, None) is None:
+                return False
+            self._save()
+            return True
+
     def view(self) -> list:
         with self._lock:
             return sorted((dict(r) for r in self.rows.values()),
