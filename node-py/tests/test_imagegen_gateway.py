@@ -540,3 +540,34 @@ def test_a_cut_request_releases_its_leases_within_the_cap(setup, monkeypatch):
         "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503 and len(exits) == 1 and exits[0] - start < 10
+
+
+def _card_agnostic(call, ran_on):
+    """The fleet grants tower/gpu1; the node starts its worker on the cards its host broker
+    grants (device_candidates), which put the split's primary on another card."""
+    def wrapped(*args, **kwargs):
+        result = call(*args, **kwargs)
+        if args[2] == "/fleet":
+            result["hosts"]["tower"]["nodes"][0]["device_candidates"] = ["tower/gpu0", "tower/gpu1"]
+        if args[2] == "/v1/images/generations":
+            result["harmony"].update(device_id=ran_on[0], device_ids=list(ran_on))
+        return result
+    return wrapped
+
+
+def test_a_split_whose_primary_is_another_card_of_the_granted_node_is_served(setup):
+    # xc-tower-ubuntu 2026-12-04: a finished FLUX painting on both cards, primary card 1, was
+    # refused "worker result does not match the fleet grant" because the fleet grant named card 0.
+    config, _, call = setup
+    response = TestClient(create_app(config, call=_card_agnostic(call, ["tower/gpu0", "tower/gpu1"]))).post(
+        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        headers={"Authorization": "Bearer worker-secret"})
+    assert response.status_code == 200, response.text
+
+
+def test_a_worker_on_a_card_outside_the_granted_node_is_still_refused(setup):
+    config, _, call = setup
+    response = TestClient(create_app(config, call=_card_agnostic(call, ["elsewhere/gpu9"]))).post(
+        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        headers={"Authorization": "Bearer worker-secret"})
+    assert response.status_code == 503 and "does not match the fleet grant" in response.text
