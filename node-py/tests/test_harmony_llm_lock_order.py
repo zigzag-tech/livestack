@@ -78,3 +78,47 @@ def test_proxy_ensure_and_idle_sweep_do_not_deadlock(srv, monkeypatch):
         "the idle sweep and a proxied ensure deadlocked on _lock/_guard"
     srv._gpu_call(srv.manager.unload_now)
 
+
+
+def test_the_dead_unit_reaper_and_an_ensure_do_not_deadlock(srv, monkeypatch):
+    # xc-tower-ubuntu 2026-12-04: the reaper evicted a dead unit holding the manager guard
+    # and waited for `_lock` in `_free`; an ensure held `_lock` waiting for the guard.
+    def fake_load(name="", device=None, budget=None):
+        with srv._lock:
+            return object()
+
+    def fake_free(name=""):
+        with srv._lock:                          # exactly what the real _free does
+            return None
+    monkeypatch.setattr(srv, "_load", fake_load)
+    monkeypatch.setattr(srv, "_free", fake_free)
+    srv._gpu_call(lambda: srv.manager.ensure("llm_general"))   # resident, to be reaped
+
+    holder_has_lock = threading.Event()
+    reaper_started = threading.Event()
+    done = {}
+
+    def ensure_holding_lock():
+        def body():
+            holder_has_lock.set()
+            reaper_started.wait(2)
+            time.sleep(0.2)                      # let the reaper reach its first lock
+            return srv.manager.ensure("llm_general")
+        srv._gpu_call(body)
+        done["ensure"] = True
+
+    def reaper():
+        holder_has_lock.wait(2)
+        reaper_started.set()
+        srv._reap("llm_general")
+        done["reap"] = True
+
+    threads = [threading.Thread(target=ensure_holding_lock, daemon=True),
+               threading.Thread(target=reaper, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert done == {"ensure": True, "reap": True}, \
+        "the dead-unit reaper and an ensure deadlocked on _lock/_guard"
+    srv._gpu_call(srv.manager.unload_now)
