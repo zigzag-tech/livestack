@@ -17,6 +17,9 @@ def _no_waiting_between_retries(monkeypatch):
     monkeypatch.setattr(weights, "RETRY_S", 0.0)
     monkeypatch.setattr(weights, "RETRIES", 3)
 
+REV = "a" * 40
+
+
 def make_snapshot(hub: Path, model="org/m", rev="a" * 40, files=None):
     repo = hub / ("models--" + model.replace("/", "--"))
     (repo / "blobs").mkdir(parents=True)
@@ -396,7 +399,11 @@ def _healing_broker(tmp_path, monkeypatch, src_has):
     b.host_id, b.link_ms = "dst", {}
     b.link_peers = ["src=http://src:8799"]
     b.catalog = UnitCatalog()
-    b.catalog.observe([("m", Unit("m", {"vram_bytes": 1}, attributes={"class": "llm", "model": "org/m"}),
+    b.catalog.observe([("m", Unit("m", {"vram_bytes": 1},
+                                  attributes={"class": "llm", "model": "org/m", "revision": REV}),
+                        "dst", "http://dst:1/livestack"),
+                       ("ident", Unit("ident", {"vram_bytes": 1},
+                                      attributes={"class": "llm", "model": "org/identity-only"}),
                         "dst", "http://dst:1/livestack")])
     asked = []
 
@@ -404,7 +411,7 @@ def _healing_broker(tmp_path, monkeypatch, src_has):
         if "manifest" in url:
             if not src_has:
                 raise OSError("404")
-            return weights.manifest("org/m", None, src)
+            return weights.manifest("org/m", REV, src)
         return {"host": "src", "units": b.catalog.view()}
     monkeypatch.setattr(hostd, "_http_json", http_json)
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30: asked.append((url, body)) or {})
@@ -421,18 +428,19 @@ def test_a_served_units_missing_weights_are_fetched_again_from_a_peer_that_has_t
     app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=True)
     started = app.state.heal_missing()
     assert started and started[0][:2] == ("org/m", "http://src:8799") and started[0][2] is True
-    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
+    uid = next(u["unit_id"] for u in c.get("/harmony/units").json()["units"]
+               if u["identity"]["attributes"]["model"] == "org/m")
     for _ in range(100):
         state = c.get(f"/harmony/units/{uid}/fetch").json()
         if state["state"] != "running":
             break
         time.sleep(0.02)
-    assert state["state"] == "done" and weights.snapshot("org/m", None) is not None
+    assert state["state"] == "done" and weights.snapshot("org/m", REV) is not None
     assert app.state.heal_missing() == [] and asked == []
 
 
 def test_when_no_peer_has_them_a_peer_is_asked_to_stage_them_with_its_own_credential(tmp_path, monkeypatch):
     app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=False)
     assert app.state.heal_missing() == [("org/m", "http://src:8799", "staging")]
-    assert asked == [("http://src:8799/harmony/weights/stage", {"model": "org/m", "revision": None})]
+    assert asked == [("http://src:8799/harmony/weights/stage", {"model": "org/m", "revision": REV})]
     assert app.state.heal_missing() == []              # asked once; fetched when it appears

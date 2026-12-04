@@ -1354,6 +1354,11 @@ def build_app(broker: HostBroker):
             model, revision = a.get("model"), a.get("revision")
             if not isinstance(model, str) or "/" not in model or isinstance(a.get("weights_path"), str):
                 continue
+            if not revision:
+                # A model id with no pinned revision names what a unit IS, not what it loads:
+                # inkling_mini says thinkingmachines/Inkling-2-Mini and loads a local gguf. Staging
+                # that repo would pull tens of GB nobody uses. Only a pinned revision is fetched.
+                continue
             uid = r["unit_id"]
             job = fetch_jobs.jobs.get(uid)
             if snapshot(model, revision) is not None:
