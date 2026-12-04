@@ -19,12 +19,3 @@ For demand no resident unit serves, the fleet broker SHALL rank qualifying hosts
 
 - **WHEN** the best-ranked host's ledger cannot reserve the unit's footprint within the budget
 - **THEN** that host refuses with a reason and the fleet broker sends the intent to the next host, recording both
-
-### Requirement: Weights are fetched on demand
-
-A host broker SHALL fetch a placed unit's weights from the content store into a bounded, content-addressed cache before it reserves cards for the load. A fetch failure SHALL be a refusal with a reason.
-
-#### Scenario: Cached weights cost no fetch
-
-- **WHEN** two hosts qualify and one already holds the weights
-- **THEN** that host's fetch cost is zero in the ranking
