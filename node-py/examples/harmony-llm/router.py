@@ -533,6 +533,71 @@ async def audio_warm(request: Request):
                         headers={"x-request-id": rid})
 
 
+# The classes this router routes by `require:` (chat, completions, classifier, embeddings).
+MODEL_CLASSES = {"llm", "embed"}
+
+
+def _derived_architecture(attrs: dict) -> dict:
+    """What a unit takes and gives, from its declared attributes, for a unit whose node did
+    not list it in its own /v1/models."""
+    if attrs.get("class") == "embed":
+        return {"input_modalities": ["text"], "output_modalities": ["embedding"]}
+    return {"input_modalities": ["text", "image"] if attrs.get("vision") else ["text"],
+            "output_modalities": ["text"]}
+
+
+def _model_units(view: dict) -> "dict[str, list]":
+    """unit kind -> [(node base, attributes)] for every fresh node in the view serving an
+    llm or embed unit."""
+    out: "dict[str, list]" = {}
+    for host in (view.get("hosts") or {}).values():
+        for node in (host or {}).get("nodes") or []:
+            if node.get("state") != "fresh":
+                continue
+            base = str(node.get("peer") or node.get("base") or "").removesuffix("/livestack")
+            if not base.startswith("http"):
+                continue
+            for u in node.get("units") or []:
+                attrs = (u or {}).get("attributes") or {}
+                if isinstance(u, dict) and u.get("kind") and attrs.get("class") in MODEL_CLASSES:
+                    out.setdefault(u["kind"], []).append((base, attrs))
+    return out
+
+
+@app.get("/v1/models")
+async def models(request: Request):
+    """The units this router can route to, merged across the fleet: each node's own
+    /v1/models entry (its `architecture`, e.g. input_modalities) where the node lists the
+    unit, else one derived from the unit's attributes. Callers list models before choosing
+    one (histo checks `architecture.input_modalities` for image), so a router that 404'd
+    here could not stand in for a node."""
+    import asyncio
+    units = _model_units(_view())
+    bases = sorted({b for rows in units.values() for b, _ in rows})
+    headers = {k: v for k, v in request.headers.items()
+               if k.lower() in {"authorization", "x-harmony-owner", "x-request-id"}}
+
+    async def listed(base):
+        try:
+            r = await _upstream().get(f"{base}/v1/models", headers=headers, timeout=5.0)
+            return (r.json().get("data") or []) if r.status_code == 200 else []
+        except Exception:
+            return []
+    published: "dict[str, dict]" = {}
+    for rows in await asyncio.gather(*(listed(b) for b in bases)):
+        for m in rows:
+            if isinstance(m, dict) and m.get("id") in units and m["id"] not in published:
+                published[m["id"]] = m
+    data = []
+    for kind in sorted(units):
+        attrs = units[kind][0][1]
+        entry = dict(published.get(kind) or {"id": kind, "object": "model", "owned_by": "harmony",
+                                              "architecture": _derived_architecture(attrs)})
+        entry["harmony"] = {"attributes": attrs}
+        data.append(entry)
+    return {"object": "list", "data": data}
+
+
 @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
 async def proxy(path: str, request: Request):
     # PER-ACCOUNT ISOLATION. Nothing in this process is keyed by, or shared

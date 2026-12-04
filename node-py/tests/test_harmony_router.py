@@ -766,3 +766,47 @@ def test_the_wait_header_sets_the_routers_budget_for_a_body_that_cannot_carry_on
     for bad in ("soon", "-1", "3601", "nan"):
         with pytest.raises(ValueError):
             router.header_wait_s(bad)
+
+
+def test_models_lists_every_routable_unit_with_its_nodes_architecture(router, monkeypatch):
+    # histo lists /v1/models before choosing a model (architecture.input_modalities for image);
+    # the router 404'd it as "served by specific nodes" (2026-12-04).
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            out = json.dumps({"object": "list", "data": [
+                {"id": "inkling_mini", "object": "model",
+                 "architecture": {"input_modalities": ["text", "image", "video"],
+                                  "output_modalities": ["text"]}}]}).encode()
+            self.send_response(200 if self.path == "/v1/models" else 404)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    view = {"generated_at": time.time(), "hosts": {"h": {"nodes": [
+        {"peer": f"{base}/livestack", "state": "fresh", "units": [
+            {"kind": "inkling_mini", "attributes": {"class": "llm", "vision": True}},
+            {"kind": "flash_next", "attributes": {"class": "llm"}},
+            {"kind": "embed_multi", "attributes": {"class": "embed"}},
+            {"kind": "asr", "attributes": {"class": "speech"}}]},
+        {"peer": "http://stale.invalid/livestack", "state": "stale", "units": [
+            {"kind": "gone", "attributes": {"class": "llm"}}]}]}}}
+    monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+    monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+    from fastapi.testclient import TestClient
+    try:
+        r = TestClient(router.app).get("/v1/models")
+    finally:
+        srv.shutdown()
+    assert r.status_code == 200
+    got = {m["id"]: m for m in r.json()["data"]}
+    assert set(got) == {"inkling_mini", "flash_next", "embed_multi"}     # no speech, no stale node
+    assert got["inkling_mini"]["architecture"]["input_modalities"] == ["text", "image", "video"]
+    assert got["flash_next"]["architecture"]["input_modalities"] == ["text"]          # derived
+    assert got["embed_multi"]["architecture"]["output_modalities"] == ["embedding"]
+    assert got["inkling_mini"]["harmony"]["attributes"]["vision"] is True
