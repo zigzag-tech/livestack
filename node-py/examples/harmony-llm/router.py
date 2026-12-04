@@ -795,6 +795,7 @@ async def ws_transcribe(ws: WebSocket):
     replayable = True
     sent_bytes = 0
     committed = acked = False
+    max_ack = -1             # highest ackSeq forwarded to the client
     attempts: list = []
     tried: list = []
     t_first = t_partial = None
@@ -946,9 +947,25 @@ async def ws_transcribe(ws: WebSocket):
                             acked = acked or typ in ("started", "resumed")
                             if owe_warming and acked:
                                 await send_warming(owe_warming)
+                        elif typ == "ack":
+                            # An ack is NOT admission: a process-node facade acks audio into
+                            # its resume cache while it is still asking for a device, and may
+                            # then refuse (1013). Committing here ended such sessions as
+                            # `upstream_closed_after_commit` instead of re-placing them (cn,
+                            # 2026-12-03: the phone saw "no engine reachable"). The replay
+                            # buffer still holds the audio, so forward the ack (the client's
+                            # window must move) but only ever forward a higher one, so acks
+                            # stay monotonic when a re-placed node acks the replay again.
+                            try:
+                                seq = int(json.loads(clean).get("ackSeq"))
+                            except Exception:
+                                seq = None
+                            if seq is not None and seq > max_ack:
+                                max_ack = seq
+                                await ws.send_text(clean)
                         else:
                             if not committed:
-                                committed = True        # an ack / partial means the node admitted and is working
+                                committed = True        # a partial/final means the node admitted and is working
                                 sent.clear()
                             if t_partial is None and typ in ("partial", "final"):
                                 t_partial = round((time.time() - t0) * 1000, 1)
