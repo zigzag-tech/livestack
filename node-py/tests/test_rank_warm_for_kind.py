@@ -161,3 +161,14 @@ def test_no_memory_measurement_is_no_opinion():
     n = capacity_node("http://unmeasured", 0.0)
     n.pop("device_mem")
     assert rank(view(n), "polyasr", now=1000.0)["chosen"] == "http://unmeasured"
+
+
+def test_a_node_publishing_device_memory_as_byte_counts_is_ranked_not_crashed():
+    # harmony-llm publishes {"capacity": n, "free": n} (bytes), process nodes a dict per
+    # dimension. 2026-12-04: the na router raised on its first LLM route (dict-only read).
+    full = capacity_node("http://near-full", 1.3, probe=5.0)
+    full["device_mem"] = {"capacity": 24e9, "free": 1.3e9}
+    roomy = capacity_node("http://far-roomy", 20.0, probe=200.0, device="dev-b")
+    roomy["device_mem"] = {"capacity": 24e9, "free": 20e9}
+    r = rank(view(full, roomy), "polyasr", now=1000.0)
+    assert r["chosen"] == "http://far-roomy", r["reason"]

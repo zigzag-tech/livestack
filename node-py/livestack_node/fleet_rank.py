@@ -224,8 +224,12 @@ def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
     No measurement, or the unit already resident, is no opinion (None): a guess
     must never remove a candidate.
     """
-    free = ((node.get("device_mem") or {}).get("free") or {}).get("vram_bytes")
-    if not isinstance(free, (int, float)):
+    free = (node.get("device_mem") or {}).get("free")
+    # A process node publishes {"vram_bytes": n}; harmony-llm publishes the byte count
+    # itself (2026-12-04: a dict-only read raised on every LLM route through a router).
+    if isinstance(free, dict):
+        free = free.get("vram_bytes")
+    if isinstance(free, bool) or not isinstance(free, (int, float)):
         return None
     units = [u for u in node.get("units") or [] if isinstance(u, dict)]
     serving = [u for u in units
