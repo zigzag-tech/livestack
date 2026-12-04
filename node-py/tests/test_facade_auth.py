@@ -144,6 +144,12 @@ def test_with_no_node_tokens_nothing_changes(open_app):
     r = client.post("/livestack/lease", json={"kind": "diarize", "owner_id": "o"})
     assert r.status_code == 200
     assert "diarize" in manager.resident
+    # An accepted lease protects its unit from eviction (409, coordinator
+    # ActiveConsumerLeaseError); release it first, still with no credential.
+    assert client.post("/livestack/model/evict",
+                       json={"unit": "diarize"}).status_code == 409
+    lease_id = r.json()["lease_id"]
+    assert client.post(f"/livestack/lease/{lease_id}/release").status_code == 200
     assert client.post("/livestack/model/evict",
                        json={"unit": "diarize"}).status_code == 200
     assert "diarize" not in manager.resident
