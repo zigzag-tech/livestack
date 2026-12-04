@@ -1702,6 +1702,17 @@ def build_app(broker: HostBroker):
         except ValueError as e:
             raise HTTPException(400, str(e))
 
+    @app.delete("/harmony/units/{unit_id}")
+    def retire_unit(unit_id: str):
+        """Retire a unit from this host's catalog (stop the node serving it first). 2026-12-04:
+        the Real-ESRGAN upscaler on xc-tower-ubuntu had no callers and was retired; without
+        this its rows stayed and catalog_node regenerated its unit file."""
+        if broker.catalog is None:
+            raise HTTPException(409, "this broker keeps no unit catalog")
+        if not broker.catalog.retire(unit_id):
+            raise HTTPException(404, f"no unit {unit_id} in this catalog")
+        return {"retired": unit_id}
+
     @app.get("/harmony/units")
     def unit_catalog(scope: str = "host"):
         """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
