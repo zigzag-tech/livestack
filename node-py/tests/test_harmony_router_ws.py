@@ -78,6 +78,12 @@ class FakeNode:
                     await asyncio.sleep(0.1)
                     await ws.close(code=1013, reason="Harmony inference unavailable; retry")
                     return
+                elif isinstance(m, bytes) and self.mode == "final_then_1013":
+                    await ws.send(json.dumps({"type": "final", "sessionId": "s", "stopId": "x", "text": "t",
+                                              "recognizedThroughSeq": 0}))
+                    await ws.send(json.dumps({"type": "done", "sessionId": "s", "stopId": "x"}))
+                    await ws.close(code=1013, reason="Harmony inference unavailable: ConnectionClosedError")
+                    return
                 elif isinstance(m, bytes) and self.mode == "errlate":
                     await ws.send(json.dumps({"type": "partial", "text": "x"}))
                     await ws.send(json.dumps({"type": "error", "error": "engine ENGINE-ID-7f3a on gpu-host-secret.internal OOM"}))
@@ -442,3 +448,30 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
     assert refused[0]["cause_code"] == "device_busy" and "grant" in refused[0]["cause"]
     served = [r for r in rows if r.get("outcome") == "ok" and r.get("http_status") == 101]
     assert served and all(r["cause"] is None and r["cause_code"] is None for r in served)
+
+
+def test_a_close_after_the_final_is_a_served_session_not_a_refusal(world, router, monkeypatch):
+    rows = []
+    monkeypatch.setattr(router.ROUTES, "record", lambda **row: rows.append(row))
+    url, (node,) = world(("final_then_1013", {"in_flight": 0}))
+
+    async def go():
+        out = []
+        async with connect(url) as ws:
+            await ws.send(START)
+            out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
+            await ws.send(b"\x00" * 64)
+            try:
+                while True:
+                    out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
+            except Exception:
+                pass
+            return out, ws.close_code
+    frames, code = Loop().run(go())
+    assert [f["type"] for f in frames][-2:] == ["final", "done"]
+    assert "error" not in [f["type"] for f in frames]
+    assert code == 1000
+    deadline = time.time() + 3
+    while not rows and time.time() < deadline:
+        time.sleep(0.05)
+    assert rows and rows[-1]["outcome"] == "ok", rows

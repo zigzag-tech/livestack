@@ -796,6 +796,7 @@ async def ws_transcribe(ws: WebSocket):
     sent_bytes = 0
     committed = acked = False
     max_ack = -1             # highest ackSeq forwarded to the client
+    got_final = False        # a final/done reached the client: the session was served
     attempts: list = []
     tried: list = []
     t_first = t_partial = None
@@ -905,6 +906,17 @@ async def ws_transcribe(ws: WebSocket):
                         try:
                             msg = t_up.result()
                         except websockets.ConnectionClosed as e:
+                            if committed and got_final:
+                                # The session already delivered its final: whatever close
+                                # follows (a facade's 1013 when its worker hangs up after
+                                # `done`) ends a served session, not a refused one. Logged as
+                                # refused before 2026-12-04, which hid successes in the ledger.
+                                try:
+                                    await ws.close(code=1000)
+                                except Exception:
+                                    pass
+                                t_client.cancel()
+                                return
                             if committed:
                                 up_code = e.rcvd.code if e.rcvd else 1011
                                 if up_code not in (1000, 1001):
@@ -967,6 +979,7 @@ async def ws_transcribe(ws: WebSocket):
                             if not committed:
                                 committed = True        # a partial/final means the node admitted and is working
                                 sent.clear()
+                            got_final = got_final or typ in ("final", "done")
                             if t_partial is None and typ in ("partial", "final"):
                                 t_partial = round((time.time() - t0) * 1000, 1)
                             await ws.send_text(clean)
