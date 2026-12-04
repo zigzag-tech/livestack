@@ -1405,8 +1405,13 @@ class ProcessNode:
                     # so it is not a "cold" candidate.
                     **({'device_busy':busy} if busy else {}),
                     inventory={'voice':sorted(self.voices())} if self.config['kind']=='polytts' else self.config.get('inventory',{}),
+                    # The device's measured memory (`device_mem` in the fleet view): a
+                    # ranker can see that a cold unit cannot fit there now instead of
+                    # learning it from a refused session.
                     load={'in_flight':self.active,'in_flight_source':'server',
-                          'resident_units':len(self.resident)},worker=report['worker'])
+                          'resident_units':len(self.resident),
+                          **({'device':report['device_mem']} if report.get('device_mem') else {})},
+                    worker=report['worker'])
 
     async def close(self):
         if self._closed:return
