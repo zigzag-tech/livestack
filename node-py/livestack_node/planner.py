@@ -636,16 +636,27 @@ class _World:
         would evict it outright.
 
         So the reserve is waived when every unit in play (the residents, plus
-        the one being placed) has a measured footprint. One declared unit
-        brings it back, whole: the reserve protects that unit's unmodelled
-        activation, and it is not divisible by unit."""
+        the one being placed) has a measured footprint: an engine's own report
+        (`MEASURED_SOURCES`) or a figure a node measured for a card layout
+        (`footprint_by_cards`, the peak of real loads). A declared unit brings
+        it back, but never more than the declared footprints in play: their
+        unmodelled activation is taken as at most their weights again. On
+        xc-tower-ubuntu (2026-12-04) the whole 2 GB reserve, brought back by a
+        0.6 GB Real-ESRGAN unit, evicted a measured 21.9 GiB flash_next from a
+        card that had 1.44 GB measured free; the upscaler then held 0.36 GB."""
         d = self.devices[device_id]
         units = [self.w.units[k] for k in self.resident[device_id]]
         if for_unit is not None and for_unit.kind not in self.resident[device_id]:
             units.append(for_unit)
-        if units and all(u.footprint_source in MEASURED_SOURCES for u in units):
+        declared = [u for u in units if not _measured(u)]
+        if units and not declared:
             return {}
-        return dict(d.reserved)
+        if not units:
+            return dict(d.reserved)
+        cap: Dict[str, float] = {}
+        for u in declared:
+            cap = _add(cap, _device_dims(u.footprint))
+        return {k: min(v, cap.get(k, 0.0)) for k, v in d.reserved.items()}
 
     def free(self, device_id: str, for_unit: Optional[Unit] = None) -> Dict[str, float]:
         """Free capacity on the device AND on its host pool. Pass `for_unit` when
@@ -930,6 +941,12 @@ def _can_serve(unit: Unit, d: Device) -> bool:
 # "allocator-resident" — resident measured, no op yet — is NOT here: its
 # activation is still unmodelled, so the reserve still covers it.
 MEASURED_SOURCES = frozenset({"vllm-startup", "strata-startup", "allocator"})
+
+
+def _measured(unit: Unit) -> bool:
+    """Is the unit's figure measured, activation included? An engine's own report, or
+    a node's measured figure for a card layout (`footprint_by_cards`)."""
+    return unit.footprint_source in MEASURED_SOURCES or bool(unit.footprint_by_cards)
 
 
 def _admission_need(unit: Unit, cards: Optional[int] = None) -> Res:
