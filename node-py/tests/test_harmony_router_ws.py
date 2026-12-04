@@ -70,6 +70,14 @@ class FakeNode:
                         await ws.send(json.dumps({"type": "error", "error": "Harmony did not grant this device: held by image"}))
                         await ws.close(code=1013, reason="busy")
                         return
+                elif isinstance(m, bytes) and self.mode == "ack_then_refuse":
+                    # A process-node facade reads while it admits: it acks the audio into
+                    # its resume cache, then the admission is refused (the device is full)
+                    # and it closes 1013. Seen 2026-12-03/04 on zz-tower0.
+                    await ws.send(json.dumps({"type": "ack", "protocol": 1, "sessionId": "s", "ackSeq": 0}))
+                    await asyncio.sleep(0.1)
+                    await ws.close(code=1013, reason="Harmony inference unavailable; retry")
+                    return
                 elif isinstance(m, bytes) and self.mode == "errlate":
                     await ws.send(json.dumps({"type": "partial", "text": "x"}))
                     await ws.send(json.dumps({"type": "error", "error": "engine ENGINE-ID-7f3a on gpu-host-secret.internal OOM"}))
@@ -165,6 +173,21 @@ def test_a_session_refused_after_its_ack_fails_over_and_the_audio_is_replayed(wo
     assert types.count("started") == 1                     # the second node's ack was swallowed
     assert busy.starts == 1 and ok.starts == 1
     assert ok.got[1] == b"\x00" * 64                         # audio replayed to the node that served it
+
+
+def test_an_ack_is_not_admission_so_a_refusal_after_it_fails_over_with_the_audio(world):
+    # Before 2026-12-04 the router committed on the first ack, so a facade that acked
+    # while admitting and was then refused ended the session ("upstream closed after
+    # commit"): the phone saw its stream drop and called the engine offline.
+    url, (refusing, ok) = world(("ack_then_refuse", {"in_flight": 0}), ("ok", {"in_flight": 1}))
+    lp = Loop()
+    frames = lp.run(_dictate(url))
+    types = [f["type"] for f in frames]
+    assert "partial" in types and "error" not in types and "closed" not in types, frames
+    assert refusing.starts == 1 and ok.starts == 1
+    assert ok.got[1] == b"\x00" * 64                        # the acked audio was replayed
+    acks = [f["ackSeq"] for f in frames if f["type"] == "ack"]
+    assert acks == sorted(set(acks)), acks                  # acks stay monotonic across the failover
 
 
 def test_every_provider_refusing_ends_in_a_generic_error_frame_and_the_log_names_each_try(world, capfd):

@@ -9,6 +9,7 @@ No accelerator library is imported by this process.
 from __future__ import annotations
 
 import asyncio
+import collections
 from contextlib import asynccontextmanager
 import copy
 import hashlib
@@ -522,6 +523,10 @@ class ProcessNode:
         # Monotonic end of the last REAL served session since the worker started
         # (None until one ends). Drives the adaptive keep-warm window.
         self.last_served = None
+        # Gaps (s) between consecutive served sessions, kept across worker stops: the
+        # observed request pattern the adaptive keep-warm window is derived from.
+        self.use_gaps = collections.deque(maxlen=16)
+        self.last_session_end = None
         # Seconds the last admission that had to start the worker took; the
         # estimate clients are shown while the next cold start is in progress.
         self.last_warm_s = None
@@ -1014,8 +1019,8 @@ class ProcessNode:
     def keep_warm_window(self):
         """Seconds a worker may sit idle before the sweep stops it.
 
-        `idle_seconds` (default 60) is the floor and, by itself, the whole
-        policy. `keep_warm_after_use_s` (default 0 = off) lengthens the window
+        `idle_seconds` (default 60) is the floor. `keep_warm_after_use_s`
+        (unset = adaptive, `observed_return_s`; 0 = off) lengthens the window
         only for a worker that has served a real session since it started, so
         a person who just dictated is not charged a cold start for pausing,
         while a worker warmed speculatively (a probe, a login-time open) is
@@ -1024,10 +1029,33 @@ class ProcessNode:
         still yields to a real demand for the device.
         """
         floor = self.config.get('idle_seconds', 60)
-        after_use = self.config.get('keep_warm_after_use_s', 0)
-        if not after_use or self.last_served is None:
+        cap = self.config.get('keep_warm_max_s', 900)
+        if self.last_served is None:
             return floor
-        return max(floor, min(after_use, self.config.get('keep_warm_max_s', 900)))
+        after_use = self.config.get('keep_warm_after_use_s')
+        if after_use is None:
+            after_use = self.observed_return_s(cap)
+        if not after_use:
+            return floor
+        return max(floor, min(after_use, cap))
+
+    def observed_return_s(self, cap):
+        """The adaptive default when `keep_warm_after_use_s` is unset: how long this
+        node's users have taken to come back, from the gaps between its served
+        sessions. The window covers three returns in four (p75) when that fits
+        under `keep_warm_max_s`; a sparser pattern (or fewer than three gaps
+        seen) keeps the floor, since staying warm would rarely meet the next
+        request. Set `keep_warm_after_use_s` to 0 to turn it off.
+
+        Why: cn dictation, 2026-12-03. Requests came minutes apart, the 60 s
+        floor evicted Qwen3-ASR between nearly every one of them, and each
+        dictation paid a cold load (the phone showed the engine as offline
+        while it loaded)."""
+        gaps = sorted(self.use_gaps)
+        if len(gaps) < 3:
+            return 0
+        p75 = gaps[min(len(gaps) - 1, (3 * len(gaps)) // 4)]
+        return p75 if p75 <= cap else 0
 
     def _broker_headers(self):
         headers = {}
@@ -1219,7 +1247,10 @@ class ProcessNode:
         # `used=False` (a read through `attach`) does not count as use: a poll must not keep
         # an idle unit resident.
         if self.holds.pop(token, None) is not None and used:
-            self.last_used = self.last_served = time.monotonic()
+            now = time.monotonic()
+            if self.last_session_end is not None:
+                self.use_gaps.append(now - self.last_session_end)
+            self.last_used = self.last_served = self.last_session_end = now
 
     def voices(self):
         directory = self.config.get('voices_dir')

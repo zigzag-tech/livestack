@@ -1018,7 +1018,17 @@ class HostBroker:
         # registration (`RosterFull`) must not leave a peer object behind that is
         # probed and planned without a roster row.
         new_peer = make_peer(key) if existing is None else None
-        rec = self.roster.register(key, **meta)
+        try:
+            rec = self.roster.register(key, **meta)
+        except BaseException:
+            # A refused announce (`RosterFull`) must not leave the object it built
+            # running: a MeshPeer owns a loop thread, an epoll fd and a socketpair,
+            # and a mesh node re-announces every heartbeat. xc-tower-ubuntu fleetd,
+            # 2026-12-04: 338 such loops exhausted its 1024 fds, `/fleet` stopped
+            # answering, and the speech router refused every dictation.
+            if new_peer is not None:
+                self._close_peer(new_peer)
+            raise
         if new_peer is not None:
             self.peers.append(new_peer)
         return {"peer": key, "source": rec.source,
@@ -1040,9 +1050,24 @@ class HostBroker:
                       f"({row.get('source', '?')}, unseen {row.get('unseen_seconds', '?')}s)")
         return gone
 
+    def _close_peer(self, peer) -> None:
+        """Release what a dropped peer object holds (a MeshPeer's loop thread and
+        its fds). A RestPeer holds nothing and has no `close`. A failing close is
+        logged, never raised: the peer is already out of the roster."""
+        close = getattr(peer, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception as exc:
+            self._log(f"[membership] closing dropped peer {peer_key(peer)} failed: {exc}")
+
     def _forget_peer(self, key: str) -> None:
         """Drop everything kept per peer once the roster has let it go — by a
         prune, or by yielding its slot to a newcomer (`PeerRoster`)."""
+        for p in self.peers:
+            if peer_key(p) == key:
+                self._close_peer(p)
         self.peers = [p for p in self.peers if peer_key(p) != key]
         self._last_probe_error.pop(key, None)
         self._probe_degradation.pop(key, None)

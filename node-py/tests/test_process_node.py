@@ -573,6 +573,26 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         await self.node.sweep()
         self.assertIsNone(self.node.process,'and is still released after the window')
 
+    async def test_unset_keep_warm_adapts_to_how_soon_users_come_back(self):
+        self.node.config.update(idle_seconds=60,keep_warm_max_s=900)
+        self.node.last_served=__import__('time').monotonic()
+        self.assertEqual(self.node.keep_warm_window(),60,'no history: the floor')
+        self.node.use_gaps.extend([150,200,240,400])      # dictations minutes apart
+        self.assertEqual(self.node.keep_warm_window(),400,'p75 of the returns')
+        self.node.use_gaps.clear(); self.node.use_gaps.extend([1800,3600,7200])
+        self.assertEqual(self.node.keep_warm_window(),60,'a sparse pattern keeps the floor')
+        self.node.use_gaps.clear(); self.node.use_gaps.extend([150,200,240])
+        self.node.config.update(keep_warm_after_use_s=0)
+        self.assertEqual(self.node.keep_warm_window(),60,'0 turns it off')
+
+    async def test_served_sessions_record_the_gaps_between_them(self):
+        for i in range(3):
+            self.node.holds[f't{i}']=object()
+            self.node.finish(f't{i}')
+        self.node.holds['poll']=object()
+        self.node.finish('poll',used=False)                 # a read is not a return
+        self.assertEqual(len(self.node.use_gaps),2)
+
     async def test_keep_warm_is_capped_and_never_below_the_floor(self):
         self.node.config.update(keep_warm_after_use_s=10**6,keep_warm_max_s=120)
         self.node.last_served=1.0
