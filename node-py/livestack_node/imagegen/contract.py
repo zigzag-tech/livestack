@@ -225,7 +225,8 @@ def resolve_worker(view: dict, grant: dict, requirements: dict) -> dict:
                 continue
             for unit in node.get("units", []):
                 if unit["kind"] == grant["kind"] and satisfies(unit.get("attributes", {}), requirements):
-                    matches.append({"host": host, "peer": node["peer"], "unit": unit})
+                    matches.append({"host": host, "peer": node["peer"], "unit": unit,
+                                    "cards": list(cards)})
     if len(matches) != 1:
         raise RuntimeError(f"grant resolved to {len(matches)} fresh workers; refusing ambiguous routing")
     return matches[0]

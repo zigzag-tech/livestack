@@ -330,7 +330,15 @@ def create_app(config=None, call=json_call):
                               "releasing device leases", flush=True)
                     raise
                 actual = result.get("harmony", {})
-                if actual.get("unit") != grant["kind"] or actual.get("device_id") != grant["device_id"]:
+                # The worker ran this unit on cards of the node the grant resolved to. A node that
+                # starts its worker on the cards its host broker grants (device_candidates) may name
+                # another of them primary than the fleet's plan did: xc-tower-ubuntu 2026-12-04, a
+                # finished FLUX painting split across both cards was refused because its primary was
+                # card 1 and the fleet grant named card 0.
+                ran_on = actual.get("device_ids") or [actual.get("device_id")]
+                cards = target.get("cards") or [grant["device_id"]]
+                if (actual.get("unit") != grant["kind"] or actual.get("device_id") not in cards
+                        or any(d not in cards for d in ran_on)):
                     raise RuntimeError("worker result does not match the fleet grant")
                 if lease_ids and actual.get("device_leases") != [
                         {"lease_id": value, "device_id": device}
