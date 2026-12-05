@@ -322,6 +322,17 @@ def _principal(request: Request):
         return None
 
 
+
+def _with_default_llm(path: str, body):
+    """Resolve the router's local alias into a need that survives forwarding."""
+    model = os.environ.get("HARMONY_ROUTER_DEFAULT_LLM", "").strip()
+    if (model and path in {"chat/completions", "completions", "classifier"}
+            and isinstance(body, dict) and body.get("model") in (None, "", "local")
+            and not body.get("harmony_requires")):
+        return {**body, "model": f"require:class=llm,model={model}"}
+    return body
+
+
 def _plan(path: str, body):
     """(requirement, prefer, kind) for a request."""
     if path in SPEECH_PATHS:
@@ -393,6 +404,7 @@ async def route_explain(request: Request):
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="harmony: body must be JSON")
+    body = _with_default_llm("chat/completions", body)
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
     _tgt, rec = fr.choose(_view(), requirement, prefer, SELF_BASE, kind=kind,
@@ -707,6 +719,10 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         budget = max(wait_budget(body), header_wait_s(request.headers.get("x-harmony-wait-s")))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    routed_body = _with_default_llm(path, body)
+    if routed_body is not body:
+        body = routed_body
+        raw = json.dumps(body).encode()
     requirement, prefer, kind = _plan(path, body)
     ctx["requirement_hash"] = requirement_hash(requirement)
     if kind == "embed":

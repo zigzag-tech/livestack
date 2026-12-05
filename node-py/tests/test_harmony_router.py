@@ -122,6 +122,42 @@ def test_a_router_with_no_units_routes_every_request_byte_for_byte(wired):
     assert row["request_id"] == node.got[0]["h"]["x-request-id"]
 
 
+
+@pytest.mark.parametrize("path", ["chat/completions", "completions", "classifier"])
+def test_configured_local_model_routes_and_reaches_the_target_as_a_need(
+        path, wired, monkeypatch):
+    client, node, _ = wired
+    other = _Node()
+    selected = node.row()
+    selected["units"][0]["attributes"]["model"] = "Qwen/Qwen4-35B-A3B"
+    view = {"generated_at": time.time(), "hosts": {
+        "older": {"nodes": [other.row()]}, "qwen": {"nodes": [selected]},
+    }}
+    monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+    monkeypatch.setenv("HARMONY_ROUTER_DEFAULT_LLM", "Qwen/Qwen4-35B-A3B")
+    try:
+        payload = _body(model="local")
+        explained = client.post("/harmony/route", json=payload).json()
+        assert explained["requirement"] == {
+            "class": "llm", "model": "Qwen/Qwen4-35B-A3B",
+        }
+        assert explained["fleet"]["chosen"] == node.base
+        assert client.post(f"/v1/{path}", json=payload).status_code == 200
+        assert len(node.got) == 1 and not other.got
+        forwarded = json.loads(node.got[0]["raw"])
+        assert forwarded == {**payload, "model": "require:class=llm,model=Qwen/Qwen4-35B-A3B"}
+    finally:
+        other.close()
+
+
+def test_an_explicit_need_overrides_the_local_default(wired, monkeypatch):
+    client, node, _ = wired
+    monkeypatch.setenv("HARMONY_ROUTER_DEFAULT_LLM", "Qwen/Qwen4-35B-A3B")
+    payload = _body(model="local", harmony_requires={"class": "llm", "params_b": 27})
+    assert client.post("/v1/chat/completions", json=payload).status_code == 200
+    assert json.loads(node.got[0]["raw"]) == payload
+
+
 def test_a_stream_is_relayed_chunk_for_chunk(wired):
     client, node, _ = wired
     with client.stream("POST", "/v1/chat/completions", json=_body(stream=True)) as r:

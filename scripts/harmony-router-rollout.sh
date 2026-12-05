@@ -20,6 +20,7 @@
 #
 #   HARMONY_ROUTER_PIP_INDEX   pip index for hosts that cannot reach pypi.org
 #                              (cn hosts default to a CN mirror)
+#   HARMONY_ROUTER_DEFAULT_LLM  exact catalog model ID for the local LLM alias
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -168,6 +169,14 @@ HARMONY_ROUTER_HOST=127.0.0.1
 HARMONY_ROUTER_PORT=8188
 HARMONY_ROUTER_ID=router-$NAME
 HARMONY_DEMAND_LOG_AGE_DAYS=21"
+if [ -n "$DEFAULT_LLM" ]; then
+  want_env="$want_env
+HARMONY_ROUTER_DEFAULT_LLM=$DEFAULT_LLM"
+elif [ -f "$CONF/env" ]; then
+  prior_default="$(grep -m1 '^HARMONY_ROUTER_DEFAULT_LLM=' "$CONF/env" || true)"
+  [ -z "$prior_default" ] || want_env="$want_env
+$prior_default"
+fi
 [ "${ARCHIVE:-}" = archive ] && want_env="$want_env
 HARMONY_ROUTER_REV=$REV"
 if [ "$(cat "$CONF/env" 2>/dev/null)" != "$want_env" ]; then
@@ -318,6 +327,7 @@ for row in "${HOSTS[@]}"; do
       ship_archive "$target" "$FLEETD_REV" harmony-fleetd || { rc=1; continue; }
     fi
     run_on "$target" "$(remote_install)" \
+      "DEFAULT_LLM=${HARMONY_ROUTER_DEFAULT_LLM:-}" \
       "ARCHIVE=${archive:-}" \
       "REV=$REV" "NAME=$name" "REGION=$region" "FLEET_URL=$fleet" "PIP_INDEX=$pip_index" \
       "ORIGIN_URL=$ORIGIN_URL" "PEER_REPO=$PEER_REPO" \

@@ -2090,6 +2090,13 @@ scripts/harmony-router-rollout.sh --status        # revision, region, dry run pe
 scripts/harmony-router-rollout.sh node-l --rev <sha>
 ```
 
+Set `HARMONY_ROUTER_DEFAULT_LLM` to a catalog model ID when a region's
+router should resolve `model: "local"` (or an omitted model) to that model.
+Chat, completions and Simple Jev forward the same explicit model need used
+for placement. An explicit caller need takes precedence. The rollout script
+accepts this environment setting and retains the installed value on later
+rollouts.
+
 Routers are pinned to the revision the serving nodes report on `/health` (both
 must run the same routed-request contract), **not** to what repo-sync last
 pulled: after redeploying a GPU node, run the rollout. It installs a dedicated
