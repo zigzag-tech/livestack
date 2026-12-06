@@ -68,6 +68,7 @@ def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]
     for kind, u in w["units"].items():
         units[kind] = Unit(**{**u, "residency": Residency(u["residency"]),
                               "servable_on": frozenset(u.get("servable_on") or ()),
+                              "measured_on": frozenset(u.get("measured_on") or ()),
                               # JSON keys are strings; the planner looks the figure up by card
                               # COUNT (an int). Read back as "1", a measured 2.1 GB figure
                               # fell back to the 6.4 GB declaration, and a grant on 17 GB of

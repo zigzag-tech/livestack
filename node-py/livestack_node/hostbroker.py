@@ -29,7 +29,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .planner import (
     Device, Placement, Request, Unit, WorldState, PlannerPolicy, plan, Residency,
-    Load, Evict, Grant, Defer, Plan,
+    Load, Evict, Grant, Defer, Plan, MEASURED_SOURCES,
 )
 from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_interval
 from .reservations import ReservationLedger
@@ -213,6 +213,11 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
       planned and ledgered as "declared" (node-f 2026-10-02, two klein nodes, one
       measured) and a "vllm-startup" pair lost its reserve waiver. A mix is in no
       `MEASURED_SOURCES`, so the device reserve still covers the unmeasured peer.
+      `measured_on` names the devices whose peer DID measure it, so that card is
+      not charged the reserve on top of its measured figure. xc-tower-ubuntu
+      2026-12-05: flash_next, measured at startup by the card-0 node and only
+      declared by the card-1 node, folded to "declared+strata-startup"; the 2 GB
+      reserve came back on card 0 and a 0.53 GB OCR load preempted it.
     * `admission_footprint` takes the MAX of each peer's admission need (its
       own, else its footprint); it used to be dropped, i.e. reset to "same as
       footprint".
@@ -224,10 +229,13 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
     peer_devices = peer_devices or {}
     peer_candidates = peer_candidates or {}
     serves: Dict[str, set] = {}
+    measured_on: Dict[str, set] = {}
     for (kind, peer), _u in per_peer.items():
         did = peer_devices.get(peer)
         if did:
             serves.setdefault(kind, set()).add(did)
+            if _u.footprint_source in MEASURED_SOURCES:
+                measured_on.setdefault(kind, set()).add(did)
         # A node that starts its worker on whichever cards the plan names
         # serves a split unit on every card it can see.
         if _u.max_devices > 1:
@@ -237,7 +245,8 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
     for (kind, _peer), unit in sorted(per_peer.items()):
         prev = out.get(kind)
         if prev is None:
-            out[kind] = replace(unit, servable_on=frozenset(serves.get(kind, ())))
+            out[kind] = replace(unit, servable_on=frozenset(serves.get(kind, ())),
+                                measured_on=frozenset(measured_on.get(kind, ())))
             continue
         out[kind] = Unit(
             kind=kind,
@@ -255,6 +264,7 @@ def aggregate_units(per_peer: Mapping[Tuple[str, str], Unit],
             spread_group=prev.spread_group or unit.spread_group,
             attributes=dict(prev.attributes or unit.attributes),
             servable_on=frozenset(serves.get(kind, ())),
+            measured_on=frozenset(measured_on.get(kind, ())),
             footprint_source="+".join(sorted(
                 set(prev.footprint_source.split("+")) | {unit.footprint_source})),
             admission_footprint=(
