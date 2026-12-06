@@ -162,3 +162,57 @@ def test_a_figure_for_another_layout_does_not_count_as_measured():
     u = upscaler(footprint_by_cards={2: {"vram_bytes": 300_000_000}})
     from livestack_node.planner import _measured
     assert not _measured(u, 1) and _measured(u, 2)
+
+
+# xc-tower-ubuntu 2026-12-05 20:15 EST: flash_next is served by two nodes, the card-0 one
+# (resident, measured at startup) and the card-1 one (never loaded there, declared at
+# 22 GiB). aggregate_units folds them to "declared+strata-startup", in no
+# MEASURED_SOURCES, so the 2 GB reserve came back on card 0: with the OCR unit measured
+# at 0.53 GB and 1.49e9 B measured free, flash_next was preempted after its 180 s floor.
+GPU1 = "xc-tower-ubuntu/a46c4c2e"
+FLASH_DECLARED, FREE_OCR = 23_622_320_128, 1_493_172_224
+
+
+def two_node_tower(card0_source="strata-startup"):
+    from livestack_node.hostbroker import aggregate_units
+    def flash(source):
+        return Unit("flash_next", {"vram_bytes": FLASH_DECLARED}, priority=110,
+                    residency=Residency.UNPINNED, footprint_source=source,
+                    min_residency_s=180.0)
+    units = aggregate_units({("flash_next", "n0"): flash(card0_source),
+                             ("flash_next", "n1"): flash("declared")},
+                            peer_devices={"n0": GPU0, "n1": GPU1})
+    ocr = Unit("perceive_paddleocr_v6_medium", {"vram_bytes": 3_221_225_472}, priority=30,
+               residency=Residency.UNPINNED, footprint_source="declared",
+               footprint_by_cards={1: {"vram_bytes": 534_773_760}},
+               servable_on=frozenset({GPU0}))
+    return WorldState(
+        devices=(Device(GPU0, "xc-tower-ubuntu", capacity={"vram_bytes": CARD0},
+                        reserved={"vram_bytes": RESERVE}),),
+        units={**units, ocr.kind: ocr},
+        placements=(Placement("flash_next", GPU0, loaded_at=0),),
+        requests=(Request("r1", ocr.kind, created_at=9_990.0, priority=0),),
+        measured_free={GPU0: {"vram_bytes": FREE_OCR}}, now=10_000.0), units["flash_next"]
+
+
+def test_a_peer_measured_on_its_card_keeps_the_waiver_through_the_fold():
+    world_, flash = two_node_tower()
+    assert flash.footprint_source == "declared+strata-startup"
+    assert flash.measured_on == frozenset({GPU0})
+    p = plan(world_)
+    assert not p.of(Evict), p.summary()
+    assert [g.device_id for g in p.of(Grant)] == [GPU0]
+
+
+def test_negative_control_two_declared_peers_still_charge_the_reserve():
+    world_, flash = two_node_tower(card0_source="declared")
+    assert flash.measured_on == frozenset()
+    p = plan(world_)
+    assert [e.kind for e in p.of(Evict)] == ["flash_next"], p.summary()
+
+
+def test_measured_on_survives_a_snapshot_round_trip():
+    from livestack_node.snapshots import world_from_json, world_to_json
+    world_, _ = two_node_tower()
+    back, _ = world_from_json(world_to_json(world_))
+    assert back.units["flash_next"].measured_on == frozenset({GPU0})

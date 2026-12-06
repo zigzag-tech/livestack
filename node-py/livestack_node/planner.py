@@ -111,6 +111,12 @@ class Unit:
     # the model was missing rather than like it had been sent to the wrong
     # server. Placement has to be to somewhere the unit can actually run.
     servable_on: frozenset = field(default_factory=frozenset)
+    # The devices whose serving node MEASURED this unit (its own source is in
+    # `MEASURED_SOURCES`). `aggregate_units` folds two peers of one kind into one
+    # Unit whose `footprint_source` is a mix ("declared+strata-startup") and so in no
+    # `MEASURED_SOURCES`; this keeps where the measurement holds, so the reserve is
+    # waived on that card and still charged where only a declaration stands.
+    measured_on: frozenset = field(default_factory=frozenset)
     reload_cost: float = 1.0                        # ~seconds to load; tie-break weight
     selector: Mapping[str, str] = field(default_factory=dict)   # device labels required
     min_residency_s: float = 15.0                  # anti-thrash: no preempt this soon after load
@@ -651,7 +657,7 @@ class _World:
         # A resident is measured for the layout it occupies (its span), the newcomer
         # for one card (a split is planned against per-card budgets elsewhere).
         declared = [u for u in units
-                    if not _measured(u, len(self.span_of(u.kind, device_id)) or 1)]
+                    if not _measured(u, len(self.span_of(u.kind, device_id)) or 1, device_id)]
         if units and not declared:
             return {}
         if not units:
@@ -946,11 +952,13 @@ def _can_serve(unit: Unit, d: Device) -> bool:
 MEASURED_SOURCES = frozenset({"vllm-startup", "strata-startup", "allocator"})
 
 
-def _measured(unit: Unit, cards: int = 1) -> bool:
+def _measured(unit: Unit, cards: int = 1, device_id: Optional[str] = None) -> bool:
     """Is the unit's figure for this layout measured, activation included? An engine's
-    own report, or a node's measured figure for ``cards`` cards (`footprint_by_cards`)."""
+    own report, a node's measured figure for ``cards`` cards (`footprint_by_cards`), or,
+    on ``device_id``, the report of the node serving it there (`Unit.measured_on`)."""
     return (unit.footprint_source in MEASURED_SOURCES
-            or bool((unit.footprint_by_cards or {}).get(cards)))
+            or bool((unit.footprint_by_cards or {}).get(cards))
+            or (device_id is not None and device_id in unit.measured_on))
 
 
 def _admission_need(unit: Unit, cards: Optional[int] = None) -> Res:
