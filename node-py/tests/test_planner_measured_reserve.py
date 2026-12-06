@@ -216,3 +216,31 @@ def test_measured_on_survives_a_snapshot_round_trip():
     world_, _ = two_node_tower()
     back, _ = world_from_json(world_to_json(world_))
     assert back.units["flash_next"].measured_on == frozenset({GPU0})
+
+
+def test_a_resident_measured_small_unit_is_charged_its_measurement():
+    # xc-tower-ubuntu 2026-12-05 21:58: the OCR unit was admitted beside flash_next on its
+    # measured 0.46 GB, then charged its 3.22 GB declaration once resident; the card read
+    # 1.07 GB over budget and flash_next was shed.
+    world_, _ = two_node_tower()
+    ocr = world_.units["perceive_paddleocr_v6_medium"]
+    from dataclasses import replace
+    ocr = replace(ocr, footprint_by_cards={1: {"vram_bytes": 455_081_984}})
+    w = replace(world_, units={**world_.units, ocr.kind: ocr}, requests=(),
+                placements=(Placement("flash_next", GPU0, loaded_at=0),
+                            Placement(ocr.kind, GPU0, loaded_at=0)),
+                measured_free={GPU0: {"vram_bytes": 1_032_847_360}})
+    p = plan(w)
+    assert not p.of(Evict), p.summary()
+
+
+def test_negative_control_a_declared_small_unit_still_charges_its_declaration():
+    world_, _ = two_node_tower()
+    from dataclasses import replace
+    ocr = replace(world_.units["perceive_paddleocr_v6_medium"], footprint_by_cards={})
+    w = replace(world_, units={**world_.units, ocr.kind: ocr}, requests=(),
+                placements=(Placement("flash_next", GPU0, loaded_at=0),
+                            Placement(ocr.kind, GPU0, loaded_at=0)),
+                measured_free={GPU0: {"vram_bytes": 1_032_847_360}})
+    p = plan(w)
+    assert p.of(Evict), p.summary()

@@ -568,6 +568,15 @@ class _World:
         """
         fp = dict(unit.footprint)
         if not unit.exclusive_device:
+            # A one-card resident is charged what a node MEASURED it holding on one card
+            # when there is a figure, the same number `_admission_need` admitted it on.
+            # Charged its declaration instead, a 0.46 GB OCR unit read as 3.22 GB the
+            # moment it was resident: xc-tower-ubuntu 2026-12-05, admitted beside the
+            # critic (flash_next) on 1.03 GB measured free, then step 0 found the card
+            # 1.07 GB over budget and shed the critic five seconds later.
+            by = (unit.footprint_by_cards or {}).get(1)
+            if by:
+                fp = {**_host_dims(fp), **_device_dims(by)}
             return fp
         out = dict(fp)
         for k, v in self.devices[device_id].capacity.items():
