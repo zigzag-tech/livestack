@@ -18,6 +18,25 @@ sorts last, so its PYTHONPATH wins in both units. `main` is far ahead of the pin
 Roll back by restoring the backed-up drop-ins, `daemon-reload` and restarting. Release dirs are
 never edited in place. Remove the worktree afterwards (`git worktree remove`).
 
+## Deployed: measured footprints survive the peer fold and charge residents (9810fe98, 06f04208), 2026-12-05
+
+xc-tower-ubuntu runs two harmony-llm nodes that both offer `flash_next`, one per card. Two faults let a small
+OCR unit evict the warm critic on card 0:
+
+- `aggregate_units` folded the two reports into one unit whose source read `declared+strata-startup`, so the
+  2 GB device reserve came back on the card that had measured it. A unit now carries `measured_on` (the
+  devices whose peer measured it) and the reserve is waived on those only (9810fe98).
+- A resident one-card unit was charged its declared footprint (OCR: 3.22 GB) instead of the measured
+  `footprint_by_cards[1]` (0.46 GB) it was admitted on, so step 0 relieved "over-budget pressure" 5 s
+  later by evicting `flash_next` (06f04208).
+
+Release `hostd-main-06f04208` = main at 06f04208, built with `git archive 06f04208 node-py` (not a
+cherry-pick: xc-tower's hostd tracks main). Selected by the drop-in tracked in xc-setup,
+`config/machines/xc-tower-ubuntu/harmony-brokers/livestack-hostd.zzzzzzz-reservation-ledger.conf`
+(xc-setup 4bf694e). Proof: warm `flash_next` on card 0 (header `x-harmony-routed` to stay on :8178),
+`POST :8799/admit` for `perceive_paddleocr_v6_medium`; both stay resident with no `[hostbroker] evict`
+line until the node's own 180 s idle unload. A `git pull` of `~/livestack` does not change hostd here.
+
 ## Deployed: peer pruning (commit 028330a8), 2026-10-14
 
 Release `peer-prune-52cb362f` = base `e9fc3ce7` + 028330a8 (only `hostbroker.py`, `hostd.py`,
