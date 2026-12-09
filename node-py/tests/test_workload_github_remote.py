@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from livestack_node.workloads.model import WorkloadError
@@ -243,6 +245,41 @@ def test_provider_uses_an_existing_private_cli_token_file_without_logging_it(tmp
     assert provider._api('GET', '/user') == (200, {'ok':True})
     assert calls == [('Bearer '+token, 10)]
     assert token not in caplog.text
+
+
+def test_provider_reconciles_a_workflow_run_from_a_large_response(tmp_path):
+    token_file = tmp_path / 'github-token'
+    token_file.write_text('gho_' + 'x' * 40)
+    token_file.chmod(0o600)
+    config = provider_config(tmp_path)
+    del config['app']
+    config['token_file'] = str(token_file)
+    correlation = 'a' * 32
+    run = dict(id=3333, display_title=config['identity']['correlation_prefix'] + correlation,
+               event=config['identity']['event_name'], workflow_id=config['workflow_id'],
+               run_attempt=1, status='completed', conclusion='cancelled')
+    metadata = {'repository': {'description': 'x' * 12000}}
+    raw = json.dumps({'workflow_runs': [metadata] * 99 + [run]}).encode()
+    assert len(raw) > 1024 * 1024
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, maximum):
+            return raw[:maximum]
+
+    provider = GitHubActionsProvider('github-actions', config, b'k' * 32,
+                                     opener=lambda request, timeout: Response())
+    assert provider.find_run(correlation) == dict(run_id='3333', run_attempt=1,
+                                                  status='completed', conclusion='cancelled')
+    with pytest.raises(WorkloadError, match='github_provider_api_oversized'):
+        provider.run_status('3333')
 
 
 def test_provider_rejects_a_group_or_world_readable_cli_token(tmp_path):
