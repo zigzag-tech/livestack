@@ -59,7 +59,13 @@ that the handler merges into one tree, and any extra file in the raw layout is r
                          "max_bytes": 8589934592, "epoch": 0, "refresh_every": 20, "audit_every": 0, "max_component_bytes": 4294967296}
 
 `path` absolute and private (0700, worker uid), its own per worker. `epoch` bump = everything misses.
-Missing, `enabled:false` or invalid = disabled (invalid is logged by name). Linux only, not task environments.
+Missing, `enabled:false` or invalid = disabled (invalid is logged by name). Linux and macOS, not Windows, not task environments.
+
+macOS (launchd attempts): there is no mount namespace, so the store is NOT hidden from the attempt (`_store_isolation`
+returns nothing and the worker logs `dependency_cache on macOS: the store is not hidden from attempts` at start). A handler or
+build script of any attempt on that worker can write the store as the same uid; the content digest still refuses torn or
+damaged entries, and `audit_every` is the only check against a coherent forgery, so set it (5) on a macOS worker. Copies use
+BSD `cp -a` (no reflink; a store on another volume than the workspace is a full copy).
 
 ## Key, safety, bound
 

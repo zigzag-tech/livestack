@@ -286,10 +286,14 @@ class WorkloadWorker:
                              self.docker_cache['canary_every'])
 
         # Persistent dependency cache (openspec/changes/dependency-cache): disabled unless
-        # worker.json `dependency_cache` is valid and enabled on a Linux worker.
+        # worker.json `dependency_cache` is valid and enabled on a Linux or macOS worker.
         self.dependency_cache, why = dependency_cache.settings(config.get('dependency_cache'))
-        if self.dependency_cache is not None and (self.darwin or self.windows):
+        if self.dependency_cache is not None and self.windows:
             self.dependency_cache, why = None, 'unsupported-platform'
+        if self.dependency_cache is not None and self.darwin:
+            # launchd attempts have no sandbox that could hide the store (see _store_isolation).
+            logging.warning('dependency_cache on macOS: the store is not hidden from attempts; only the digest '
+                            'and audit_every guard against a same-uid writer')
         if why.startswith('invalid') or why == 'unsupported-platform':
             logging.warning('dependency_cache disabled: %s', why)
         if self.dependency_cache is not None:
@@ -367,8 +371,9 @@ class WorkloadWorker:
         """Executor options that hide the dependency store from the attempt's sandbox.
 
         Not for the rootless-docker backends: an inaccessible path moves their unit to the system manager
-        (sudo systemd-run), a different execution class than the one those handlers are admitted under."""
-        if dependency_attempt is None or backend in ('rootless-docker', 'rootless-docker-native'):
+        (sudo systemd-run), a different execution class than the one those handlers are admitted under.
+        Not on macOS either: a launchd attempt has no mount namespace to hide a path in."""
+        if dependency_attempt is None or self.darwin or backend in ('rootless-docker', 'rootless-docker-native'):
             return {}
         return {'inaccessible_paths': [self.dependency_cache['path']]}
 

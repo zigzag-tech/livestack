@@ -261,7 +261,7 @@ def test_no_manifest_or_unsupported_pattern_means_cold_with_a_named_reason(tmp_p
 
 def worker_stub(cfg):
     from types import SimpleNamespace
-    return SimpleNamespace(dependency_cache=cfg)
+    return SimpleNamespace(dependency_cache=cfg, darwin=False)
 
 
 def attempt_for(cfg, handler):
@@ -533,3 +533,14 @@ def test_the_store_is_hidden_from_native_attempts_only(tmp_path):
     assert Worker._store_isolation(stub, opted_in, None) == {'inaccessible_paths': [cfg['path']]}
     assert Worker._store_isolation(stub, opted_in, 'rootless-docker-native') == {}      # would change its execution class
     assert Worker._store_isolation(stub, None, None) == {}                              # not opted in: nothing to hide
+
+
+def test_macos_has_no_sandbox_to_hide_the_store_in_and_copies_without_reflink(tmp_path):
+    from livestack_node.workloads.worker import WorkloadWorker as Worker
+    cfg = config(tmp_path)
+    stub = worker_stub(cfg)
+    stub.darwin = True
+    opted_in = attempt_for(cfg, dict(argv=['/bin/sh'], dependency_cache=True))
+    assert Worker._store_isolation(stub, opted_in, None) == {}     # LaunchdExecutor takes no inaccessible_paths
+    assert dc._copy_argv('a', 'b', 'darwin') == ['cp', '-a', '--', 'a', 'b']
+    assert dc._copy_argv('a', 'b', 'linux') == ['cp', '-a', '--reflink=auto', '--', 'a', 'b']
