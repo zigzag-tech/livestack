@@ -79,7 +79,7 @@ class GitHubApp:
             raise WorkloadError('github_provider_signing_failed', 503) from error
         return header+'.'+claims+'.'+_b64(signature)
 
-    def _request(self, method, url, *, token, body=None, accepted=(200,)):
+    def _request(self, method, url, *, token, body=None, accepted=(200,), max_bytes=MAX_API_BYTES):
         headers = {'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',
                    'Authorization':'Bearer '+token}
         data = None if body is None else encode(body).encode()
@@ -89,8 +89,8 @@ class GitHubApp:
             with self.opener(Request(url, data=data, headers=headers, method=method), timeout=10) as response:
                 if response.status not in accepted:
                     raise WorkloadError('github_provider_api_refused', 503)
-                raw = response.read(MAX_API_BYTES+1)
-            if len(raw) > MAX_API_BYTES:
+                raw = response.read(max_bytes+1)
+            if len(raw) > max_bytes:
                 raise WorkloadError('github_provider_api_oversized', 503)
             return (response.status, json.loads(raw) if raw else {})
         except WorkloadError:
@@ -144,8 +144,9 @@ class GitHubTokenFile:
         except Exception as error:
             raise WorkloadError('github_provider_credential_invalid', 403) from error
 
-    def _request(self, method, url, *, body=None, accepted=(200,)):
-        return GitHubApp._request(self, method, url, token=self.token(), body=body, accepted=accepted)
+    def _request(self, method, url, *, body=None, accepted=(200,), max_bytes=MAX_API_BYTES):
+        return GitHubApp._request(self, method, url, token=self.token(), body=body,
+                                  accepted=accepted, max_bytes=max_bytes)
 
 
 class GitHubActionsProvider:
@@ -193,8 +194,9 @@ class GitHubActionsProvider:
     def handlers(self):
         return tuple(self.config['handlers'])
 
-    def _api(self, method, path, *, body=None, accepted=(200,)):
-        return self.api_credential._request(method, API_ROOT+path, body=body, accepted=accepted)
+    def _api(self, method, path, *, body=None, accepted=(200,), max_bytes=MAX_API_BYTES):
+        return self.api_credential._request(method, API_ROOT+path, body=body,
+                                            accepted=accepted, max_bytes=max_bytes)
 
     def dispatch(self, item):
         spec = item['spec']
@@ -217,7 +219,8 @@ class GitHubActionsProvider:
         repo = self.identity.config['repository']
         path = (f"/repos/{repo}/actions/workflows/{self.config['workflow_id']}/runs"
                 "?event=workflow_dispatch&per_page=100")
-        _, value = self._api('GET', path)
+        # A full page includes nested repository metadata for each run.
+        _, value = self._api('GET', path, max_bytes=2 * 1024 * 1024)
         runs = value.get('workflow_runs')
         if not isinstance(runs, list) or len(runs) > 100:
             raise WorkloadError('github_workflow_run_list_invalid', 503)
