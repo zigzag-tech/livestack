@@ -273,6 +273,24 @@ def with_host_ram(row: dict, peak: int) -> dict:
     return row
 
 
+def system_host_memory(path='/proc/meminfo'):
+    """This host's RAM as a broker's host pool reads it (`meters.host_mem` shape):
+    {"total_bytes", "available_bytes"}, or None where /proc/meminfo is unreadable.
+
+    `with_host_ram` gives a unit a measured `ram_bytes`, and a broker refuses a unit
+    with a host dimension on a host nobody measures (`host memory unmeasured`). A
+    broker older than its own host-RAM fallback (livestack 2026-12-02) then refused
+    every cold load once the first one had been measured: zz-joe's PolyASR,
+    2026-12-09. The node that adds the dimension reports the measurement too."""
+    try:
+        mem = _status_kib(path, ('MemTotal', 'MemAvailable'))
+    except (OSError, ValueError):
+        return None
+    if not mem['MemTotal']:
+        return None
+    return {'total_bytes': mem['MemTotal'], 'available_bytes': mem['MemAvailable']}
+
+
 def _status_kib(path, keys):
     out = dict.fromkeys(keys, 0)
     with open(path) as fh:
@@ -1379,6 +1397,8 @@ class ProcessNode:
                               'last_error':self.last_error,'reclaim':'process-exit'})
         memory = await self.memory()
         if memory: result['device_mem']=memory
+        host = system_host_memory()
+        if host: result['host_mem']=host
         if self.cards is not None:
             result['candidate_mem'] = await self.candidate_memory()
         return result

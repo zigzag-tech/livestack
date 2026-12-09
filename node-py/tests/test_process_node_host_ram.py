@@ -49,3 +49,14 @@ def test_resident_memory_counts_no_swap_and_pinned_is_kept_apart(tmp_path):
     # page cache (file) is not a need, swap is reported apart, never counted resident
     assert mem["resident"] == 4_000_000_000 and mem["swap"] == 41_000_000_000
     assert set(worker_host_memory(os.getpid())) == {"resident", "swap", "pinned"}
+
+
+def test_the_node_reports_this_hosts_ram_for_the_broker_host_pool(tmp_path):
+    from livestack_node.process_node import system_host_memory
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       65536000 kB\nMemFree:  1 kB\nMemAvailable:   32768000 kB\n")
+    assert system_host_memory(meminfo) == {"total_bytes": 65536000 * 1024,
+                                           "available_bytes": 32768000 * 1024}
+    assert system_host_memory(tmp_path / "absent") is None
+    live = system_host_memory()
+    assert live is None or live["available_bytes"] <= live["total_bytes"]
