@@ -88,13 +88,40 @@ class Budget:
         return not self.admit(0)
 
 
+class Stage:
+    """One pull in flight: how many bytes are on disk, and how it ended. Readers follow it as it grows."""
+
+    def __init__(self):
+        self._changed, self.written, self.ok = threading.Condition(), 0, None  # ok: None while running
+
+    def advance(self, written):
+        with self._changed:
+            self.written = written
+            self._changed.notify_all()
+
+    def finish(self, ok):
+        with self._changed:
+            self.ok = ok
+            self._changed.notify_all()
+
+    def wait_past(self, offset, timeout):
+        """Bytes on disk once they exceed `offset`; None if the pull failed or `timeout` passed first."""
+        with self._changed:
+            self._changed.wait_for(lambda: self.ok is not None or self.written > offset, timeout)
+            return self.written if self.ok is not False and self.written > offset else None
+
+
 class Stager:
     """Optional bounded staging of whole immutable objects on the relay (off unless `stage_dir` is set).
 
     Why: a short ranged GET over a lossy long-RTT upstream never leaves TCP slow start, so a 54 MB
     object fetched in 4 MB blocks crawls at a fraction of what ONE warm connection moves. The relay
     pulls the whole object once, verifies sha256 == the digest in the URL, and serves every range from
-    that copy. Safety: the authority is still asked (a 1-byte probe with the caller's own headers) before
+    that copy. Ranges are served WHILE the pull runs, from the bytes already on disk: holding them until the
+    object was verified kept a caller silent for minutes (323 MB took 209-363 s, 2026-12-10), far past its 20 s
+    stall window, so it abandoned the relay for the slow direct path every time. Bytes served that way are as
+    unverified as pass-through bytes; the caller checks the digest of the whole object either way, and only a
+    verified copy outlives its pull. A range the pull does not reach within `patience_seconds` passes through. Safety: the authority is still asked (a 1-byte probe with the caller's own headers) before
     every response, so staging never lets a caller read what the authority would refuse. Any staging
     failure is logged LOUDLY and the request falls back to plain pass-through.
 
@@ -103,9 +130,11 @@ class Stager:
     """
 
     def __init__(self, directory, *, max_object_bytes=512*2**20, max_bytes=2*2**30, max_count=16,
-                 max_age_seconds=900, wait_seconds=900, failure_memory_seconds=60, clock=time.time):
+                 max_age_seconds=900, wait_seconds=900, failure_memory_seconds=60, patience_seconds=10,
+                 max_inflight=4, clock=time.time):
         for name, value in (('max_object_bytes', max_object_bytes), ('max_bytes', max_bytes), ('max_count', max_count),
-                            ('max_age_seconds', max_age_seconds), ('wait_seconds', wait_seconds)):
+                            ('max_age_seconds', max_age_seconds), ('wait_seconds', wait_seconds),
+                            ('patience_seconds', patience_seconds), ('max_inflight', max_inflight)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
                 raise ValueError('stage %s must be positive' % name)
         if max_object_bytes > max_bytes:
@@ -116,6 +145,7 @@ class Stager:
             leftover.unlink()
         self.max_object, self.max_bytes, self.max_count = max_object_bytes, max_bytes, max_count
         self.max_age, self.wait, self.memory, self.clock = max_age_seconds, wait_seconds, failure_memory_seconds, clock
+        self.patience, self.max_inflight = patience_seconds, max_inflight
         self._lock, self._have, self._inflight, self._failed = threading.Lock(), {}, {}, {}
 
     def sweep(self):
@@ -150,7 +180,7 @@ class Stager:
             return self.dir/digest
 
     def acquire(self, digest, size):
-        """('have', None) | ('lead', event) | ('wait', event) | ('refuse', reason)."""
+        """('have', None) | ('lead', stage) | ('wait', stage) | ('refuse', reason)."""
         with self._lock:
             self._sweep(room=size)
             if digest in self._have:
@@ -161,17 +191,19 @@ class Stager:
                 return 'refuse', 'oversize'
             if digest in self._failed:
                 return 'refuse', 'recent_failure'
-            self._inflight[digest] = threading.Event()
+            if len(self._inflight) >= self.max_inflight:  # a pull outlives the request that started it
+                return 'refuse', 'too_many_pulls'
+            self._inflight[digest] = Stage()
             return 'lead', self._inflight[digest]
 
-    def finish(self, digest, event, size, ok):
+    def finish(self, digest, stage, size, ok):
         with self._lock:
             self._inflight.pop(digest, None)
             if ok:
                 self._have[digest] = (size, self.clock())
             else:
                 self._failed[digest] = self.clock()
-        event.set()
+        stage.finish(ok)
 
     def partial(self, digest):
         return self.dir/(digest+'.part')
@@ -453,17 +485,14 @@ class Handler(BaseHTTPRequestHandler):
                 logging.warning('edge stage skipped digest=%s: %s', digest[:12], extra)
             return None
         if state == 'lead':
-            self.stage_object(path, digest, size, extra)
-        elif state == 'wait':
-            extra.wait(stager.wait)
-        staged = stager.path(digest)
-        if staged is None:
-            logging.warning('edge stage unavailable for digest=%s: passing through', digest[:12])
+            threading.Thread(target=self.stage_object, daemon=True,
+                             args=(path, digest, size, extra, self.upstream_headers(ranged=False))).start()
+        if extra is not None and extra.wait_past(first, stager.patience) is None:
+            logging.info('edge stage not at byte %d yet (or failed) digest=%s: passing through', first, digest[:12])
             return None
-        try:
-            handle = staged.open('rb')
-        except OSError as error:
-            logging.error('edge stage copy unreadable digest=%s: %s', digest[:12], error)
+        handle = self.open_staged(digest)
+        if handle is None:
+            logging.warning('edge stage unavailable for digest=%s: passing through', digest[:12])
             return None
         with handle:
             length = last-first+1
@@ -478,8 +507,11 @@ class Handler(BaseHTTPRequestHandler):
             left = length
             try:
                 while left:
-                    part = handle.read(min(BUFFER, left))
-                    if not part:
+                    at = last+1-left
+                    ready = size if extra is None else extra.wait_past(at, stager.wait)
+                    part = handle.read(min(BUFFER, left, ready-at)) if ready else b''
+                    if not part:  # the pull failed: a short body, which the caller resumes from the bytes it saved
+                        logging.warning('edge stage ended under a reader digest=%s at byte %d', digest[:12], at)
                         break
                     self.wfile.write(part)
                     left -= len(part)
@@ -487,8 +519,25 @@ class Handler(BaseHTTPRequestHandler):
                 logging.warning('edge staged transfer interrupted: %s', error)
         return length-left
 
-    def stage_object(self, path, digest, size, event):
-        """Pull the whole object over ONE connection, verify its digest, publish it atomically.
+    def open_staged(self, digest):
+        """The verified copy, else the one still being pulled, else None. The order is retried once because the
+        pull renames its partial file when it completes."""
+        stager = self.server.stager
+        for _attempt in range(2):
+            for candidate in (stager.path(digest), stager.partial(digest)):
+                try:
+                    if candidate is not None:
+                        return candidate.open('rb')
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    logging.error('edge stage copy unreadable digest=%s: %s', digest[:12], error)
+                    return None
+        return None
+
+    def stage_object(self, path, digest, size, stage, headers):
+        """Pull the whole object over ONE connection, verify its digest, publish it atomically. Runs on its own
+        thread, with the authorized caller's headers, so it outlives the request that started it.
         Never raises: on any failure the stage is abandoned loudly and the caller passes through."""
         server, stager = self.server, self.server.stager
         part, ok, moved = stager.partial(digest), False, 0
@@ -496,12 +545,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             connection = http.client.HTTPConnection(*server.upstream, timeout=server.timeout)
             try:
-                connection.request('GET', path, headers=self.upstream_headers(ranged=False))
+                connection.request('GET', path, headers=headers)
                 response = connection.getresponse()
                 if response.status != 200 or int(response.getheader('Content-Length', '-1')) != size:
                     raise OSError('upstream answered %d for the full object' % response.status)
                 hasher = hashlib.sha256()
-                with part.open('wb') as out:
+                with part.open('wb', buffering=0) as out:
                     while True:
                         block = response.read(BUFFER)
                         if not block:
@@ -511,6 +560,7 @@ class Handler(BaseHTTPRequestHandler):
                             raise OSError('upstream sent more than declared or took too long')
                         hasher.update(block)
                         out.write(block)
+                        stage.advance(moved)
             finally:
                 connection.close()
             if moved != size:
@@ -530,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     pass
             server.budget.settle(0, moved)  # staging bytes crossed the authority leg: they count
-            stager.finish(digest, event, size, ok)
+            stager.finish(digest, stage, size, ok)
 
     def forward(self, path, *, control=False):
         server, declared = self.server, 0

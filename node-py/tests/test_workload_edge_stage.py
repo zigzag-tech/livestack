@@ -151,14 +151,46 @@ def test_concurrent_requests_for_one_object_pull_it_once(rig):
 def test_a_staged_copy_never_widens_authorization(rig):
     digest = rig.upload(3*MIB)
     server, url = rig.relay()
-    ranged(url, digest, OWNER, 0, 99).read()           # stages it
-    assert (server.stager.dir/digest).exists()
-    with pytest.raises(urllib.error.HTTPError) as error:   # another caller does not own it
+    ranged(url, digest, OWNER, 0, 99).read()           # starts staging it
+    assert (server.stager.dir/(digest+'.part')).exists()
+    with pytest.raises(urllib.error.HTTPError) as error:   # not from the copy still being pulled...
+        ranged(url, digest, OTHER, 0, 99)
+    assert error.value.code in (403, 404)
+    deadline = time.monotonic()+20
+    while not (server.stager.dir/digest).exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    with pytest.raises(urllib.error.HTTPError) as error:   # ...nor from the finished one
         ranged(url, digest, OTHER, 0, 99)
     assert error.value.code in (403, 404)
     with pytest.raises(urllib.error.HTTPError) as error:
         ranged(url, digest, 'z'*32, 0, 99)
     assert error.value.code == 401
+
+
+def test_a_caller_is_served_while_the_pull_runs_and_never_waits_silently_for_the_whole_object(rig):
+    """The stall bug: ranges were held until the object was complete, past the worker's no-byte window."""
+    digest = rig.upload(9*MIB)
+    server, url = rig.relay(patience_seconds=0.5)
+    started = time.monotonic()
+    with ranged(url, digest, OWNER, 0, MIB-1) as response:
+        assert len(response.read()) == MIB
+        head = time.monotonic()-started
+        assert (server.stager.dir/(digest+'.part')).exists() and not (server.stager.dir/digest).exists()
+    assert head < 1.2                                      # 1 MiB at 1.5 MiB/s, not the whole pull (1.4 s or more)
+    with ranged(url, digest, OWNER, 8*MIB, 9*MIB-1) as response:   # beyond patience or already there: bytes either way
+        assert len(response.read()) == MIB
+    _seconds, got = rig.fetch(url, digest, 'progressive')
+    assert got == digest
+
+
+def test_pulls_in_flight_are_bounded(tmp_path):
+    stager = Stager(tmp_path/'s', max_inflight=1)
+    _state, stage = stager.acquire('a'*64, 10)
+    assert stager.acquire('a'*64, 10) == ('wait', stage)
+    assert stager.acquire('b'*64, 10) == ('refuse', 'too_many_pulls')
+    stager.finish('a'*64, stage, 10, False)
+    assert stager.acquire('b'*64, 10)[0] == 'lead'
 
 
 def test_oversize_objects_pass_through_and_are_not_stored(rig):
