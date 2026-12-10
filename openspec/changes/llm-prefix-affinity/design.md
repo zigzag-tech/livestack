@@ -47,3 +47,16 @@ priming goes first, and the ranker must earn its place in shadow.
 Limits: background calls stay where they really ran and their wait is not replayed; load x4/x6 is the same trace shifted;
 the conversations are synthetic; the cache is 27 whole prompts (8 GiB at the ~300 MiB seen per entry); the cost of a
 priming call is left out. Real handles in the demand log (task 1.2) replace the synthetic part.
+
+## What building it changed (2026-12-10)
+
+- **Primed in the request's own slot, not when a slot is idle.** The prime and the request read each token once
+  between them, so the first request costs one round trip more, not a second reading. Measured on both servers with a
+  2,000-word stable part and a 400-word tail that differs every time (tokens reused of ~2,540): unprimed 0, right after
+  the prime 1,977 (zz-leaky) and 1,987 (zz-whitby), and the same for the next two requests. No idle-slot scheduler.
+- **The handle is the hash of the text**, computed by the node. A caller-chosen name could name the wrong prompt; this
+  cannot. The caller says only where the stable part ends.
+- **Forgotten on evidence.** The engine says what it reused (`timings.cache_n`). Under half of the primed part means the
+  text was evicted, so the next request primes again. A prime that did not help its own request is not paid for again
+  for 10 minutes.
+- **An engine says whether it needs this** (`Engine.primes_prefix`): llama.cpp does, vLLM reuses by block and does not.

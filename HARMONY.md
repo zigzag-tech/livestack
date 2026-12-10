@@ -2500,6 +2500,15 @@ does not emit, so shadow divergence is expected until it is corrected (set
 (benchday's poll-mode roster and `fleet_rank`, fleetd) and are NOT removed from hostd's listener.
 
 
+## A prompt's stable part is read once (2026-12-10)
+
+`harmony_prefix: {"message": 0, "chars": N}` says the first `N` characters (code points) of that message, and every
+message before it, are the same on every call. An engine that can resume only from near an earlier prompt's end
+(llama.cpp with a hybrid model) then reads that part once on its own, so a long changing tail no longer costs the whole
+prompt again. Mark the fixed rules, never anything that varies. A hint: it changes speed, never the answer. From
+Jingway: `withStablePrefix(rules, fn)`. (`examples/harmony-llm/prefix_prime.py`)
+
+
 ## LLM queue offers and caller wait budgets (2026-10-19)
 
 `harmony_max_wait_s` is the caller's maximum **queue wait**, a finite number
