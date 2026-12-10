@@ -3268,14 +3268,54 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     )
 
 
-if __name__ == "__main__":
+STOP_IDLE_S = 5.0
+
+
+def _server(port: int):
+    """The HTTP server, whose stop waits for requests and not for connections.
+
+    A stop lets a running generation finish (TimeoutStopSec=600). But uvicorn waits for every
+    open CONNECTION too, so a client that never closes one held a node with nothing in flight
+    for the full ten minutes, refusing new work, until systemd killed it (zz-whitby
+    2026-12-10; the router had the same, c30c28a4). Once no request has been in flight for
+    STOP_IDLE_S, what is still open is dropped and the normal shutdown goes on."""
     import uvicorn
 
     class _Server(uvicorn.Server):
         def handle_exit(self, sig, frame):
             _SHUTDOWN.set()
+            threading.Thread(target=self._drop_idle, name="stop-idle", daemon=True).start()
             super().handle_exit(sig, frame)
 
+        async def startup(self, *a, **k):
+            self._loop = asyncio.get_running_loop()
+            await super().startup(*a, **k)
+
+        def _drop_idle(self):
+            quiet_from = time.monotonic()
+            while time.monotonic() - quiet_from < STOP_IDLE_S:
+                time.sleep(0.2)
+                if _busy():
+                    quiet_from = time.monotonic()
+
+            def drop():
+                left = [c for c in list(self.server_state.connections) if getattr(c, "transport", None)]
+                if left or self.server_state.tasks:
+                    print(f"[harmony-llm] stopping: no request in flight for {STOP_IDLE_S:.0f}s, "
+                          f"dropping {len(left)} open connection(s)", flush=True)
+                for c in left:
+                    c.transport.abort()
+                for t in list(self.server_state.tasks):
+                    t.cancel()
+            try:
+                self._loop.call_soon_threadsafe(drop)
+            except RuntimeError:
+                pass                        # the loop already closed: the stop is done
+
+    return _Server(uvicorn.Config(app, host="0.0.0.0", port=port))
+
+
+if __name__ == "__main__":
     # Without a handler SIGHUP would terminate the process.
     signal.signal(signal.SIGHUP, lambda *_: _reload_classifier_principals())
-    _Server(uvicorn.Config(app, host="0.0.0.0", port=NODE_PORT)).run()
+    _server(NODE_PORT).run()
