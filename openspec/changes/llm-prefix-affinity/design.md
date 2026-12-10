@@ -60,3 +60,8 @@ priming call is left out. Real handles in the demand log (task 1.2) replace the 
   text was evicted, so the next request primes again. A prime that did not help its own request is not paid for again
   for 10 minutes.
 - **An engine says whether it needs this** (`Engine.primes_prefix`): llama.cpp does, vLLM reuses by block and does not.
+
+Live on zz-leaky and zz-whitby since 2026-12-10 (release `39f3ce08`). ~1,900-token prompts, the first ~1,460 stable and
+a different tail each time, seconds per request: zz-whitby 0.6 marked, 2.0-3.5 unmarked; zz-leaky 1.2-1.8 marked,
+1.7-3.1 unmarked. With the Overlord's short test prompts (~750-1,200 tokens) the rules are ~600 of them, so the gain
+there is a few tenths of a second on zz-leaky: what is marked has to be long to matter.

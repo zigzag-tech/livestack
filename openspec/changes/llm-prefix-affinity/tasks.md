@@ -6,7 +6,7 @@
 ## 2. Prime
 - [x] 2.1 Request field `harmony_prefix: {"message", "chars"}`: where the stable part ends. Chat completions only; never reaches an engine.
 - [x] 2.2 The node primes a handle once per engine process, inside the caller's own slot right before the request; bounded handles per unit; primed again when the engine reports it was not reused.
-- [ ] 2.3 Overlord's listener marks its answer prompt's rules (Jingway `withStablePrefix`). Check: the second answer reuses the rules. The routing prompt is not marked: its tail is usually shorter than the checkpoint distance, so it is reused already.
+- [x] 2.3 Overlord's listener marks its answer prompt's rules (Jingway `withStablePrefix`). Check: the second answer reuses the rules. The routing prompt is not marked: its tail is usually shorter than the checkpoint distance, so it is reused already.
 
 ## 3. Place
 - [ ] 3.1 Nodes report held handles in their inventory row (bounded, with age).
