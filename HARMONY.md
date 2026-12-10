@@ -439,6 +439,25 @@ FLUX held on 2 cards), which the planner uses for that layout (`Unit.footprint_b
 for such units (MemAvailable must cover it). The old figure was resident + swap: 59 GB for
 FLUX on a 62 GB host after it had been paged out, which no reading could meet.
 
+### What a node records about its requests
+
+Since openspec `harmony-learns-who-is-waiting` a process node writes one line per request to
+`~/.cache/livestack/demand/node-<node id>.jsonl`: unit, `purpose` (`real` or `probe`), how long the
+caller said it would wait (`wait_budget_s`, null when it said nothing), how long it did
+(`waited_s`), whether the unit was cold, and how it ended (`served`, `refused` with the planner's
+words, `gave_up` while waiting, `abandoned`). No caller identity, no content. It records only when
+`demand_log_age_days` (config) or `HARMONY_DEMAND_LOG_AGE_DAYS` is set, and keeps at most 4 files of
+4 MB and that many days (`RequestLog`, the enforcer); `/health` `request_log` says whether it is on.
+The broker's grant and defer records carry `wait_budget_s` too.
+
+A health check must say so: `X-Harmony-Purpose: probe`, or `"purpose": "probe"` in a speech
+session's `start` frame. It is served like any request, but is not demand: it does not lengthen
+the keep-warm window or count as a return. Unlabelled, a probe every five minutes keeps a unit
+with a ten-minute window loaded all day.
+
+Not seen yet: an HTTP caller that hangs up while waiting for admission is recorded as `served` or
+`refused` when admission ends, because the node only notices once the worker is called.
+
 ### Eviction is priced in seconds
 
 `planner._protected` weighs an eviction's cost against the deadline (wait budget) of the

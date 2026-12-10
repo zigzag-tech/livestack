@@ -109,6 +109,18 @@ def test_the_request_id_field_is_named_request_id_not_owner(tmp_path):
     assert req["owner_asserted"] is True
 
 
+def test_a_grant_records_what_its_caller_could_still_wait(tmp_path):
+    """Without it the ledger cannot say whether a refusal cost anyone anything
+    (openspec `harmony-learns-who-is-waiting`). No stated wait is no field, not 0."""
+    import json
+    broker, led, now, *_ = _broker(tmp_path)
+    _reload_sequence(broker, now)
+    rows = [json.loads(line) for line in open(led.path)]
+    waits = {r["request"]["request_id"]: r["request"].get("wait_budget_s")
+             for r in rows if r["decision"] == "grant"}
+    assert waits["r1"] is None and waits["r2"] == 5.0
+
+
 def test_explain_reload_attributes_the_reload_from_the_ledger_alone(tmp_path):
     """C.3 in one breath: the gate script reads the same ledger and prints the
     owner pair with no journal consulted."""

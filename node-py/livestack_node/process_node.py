@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, Optional
 
 import httpx
@@ -473,6 +474,71 @@ def launch_recipe(config):
     return out
 
 
+class RequestLog:
+    """One JSON line per request this node was asked to serve: what the learned-demand policy
+    reads (openspec `harmony-learns-who-is-waiting`). Same record style and rules as
+    `demand_log.DemandLog`, self-contained because the facade is installed as one file.
+
+    Bound and enforcer, this writer: `max_bytes` per file, `FILES` files, and nothing older than
+    `max_age_s` (checked on every append). No age window disables it; that never means "keep
+    for ever". Writes run on one thread, off the request path; a failed write is counted and
+    shown in `/health`, never raised."""
+
+    FILES = 4
+
+    def __init__(self, path, max_age_s, max_bytes=4 * 1024 * 1024, clock=time.time):
+        self.path, self.max_age_s, self.max_bytes = Path(path), max_age_s, max_bytes
+        self.clock, self.oldest = clock, None
+        self.written = self.failed = 0
+        self.writer = ThreadPoolExecutor(1, 'request-log') if max_age_s else None
+
+    def record(self, **fields):
+        if self.writer is not None:
+            self.writer.submit(self._append, fields)
+
+    def _append(self, fields):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._bound()
+            with open(self.path, 'a', encoding='utf-8') as handle:
+                handle.write(json.dumps(fields, separators=(',', ':')) + '\n')
+            if self.oldest is None:
+                self.oldest = fields.get('ts') or self.clock()
+            self.written += 1
+        except Exception as exc:
+            self.failed += 1
+            log.warning('request log: %s not written: %s', self.path, exc)
+
+    def _bound(self):
+        cutoff = self.clock() - self.max_age_s
+        if self.path.exists():
+            if self.oldest is None:
+                with open(self.path, encoding='utf-8') as handle:
+                    try: self.oldest = float(json.loads(handle.readline())['ts'])
+                    except (ValueError, KeyError, TypeError): self.oldest = self.path.stat().st_mtime
+            if self.path.stat().st_size >= self.max_bytes or self.oldest < cutoff:
+                for n in range(self.FILES - 1, 0, -1):
+                    older = Path(f'{self.path}.{n - 1}') if n > 1 else self.path
+                    if older.exists(): os.replace(older, f'{self.path}.{n}')
+                self.oldest = None
+        for n in range(1, self.FILES):
+            rotated = Path(f'{self.path}.{n}')
+            if rotated.exists() and rotated.stat().st_mtime < cutoff: rotated.unlink()
+
+    def status(self):
+        return {'enabled': self.writer is not None, 'written': self.written, 'failed': self.failed}
+
+
+def request_log(config):
+    """This node's request log, beside harmony-llm's. `demand_log_age_days` in its config, else
+    `HARMONY_DEMAND_LOG_AGE_DAYS`; neither set disables it."""
+    days = config.get('demand_log_age_days') or os.environ.get('HARMONY_DEMAND_LOG_AGE_DAYS')
+    root = (config.get('demand_log_dir') or os.environ.get('HARMONY_DEMAND_LOG_DIR')
+            or Path.home() / '.cache/livestack/demand')
+    name = 'node-' + str(config.get('node_id') or config.get('port') or 'unnamed').replace(':', '-').replace('/', '-')
+    return RequestLog(Path(root) / f'{name}.jsonl', float(days) * 86400 if days else None)
+
+
 def own_service():
     """This process's service: its systemd unit (`<name>.service`, from its cgroup), or the
     launchd job it runs as (`launchd:<label>`, macOS sets XPC_SERVICE_NAME), or None."""
@@ -542,6 +608,10 @@ class ProcessNode:
         # One entry per admitted request, keyed by token, valued by the task
         # that owns the request. See `active`.
         self.holds = {}
+        # What each open request asked for, by hold token, until `finish` records it; and the
+        # log those records go to (`request_log`).
+        self.asks = {}
+        self.demand = request_log(self.config)
         self.last_used = time.monotonic()
         # Monotonic end of the last REAL served session since the worker started
         # (None until one ends). Drives the adaptive keep-warm window.
@@ -800,6 +870,7 @@ class ProcessNode:
         for token, owner in list(self.holds.items()):
             if owner.done():
                 del self.holds[token]
+                self._log_ask(self.asks.pop(token, None), 'abandoned')
                 log.warning('released a hold whose request ended without returning it')
         return len(self.holds)
 
@@ -1143,12 +1214,54 @@ class ProcessNode:
         response.raise_for_status()
         return {'request_id': payload['id'], **response.json()}
 
-    async def begin(self, unit, owner=None, wait_s=0, device_lease_ids=None):
+    async def begin(self, unit, owner=None, wait_s=0, device_lease_ids=None, purpose='real'):
         """Admit one request; returns the hold token to hand to `finish`.
 
         `owner` is the task whose end ends the request (default: the caller's). `wait_s`
         is how long the caller can wait for the device (`harmony_wait_s`), and
-        `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`)."""
+        `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`).
+        `purpose` is `real` or `probe`: a health probe is served like anyone, and is not a
+        sign that anyone wants the unit."""
+        ask = {'ts': time.time(), 'began': time.monotonic(), 'unit': unit, 'purpose': purpose,
+               'budget_s': float(wait_s) if wait_s else None, 'cold': not self._alive()}
+        idle_since = self.last_used
+        try:
+            token = await self._admit_and_warm(unit, owner, wait_s, device_lease_ids)
+        except asyncio.CancelledError:
+            # The caller left while it was still waiting: how long it lasted is the most
+            # direct evidence there is of its patience.
+            self._log_ask(ask, 'gave_up')
+            raise
+        except HTTPException as exc:
+            self._log_ask(ask, 'refused', str(exc.detail))
+            raise
+        except Exception as exc:
+            self._log_ask(ask, 'refused', type(exc).__name__)
+            raise
+        ask['waited_s'] = time.monotonic() - ask['began']
+        self.asks[token] = ask
+        if purpose == 'probe' and self.last_served is not None:
+            # People keep a worker warm; a probe every five minutes must not (the Mac's speech
+            # monitor, 2026-12-10, under a ten-minute window, would have kept it loaded all day).
+            self.last_used = idle_since
+        return token
+
+    def _log_ask(self, ask, outcome, why=None):
+        """One record per request: what it would wait, what it waited, how it ended. Bounded
+        and off the request path (`RequestLog`); no caller identity, and no content."""
+        if ask is None:
+            return
+        now = time.monotonic()
+        waited = ask.get('waited_s')
+        self.demand.record(
+            ts=round(ask['ts'], 3), node=self.config.get('node_id'), unit=ask['unit'],
+            purpose=ask['purpose'], outcome=outcome, cold=ask['cold'],
+            wait_budget_s=ask['budget_s'],
+            waited_s=round(now - ask['began'] if waited is None else waited, 3),
+            held_s=None if waited is None else round(now - ask['began'] - waited, 3),
+            **({'why': why[:200]} if why else {}))
+
+    async def _admit_and_warm(self, unit, owner, wait_s, device_lease_ids):
         if (hold := self.hold()):raise HTTPException(503,hold)
         # Crucially outside self.lock: the broker dispatches /model/warm back
         # to this listener before acknowledging the grant.
@@ -1280,8 +1393,14 @@ class ProcessNode:
         # sweep holds while it polls the worker) is cancelled before it returns.
         # `used=False` (a read through `attach`) does not count as use: a poll must not keep
         # an idle unit resident.
+        ask = self.asks.pop(token, None)
         if self.holds.pop(token, None) is not None and used:
+            self._log_ask(ask, 'served')
             now = time.monotonic()
+            if ask is not None and ask['purpose'] == 'probe':
+                if self.last_served is None:
+                    self.last_used = now        # it started the worker: released at the floor
+                return
             if self.last_session_end is not None:
                 self.use_gaps.append(now - self.last_session_end)
             self.last_used = self.last_served = self.last_session_end = now
@@ -1511,7 +1630,7 @@ def create_app(node):
         c=await node.capability()
         body={'status':'ok' if not node.last_error else 'degraded','managed':True,
               'manager':{'resident':c['resident'],'idle_seconds':node.config.get('idle_seconds',60)},
-              'worker':c['worker']}
+              'worker':c['worker'],'request_log':node.demand.status()}
         if not c['ready'] and not node.hold():
             # Not 200: a prober that reads /health must not rank a node that
             # would refuse every session ahead of one that would serve it.
@@ -1596,6 +1715,13 @@ def create_app(node):
             raise HTTPException(400,'malformed device lease header')
         return ids
 
+    def purpose(headers,start=None):
+        # `X-Harmony-Purpose: probe`, or `purpose` in a speech session's `start` frame (it
+        # survives the relays between a phone and here). Anything else is a real request: an
+        # unknown word must not make a person's request invisible.
+        said=(headers or {}).get('x-harmony-purpose') or (start or {}).get('purpose')
+        return 'probe' if said=='probe' else 'real'
+
     def patience(body,content_type,headers=None):
         # `harmony_wait_s` in a JSON request body, or the `X-Harmony-Wait-S` header (any
         # method: a GET carries no body): how long the caller can wait for the device
@@ -1655,7 +1781,7 @@ def create_app(node):
             hold=await node.start_without_admission()
         elif used:
             hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
-                                  device_lease_ids=device_leases(request))
+                                  device_lease_ids=device_leases(request),purpose=purpose(request.headers))
         sending=None
         try:
             headers={k:v for k,v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -1722,7 +1848,8 @@ def create_app(node):
             it is expected to take. A failure closes the socket with its reason."""
             nonlocal hold
             began=time.monotonic()
-            task=asyncio.create_task(node.begin(unit,owner))
+            task=asyncio.create_task(node.begin(unit,owner,purpose=purpose(
+                ws.headers,(session or {}).get('start'))))
             grace=node.config.get('warm_notice_after_s',.25)
             expected=node.config.get('warm_expected_s',node.last_warm_s)
             async def abandon():

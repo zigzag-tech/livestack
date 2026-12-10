@@ -3035,6 +3035,10 @@ class HostBroker:
         by_device: Dict[str, List[Placement]] = {}
         for pl in world.placements:
             by_device.setdefault(pl.device_id, []).append(pl)
+        # What each caller could still wait when this was decided: without it a record
+        # cannot say whether a refusal cost anyone anything.
+        waits = {r.id: {"wait_budget_s": round(r.wait_budget_s, 1)}
+                 for r in world.requests if r.wait_budget_s is not None}
         # The state this plan was made on, stored once and referenced by every
         # action row, so the plan can be re-run (`replay_plan.py`) and not only
         # read. None when no store is wired or the write failed (counted there).
@@ -3142,8 +3146,10 @@ class HostBroker:
                     "request_id": a.request_id,
                     "owner": a.owner,
                     "owner_asserted": a.owner_asserted,
+                    **waits.get(a.request_id, {}),
                 } if isinstance(a, Grant) else {
                     "request_id": a.request_id,
+                    **waits.get(a.request_id, {}),
                 } if isinstance(a, Defer) else {
                     "caused_by": getattr(a, "caused_by", None),
                     **({"transport_degradation": transport_degradation}

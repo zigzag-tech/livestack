@@ -1,7 +1,11 @@
 # Tasks
 
-- [ ] 1. Record what is missing: `wait_budget_s`, purpose (real, probe, warm) and give-ups
-      in the decision log; the speech monitor declares itself a probe
+- [x] 1a. Process nodes log each request: wait budget, wait, purpose, outcome; probes stop
+      lengthening keep-warm; broker grant and defer records carry `wait_budget_s`
+- [ ] 1b. The speech monitor's probe says it is one (benchday `client asr`)
+- [ ] 1c. Run it: new process-node release and `demand_log_age_days: 30` on xc-mac-studio and
+      xc-tower-ubuntu
+- [ ] 1d. HTTP callers that hang up while waiting are recorded as giving up
 - [ ] 2. The estimator: pure function, gaps and waits in, probability and patience out
 - [ ] 3. Replay over the real logs of xc-mac-studio and xc-tower-ubuntu: cold starts,
       people kept waiting (in patience), image time lost, idle hours, against today's rule
