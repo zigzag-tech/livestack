@@ -22,5 +22,7 @@ the changed blocks over ssh. The worker still verifies the digest, and any failu
   `max_seconds` on such a path.
 - `--state` must be on a disk the service may write (on macOS a launchd job cannot write an external volume). Workers on
   one host may share it; the basis is replaced atomically.
+- ssh runs without the user's `~/.ssh/config`: default key and `known_hosts`, real host name or address. Prove it as the
+  service (a launchd or systemd job), not from a login shell.
 - It reads the object store over ssh, outside the authority's per-request authorization, so use it only between hosts
   of one owner.

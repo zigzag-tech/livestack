@@ -55,7 +55,9 @@ def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync'):
             shutil.copyfile(basis, target)
         command = [rsync, '-z', '--timeout=60']
         if ':' in source:
-            command += ['-e', 'ssh -o BatchMode=yes -o ConnectTimeout=20']
+            # -F /dev/null: a person's ssh config must not decide whether a service can fetch. On the first Mac it
+            # included a file on an external volume, which launchd jobs may not read, and ssh refused to start.
+            command += ['-e', 'ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=20']
         # -I: never skip on equal size and time; the basis is expected to look like the object.
         subprocess.run([*command, '-I', f'{source.rstrip("/")}/{digest}', str(target)], check=True, timeout=timeout,
                        stdin=subprocess.DEVNULL)
