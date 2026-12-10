@@ -85,6 +85,9 @@ class Engine:
     """
     #: The name a units file selects it by ("vllm", "strata").
     name: str = ""
+    #: A cached prompt is reusable only from a checkpoint near its end, so a shared
+    #: prefix must be read once on its own (prefix_prime.py). vLLM reuses by block.
+    primes_prefix: bool = False
 
     def capture(self) -> LineCapture:
         """A fresh startup-line capture for one launch."""

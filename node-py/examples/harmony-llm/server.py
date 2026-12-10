@@ -52,6 +52,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 from engines import engine_for as _engine_for          # noqa: E402
+import prefix_prime as _prefix                         # noqa: E402
 from engines import model_dialect as _model_dialect      # noqa: E402
 from engines import can_think_off                         # noqa: E402
 from engines import vllm as _vllm_engine               # noqa: E402
@@ -422,6 +423,7 @@ ROUTES = demand_log_from_env(f"{HOST_ID}-routes", log=lambda m: print(m, flush=T
 # caller asking for speed reaches the hardware that has delivered it. Re-read
 # from the demand log at start: evidence a node earned survives its restart.
 SPEED = SpeedStats()
+PRIMED = _prefix.Primed()
 # How long each unit took to load here: what a cold unit costs a caller before
 # its first token, published as `llm.load_s` for fleet_rank's finish-time rule.
 LOADS = LoadTimes(os.environ.get("HARMONY_UNIT_LOADS_FILE") or os.path.join(
@@ -1881,6 +1883,10 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
         return
     prompt, completion = tail.tokens() if tail is not None else (None, None)
     unit = ctx.get("unit")
+    cached, computed = tail.reuse() if tail is not None else (None, None)
+    if outcome == "ok" and unit and ctx.get("prefix_state") in ("held", "primed"):
+        PRIMED.served(unit, _engine_pid(unit), ctx["prefix"], cached,
+                      just_primed=ctx["prefix_state"] == "primed")
     speed = (tail.speed(ctx.get("sent_at")) if tail is not None
              else {"decode_tok_s": None, "first_token_ms": None, "speed_source": None})
     if outcome == "ok" and unit:
@@ -1892,6 +1898,10 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
         prompt_tokens=prompt, completion_tokens=completion, n=ctx.get("n"),
+        # Prompt tokens the engine reused and read, the handle of the caller's stable
+        # part (a hash, never text), and what was done about it (prefix_prime.py).
+        cached_tokens=cached, computed_tokens=computed, prefix=ctx.get("prefix"),
+        prefix_state=ctx.get("prefix_state"), prime_ms=ctx.get("prime_ms"),
         elapsed_ms=round((time.time() - ctx["t0"]) * 1000, 1),
         # How long this request waited in the unit's queue (design §4a): a
         # demand record that cannot say that cannot show a saturated unit.
@@ -2221,6 +2231,39 @@ async def _caller_gone(request) -> bool:
     return bool(check and await check())
 
 
+def _engine_pid(unit: str):
+    """The engine process a primed prefix lives in (None: not started by this node)."""
+    return getattr(_procs.get(unit), "pid", None)
+
+
+async def _prime_prefix(client, unit: str, path: str, body: bytes, mark, headers: dict, ctx: dict) -> None:
+    """Read the caller's stable part on its own first, when this engine needs that and
+    has not done it. A hint: whatever goes wrong here, the request is still sent."""
+    engine = _engine_for(SPECS[unit])
+    if mark is None or not engine.primes_prefix or path.strip("/") != "chat/completions":
+        return
+    built = _prefix.prime_body(json.loads(body), mark)
+    if built is None:
+        return
+    ctx["prefix"], prime = built
+    pid = _engine_pid(unit)
+    ctx["prefix_state"] = state = PRIMED.state(unit, pid, ctx["prefix"])
+    if state != "new":
+        return
+    started = time.monotonic()
+    try:
+        r = await client.post(f"{_base_of(unit)}/v1/{path}", json=prime, headers=headers,
+                              timeout=_prefix.PRIME_TIMEOUT_S)
+        r.raise_for_status()
+        PRIMED.mark(unit, pid, ctx["prefix"], int(r.json()["usage"]["prompt_tokens"]))
+        ctx["prefix_state"] = "primed"
+    except Exception as e:
+        ctx["prefix_state"] = "prime_failed"
+        print(f"[harmony-llm] {ctx.get('request_id')}: priming {ctx['prefix']} on {unit} failed "
+              f"({type(e).__name__}: {e or 'no message'}); served without it", flush=True)
+    ctx["prime_ms"] = round((time.monotonic() - started) * 1000, 1)
+
+
 async def _send_while_caller_waits(client, req, request):
     task = asyncio.ensure_future(client.send(req, stream=True))
     while True:
@@ -2262,6 +2305,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     requirement = None
     prefer: "list[dict]" = []
     parsed_body = None
+    prefix_mark = None      # where the caller's stable prompt part ends (prefix_prime.py)
     regions, ctx["regions_source"] = None, "none"
     named = None            # the unit the caller's `model` CHOSE (None: no opinion)
     if body:
@@ -2294,6 +2338,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             regions, ctx["regions_source"] = _request_regions(request, parsed_body)
             try:
                 _wait_budget(parsed_body)
+                prefix_mark = _prefix.parse(parsed_body)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
             derived = _derived_requirements(path, parsed_body)
@@ -2941,9 +2986,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         body = json.dumps(out).encode()
 
     # Named/local requests also carry the queue contract; engines do not.
-    if not elsewhere and not fleet_target and isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body:
+    if not elsewhere and not fleet_target and isinstance(parsed_body, dict) \
+            and ("harmony_max_wait_s" in parsed_body or _prefix.FIELD in parsed_body):
         engine_body = json.loads(body)
         engine_body.pop("harmony_max_wait_s", None)
+        engine_body.pop(_prefix.FIELD, None)
         body = json.dumps(engine_body).encode()
     if not elsewhere and not fleet_target:
         body = _bound_output(path, parsed_body, body)
@@ -3033,6 +3080,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                                        params=dict(request.query_params))
             if await _caller_gone(request):
                 raise _CallerGone()
+            if prefix_mark is not None and not elsewhere:
+                await _prime_prefix(client, unit, path, body, prefix_mark, headers, ctx)
+                if await _caller_gone(request):
+                    raise _CallerGone()
             ctx["sent_at"] = time.time()          # first-token time starts here, not at the queue
             resp = await _send_while_caller_waits(client, req, request)
         except _CallerGone:

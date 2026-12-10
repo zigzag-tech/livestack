@@ -40,6 +40,11 @@ _COMPLETION = re.compile(rb'"completion_tokens"\s*:\s*(\d+)')
 # decode and prefill rates, measured inside the engine — better evidence than
 # anything a proxy can time.
 _DECODE_RATE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
+# Prompt tokens the engine took from its cache and tokens it had to read: llama.cpp's
+# `timings` (on every answer, streamed or not), else OpenAI's `cached_tokens`.
+_CACHE_N = re.compile(rb'"cache_n"\s*:\s*(\d+)')
+_PROMPT_N = re.compile(rb'"prompt_n"\s*:\s*(\d+)')
+_CACHED = re.compile(rb'"cached_tokens"\s*:\s*(\d+)')
 # The first chunk that carries generated text (answer or reasoning) — what a
 # caller waits for. A role-only opening delta is not a token.
 _FIRST_TEXT = re.compile(rb'"(?:content|reasoning|reasoning_content)"\s*:\s*"[^"]')
@@ -89,6 +94,19 @@ class UsageTail:
             found = pat.findall(self._buf)
             return int(found[-1]) if found else None
         return last(_PROMPT), last(_COMPLETION)
+
+    def reuse(self) -> "tuple[Optional[int], Optional[int]]":
+        """`(cached, computed)` prompt tokens, each None when the engine did not say."""
+        def last(pat):
+            found = pat.findall(self._buf)
+            return int(found[-1]) if found else None
+        cached, computed = last(_CACHE_N), last(_PROMPT_N)
+        if cached is None:
+            cached = last(_CACHED)
+        if computed is None and cached is not None:
+            prompt = last(_PROMPT)
+            computed = prompt - cached if prompt is not None and prompt >= cached else None
+        return cached, computed
 
     def speed(self, sent_at: Optional[float] = None) -> dict:
         """`{decode_tok_s, first_token_ms, speed_source}` for this response,

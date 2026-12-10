@@ -27,3 +27,20 @@ A handle whose holder is gone, full or wrong SHALL cost at most the normal retry
 #### Scenario: The holder restarted
 - **WHEN** the named holder is down and another eligible target is up
 - **THEN** the request is served by the other target
+
+### Requirement: The stable part of a prompt is read once
+When a chat request marks where its stable part ends and the unit's engine can resume only from a checkpoint, the node
+SHALL read that part on its own before the first request that needs it, once per engine process, in the caller's slot.
+It SHALL do so again after the engine reports the part was not reused. A prime that fails SHALL NOT fail the request.
+
+#### Scenario: Two prompts with the same rules and different questions
+- **WHEN** two requests share a marked stable part and differ after it
+- **THEN** the second reuses the stable part, and its demand record says how many tokens were reused
+
+#### Scenario: The engine dropped it
+- **WHEN** the engine reports it reused less than half of a part the node had read
+- **THEN** the next request with that part reads it again
+
+#### Scenario: The prime fails
+- **WHEN** the engine refuses or times out on the stable part
+- **THEN** the request is served as if it had no mark

@@ -126,6 +126,7 @@ def _longest_run(value, limit: int) -> int:
 
 class LlamaCppEngine(Engine):
     name = "llamacpp"
+    primes_prefix = True
 
     def argv(self, spec: dict, budget: "Mapping[str, float] | None" = None,
              total_bytes: Optional[float] = None) -> "list[str]":
