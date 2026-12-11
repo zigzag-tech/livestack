@@ -9,6 +9,9 @@
 - [x] 2.3 Overlord's listener marks its answer prompt's rules (Jingway `withStablePrefix`). Check: the second answer reuses the rules. The routing prompt is not marked: its tail is usually shorter than the checkpoint distance, so it is reused already.
 
 ## 3. Place
+- [x] 3.0 The router counts its own sends and answers since each node's load sample (`own_sends.py`), with today's ranker. Check: four concurrent calls over two free two-slot servers take two each (`test_harmony_router_own_sends.py`).
+- [ ] 3.0a Live check on zz-overlord a day after rollout: calls that waited over 1 s, against 34 of 463 before (design.md, "The wait was the router's own burst").
+- [ ] Decide on 2026-12-17, from a week of demand logs, whether 3.1-3.4 are worth building: count marked requests sent to a server without their prefix while the other held it. In the first 14 h it was 1 of 91 (1.1 s). If it stays that rare, drop 3.1-3.4 and archive.
 - [ ] 3.1 Nodes report held handles in their inventory row (bounded, with age).
 - [ ] 3.2 Ranker for kind `llm` with the cost in proposal.md, counting requests sent since the last view. Unpriced: today's order.
 - [ ] 3.3 Run the four model variants in CI.

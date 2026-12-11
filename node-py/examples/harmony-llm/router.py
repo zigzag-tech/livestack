@@ -47,6 +47,7 @@ if _HERE not in sys.path:
 
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
+from own_sends import OwnSends  # noqa: E402
 from fleet_embed import AmbiguousEmbedder, embed_nodes, pick as pick_embed  # noqa: E402
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
@@ -94,6 +95,7 @@ BIND_HOST = os.environ.get("HARMONY_ROUTER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
 # No node of this process is ever a target: a base URL no ranked row can equal.
 SELF_BASE = f"router://{ROUTER_ID}"
+OWN = OwnSends()        # what this router has running where (own_sends.py)
 ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=lambda m: print(m, flush=True))
 
 app = FastAPI(title="harmony-router", version="1.0.0")
@@ -712,7 +714,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    view = _view()
+    # Our own sends since each node's sample are counted in; speech is ranked as it was.
+    view = OWN.correct(_view()) if kind == "llm" else _view()
     tokens = _expected_tokens(body)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
                             expected_tokens=tokens, regions=regions)
@@ -735,7 +738,9 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     # caller's, never replaced or supplemented by anything of ours.
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
-    timeout = httpx.Timeout(budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    timeout_s = budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300"))
+    timeout = httpx.Timeout(timeout_s)
+    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s)
     try:
         resp, _ = await fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,
@@ -747,7 +752,10 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
             retry_unavailable=speech, client=_upstream())
-    except fr.RouteFailed as e:
+    except BaseException as e:      # a caller that hung up cancels us here, too
+        OWN.end(own)
+        if not isinstance(e, fr.RouteFailed):
+            raise
         placement.record_outcome(rec["placement"]["problem_id"], target=None, success=False,
                                  cause=(e.attempts[-1]["result"] if e.attempts else "no attempt")[:200],
                                  attempts=e.attempts,
@@ -758,6 +766,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             status_code=e.status, detail={"error": "route_failed", "attempts": e.attempts},
             headers={"Retry-After": str(int(e.retry_after_s))} if e.retry_after_s else None)
 
+    if attempts:
+        OWN.moved(own, attempts[-1]["target"])
     placement.record_outcome(
         rec["placement"]["problem_id"], target=(attempts[-1]["target"] if attempts else None),
         success=resp.status_code < 400, cause=None if resp.status_code < 400 else str(resp.status_code),
@@ -768,6 +778,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             async for chunk in resp.aiter_raw():
                 yield chunk
         finally:
+            OWN.end(own)
             await resp.aclose()   # the pooled client stays open: never closed per request
             ROUTES.record(**fr.route_row(
                 ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused", resp.status_code))
@@ -776,6 +787,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         if resp.status_code >= 400:
             # An engine's own refusal (its body can name devices, models, hosts) is
             # logged and answered from the fixed vocabulary.
+            OWN.end(own)
             detail = (await resp.aread())[:500].decode("utf-8", "replace")
             await resp.aclose()
             # The cause is a bounded token (status only), never the engine's text.
