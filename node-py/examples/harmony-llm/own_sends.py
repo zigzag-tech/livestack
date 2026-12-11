@@ -70,19 +70,19 @@ class OwnSends:
                 if not mine or not isinstance(at, (int, float)) or "llm" not in (node.get("kinds") or []):
                     continue
                 running = [r for r in mine if r["end"] is None]
-                then = sum(r["start"] <= at and (r["end"] is None or r["end"] > at) for r in mine)
-                delta = len(running) - then
+                seen = [r for r in mine if r["start"] <= at and (r["end"] is None or r["end"] > at)]
+                delta = len(running) - len(seen)
                 if not delta:
                     continue
                 if out is None:
                     out = {**view, "hosts": dict(view["hosts"])}
                 if out["hosts"][host_id] is host:
                     out["hosts"][host_id] = {**host, "nodes": list(host["nodes"])}
-                out["hosts"][host_id]["nodes"][i] = _corrected(node, delta, running, now)
+                out["hosts"][host_id]["nodes"][i] = _corrected(node, delta, running or seen, now)
         return out or view
 
 
-def _corrected(node: dict, delta: int, running: "list[dict]", now: float) -> dict:
+def _corrected(node: dict, delta: int, mine: "list[dict]", now: float) -> dict:
     node = copy.deepcopy(node)
     load = node["load"]
     if isinstance(load.get("in_flight"), (int, float)):
@@ -96,14 +96,17 @@ def _corrected(node: dict, delta: int, running: "list[dict]", now: float) -> dic
         was = (q.get("in_flight") or 0) + (q.get("waiting") or 0)
         total = max(0, was + delta)
         q["in_flight"], q["waiting"] = min(total, cap), max(0, total - cap)
+        # Ours are priced the way the node prices its own (server.py `_service_estimate`):
+        # the answer's token bound at the unit's decode rate. Another unit for them would
+        # make the two incomparable.
+        rate = ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value")
+        price = [r["tokens"] / rate if rate else q.get("estimated_service_s") or 0.0 for r in mine]
         if total < cap:
-            q["estimated_wait_s"] = 0.0
-        elif was < cap:
-            # The sample saw a free slot, so its wait is 0. Price ours the way the node
-            # prices its own (server.py `_service_estimate`): the answer's token bound at
-            # the unit's decode rate. Another unit for it would make the two incomparable.
-            rate = ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value")
-            left = sorted(max(0.0, r["tokens"] / rate - (now - r["start"])) for r in running) if rate else []
-            q["estimated_wait_s"] = round(left[min(total - cap, len(left) - 1)] if left
-                                          else q.get("estimated_service_s") or 0.0, 3)
+            wait = 0.0
+        elif was < cap:         # the sample saw a free slot: the wait is for ours to end
+            left = sorted(max(0.0, p - (now - r["start"])) for p, r in zip(price, mine))
+            wait = left[min(total - cap, len(left) - 1)]
+        else:                   # it was full already: the line got longer, or shorter
+            wait = max(0.0, (q.get("estimated_wait_s") or 0.0) + delta * sum(price) / len(price) / cap)
+        q["estimated_wait_s"] = round(wait, 3)
     return node

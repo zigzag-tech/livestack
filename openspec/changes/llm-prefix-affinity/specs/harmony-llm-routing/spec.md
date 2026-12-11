@@ -57,3 +57,7 @@ caller vanished SHALL stop counting after its timeout. Speech and embedding rank
 #### Scenario: An answer since the sample
 - **WHEN** a sample showed a server full and one of the router's own calls there has ended since
 - **THEN** the server is ranked as having a free slot
+
+#### Scenario: A burst onto a full server
+- **WHEN** several calls are ranked in one instant and the sample showed a server full
+- **THEN** each call sent there makes that server's expected wait longer for the next
