@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"))
 import fleet_route  # noqa: E402
 from own_sends import GRACE_S, OwnSends  # noqa: E402
+from unit_queue import Slot, UnitQueue  # noqa: E402
 from test_harmony_router import _Rows, router  # noqa: E402,F401
 
 T = "http://a:8188"
@@ -88,6 +89,28 @@ def test_a_server_already_full_gets_dearer_with_each_send_and_cheaper_with_each_
     c.now = 103.0
     own.end(own._rows[0])
     assert _queue(own.correct(later)) == (2, 2, 40.0)
+
+
+@pytest.mark.parametrize("gap_s", [0.0, 1.5])
+def test_a_burst_is_priced_as_the_nodes_own_queue_would_price_it(gap_s):
+    """The oracle is the node's real estimator, fed the same calls. Live 2026-12-11: seven calls
+    in one instant, and the third to the seventh were all priced as if one were ahead."""
+    c = _Clock()
+    own, view, node = OwnSends(c), _view(_row(at=100.0)), UnitQueue("u", 2)
+    for n, tokens in enumerate([4000, 300, 4000, 1000, 4000, 4000, 300]):
+        c.now = 101.0 + n * gap_s
+        own.begin(T, tokens, 900)
+        if len(node._active) < 2:
+            slot = Slot(node, 0.0, tokens / 100.0)
+            slot.expected_end = c.now + tokens / 100.0
+            node._active.append(slot)
+        else:
+            node._tickets.append((object(), tokens / 100.0))
+        in_flight, waiting, wait_s = _queue(own.correct(view))
+        assert (in_flight, waiting) == (len(node._active), len(node._tickets))
+        # The oracle starts no ticket when a slot frees, so compare while none has.
+        if all(s.expected_end > c.now for s in node._active):
+            assert wait_s == pytest.approx(node._estimate(c.now), abs=0.01), n
 
 
 def test_a_caller_that_vanished_stops_counting():

@@ -91,7 +91,10 @@ With every other caller's load doubled or tripled it is never worse than the vie
 
 **What the first rollout taught.** It counted three simultaneous sends onto an already full server but left that server's
 wait at the 0.45 s of the sample, so all three joined it and waited 17, 31 and 42 s (2026-12-11 01:53 UTC). Each send
-now makes a full server dearer. The first replay could not show it: its background calls had no token bound.
+now makes a full server dearer. The second rollout priced a burst that filled a free server as if one call were ahead
+of each (seven calls, one server). The trace has no such burst, so no replay showed it: the test now feeds the same calls
+to the node's own `UnitQueue` and compares. After a ranking change, send a real burst through the router and read where
+it went.
 
 **Next candidate, not shipped: the third row.** A node prices each queued call at its answer's token bound (`max_tokens`,
 mostly 4,096), so a server that clears in ten seconds is advertised as a 109 s wait, and is avoided while it sits empty.

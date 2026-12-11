@@ -14,6 +14,7 @@ answers that arrived since are taken off. Other routers' sends stay unknown.
 from __future__ import annotations
 
 import copy
+import heapq
 import threading
 import time
 
@@ -101,12 +102,19 @@ def _corrected(node: dict, delta: int, mine: "list[dict]", now: float) -> dict:
         # make the two incomparable.
         rate = ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value")
         price = [r["tokens"] / rate if rate else q.get("estimated_service_s") or 0.0 for r in mine]
+        mean = sum(price) / len(price)
         if total < cap:
             wait = 0.0
-        elif was < cap:         # the sample saw a free slot: the wait is for ours to end
-            left = sorted(max(0.0, p - (now - r["start"])) for p, r in zip(price, mine))
-            wait = left[min(total - cap, len(left) - 1)]
+        elif was < cap:
+            # The sample saw a free slot: lay our calls on the slots in the order they were
+            # sent, as the node's own estimate does (unit_queue.py `_estimate`).
+            others = max(0, total - len(mine))
+            lanes = [now + mean] * min(others, cap) + [0.0] * max(0, cap - others)
+            heapq.heapify(lanes)
+            for p, r in sorted(zip(price, mine), key=lambda x: x[1]["start"]):
+                heapq.heapreplace(lanes, max(lanes[0], r["start"]) + p)
+            wait = max(0.0, lanes[0] - now)
         else:                   # it was full already: the line got longer, or shorter
-            wait = max(0.0, (q.get("estimated_wait_s") or 0.0) + delta * sum(price) / len(price) / cap)
+            wait = max(0.0, (q.get("estimated_wait_s") or 0.0) + delta * mean / cap)
         q["estimated_wait_s"] = round(wait, 3)
     return node
