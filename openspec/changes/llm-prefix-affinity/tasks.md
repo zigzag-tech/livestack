@@ -11,8 +11,8 @@
 ## 3. Place
 - [x] 3.0 The router counts its own sends and answers since each node's load sample (`own_sends.py`), with today's ranker. Check: four concurrent calls over two free two-slot servers take two each (`test_harmony_router_own_sends.py`).
 - [ ] 3.0a Live check on zz-overlord a day after rollout: calls that waited over 1 s, against 34 of 463 before (design.md, "The wait was the router's own burst").
-- [ ] Decide on 2026-12-17, from a week of demand logs, whether 3.1-3.4 are worth building: count marked requests sent to a server without their prefix while the other held it. In the first 14 h it was 1 of 91 (1.1 s). If it stays that rare, drop 3.1-3.4 and archive.
+- [ ] Decide on 2026-12-17, from a week of demand logs, whether the cache is worth placing by: count marked requests sent to a server without their prefix while the other held it. In the first 14 h it was 1 of 91 (1.1 s). If it stays that rare, drop 3.1 and the cache term of 3.2, and shadow only the measured wait.
 - [ ] 3.1 Nodes report held handles in their inventory row (bounded, with age).
-- [ ] 3.2 Ranker for kind `llm` with the cost in proposal.md, counting requests sent since the last view. Unpriced: today's order.
+- [ ] 3.2 Ranker for kind `llm` with the cost in proposal.md. Unpriced: today's order. First step, without the cache: price a full server's wait by measured service time instead of token bounds (design.md, "Next candidate").
 - [ ] 3.3 Run the four model variants in CI.
 - [ ] 3.4 Shadow for a week; select it only if p95 is better and no caller's p99 is worse.

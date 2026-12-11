@@ -78,19 +78,26 @@ demand logs after priming say otherwise (from 2026-12-10 11:30 UTC, calls throug
   calls in their way, 49 came from the same router.
 
 So the router now corrects the view with its own sends and answers since the sample. It is the model's `no_local_count`
-rule, and needs no cache, no reservation and no new ranker. Replayed over the same 463 calls with the real ranker
-(`evidence/replay_own_sends.py`, 3 seeds; seconds):
+rule, and needs no cache, no reservation and no new ranker. Replayed with the real ranker (`evidence/replay_own_sends.py`)
+over the 544 calls up to 2026-12-11 01:55 UTC, which include a busy quarter of an hour; seconds, 3 seeds (2 for the last row):
 
 | | wait, total | wait p95 | over 1 s | latency p50 | p95 | p99 |
 |---|---|---|---|---|---|---|
-| view only | 151-199 | 2.4-3.2 | 29-35 | 6.8-7.0 | 16.8-17.3 | 20.8-22.1 |
-| counting its own | 28-34 | 0 | 10-11 | 6.6-6.7 | 16.6-16.8 | 20.7-21.5 |
+| view only | 324-416 | 5.0-5.5 | 50-56 | 6.7-6.9 | 18.6-18.9 | 31.1-34.9 |
+| counting its own | 140-182 | 0.9-1.3 | 27-30 | 6.4 | 17.5-18.1 | 25.0-28.1 |
+| the same, and a full server's wait priced by its measured service time | 214-243 | 3.2-3.5 | 46-49 | 6.3 | 16.5 | 21.2-21.5 |
 
-The waits go; the slowest calls barely change (p99 was lower in two seeds, 0.7 s higher in one), because those are long
-answers and not queues.
+With every other caller's load doubled or tripled it is never worse than the view alone.
 
-Limits: the replay's "view only" is kinder than what ran (270 s of waiting), so read the two rows against each other.
-Other routers' sends stay unseen until the next sample. A full server is still priced at its answers' token bound
-(`max_tokens`), about 47 s for a wait of a few seconds. Our own sends are priced the same way on purpose: with the
-measured service time on one side only, the replay put everything back on one server and gained nothing. Pricing both
-sides by measured length was tried too and did no better.
+**What the first rollout taught.** It counted three simultaneous sends onto an already full server but left that server's
+wait at the 0.45 s of the sample, so all three joined it and waited 17, 31 and 42 s (2026-12-11 01:53 UTC). Each send
+now makes a full server dearer. The first replay could not show it: its background calls had no token bound.
+
+**Next candidate, not shipped: the third row.** A node prices each queued call at its answer's token bound (`max_tokens`,
+mostly 4,096), so a server that clears in ten seconds is advertised as a 109 s wait, and is avoided while it sits empty.
+Measured service time gives the best tail here. It changes the ranking for every caller, on one trace and few slow
+calls, so it goes through shadow (task 3.2).
+
+Limits: the other callers' calls stay where they ran, so above today's load the replay says only "not worse". Other
+routers' sends stay unseen until the next sample. Our own sends are priced by token bound on purpose: the node's are,
+and the two must be comparable.

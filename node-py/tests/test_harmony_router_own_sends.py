@@ -73,6 +73,23 @@ def test_a_send_the_sample_saw_is_not_counted_twice_and_an_ended_one_is_taken_of
     assert _queue(own.correct(view)) == (1, 0, 0.0)
 
 
+def test_a_server_already_full_gets_dearer_with_each_send_and_cheaper_with_each_answer():
+    """Live 2026-12-11: three calls in one instant all joined a full server, each seeing the
+    0.45 s wait its sample had, and waited 17, 31 and 42 s."""
+    c = _Clock()
+    own, view = OwnSends(c), _view(_row(at=100.0, in_flight=2, wait_s=0.5))
+    c.now = 101.0
+    waits = []
+    for _ in range(3):
+        own.begin(T, 4000, 300)
+        waits.append(_queue(own.correct(view))[2])
+    assert waits == [20.5, 40.5, 60.5]                    # 4000 tokens at 100/s, over 2 slots
+    later = _view(_row(at=102.0, in_flight=2, waiting=3, wait_s=60.0))
+    c.now = 103.0
+    own.end(own._rows[0])
+    assert _queue(own.correct(later)) == (2, 2, 40.0)
+
+
 def test_a_caller_that_vanished_stops_counting():
     c = _Clock()
     own = OwnSends(c)
