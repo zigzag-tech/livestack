@@ -2117,6 +2117,11 @@ worktree + venv under `~/.local/share/harmony-router`, a systemd user unit
 target. Idempotent: a second run says "no changes". One fleet broker per region
 (same code); `HARMONY_LLM_FLEET_URL` names the region's.
 
+**A router counts its own sends** (`own_sends.py`, 2026-12-11). A node's load sample is
+10-20 s old when a router uses it, about as long as an LLM call, so a burst used to land on
+one server while another sat free. The router adds what it sent and takes off what was
+answered since `load.measured_at`. LLM targets only; other routers' sends stay unknown.
+
 **Not in this change** (stated so it is not assumed): fairness between routers
 (each ranks independently; a burst from two requesters can land on one node and the
 target's queue/429 is the backstop), a global rate view, and negative caching

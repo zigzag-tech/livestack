@@ -1,0 +1,150 @@
+"""A router counts what it has running itself, not only what a node last reported."""
+import copy
+import json
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"))
+import fleet_route  # noqa: E402
+from own_sends import GRACE_S, OwnSends  # noqa: E402
+from test_harmony_router import _Rows, router  # noqa: E402,F401
+
+T = "http://a:8188"
+
+
+def _row(base=T, at=100.0, in_flight=0, waiting=0, wait_s=0.0, kinds=("llm",)):
+    obs = {"value": 100.0, "sample_count": 9, "measured_at": time.time(), "ttl_s": 86400.0}
+    return {"peer": f"{base}/livestack", "state": "fresh", "ready": True, "kinds": list(kinds),
+            "region": "na", "detail": "resident",
+            "load": {"in_flight": in_flight, "measured_at": at},
+            "units": [{"kind": "u", "resident": True, "attributes": {"class": "llm"}}],
+            "inventory": {"units": {"u": {"llm": {"decode_tok_s": obs}, "queue": {
+                "in_flight": in_flight, "waiting": waiting, "max_concurrent": 2,
+                "estimated_wait_s": wait_s, "estimated_service_s": 3.0}}}}}
+
+
+def _view(*rows):
+    return {"generated_at": time.time(), "hosts": {f"h{i}": {"nodes": [r]} for i, r in enumerate(rows)}}
+
+
+def _queue(view):
+    q = view["hosts"]["h0"]["nodes"][0]["inventory"]["units"]["u"]["queue"]
+    return q["in_flight"], q["waiting"], q["estimated_wait_s"]
+
+
+class _Clock:
+    now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_sends_after_the_sample_are_added_and_priced():
+    c = _Clock()
+    own, view = OwnSends(c), _view(_row(at=100.0))
+    before = copy.deepcopy(view)
+    c.now = 101.0
+    own.begin(T, 400, 300)
+    assert _queue(own.correct(view)) == (1, 0, 0.0)
+    own.begin(T, 800, 300)
+    c.now = 102.0
+    out = own.correct(view)
+    assert _queue(out) == (2, 0, 3.0)                    # 400 tokens at 100/s, 1 s of it gone
+    assert out["hosts"]["h0"]["nodes"][0]["load"]["in_flight"] == 2
+    own.begin(T, 800, 300)
+    assert _queue(own.correct(view))[:2] == (2, 1)
+    assert view == before                                 # the cached view is never edited
+
+
+def test_a_send_the_sample_saw_is_not_counted_twice_and_an_ended_one_is_taken_off():
+    c = _Clock()
+    own = OwnSends(c)
+    row = own.begin(T, 400, 300)
+    view = _view(_row(at=105.0, in_flight=2, wait_s=40.0))
+    c.now = 106.0
+    assert own.correct(view) is view
+    own.end(row)
+    assert _queue(own.correct(view)) == (1, 0, 0.0)
+
+
+def test_a_caller_that_vanished_stops_counting():
+    c = _Clock()
+    own = OwnSends(c)
+    c.now = 101.0
+    own.begin(T, 400, 10)
+    view = _view(_row(at=100.0))
+    assert _queue(own.correct(view))[0] == 1
+    c.now += 10 + GRACE_S
+    assert own.correct(view) is view
+
+
+def test_speech_nodes_and_untimed_samples_are_left_as_reported():
+    c = _Clock()
+    own = OwnSends(c)
+    c.now = 101.0
+    own.begin(T, 400, 300)
+    for row in (_row(kinds=("polyasr",)), _row(at=None)):
+        view = _view(row)
+        assert own.correct(view) is view
+
+
+class _SlowNode:
+    def __init__(self):
+        self.got, self.hold, outer = 0, threading.Event(), self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                outer.got += 1
+                outer.hold.wait(20)
+                out = b'{"choices":[]}'
+                self.send_response(200)
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+
+@pytest.mark.parametrize("counts", [True, False])
+def test_a_burst_does_not_queue_on_one_server_while_another_is_free(router, monkeypatch, counts):  # noqa: F811
+    """Two servers of two slots, a view that says both are free throughout: four
+    concurrent calls take two slots each. Trusting the view, all four go to one."""
+    nodes = [_SlowNode(), _SlowNode()]
+    view = _view(*[_row(n.base, at=time.time()) for n in nodes])
+    monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+    monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: view)
+    monkeypatch.setattr(router, "ROUTES", _Rows())
+    monkeypatch.setattr(router, "_PRINCIPALS", None)
+    own = OwnSends()
+    if not counts:
+        own.correct = lambda v: v
+    monkeypatch.setattr(router, "OWN", own)
+    body = {"model": "require:class=llm", "max_tokens": 400, "messages": [{"role": "user", "content": "x"}]}
+    from fastapi.testclient import TestClient
+    with TestClient(router.app) as client, ThreadPoolExecutor(4) as pool:
+        calls = []
+        for i in range(4):
+            calls.append(pool.submit(client.post, "/v1/chat/completions", content=json.dumps(body)))
+            deadline = time.time() + 5
+            while sum(n.got for n in nodes) <= i and time.time() < deadline:
+                time.sleep(0.01)
+        placed = sorted(n.got for n in nodes)
+        for n in nodes:
+            n.hold.set()
+        assert all(c.result().status_code == 200 for c in calls)
+    assert placed == ([2, 2] if counts else [0, 4])
+    assert all(r["end"] for r in own._rows)               # every slot given back
+    for n in nodes:
+        n.srv.shutdown()

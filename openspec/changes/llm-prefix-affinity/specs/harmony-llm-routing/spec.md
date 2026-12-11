@@ -44,3 +44,16 @@ It SHALL do so again after the engine reports the part was not reused. A prime t
 #### Scenario: The prime fails
 - **WHEN** the engine refuses or times out on the stable part
 - **THEN** the request is served as if it had no mark
+
+### Requirement: A router counts its own sends
+When a router ranks LLM targets, it SHALL correct each node's reported queue by the calls it sent there and the answers
+it received since that node sampled its load. A call the sample already saw SHALL NOT be counted twice, and a call whose
+caller vanished SHALL stop counting after its timeout. Speech and embedding ranking SHALL NOT change.
+
+#### Scenario: A burst between two samples
+- **WHEN** four concurrent calls reach a router whose view shows two equal servers with two free slots each
+- **THEN** each server gets two
+
+#### Scenario: An answer since the sample
+- **WHEN** a sample showed a server full and one of the router's own calls there has ended since
+- **THEN** the server is ranked as having a free slot

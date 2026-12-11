@@ -65,3 +65,32 @@ Live on zz-leaky and zz-whitby since 2026-12-10 (release `39f3ce08`). ~1,900-tok
 a different tail each time, seconds per request: zz-whitby 0.6 marked, 2.0-3.5 unmarked; zz-leaky 1.2-1.8 marked,
 1.7-3.1 unmarked. With the Overlord's short test prompts (~750-1,200 tokens) the rules are ~600 of them, so the gain
 there is a few tenths of a second on zz-leaky: what is marked has to be long to matter.
+
+## The wait was the router's own burst (2026-12-11)
+
+The ~6 s an owner's message waited (proposal.md, routing 3) looked like a case for reserving a slot. The first 14 h of
+demand logs after priming say otherwise (from 2026-12-10 11:30 UTC, calls through zz-overlord's router):
+
+- **The cache is hardly ever on the wrong server.** 91 marked requests, 84 reused their prefix; one went to a server
+  without it while the other held it, for 1.1 s of prefill. None of the 91 waited for a slot.
+- **Waiting costs far more:** 34 of 463 calls waited over 1 s, 270 s in all. In 28 the other server had a free slot; in
+  30 the view did not show the chosen one full, because a load sample is 10.6 s old when used (p95 19.4 s). Of the 66
+  calls in their way, 49 came from the same router.
+
+So the router now corrects the view with its own sends and answers since the sample. It is the model's `no_local_count`
+rule, and needs no cache, no reservation and no new ranker. Replayed over the same 463 calls with the real ranker
+(`evidence/replay_own_sends.py`, 3 seeds; seconds):
+
+| | wait, total | wait p95 | over 1 s | latency p50 | p95 | p99 |
+|---|---|---|---|---|---|---|
+| view only | 151-199 | 2.4-3.2 | 29-35 | 6.8-7.0 | 16.8-17.3 | 20.8-22.1 |
+| counting its own | 28-34 | 0 | 10-11 | 6.6-6.7 | 16.6-16.8 | 20.7-21.5 |
+
+The waits go; the slowest calls barely change (p99 was lower in two seeds, 0.7 s higher in one), because those are long
+answers and not queues.
+
+Limits: the replay's "view only" is kinder than what ran (270 s of waiting), so read the two rows against each other.
+Other routers' sends stay unseen until the next sample. A full server is still priced at its answers' token bound
+(`max_tokens`), about 47 s for a wait of a few seconds. Our own sends are priced the same way on purpose: with the
+measured service time on one side only, the replay put everything back on one server and gained nothing. Pricing both
+sides by measured length was tried too and did no better.
