@@ -2,9 +2,11 @@
 
 - [x] 1a. Process nodes log each request: wait budget, wait, purpose, outcome; probes stop
       lengthening keep-warm; broker grant and defer records carry `wait_budget_s`
-- [ ] 1b. The speech monitor's probe says it is one (benchday `client asr`)
-- [ ] 1c. Run it: new process-node release and `demand_log_age_days: 30` on xc-mac-studio and
-      xc-tower-ubuntu
+- [x] 1b. The speech monitor's probe says it is one (benchday `client asr`, build 3825); the
+      Mac's installed CLI must reach that build before its probes are labelled
+- [x] 1c. Running since 2026-12-11 on polyasr at xc-mac-studio and xc-tower-ubuntu (release
+      main-c56eeb42, `demand_log_age_days: 30`)
+- [ ] 1e. The same on xc-tower-ubuntu's image nodes, whose callers are the patient half
 - [ ] 1d. HTTP callers that hang up while waiting are recorded as giving up
 - [ ] 2. The estimator: pure function, gaps and waits in, probability and patience out
 - [ ] 3. Replay over the real logs of xc-mac-studio and xc-tower-ubuntu: cold starts,

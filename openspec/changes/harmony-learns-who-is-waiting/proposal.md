@@ -17,11 +17,13 @@ xc-mac-studio):
 
 | Idle window | Cold starts | Loaded but idle |
 |---|---|---|
-| 60 s (before) | 61% | 0.3 h/day |
+| 60 s (the configured floor) | 61% | 0.3 h/day |
 | 10 min (set by hand, 2026-12-10) | 28% | 1.7 h/day |
 | learned from the gaps alone | 29% | 1.5 h/day |
 
-The learned window saw only past gaps, and found the hand-set answer.
+The learned window saw only past gaps, and found the hand-set answer. This is a replay, not
+what ran: since 2026-12-03 the Mac already adapted its window (44109100), from gaps that
+counted the monitor's probes.
 
 ## What Changes
 
