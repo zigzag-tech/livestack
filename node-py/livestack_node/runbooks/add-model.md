@@ -15,7 +15,7 @@ routing) Harmony already does.
 
 | What you are adding | Route | Where it is declared |
 | --- | --- | --- |
-| An LLM or embedder that vLLM or Strata can serve | **A. Units file** (config only, no code) | `/etc/harmony/llm-units.json` on the GPU host, served by `harmony-llm` (`node-py/examples/harmony-llm/`) |
+| An LLM or embedder that vLLM or Strata can serve | **A. Units file** (config only, no code) | the unit catalog, generated to `/etc/harmony/generated/llm-units.json` on the GPU host and served by `harmony-llm` (`node-py/examples/harmony-llm/`) |
 | Any other model behind a Python server (ASR, TTS, OCR, a custom engine) | **B. `attach()` node** | the server's own `units=[...]` passed to `livestack_node.attach(...)` |
 | An image model (generation, editing, upscaling) on Diffusers or similar | **C. Image worker** | a worker config for `livestack_node.imagegen` (`node-py/examples/harmony-image/README.md`) |
 | A CPU job (build, test, render, batch work), not a resident model | **D. Workload handler** | a handler on the workload authority's workers (benchday `docs/harmony-worker-enrolment.md`) |
@@ -87,10 +87,17 @@ Choosing attributes:
 The host copy is applied FROM the repo. An untracked edit under `/etc/harmony`
 is flagged `drift: unexplained`, which wakes the overlord.
 
-- **Route A**: edit `xc-setup/config/machines/<host>/harmony-brokers/llm-units.json`
-  (copy a sibling unit's shape: `name`, `model`, `port`, `footprint_gb`,
-  `residency`, `priority`, `attributes`, plus the engine fields). Install it with
-  `sudo install -m 644 <file> /etc/harmony/llm-units.json`.
+- **Route A**: LLM units are generated from the unit catalog (since 2026-12-03).
+  Never edit `/etc/harmony/generated/llm-units.json` by hand. On the GPU host:
+  1. Copy the live file, change the unit, and declare it:
+     `python -m livestack_node.unit_catalog --import-llm-units <file> --host <host> --node http://<mesh-ip>:8188/livestack`.
+  2. Regenerate: `python -m livestack_node.catalog_node --host-id <host> --host-files --out <dir>`.
+     Diff `<dir>/llm-units.json` against the live file; only your change should differ.
+  3. Back up the live file to `/etc/harmony/backups/`, then
+     `sudo install -m 644 <dir>/llm-units.json /etc/harmony/generated/llm-units.json`.
+  4. Restart with `harmony-llm-safe-restart` (section 5). Commit the generated copy to
+     `xc-setup/config/machines/<host>/harmony-llm-generated/llm-units.json`.
+  The old `harmony-brokers/llm-units.json` files are no longer what runs.
 - **Route B**: the server lives in its own repo (polytts, polyasr, ...). Its
   systemd unit goes in `xc-setup/config/machines/<host>/systemd-user/` and is
   applied with `scripts/machine-config.py apply --host <host>`. That tool never
@@ -106,6 +113,9 @@ is flagged `drift: unexplained`, which wakes the overlord.
 
 - Check that the card is not mid-request: `GET http://<host>:8188/health`, or
   the node's `/livestack/capability`, or the fleet view's `busy`.
+- A node that serves steady traffic may never look idle. Fence it, so callers
+  are sent elsewhere while it drains:
+  `sudo harmony-llm-safe-restart --fence http://127.0.0.1:8799 --node-url http://<mesh-ip>:8188/livestack --wait-s 540`.
 - Restart only the service you changed. A node announces itself to its broker
   on start, and every 30 s after, so membership needs no other step.
 - Never restart the shared brokers (`livestack-hostd`, the fleet brokers) to
