@@ -44,6 +44,23 @@ def _tree_size(root):
     return total
 
 
+def _private_directory(root):
+    """A directory no other account may read or change. POSIX: no group/other
+    mode bits. Windows reports every directory as 0o777, so there the ACL
+    decides: only this user, SYSTEM, Administrators or TrustedInstaller own it
+    or hold read/write rights. OWNER RIGHTS (S-1-3-4) is whoever owns it, and
+    the owner is already required to be one of those."""
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if os.name != 'nt':
+        return not stat.S_IMODE(info.st_mode) & 0o077
+    from . import windows_proc
+    trusted = windows_proc.TRUSTED_SIDS | {windows_proc.current_user_sid(), 'S-1-3-4'}
+    return windows_proc.untrusted_rights(root, windows_proc.FILE_WRITE_RIGHTS | windows_proc.FILE_READ_RIGHTS,
+                                         trusted=trusted) is None
+
+
 class HandlerPackageStore:
     def __init__(self, root, runtimes, base_handlers, *, platform_name=None, architecture=None):
         requested_root = Path(root).expanduser()
@@ -51,8 +68,7 @@ class HandlerPackageStore:
             raise WorkloadError('handler_registry_directory_symlink_refused', 503)
         self.root = requested_root.resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        root_info = self.root.lstat()
-        if not stat.S_ISDIR(root_info.st_mode) or stat.S_IMODE(root_info.st_mode) & 0o077:
+        if not _private_directory(self.root):
             raise WorkloadError('handler_registry_directory_permissions_invalid', 503)
         if not isinstance(runtimes, dict) or len(runtimes) > 16:
             raise WorkloadError('handler_runtime_configuration_invalid')

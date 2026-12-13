@@ -352,3 +352,15 @@ def test_service_whose_worker_dies_is_restarted_by_the_scm(service, tmp_path):
     log = tmp_path/'state'/'worker.log'
     until(lambda: log.exists() and log.read_text().count('windows worker starting') >= 2, 60)
     assert 'service thread ended' in log.read_text()
+
+
+def test_handler_store_refuses_a_directory_other_accounts_can_read(tmp_path):
+    """Windows reports every directory as mode 0o777, so privacy is the ACL's:
+    the worker's own directory is accepted, one that Users may read is not."""
+    from livestack_node.workloads.handler_installer import HandlerPackageStore
+    HandlerPackageStore(tmp_path/'private', {}, {})
+    shared = tmp_path/'shared'
+    shared.mkdir()
+    subprocess.run(['icacls', str(shared), '/grant', '*S-1-5-32-545:(OI)(CI)R'], check=True, capture_output=True)
+    with pytest.raises(WorkloadError, match='handler_registry_directory_permissions_invalid'):
+        HandlerPackageStore(shared, {}, {})

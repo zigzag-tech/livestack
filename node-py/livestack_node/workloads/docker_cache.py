@@ -10,7 +10,9 @@ only it can measure and delete the root. Nothing here may fail an attempt: every
 entry point that the launcher calls catches its own faults and returns the
 ephemeral (today's) behaviour with the reason named in the outcome.
 """
-import fcntl
+import sys
+if sys.platform != 'win32':  # the worker disables docker_cache on Windows, so its locks never run there
+    import fcntl
 import hashlib
 import json
 import os
