@@ -14,7 +14,6 @@ Nothing here may fail an attempt: `restore` and `save` return named outcomes and
 swallow their own faults, and an unusable cache is exactly today's cold install.
 """
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,8 @@ import shutil
 import stat
 import subprocess
 import sys
+if sys.platform != 'win32':  # the worker disables dependency_cache on Windows, so its locks never run there
+    import fcntl
 import time
 
 from .docker_cache import namespace
