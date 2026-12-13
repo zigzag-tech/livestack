@@ -168,3 +168,30 @@ class RateLimitedLog:
         suffix = f" (+{suppressed} suppressed in the last window)" if suppressed else ""
         self._log(message + suffix)
         return True
+
+
+#: The probe deadline a peer gets when no learned one is available, and the
+#: ceiling a learned one may back off to. The ceiling bounds how long one slow
+#: peer can hold a sequential probe loop.
+PROBE_INITIAL_MS = 5000.0
+PROBE_MAX_MS = 20000.0
+_reach_unavailable_logged = False
+
+
+def reach_clock(log: Callable[[str], None] = print):
+    """A meshlink ``ReachClock`` for one peer's probe path, or None.
+
+    None means the installed ``mesh_route_py`` predates the reach clock (or is
+    not installed): the caller keeps the fixed ``PROBE_INITIAL_MS`` timeout.
+    That is said once per process, by name, never silently."""
+    global _reach_unavailable_logged
+    try:
+        from mesh_route_py import ReachClock  # type: ignore[import-not-found]
+        return ReachClock(initial_ms=PROBE_INITIAL_MS, max_ms=PROBE_MAX_MS)
+    except (ImportError, AttributeError) as e:
+        if not _reach_unavailable_logged:
+            _reach_unavailable_logged = True
+            log(f"[hostd] reach_clock_unavailable — peer probes keep a fixed "
+                f"{PROBE_INITIAL_MS / 1000:.0f} s timeout ({type(e).__name__}: {e}); "
+                f"install mesh_route_py at the MESHLINK.lock revision")
+        return None

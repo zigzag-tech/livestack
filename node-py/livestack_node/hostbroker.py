@@ -3188,6 +3188,14 @@ def _definite_failure(exc: BaseException) -> bool:
             and status not in _NO_ANSWER_STATUSES)
 
 
+def _no_answer_in_time(exc: BaseException) -> bool:
+    """A probe that ran out of time, as opposed to one the node refused or
+    answered with an error: only this is evidence about the path's speed."""
+    reason = getattr(exc, "reason", None)
+    return (isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
+            or "timed out" in str(exc).lower())
+
+
 def _http(url, body=None, timeout=5, headers=None):
     data = _json.dumps(body).encode() if body is not None else None
     method = "POST" if body is not None else "GET"
@@ -3267,6 +3275,12 @@ class RestPeer:
         self._control_headers = ({"Authorization": f"Bearer {control_token}"}
                                  if control_token else None)
         self._snap = None
+        # How long THIS path takes to answer, learned per peer (meshlink
+        # ReachClock). A fixed 5 s judged a relayed cross-Pacific path (0.5-3.1 s
+        # answers) like a LAN one: its misses marked a healthy node suspect for
+        # every caller (2026-12-13). None: the installed meshlink predates it.
+        from .meshlink_runtime import reach_clock
+        self._reach = reach_clock()
 
     def _http(self, url, body=None, timeout=5, headers=None):
         """One facade dial. Dispatches through the METHOD (not the module
@@ -3275,7 +3289,19 @@ class RestPeer:
         return _http(url, body, timeout, headers)
 
     def refresh(self):
-        self._snap = self._http(f"{self.base}/residence")
+        clock = self._reach
+        if clock is None:
+            self._snap = self._http(f"{self.base}/residence")
+            return self._snap
+        started = time.monotonic()
+        try:
+            self._snap = self._http(f"{self.base}/residence",
+                                    timeout=clock.deadline_ms() / 1000.0)
+        except Exception as e:
+            if _no_answer_in_time(e):
+                clock.silent()
+            raise
+        clock.answered((time.monotonic() - started) * 1000.0)
         return self._snap
 
     @property
