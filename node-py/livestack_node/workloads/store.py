@@ -411,9 +411,25 @@ class WorkloadStore:
                            (conclusion or 'completed', now, job_id))
             return self._job(db, job_id)
 
+    # A GitHub runner's worker grant lives only as long as its run: once the run is completed and the attempt's lease
+    # has been expired this long, no worker can ever report its cleanup, so the authority ends it. Without this one
+    # unconfirmed cleanup held the provider slot forever and every later job waited "no fresh worker" (2026-12-13).
+    REMOTE_CLEANUP_GRACE_S = 600
+
     def remote_finalize_cleanup(self):
         now = self.clock()
         with self.transaction() as db:
+            orphaned = db.execute(
+                "SELECT a.* FROM attempts a JOIN github_remote_jobs r ON r.job=a.job "
+                "WHERE r.state IN ('running','cancel_requested') AND r.run_status='completed' "
+                "AND a.state='cleanup' AND a.expires<=? LIMIT 64", (now-self.REMOTE_CLEANUP_GRACE_S,)).fetchall()
+            for row in orphaned:
+                db.execute("UPDATE attempts SET state='ended',result=COALESCE(result,?) WHERE id=? AND state='cleanup'",
+                           (self._terminal_result(db, row["job"], "remote run completed without a cleanup report"),
+                            row["id"]))
+                self._release_environment_writer(db, row, now)
+                logging.warning('github_remote_cleanup_orphaned: job=%s attempt=%s worker=%s',
+                                row["job"], row["id"], row["worker"])
             db.execute("UPDATE github_remote_jobs SET state='terminal',updated=? WHERE state IN ('running','cancel_requested') "
                        "AND run_status='completed' AND NOT EXISTS "
                        "(SELECT 1 FROM attempts a WHERE a.job=github_remote_jobs.job AND a.state IN ('running','cleanup'))",
