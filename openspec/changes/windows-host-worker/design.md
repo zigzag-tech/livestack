@@ -101,9 +101,14 @@ the limits it checks against the authority receipt are the kernel's
 `MachineGuid` registry value. Config and registry live under a directory only
 SYSTEM and Administrators can write (`%ProgramData%\livestack`, ACL-checked the
 way `trusted_json` checks root ownership). Same wire contract (version 1, 5 s,
-16 KiB). The client refuses a pipe whose SERVER process is not LocalSystem
-(`GetNamedPipeServerProcessId`), so a same-account squatter cannot answer; the
-first pipe instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and remote
+16 KiB). The client refuses a pipe that SYSTEM does not own (`GetSecurityInfo`
+on its own handle; the verifier creates the pipe with `O:SY`), so a same-account
+squatter, which owns whatever pipe it creates, cannot answer. It does not check
+the server PROCESS: a non-admin worker account cannot open a LocalSystem process
+to read its token, which refused every real launch (2026-12-13). The client's
+grant is read/write data without `FILE_APPEND_DATA`, which on a pipe is
+`FILE_CREATE_PIPE_INSTANCE`: with `GENERIC_WRITE` the worker account could serve
+its own instance of the verifier's SYSTEM-owned pipe. The first pipe instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and remote
 clients are rejected. No SIGALRM exists: every overlapped pipe read/write and
 the authority request waits at most the remaining deadline. The registry's
 trust walk is ACL-based: the file and every directory above it are owned by

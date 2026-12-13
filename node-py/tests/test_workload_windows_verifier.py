@@ -241,6 +241,8 @@ def test_pipe_served_by_a_non_system_process_is_refused(verifier):
     root = verifier['root']
     squat = PIPE_PREFIX+'squat-'+uuid.uuid4().hex[:8]
     listener = PipeListener(squat, windows_proc.current_user_sid())
+    # The squatter's own descriptor: it cannot name SYSTEM as the owner.
+    listener.sddl = listener.sddl.removeprefix('O:SY')
     served = []
 
     def serve():
@@ -252,6 +254,22 @@ def test_pipe_served_by_a_non_system_process_is_refused(verifier):
     time.sleep(.2)
     with pytest.raises(WorkloadError, match='compilation_verifier_peer_untrusted'):
         verify_launch(verifier['request'], registry_path=str(registry))
+
+
+def test_worker_account_cannot_serve_an_instance_of_the_verifier_pipe(verifier):
+    """The client account may read and write the verifier's pipe but not create
+    a server instance of it, which would share the pipe's SYSTEM owner."""
+    second = PipeListener(verifier['config']['pipe'], windows_proc.current_user_sid())
+    second.first = False  # a further instance; the first-instance flag alone would refuse
+    with pytest.raises(OSError) as refused:
+        second._create()
+    assert refused.value.errno == 5  # ERROR_ACCESS_DENIED
+
+
+def test_verifier_pipe_is_owned_by_system(verifier):
+    from livestack_node.workloads.windows_pipe import connect
+    with connect(verifier['config']['pipe'], time.monotonic()+5) as stream:
+        assert windows_proc.handle_owner_sid(stream.handle) == windows_proc.SYSTEM_SID
 
 
 def test_copied_verifier_configuration_on_wrong_machine_cannot_start(verifier):

@@ -412,7 +412,7 @@ TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-227
 TRUSTED_SIDS = frozenset({SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID})
 TOKEN_QUERY = 0x0008
 TokenUser = 1
-SE_FILE_OBJECT = 1
+SE_FILE_OBJECT, SE_KERNEL_OBJECT = 1, 6
 OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION = 0x1, 0x4
 ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE = 0, 1
 INHERIT_ONLY_ACE = 0x08
@@ -451,6 +451,8 @@ def _adv():
                 ('GetNamedSecurityInfoW', D, [wintypes.LPCWSTR, ctypes.c_int, D, ctypes.POINTER(P),
                                               ctypes.POINTER(P), ctypes.POINTER(P), ctypes.POINTER(P),
                                               ctypes.POINTER(P)]),
+                ('GetSecurityInfo', D, [H, ctypes.c_int, D, ctypes.POINTER(P), ctypes.POINTER(P),
+                                        ctypes.POINTER(P), ctypes.POINTER(P), ctypes.POINTER(P)]),
                 ('GetAce', B, [P, D, ctypes.POINTER(P)]),
                 ('ConvertStringSecurityDescriptorToSecurityDescriptorW', B,
                  [wintypes.LPCWSTR, D, ctypes.POINTER(P), ctypes.POINTER(D)])]:
@@ -460,8 +462,6 @@ def _adv():
         k.LocalFree.restype, k.LocalFree.argtypes = P, [P]
         k.GetNamedPipeClientProcessId.restype = B
         k.GetNamedPipeClientProcessId.argtypes = [H, ctypes.POINTER(wintypes.ULONG)]
-        k.GetNamedPipeServerProcessId.restype = B
-        k.GetNamedPipeServerProcessId.argtypes = [H, ctypes.POINTER(wintypes.ULONG)]
         _A = a
     return _A
 
@@ -505,12 +505,18 @@ def pipe_client_pid(handle):
     return pid.value
 
 
-def pipe_server_pid(handle):
-    pid = wintypes.ULONG()
-    _adv()
-    if not _k32().GetNamedPipeServerProcessId(handle, ctypes.byref(pid)):
-        _fail('GetNamedPipeServerProcessId')
-    return pid.value
+def handle_owner_sid(handle):
+    """The string SID owning the object behind `handle` (opened with
+    READ_CONTROL). Reading it needs no access to whoever created the object."""
+    owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    status = _adv().GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, ctypes.byref(owner),
+                                    None, None, None, ctypes.byref(descriptor))
+    if status:
+        raise OSError(status, 'GetSecurityInfo failed: '+ctypes.FormatError(status).strip())
+    try:
+        return _sid_string(owner)
+    finally:
+        _k32().LocalFree(descriptor)
 
 
 def security_descriptor(sddl):
