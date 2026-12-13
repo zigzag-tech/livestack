@@ -79,3 +79,7 @@ client SHALL refuse a pipe served by any process that is not LocalSystem.
 #### Scenario: A same-account process squats the verifier's pipe
 - **WHEN** the registry names a pipe served by a non-LocalSystem process
 - **THEN** the client refuses with `compilation_verifier_peer_untrusted`
+
+#### Scenario: The worker account adds a server instance to the verifier's pipe
+- **WHEN** the worker account creates a further instance of the SYSTEM-owned verifier pipe
+- **THEN** Windows refuses it with access denied, so no same-account process answers under SYSTEM's ownership
