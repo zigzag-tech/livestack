@@ -440,6 +440,53 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
                     self.assertEqual(frames(ws),{'type':'final','text':'private context','frames':1})
         await asyncio.to_thread(request)
 
+    async def test_a_worker_that_returns_after_final_ends_the_session_cleanly(self):
+        """2026-12-15: polyasr returned from its handler after `final` without a close
+        frame. The facade read that as ConnectionClosedError and refused a session it
+        had just served: an error frame, close 1013, and the router logging the
+        dictation as 503 "Harmony inference unavailable: ConnectionClosedError"."""
+        script=Path(self.cfg['argv'][1])
+        script.write_text("""
+import json,sys
+from fastapi import FastAPI,WebSocket
+import uvicorn
+app=FastAPI();resident=[]
+@app.get('/livestack/residence')
+def residence():return {'units':[{'kind':'asr','resident':'asr'in resident}]}
+@app.post('/livestack/model/warm')
+def warm():resident.append('asr');return {'resident':resident}
+@app.post('/livestack/model/evict')
+def evict():resident.clear();return {'resident':resident}
+@app.websocket('/ws/transcribe')
+async def ws(w:WebSocket):
+ await w.accept();await w.receive_json();await w.send_json({'type':'started'})
+ while True:
+  message=await w.receive()
+  if message['type']=='websocket.disconnect':return
+  if message.get('text') and json.loads(message['text'])['type']=='stop':
+   await w.send_json({'type':'final','text':'served'});return
+uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
+""")
+        async def admit(unit):
+            await self.node.warm(unit)
+            return {'granted':True,'device_id':self.cfg['device_id']}
+        self.node.admit=admit
+        def request():
+            with TestClient(create_app(self.node))as c:
+                with c.websocket_connect('/ws/transcribe')as ws:
+                    ws.send_json({'type':'start','protocol':1,'sessionId':'clean-end'})
+                    m=ws.receive_json()
+                    while m['type']=='warming':m=ws.receive_json()
+                    self.assertEqual(m['type'],'started')
+                    ws.send_json({'type':'stop'})
+                    m=ws.receive_json()
+                    while m['type']=='warming':m=ws.receive_json()
+                    self.assertEqual(m,{'type':'final','text':'served'})
+                    after=ws.receive()
+                    self.assertEqual(after['type'],'websocket.close',after)
+                    self.assertNotEqual(after.get('code'),1013,after)
+        await asyncio.to_thread(request)
+
     async def test_audio_sent_during_a_cold_admission_is_acked_held_and_replayed(self):
         """2026-11-17 14:05 CST via hto-histo-na: the door said `started`, then
         stopped reading while node-d cold-loaded for 12 s. The client's unacked

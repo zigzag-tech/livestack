@@ -1986,17 +1986,29 @@ def create_app(node):
                             if message['type']=='websocket.disconnect':return
                             await send(message)
                     async def downstream():
-                        async for message in backend:
-                            if isinstance(message,bytes):await ws.send_bytes(message)
-                            else:
-                                if session is not None:
+                        # A worker that returns after its `final` without a close
+                        # frame (polyasr did, 2026-12-15) ends the socket abnormally.
+                        # Once the final has gone to the client that is the end of a
+                        # served session, not a refusal: the router logged every
+                        # successful dictation as 503 "Harmony inference unavailable:
+                        # ConnectionClosedError".
+                        ended=False
+                        try:
+                            async for message in backend:
+                                if isinstance(message,bytes):await ws.send_bytes(message)
+                                else:
                                     try:control_message=json.loads(message)
                                     except ValueError:control_message={}
-                                    if control_message.get('type')=='final':
-                                        session['final']=control_message
-                                    elif control_message.get('type')=='done':session['done']=control_message
-                                    session['used']=time.monotonic()
-                                await ws.send_text(message)
+                                    if not isinstance(control_message,dict):control_message={}
+                                    if control_message.get('type') in ('final','done'):ended=True
+                                    if session is not None:
+                                        if control_message.get('type')=='final':
+                                            session['final']=control_message
+                                        elif control_message.get('type')=='done':session['done']=control_message
+                                        session['used']=time.monotonic()
+                                    await ws.send_text(message)
+                        except websockets.ConnectionClosed:
+                            if not ended:raise
                     tasks=[asyncio.create_task(downstream())]
                     try:
                         if session is not None:
@@ -2010,6 +2022,12 @@ def create_app(node):
                     finally:
                         for task in tasks:task.cancel()
                         await asyncio.gather(*tasks,return_exceptions=True)
+                # A served session closes with 1000. Returning without a close
+                # frame drops the connection, which the next hop reads as an
+                # abnormal close (the same fault as the worker's, above).
+                try:
+                    async with send_lock:await ws.close(code=1000)
+                except RuntimeError:pass   # the client already closed
             finally:await release()
         except WebSocketDisconnect:pass
         except RuntimeError as exc:
