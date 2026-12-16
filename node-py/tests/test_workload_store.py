@@ -357,6 +357,10 @@ def test_cancel_fences_but_requires_cleanup(harness):
     j = store.submit('owner', request())
     a = store.claim('w1', 'boot1')
     assert store.cancel('owner', j['id'])['state'] == 'cancelled'
+    store.recover()
+    with pytest.raises(WorkloadError, match='fenced'):
+        complete(store, a)
+    assert store.get('owner', j['id'])['state'] == 'cancelled'
     with pytest.raises(WorkloadError, match='valid'):
         store.heartbeat('w1', 'boot1', a['attempt_id'], a['fence'])
     assert not register(store)['ready']

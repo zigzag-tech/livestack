@@ -405,7 +405,8 @@ def test_default_submission_keeps_original_digest_and_placement_is_exact(authori
         clients['worker'].request('worker/complete', wrong)
 
 
-def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path):
+@pytest.mark.parametrize('partition', [False, True], ids=['reported', 'partition'])
+def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path, monkeypatch, partition):
     server, clients = authority
     first, second = package(tmp_path, 'retry-a'), package(tmp_path, 'retry-b')
     stage(clients['operator'], first)
@@ -436,26 +437,48 @@ def test_infrastructure_retry_keeps_accepted_release_after_default_changes(autho
     result_identity = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
         fence=assignment['fence'], worker=assignment['worker'], boot=assignment['boot'],
         input_digest=input_digest, handler_release=identity(first))
-    retry = clients['worker'].request('worker/complete', dict(boot='boot-retry',
+    first_reply = dict(boot='boot-retry',
         attempt_id=assignment['attempt_id'], fence=assignment['fence'], input_digest=input_digest,
         outcome='infrastructure', result={'exit_code': 75, 'artifacts': []},
-        handler_result_identity=result_identity))
+        handler_result_identity=result_identity)
+    if partition:
+        expired = server.store.clock() + server.store.limits.lease_seconds + 1
+        monkeypatch.setattr(server.store, 'clock', lambda: expired)
+        server.store.recover()
+        retry = clients['caller'].get(job['id'])
+        replacement = clients['worker-b']
+    else:
+        retry = clients['worker'].request('worker/complete', first_reply)
+        replacement = clients['worker']
     assert retry['state'] == 'queued'
 
     stage(clients['operator'], second)
     activate(clients['operator'], 'test.v1', second[1], 1, '6'*32)
-    clients['worker'].request('worker/report', report([first, second], 2, second[1]))
-    retried = clients['worker'].request('worker/claim', {'boot': 'boot-retry'})['assignment']
+    replacement.request('worker/report', report([first, second], 2, second[1]))
+    retried = replacement.request('worker/claim', {'boot': 'boot-retry'})['assignment']
+    assert retried['fence'] == assignment['fence'] + 1
+    if partition:
+        with pytest.raises(WorkloadError, match='fenced'):
+            clients['worker'].request('worker/complete', first_reply)
     assert retried['handler_release']['release_digest'] == first[1]
     assert retried['spec']['handler_release']['release_digest'] == first[1]
     terminal_identity = dict(job_id=retried['job_id'], attempt_id=retried['attempt_id'],
         fence=retried['fence'], worker=retried['worker'], boot=retried['boot'],
         input_digest=input_digest, handler_release=identity(first))
-    result = clients['worker'].request('worker/complete', dict(boot='boot-retry',
+    reply = dict(boot='boot-retry',
         attempt_id=retried['attempt_id'], fence=retried['fence'], input_digest=input_digest,
         outcome='product_failure', result={'exit_code': 2, 'artifacts': []},
-        handler_result_identity=terminal_identity))
-    assert result['state'] == 'failed'
+        handler_result_identity=terminal_identity)
+    if partition:
+        reply.update(outcome='succeeded', result={'exit_code': 0, 'artifacts': [],
+                     'resources': {'oom_kill': 0, 'pids_max_events': 0}})
+    result = replacement.request('worker/complete', reply)
+    assert result['state'] == ('succeeded' if partition else 'failed')
+    server.store.recover()
+    replayed = replacement.request('worker/complete', reply)
+    assert replayed['result'] == result['result']
+    with pytest.raises(WorkloadError, match='result input digest differs'):
+        replacement.request('worker/complete', dict(reply, input_digest='0' * 64))
     assert result['spec']['handler_release']['release_digest'] == first[1]
     assert result['result']['handler_result_identity']['handler_release']['release_digest'] == first[1]
     with server.store.transaction() as db:

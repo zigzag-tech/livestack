@@ -1,7 +1,8 @@
 """Durable workload authority. Every state transition is a SQLite transaction.
 
 The database is the reservation ledger, not an advisory cache. Lease expiration
-fences execution but does NOT free host capacity until cleanup is acknowledged.
+fences execution. A cleanup charge lasts until acknowledgement or prolonged
+worker silence. The cleanup obligation itself lasts until acknowledgement.
 """
 from __future__ import annotations
 
