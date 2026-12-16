@@ -1,3 +1,8 @@
+## Purpose
+
+Check Harmony workload attempt authority, capacity recovery and replay of
+completion receipts through bounded models and isolated implementations.
+
 ## ADDED Requirements
 
 ### Requirement: Finite attempt verification
