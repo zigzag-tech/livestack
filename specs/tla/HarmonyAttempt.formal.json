@@ -21,7 +21,11 @@
   },
   "replay": [
     "node-py/tests/test_workload_handler_registry.py",
-    "node-py/tests/test_workload_store.py"
+    "node-py/tests/test_workload_store.py",
+    "node-py/tests/test_workload_routes.py",
+    "node-py/tests/test_mesh_peer.py",
+    "node-py/tests/mesh_stack.py",
+    "node-py/tests/mesh_relay_harness.mjs"
   ],
   "bounds": {
     "jobs": 1,
