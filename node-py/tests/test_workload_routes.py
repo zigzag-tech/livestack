@@ -112,7 +112,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
-    do_GET = do_PUT = do_HEAD = handle_any
+    do_GET = do_PUT = do_POST = do_HEAD = handle_any
 
 
 @pytest.fixture

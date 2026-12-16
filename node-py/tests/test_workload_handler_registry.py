@@ -10,6 +10,8 @@ from threading import Thread
 
 import pytest
 
+from test_workload_routes import Proxy, serve
+
 from livestack_node.workloads.client import WorkloadClient
 from livestack_node.workloads.handler_release import validate_manifest
 from livestack_node.workloads.handler_installer import HandlerPackageStore
@@ -472,8 +474,26 @@ def test_infrastructure_retry_keeps_accepted_release_after_default_changes(autho
     if partition:
         reply.update(outcome='succeeded', result={'exit_code': 0, 'artifacts': [],
                      'resources': {'oom_kill': 0, 'pids_max_events': 0}})
-    result = replacement.request('worker/complete', reply)
-    assert result['state'] == ('succeeded' if partition else 'failed')
+        # The relay delivers the operation but loses the acknowledgement.
+        # Read independently before retry to prove the commit already happened.
+        relay = serve(Proxy(server.server_port, lambda _: ('ack_lost',)))
+        via_relay = WorkloadClient(relay.url, replacement.token)
+        try:
+            with pytest.raises(WorkloadError) as lost:
+                via_relay.request('worker/complete', reply)
+            assert lost.value.status == 502
+            assert len(relay.requests('POST')) == 1
+        finally:
+            via_relay.close()
+            relay.shutdown()
+            relay.server_close()
+        result = clients['caller'].get(job['id'])
+        assert result['state'] == 'succeeded'
+        with pytest.raises(WorkloadError, match='fenced'):
+            clients['worker'].request('worker/complete', first_reply)
+    else:
+        result = replacement.request('worker/complete', reply)
+        assert result['state'] == 'failed'
     server.store.recover()
     replayed = replacement.request('worker/complete', reply)
     assert replayed['result'] == result['result']

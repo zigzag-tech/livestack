@@ -18,3 +18,7 @@ The authority SHALL check bounded interleavings of expiry, reassignment, handler
 #### Scenario: Fault controls
 - **WHEN** a mutant bypasses fencing, release pinning, cancellation, cleanup retention or receipt identity
 - **THEN** TLC reports its specified property violation and the same property holds in the fixed model
+
+#### Scenario: The replacement's completion response disappears
+- **WHEN** a replacement commits through a loopback relay, the relay loses its acknowledgement and the authority recovers
+- **THEN** the direct retry retrieves the committed outcome, a further obsolete completion is refused and there are still only two attempts
