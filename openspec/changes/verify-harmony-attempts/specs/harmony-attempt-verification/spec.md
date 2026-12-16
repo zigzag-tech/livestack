@@ -1,0 +1,20 @@
+## ADDED Requirements
+
+### Requirement: Finite attempt verification
+The authority SHALL check bounded interleavings of expiry, reassignment, handler activation, cancellation, delayed completion, capacity release, worker return and receipt replay. Checks SHALL include deliberate defects and an observable successful replacement.
+
+#### Scenario: Reassignment after a partition
+- **WHEN** the first attempt expires, a second claims with the pinned handler and the old completion arrives
+- **THEN** the obsolete result is rejected and replay of the accepted receipt survives restart
+
+#### Scenario: Cancellation and delayed completion
+- **WHEN** cancellation commits before a completion
+- **THEN** the completion cannot reverse the cancellation
+
+#### Scenario: A silent worker returns
+- **WHEN** a worker remains silent past the cleanup window and returns
+- **THEN** host capacity was available to a sibling during the absence and the returning worker still owes cleanup
+
+#### Scenario: Fault controls
+- **WHEN** a mutant bypasses fencing, release pinning, cancellation, cleanup retention or receipt identity
+- **THEN** TLC reports its specified property violation and the same property holds in the fixed model

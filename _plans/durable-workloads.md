@@ -38,7 +38,8 @@ Workers are authenticated, handlers are installed/allowlisted, and job payloads
 cannot supply shell commands. Every attempt carries a fence and input digest.
 
 Restart marks workers unready until reconciliation. Expired claims fence results
-but retain capacity until the worker confirms owned-process cleanup. A disconnected
+but retain capacity until the worker confirms cleanup or stays silent for longer
+than cleanup_seconds. The obligation survives a released charge. A disconnected
 host cannot receive another attempt; another host can retry infrastructure work.
 Product failure is terminal. Worker-owned heartbeats outlive caller sessions.
 
@@ -109,7 +110,7 @@ the full request round trip and a stop margin using its monotonic clock, avoidin
 cross-host wall-clock assumptions. The wrapper checks the local deadline every
 100 ms; it exits on expiration and systemd stops descendants. Renewals therefore
 do not depend on the submitting terminal, and a dead supervisor cannot renew a
-job indefinitely. Expired claims remain reserved until explicit cleanup.
+job indefinitely. Returning workers must acknowledge pending cleanup before claiming again.
 
 Real local HTTP/SQLite/systemd tests cover caller disconnect, continued renewal,
 cancellation, stale fencing, restart cleanup, resource limits and bounded output.
