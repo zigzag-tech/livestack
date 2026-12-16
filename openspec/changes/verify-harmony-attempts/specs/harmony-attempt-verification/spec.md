@@ -22,3 +22,8 @@ The authority SHALL check bounded interleavings of expiry, reassignment, handler
 #### Scenario: The replacement's completion response disappears
 - **WHEN** a replacement commits through a loopback relay, the relay loses its acknowledgement and the authority recovers
 - **THEN** the direct retry retrieves the committed outcome, a further obsolete completion is refused and there are still only two attempts
+
+#### Scenario: Authenticated Meshlink completion returns no receipt
+- **WHEN** an isolated Meshlink attachment carries the replacement worker's completion to the fault proxy and the proxy loses the successful response
+- **THEN** the authority refuses unauthenticated requests across the same tunnel, observes exactly one authenticated completion and serves the same receipt on direct replay
+- **AND** the previous worker remains fenced before and after the replacement commits

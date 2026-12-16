@@ -4,6 +4,10 @@ import io
 import json
 import sys
 import tarfile
+import time
+from contextlib import ExitStack
+from types import SimpleNamespace
+from urllib.error import HTTPError
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Thread
@@ -407,8 +411,44 @@ def test_default_submission_keeps_original_digest_and_placement_is_exact(authori
         clients['worker'].request('worker/complete', wrong)
 
 
-@pytest.mark.parametrize('partition', [False, True], ids=['reported', 'partition'])
-def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path, monkeypatch, partition):
+def _mesh_completion(proxy, replacement, reply):
+    # Keep this dependency optional for the direct-only registry tests.
+    from test_mesh_peer import DAEMON_ID, _make_peer
+    from mesh_stack import MeshKeys, RelayHarness, start_attach, stop_attach
+    from livestack_node.mesh_peer import MeshTunnelDown, _LoopThread
+
+    with ExitStack() as stack:
+        harness = RelayHarness(MeshKeys.cap_ring_keys)
+        stack.callback(harness.stop)
+        loop = _LoopThread()
+        stack.callback(loop.close)
+        target = SimpleNamespace(base_url=proxy.url + '/livestack')
+        attachment = start_attach(loop, harness, target, DAEMON_ID)
+        stack.callback(stop_attach, loop, attachment)
+        peer = _make_peer(harness)
+        stack.callback(peer.close)
+        # Only the isolated test attachment points to the workload authority.
+        # Normal MeshPeer targets serve a node's /livestack facade.
+        endpoint = peer.base.removesuffix('/livestack') + '/v1/workloads/worker/complete'
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with pytest.raises(HTTPError) as denied:
+                    peer._http(endpoint, reply, timeout=2)
+                assert denied.value.code == 401
+                break
+            except MeshTunnelDown:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        with pytest.raises(HTTPError) as lost:
+            peer._http(endpoint, reply, headers={'Authorization': 'Bearer ' + replacement.token})
+        assert lost.value.code == 502
+
+
+@pytest.mark.parametrize('route', ['reported', 'partition', 'mesh'])
+def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path, monkeypatch, route):
+    partition = route != 'reported'
     server, clients = authority
     first, second = package(tmp_path, 'retry-a'), package(tmp_path, 'retry-b')
     stage(clients['operator'], first)
@@ -476,15 +516,21 @@ def test_infrastructure_retry_keeps_accepted_release_after_default_changes(autho
                      'resources': {'oom_kill': 0, 'pids_max_events': 0}})
         # The relay delivers the operation but loses the acknowledgement.
         # Read independently before retry to prove the commit already happened.
-        relay = serve(Proxy(server.server_port, lambda _: ('ack_lost',)))
-        via_relay = WorkloadClient(relay.url, replacement.token)
+        relay = serve(Proxy(server.server_port, lambda req: ('ack_lost',) if req['method'] == 'POST' else None))
         try:
-            with pytest.raises(WorkloadError) as lost:
-                via_relay.request('worker/complete', reply)
-            assert lost.value.status == 502
-            assert len(relay.requests('POST')) == 1
+            if route == 'mesh':
+                _mesh_completion(relay, replacement, reply)
+            else:
+                via_relay = WorkloadClient(relay.url, replacement.token)
+                try:
+                    with pytest.raises(WorkloadError) as lost:
+                        via_relay.request('worker/complete', reply)
+                    assert lost.value.status == 502
+                finally:
+                    via_relay.close()
+            statuses = [request['upstream_status'] for request in relay.requests('POST')]
+            assert statuses == ([401, 200] if route == 'mesh' else [200])
         finally:
-            via_relay.close()
             relay.shutdown()
             relay.server_close()
         result = clients['caller'].get(job['id'])

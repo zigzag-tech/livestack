@@ -8,6 +8,7 @@ meshlink checkout, no tsx, no built mesh_route_py .so, no relay dist.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import json
@@ -361,6 +362,12 @@ def stop_attach(loop, att):
     loop's thread, not the caller's."""
 
     async def _stop():
+        before = asyncio.all_tasks()
         att.stop()
+        # stop() schedules socket closes. Finish those before the loop shuts
+        # down, without waiting on other attachments sharing this test loop.
+        closes = asyncio.all_tasks() - before
+        if closes:
+            await asyncio.wait_for(asyncio.gather(*closes), timeout=10)
 
     loop.run(_stop(), 10)
