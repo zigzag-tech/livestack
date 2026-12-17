@@ -32,6 +32,9 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from types import SimpleNamespace
+
+from .planner import _SPECIALIST_ONLY_ATTRS, _specialist_only
 from .requirements import attrs_meet, split_key
 
 RUNBOOK_DIR = Path(__file__).parent / "runbooks"
@@ -43,9 +46,10 @@ DEVICE_SLACK_BYTES = 1 * GIB
 # its own ingress, or the router taught a new path.
 ROUTED_CLASSES = {"llm": "chat/completions, completions", "embed": "embeddings"}
 # The planner never offers a unit declaring one of these to demand that does not
-# name it (planner._SPECIALIST_ONLY_ATTRS). Repeated here because a proposal is
-# not a planner Unit; keep the two in step.
-SPECIALIST_ONLY_ATTRS = ("ocr", "depth_guide", "inpaint")
+# name it. Taken from the planner, not repeated: a copy here lacked `upscale`, `trial`
+# and the `unguided` exception, so harmony_match_need told callers a plain request
+# pinning FLUX.2-dev matched no unit while the broker would have served it (2026-12-17).
+SPECIALIST_ONLY_ATTRS = _SPECIALIST_ONLY_ATTRS
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -145,7 +149,11 @@ def _gaps(attributes: Mapping, requires: Mapping) -> List[str]:
 
 def _specialist_blocked(attributes: Mapping, requires: Mapping) -> List[str]:
     held = [a for a in SPECIALIST_ONLY_ATTRS if attributes.get(a) in (True, "true", "1", "yes")]
-    return held if held and not any(split_key(k)[0] in held for k in requires) else []
+    if not held or any(split_key(k)[0] in held for k in requires):
+        return []
+    # The planner's own rule decides, so its exceptions (an `unguided` image specialist serves a request
+    # pinning its exact model) hold here too. A proposal is not a planner Unit; it needs only `attributes`.
+    return held if _specialist_only(SimpleNamespace(attributes=attributes), requires) else []
 
 
 def match(view: Mapping, need: Any, *, extra_unit: Optional[dict] = None) -> dict:

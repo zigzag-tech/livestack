@@ -104,6 +104,17 @@ def test_match_interval_specialist_and_inexpressible():
         m.match(VIEW, "require:params_b~7")
 
 
+def test_match_follows_the_planner_unguided_image_specialist_exception():
+    flux = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "model": "black-forest-labs/FLUX.2-dev",
+            "quantization": "int8", "depth_guide": True, "inpaint": True, "unguided": True}
+    view = {"hosts": {"tower": {"nodes": [_node("http://t:8217/livestack", "tower/gpu1", [_unit("flux", 38, flux)])]}}}
+    plain = {"class": "imagegen", "task": "text_to_image", "quantization": "int8"}
+    assert m.match(view, plain)["matches"] == []         # generic image demand stays off the specialist
+    pinned = {**plain, "model": "black-forest-labs/FLUX.2-dev"}
+    assert [h["unit"] for h in m.match(view, pinned)["matches"]] == ["tower/flux"]
+    assert "trial" in m.SPECIALIST_ONLY_ATTRS and "upscale" in m.SPECIALIST_ONLY_ATTRS
+
+
 def test_merged_view_adds_other_brokers_nodes_and_reports_sources():
     mv = m.MergedView(lambda: VIEW, [])
     mv.remote["http://na/fleet"] = {"hosts": {
