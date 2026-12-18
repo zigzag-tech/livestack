@@ -216,3 +216,24 @@ def test_vulkan_worker_uses_assigned_physical_device(tmp_path, monkeypatch):
     monkeypatch.setattr(serve_gemma, "attach", fake_attach)
     serve_gemma.create_app()
     assert attached["device_id"] == "worker/ad09a6ed"
+
+
+def test_metal_worker_uses_gpu_and_unified_device(tmp_path, monkeypatch):
+    for name in ("BIN", "MODEL", "MMPROJ"):
+        path = tmp_path / name
+        path.touch()
+        monkeypatch.setenv(f"HARMONY_GEMMA_{name}", str(path))
+    monkeypatch.setenv("HARMONY_GEMMA_BACKEND", "metal")
+    monkeypatch.setenv("LIVESTACK_DEVICE_ID", "mac/mlx0")
+    attached = {}
+
+    def fake_attach(app, **kwargs):
+        attached.update(kwargs)
+        return object(), object()
+
+    monkeypatch.setattr(serve_gemma, "attach", fake_attach)
+    argv = serve_gemma.engine_argv("b", "m", "p", backend="metal", threads=4, ctx=8192, port=1)
+    assert argv[argv.index("-ngl") + 1] == "99"
+    serve_gemma.create_app()
+    assert attached["device_id"] == "mac/mlx0"
+    assert attached["backend"] == "mlx"

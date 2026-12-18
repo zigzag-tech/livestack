@@ -229,7 +229,7 @@ def engine_argv(binary: str, model: str, mmproj: str, *, backend: str, threads: 
     # 1536 covers a 1500-char Chinese chunk (~1050 tokens) with room. Longer
     # inputs are refused by name (413), not slowed for everyone.
     # No --pooling: the GGUF carries the model's own.
-    argv += ["-ngl", "99"] if backend == "vulkan" else ["-ngl", "0"]
+    argv += ["-ngl", "99"] if backend in ("vulkan", "metal") else ["-ngl", "0"]
     return argv
 
 
@@ -254,8 +254,8 @@ def create_app(*, port: Optional[int] = None):
     if default_dim not in DIMS:
         raise RuntimeError(f"HARMONY_GEMMA_DIM must be one of {DIMS}")
     backend = os.environ.get("HARMONY_GEMMA_BACKEND", "cpu").strip().lower()
-    if backend not in ("cpu", "vulkan"):
-        raise RuntimeError("HARMONY_GEMMA_BACKEND must be cpu or vulkan")
+    if backend not in ("cpu", "vulkan", "metal"):
+        raise RuntimeError("HARMONY_GEMMA_BACKEND must be cpu, vulkan or metal")
     vk_device = os.environ.get("HARMONY_GEMMA_VK_DEVICE", "0")
     threads = int(os.environ.get("HARMONY_GEMMA_THREADS", "4"))
     ctx = int(os.environ.get("HARMONY_GEMMA_CTX", "8192"))
@@ -389,10 +389,13 @@ def create_app(*, port: Optional[int] = None):
         # A managed process receives the exact physical device from Harmony.
         device_id = os.environ.get("LIVESTACK_DEVICE_ID") or f"{_machine_name(host_id)}/vk{vk_device}"
         attach_kwargs = {"device_meter": None, "device_id": device_id}
+    elif backend == "metal":
+        device_id = os.environ.get("LIVESTACK_DEVICE_ID") or f"{_machine_name(host_id)}/mlx0"
+        attach_kwargs = {"device_id": device_id}
     manager, coordinator = attach(
         app, host_id=host_id, kind="embed", units={unit_name: unit}, idle_seconds=idle_seconds,
         coload=True, gpu_call=lambda fn: fn(), port=port, in_flight=busy, readiness=readiness,
-        backend=backend, preload=[unit_name], **attach_kwargs)
+        backend="mlx" if backend == "metal" else backend, preload=[unit_name], **attach_kwargs)
     holder["manager"] = manager
     app.state.embed_manager = manager
     app.state.embed_coordinator = coordinator
