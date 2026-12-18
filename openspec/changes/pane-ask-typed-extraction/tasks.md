@@ -188,3 +188,15 @@ This did not reproduce the earlier unconfirmed GPU stop, so its cause remains
 unresolved and its failed receipt is retained. Three recovered cases do not
 prove full transport-loss/broker qualification or model quality. No admission
 profile was promoted and the sealed final remains unopened.
+
+## Retired 2026-12-18
+
+The extraction runtime (vLLM endpoint plugin, cessation barrier, resident
+scope, operator waiver, harmony-llm `/v1/decisions` facade) is removed. It
+executed only on vLLM, which the fleet no longer runs (Qwen4 on llama.cpp,
+Flash Next on Strata), so every pane-ask was refused. Benchday now asks the
+ordinary chat router by need (`require:class=llm,structured_output=true`,
+benchday change `pane-ask-asks-by-need`), with owner approval to give up the
+GPU-cessation receipt and cold-load refusal. The typed-decision contract data,
+including the `extraction` type and its profiles, is unchanged: the hub's copy
+is byte-compared against it. Tasks 3-5 will not be completed.

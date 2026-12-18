@@ -30,9 +30,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from livestack_node import request_log as _request_log
 from livestack_node.decisions.simple_jev import SimpleJevError, classify as simple_jev_classify
-from livestack_node.decisions.pane_ask_ingress import install_pane_ask_route
-from livestack_node.decisions.resident_extraction_scope import ResidentExtractionScope
-from livestack_node.decisions.pane_ask_runtime_install import register_pane_ask_runtime_installer
 from livestack_node.demand_log import (LoadTimes, SpeedStats, UnitCostStore, UsageTail,
                                        demand_log_from_env, owner_namespace,
                                        requirement_hash)
@@ -838,7 +835,6 @@ async def _shared_client() -> httpx.AsyncClient:
 
 
 app = FastAPI(title="harmony-llm", version="1.0.0")
-install_pane_ask_route(app, _classifier_principals)
 
 # EAGER. The whole point: a credential source that cannot be read is a startup
 # line, not a per-request 500 discovered by whoever was calling at the time.
@@ -1248,11 +1244,6 @@ async def route_explain(request: Request):
                                 "a resident, unsaturated, in-policy unit here serves it, and "
                                 "no speed preference asks for more")}
     return JSONResponse(out)
-app.state.pane_ask_execution_scope = ResidentExtractionScope(
-    manager=manager, queues=_QUEUES, busy=_busy, max_concurrent=_max_concurrent,
-    engine_is_up=lambda name: _vllm_up(name=name), device_id=DEVICE_ID_SELF,
-)
-register_pane_ask_runtime_installer(app, host_id=HOST_ID, device_id=DEVICE_ID_SELF, units=manager.units)
 
 
 # A unit whose vLLM died is NOT resident, whatever this process last believed.

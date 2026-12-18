@@ -16,9 +16,6 @@ requires-python = ">=3.9"
 # 2026-12-17) answered EVERY typed decision 400 "jsonschema is required".
 dependencies = ["cryptography>=42", "pydantic>=2.12,<3", "jsonschema>=4"]
 
-[project.entry-points."vllm.endpoint_plugins"]
-harmony_extraction_execution = "livestack_node.decisions.vllm_extraction_endpoint:ExtractionEndpointPlugin"
-
 [project.optional-dependencies]
 facade = ["fastapi>=0.100"]
 # The broker daemon (`python -m livestack_node.hostd`) serves the facade itself.
