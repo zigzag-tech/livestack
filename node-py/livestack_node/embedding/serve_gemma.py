@@ -386,7 +386,9 @@ def create_app(*, port: Optional[int] = None):
         # the vantage host's only when its device id starts with `{machine}/`, so a
         # `node-f-gemma/vk1` node was silently absent from the hub's view and
         # every Gemma request answered "no fleet node satisfies" (2026-10-12).
-        attach_kwargs = {"device_meter": None, "device_id": f"{_machine_name(host_id)}/vk{vk_device}"}
+        # A managed process receives the exact physical device from Harmony.
+        device_id = os.environ.get("LIVESTACK_DEVICE_ID") or f"{_machine_name(host_id)}/vk{vk_device}"
+        attach_kwargs = {"device_meter": None, "device_id": device_id}
     manager, coordinator = attach(
         app, host_id=host_id, kind="embed", units={unit_name: unit}, idle_seconds=idle_seconds,
         coload=True, gpu_call=lambda fn: fn(), port=port, in_flight=busy, readiness=readiness,

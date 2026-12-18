@@ -197,3 +197,22 @@ def test_engine_reloads_after_an_idle_unload(node):
     node.state.embed_manager.unload_now()
     again = post(node, {"input": "after the engine was unloaded"})
     assert again.status_code == 200, again.text
+
+
+def test_vulkan_worker_uses_assigned_physical_device(tmp_path, monkeypatch):
+    for name in ("BIN", "MODEL", "MMPROJ"):
+        path = tmp_path / name
+        path.touch()
+        monkeypatch.setenv(f"HARMONY_GEMMA_{name}", str(path))
+    monkeypatch.setenv("HARMONY_GEMMA_BACKEND", "vulkan")
+    monkeypatch.setenv("HARMONY_GEMMA_VK_DEVICE", "1")
+    monkeypatch.setenv("LIVESTACK_DEVICE_ID", "worker/ad09a6ed")
+    attached = {}
+
+    def fake_attach(app, **kwargs):
+        attached.update(kwargs)
+        return object(), object()
+
+    monkeypatch.setattr(serve_gemma, "attach", fake_attach)
+    serve_gemma.create_app()
+    assert attached["device_id"] == "worker/ad09a6ed"
