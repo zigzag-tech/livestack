@@ -36,6 +36,9 @@ def test_wait_seconds_also_waits_in_line(monkeypatch):
     with pytest.raises(LeaseLost):
         execute([sys.executable, '-c', 'pass'], wait_seconds=600)
     assert seen['queue_wait_s'] == 600 and seen['wait_timeout_s'] == 600
+    with pytest.raises(LeaseLost):
+        execute([sys.executable, '-c', 'pass'], wait_seconds=7200)
+    assert seen['queue_wait_s'] == runner.ADMIT_WAIT_MAX_S == 3600
 
 
 def test_failed_child_releases_and_receives_lease_environment(monkeypatch):

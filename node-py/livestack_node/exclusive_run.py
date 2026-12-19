@@ -12,6 +12,9 @@ import uuid
 from .client import LeaseLost, _admit, _post
 from .heartbeat_renewal import renew
 
+# the host broker's longest wait_s on POST /admit (keep in step with hostd.ADMIT_WAIT_MAX_S)
+ADMIT_WAIT_MAX_S = 3600.0
+
 
 class AcquisitionCancelled(BaseException):
     pass
@@ -60,8 +63,10 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         grant, authority = _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
             device_id=device_id, min_free_bytes=min_free_bytes, wait_timeout_s=wait_seconds,
             # wait_seconds also covers waiting in line: without queue_wait_s the broker refuses at once
-            # whenever another request (a model load that arrived first, say) is ahead in the device's line
-            queue_wait_s=wait_seconds, timeout=2 * wait_seconds + 30, request_id=request_id)
+            # whenever another request (a model load that arrived first, say) is ahead in the device's line.
+            # The host broker answers 400 to a wait_s above its ADMIT_WAIT_MAX_S, so cap it there.
+            queue_wait_s=min(wait_seconds, ADMIT_WAIT_MAX_S), timeout=2 * wait_seconds + 30,
+            request_id=request_id)
         pending = False
         if not grant.get('granted') or grant.get('device_id') != device_id or not grant.get('lease_id'):
             raise LeaseLost(f'exclusive admission refused: {grant}')
