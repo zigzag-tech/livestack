@@ -1,4 +1,4 @@
-"""Managed Harmony worker for PaddleOCR-VL-1.6 text recognition."""
+"""Managed Harmony worker for PaddleOCR-VL text recognition (checkpoint set by PADDLEOCR_VL_MODEL)."""
 from __future__ import annotations
 
 import os
@@ -23,7 +23,7 @@ def create_app():
     snapshot = os.environ.get("PADDLEOCR_VL_SNAPSHOT")
     if not snapshot:
         raise RuntimeError("PADDLEOCR_VL_SNAPSHOT is required")
-    model_id = os.environ.get("PADDLEOCR_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.6")
+    model_id = os.environ.get("PADDLEOCR_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.8")
     revision = os.environ.get("PADDLEOCR_VL_REVISION", "unknown")
     footprint = int(os.environ.get("PADDLEOCR_VL_RESIDENT_BYTES", str(6 * 1024**3)))
     busy = counting()
@@ -61,7 +61,7 @@ def create_app():
         if required.get("model") not in (None, model_id, PADDLEOCR_VL_UNIT):
             raise PerceptionContractError("unsupported", "requested model is not served", 422)
         if required.get("backend") not in (None, "cuda"):
-            raise PerceptionContractError("unsupported", "PaddleOCR-VL-1.6 requires CUDA", 422)
+            raise PerceptionContractError("unsupported", f"{model_id} requires CUDA", 422)
         if request["task"]["type"] not in ("text_detection", "text_recognition"):
             raise PerceptionContractError("unsupported", "worker serves text_detection and text_recognition", 422)
         result = _post_json(

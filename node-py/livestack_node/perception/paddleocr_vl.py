@@ -14,7 +14,8 @@ _SPOT = re.compile(r"^\s*(.*?)((?:<\|LOC_\d+\|>){8})\s*$")
 _LOC = re.compile(r"<\|LOC_(\d+)\|>")
 
 
-def parse_spotting(raw: str, *, image: dict, max_items: int) -> tuple[list[dict], bool]:
+def parse_spotting(raw: str, *, image: dict, max_items: int,
+                   reader: str = "paddleocr-vl") -> tuple[list[dict], bool]:
     observations = []
     for line in raw.splitlines():
         match = _SPOT.match(line)
@@ -27,7 +28,7 @@ def parse_spotting(raw: str, *, image: dict, max_items: int) -> tuple[list[dict]
             "id": f"{image['id']}:text:{len(observations) + 1}", "imageId": image["id"],
             "text": match.group(1).strip(),
             "geometry": {"kind": "polygon", "polygon": {"exterior": points, "holes": []}},
-            "attributes": {"reader": "paddleocr-vl-1.6"},
+            "attributes": {"reader": reader},
         })
         if len(observations) >= max_items:
             return observations, True
@@ -37,6 +38,8 @@ def parse_spotting(raw: str, *, image: dict, max_items: int) -> tuple[list[dict]
 class PaddleOcrVlAdapter:
     def __init__(self, *, model: str, revision: str, generate: Callable, device="cuda:0"):
         self.model, self.revision, self.generate, self.device = model, revision, generate, device
+        # The reader label follows the served checkpoint (e.g. "paddleocr-vl-1.8"), not a fixed release.
+        self.reader = model.rsplit("/", 1)[-1].lower()
 
     def infer(self, request: dict, *, grant: dict, control=None) -> dict:
         task = request["task"]; task_type = task["type"]
@@ -56,11 +59,12 @@ class PaddleOcrVlAdapter:
             truncated = truncated or bool(measured.get("truncated"))
             decoded = raw.replace("</s>", "").replace("<|im_end|>", "").strip()
             if task_type == "text_detection":
-                rows, capped = parse_spotting(decoded, image=image, max_items=max(0, max_items-len(observations)))
+                rows, capped = parse_spotting(decoded, image=image, max_items=max(0, max_items-len(observations)),
+                                              reader=self.reader)
                 observations.extend(rows); truncated = truncated or capped
             else:
                 observations.append({"id": f"ocr-{len(observations)+1}", "imageId": image["id"],
-                                     "text": decoded[:16384], "attributes": {"reader": "paddleocr-vl-1.6"}})
+                                     "text": decoded[:16384], "attributes": {"reader": self.reader}})
                 truncated = truncated or len(decoded) > 16384
             for source, target in (("cold_load_ms", "coldLoadMs"), ("inference_ms", "inferenceMs"), ("total_ms", "totalMs")):
                 metrics[target] += float(measured.get(source, 0))

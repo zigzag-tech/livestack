@@ -43,6 +43,7 @@ def test_detection_and_recognition_share_contract():
         "task":{"type":"text_recognition","prompt":"OCR:"},"requirements":{},"limits":{"maxItems":8,"maxOutputTokens":64}})
     result=validate_result(adapter.infer(recognition,grant={"device":"gpu0"}),request=recognition)
     assert result["observations"][0]["text"] == "公園"
+    assert result["observations"][0]["attributes"]["reader"] == "paddleocr-vl-1.6"
     assert calls == [("Spotting:",64),("OCR:",64)]
 
 
