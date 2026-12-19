@@ -29,6 +29,15 @@ def test_refusal_does_not_start_child(monkeypatch, tmp_path):
     assert not marker.exists()
 
 
+def test_wait_seconds_also_waits_in_line(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(runner, '_admit', lambda *a, **kw: (
+        seen.update(kw) or dict(granted=False, reason='busy'), 'http://broker'))
+    with pytest.raises(LeaseLost):
+        execute([sys.executable, '-c', 'pass'], wait_seconds=600)
+    assert seen['queue_wait_s'] == 600 and seen['wait_timeout_s'] == 600
+
+
 def test_failed_child_releases_and_receives_lease_environment(monkeypatch):
     calls = []
     grant(monkeypatch, lambda path, body: (calls.append(path) or {'ok': True}))

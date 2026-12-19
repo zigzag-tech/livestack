@@ -59,7 +59,9 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         pending = True
         grant, authority = _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
             device_id=device_id, min_free_bytes=min_free_bytes, wait_timeout_s=wait_seconds,
-            timeout=wait_seconds + 10, request_id=request_id)
+            # wait_seconds also covers waiting in line: without queue_wait_s the broker refuses at once
+            # whenever another request (a model load that arrived first, say) is ahead in the device's line
+            queue_wait_s=wait_seconds, timeout=2 * wait_seconds + 30, request_id=request_id)
         pending = False
         if not grant.get('granted') or grant.get('device_id') != device_id or not grant.get('lease_id'):
             raise LeaseLost(f'exclusive admission refused: {grant}')
