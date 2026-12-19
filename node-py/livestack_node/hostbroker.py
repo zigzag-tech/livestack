@@ -1196,6 +1196,11 @@ class HostBroker:
         # both recorded rather than the second being dropped by a setdefault.
         # Folded to the planner's per-kind map by aggregate_units() below.
         per_peer_units: Dict[Tuple[str, str], Unit] = {}
+        # Peers that answered THIS cycle. Planning also counts a silent peer's remembered
+        # units (`_remembered_peer`); the catalog must not, or a stopped node re-lists a
+        # retired unit for its whole suspect window (zz-whitby 2026-12-19: GLM-OCR came
+        # back after retirement and hostd's weight healer re-fetched 13 GB of weights).
+        answered: set = set()
         placements: List[Placement] = []
         discovered: Dict[str, str] = {}     # device_id -> host_id (federated discovery)
         measured: Dict[str, Dict[str, float]] = {}        # device_id -> measured free
@@ -1336,6 +1341,7 @@ class HostBroker:
             peer_placements = self._stamp_lifecycle(
                 key, peer_placements, self._clock() if self._clock else 0.0, served)
             self._last_good[key] = {"units": peer_units, "placements": peer_placements}
+            answered.add(key)
             try:
                 if p.node_id:
                     # Remembered across cycles so the alias survives a probe
@@ -1438,7 +1444,7 @@ class HostBroker:
                 self.catalog.observe(
                     (kind, unit, discovered.get(self._peer_device.get(key)) or self.host_id or "",
                      key, launches.get(str(key).rstrip("/")))
-                    for (kind, key), unit in per_peer_units.items())
+                    for (kind, key), unit in per_peer_units.items() if key in answered)
             except Exception as e:                      # never stops planning
                 self._log(f"[catalog] observe failed: {type(e).__name__}: {e}")
         units = aggregate_units(per_peer_units, self._peer_device, self._peer_candidates)

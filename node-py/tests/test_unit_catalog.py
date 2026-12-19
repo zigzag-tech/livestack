@@ -2,7 +2,7 @@
 IS, built from what nodes report and kept while a node is down."""
 import pytest
 
-from livestack_node.hostbroker import HostBroker
+from livestack_node.hostbroker import HostBroker, peer_key
 from livestack_node.planner import Device, Unit
 from livestack_node.unit_catalog import UnitCatalog, identity_of, merge, unit_id
 
@@ -254,3 +254,29 @@ def test_generation_refuses_a_unit_declared_exclusive_on_one_node_and_not_anothe
         for d in declarations_from_llm_units([flash], "xc", f"http://xc:{port}/livestack"):
             agreed.declare(d)
     assert set(host_files(agreed.view(), "xc")) == {"llm-units.json", "llm-units-8178.json"}
+
+
+def test_a_retired_unit_stays_retired_once_its_node_stops_reporting():
+    """2026-12-19: GLM-OCR was stopped and its row retired on zz-whitby, but the stopped
+    node stayed in the roster (no prune by default) and its last report re-listed the row
+    every cycle, so hostd's weight healer fetched 13 GB of retired weights back."""
+    now = [1000.0]
+    unit = Unit("recognize_glm_ocr", {"vram_bytes": 6 * GB},
+                attributes={"class": "perception", "model": "zai-org/GLM-OCR"})
+    peer = FakePeer("h", "h/gpu0", unit)
+    broker = HostBroker([Device("h/gpu0", "h", {"vram_bytes": 24 * GB})], [peer],
+                        clock=lambda: now[0])
+    broker.catalog = UnitCatalog()
+    broker.plan_and_apply([])
+    (row,) = broker.catalog.view()
+
+    def refused():
+        raise OSError("connection refused")
+    peer.units = refused                          # the node is stopped
+    now[0] += 120                                 # well past suspect_after_s
+    broker.plan_and_apply([])
+    assert broker.catalog.retire(row["unit_id"])
+    now[0] += 31                                  # the next suspect probe, which fails again
+    broker.plan_and_apply([])
+    assert broker.catalog.view() == []
+    assert ("recognize_glm_ocr", peer_key(peer)) in broker.peer_units  # planning still remembers it
