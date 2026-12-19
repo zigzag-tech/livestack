@@ -469,3 +469,20 @@ def test_a_unit_asked_for_by_name_is_warm_when_that_unit_is_resident():
     cold = {"units": [{"kind": "flash_next", "resident": False,
                        "attributes": {"class": "llm"}}]}
     assert warm_for(cold, "flash_next") is False
+
+
+def test_generic_demand_is_not_routed_to_a_trial_unit():
+    """2026-12-19: a trial node (Muse Glimmer, `trial: true`, params_b 30) joined
+    xc-tower-ubuntu. When local Qwen4 was saturated the router forwarded the hub's
+    `class=llm,params_b>=20` calls to it, and the node refused each with 409
+    (route_stale), because the planner's specialist-only rule held there but not
+    in the router's filter. Demand that names `trial` still reaches it."""
+    prod = _llm_node("http://prod", {"class": "llm", "params_b": 35}, probe_ms=900.0)
+    trial = _llm_node("http://trial", {"class": "llm", "params_b": 30, "trial": True}, probe_ms=1.0)
+    view = _view({"h": {"nodes": [prod, trial]}})
+    r = rank(view, "llm", require={"class": "llm", "params_b>=": 20})
+    assert _order(r) == ["http://prod"]
+    loser = {c.target_id: c for c in r["candidates"]}["http://trial"]
+    assert loser.outcome == "filtered" and "trial" in loser.reason, loser.reason
+    named = rank(view, "llm", require={"class": "llm", "trial": True})
+    assert named["chosen"] == "http://trial"

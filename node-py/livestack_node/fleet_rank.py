@@ -397,6 +397,9 @@ def _render_clause(key: str, want: Any) -> str:
     return f"{name}{op or '='}{want}"
 
 
+from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS  # noqa: E402
+
+
 def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
     """The clauses that kept this node out, rendered for a reason line — or
     None when some ONE unit meets every clause.
@@ -409,6 +412,18 @@ def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
     failure only shows across units.
     """
     units = [u for u in (node.get("units") or []) if isinstance(u, dict)]
+    # A specialist unit (`trial`, `ocr`, ...) answers only demand that names its
+    # specialism: the planner's rule, applied here too, or the router forwards
+    # generic demand to a node that refuses it (a trial LLM, 2026-12-19).
+    from types import SimpleNamespace
+    from .planner import _specialist_only
+    held = [u for u in units
+            if _specialist_only(SimpleNamespace(attributes=u.get("attributes") or {}), require)]
+    if units and len(held) == len(units):
+        names = sorted({a for u in held for a, v in (u.get("attributes") or {}).items()
+                        if a in _SPECIALIST_ATTRS and v not in (None, False, "false", "0", "no")})
+        return f"specialist-only units ({', '.join(names)}) the need does not name"
+    units = [u for u in units if u not in held]
     misses = [{key for key, want in require.items()
                if not _clause_meets(u.get("attributes") or {}, key, want)}
               for u in units] or [set(require)]
