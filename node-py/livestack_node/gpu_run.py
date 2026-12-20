@@ -61,7 +61,8 @@ def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker
              '--', '/bin/sh', '-c', inner]
     return ('export XDG_RUNTIME_DIR=/run/user/$(id -u); exec systemd-run --user --quiet --collect --pipe --wait '
             f'--unit={unit} --working-directory={_home(workdir)} '
-            f'--setenv=PYTHONPATH={shlex.quote(runner["pythonpath"])} --setenv=PATH="$PATH" ' + shlex.join(lease))
+            f'--setenv=PYTHONPATH={shlex.quote(runner["pythonpath"])} --setenv=PATH="$PATH" '
+            f'--setenv=CUDA_VISIBLE_DEVICES={shlex.quote(choice["cuda_visible"])} ' + shlex.join(lease))
 
 
 def _address(choice, broker):

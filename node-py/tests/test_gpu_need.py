@@ -17,6 +17,7 @@ def advert(host, *cards, ram=32):
 
 def facts(**over):
     return {"os": "linux", "arch": "x86_64", "cpus": 16, "disk_free_bytes": 400 * GIB, "paths": {},
+            "gpus": {"0": "GPU-zero", "1": "GPU-one"},
             "runner": {"python": "/py", "pythonpath": "/rel"}, **over}
 
 
@@ -70,6 +71,21 @@ def test_an_unmet_or_unreported_need_refuses_the_host_by_name(need, host, why):
     assert not by["a/0"]["fits"] and why in by["a/0"]["why_not"]
 
 
+def test_the_job_is_pointed_at_its_own_card_and_an_unidentified_card_is_no_room():
+    _, by = order({"vram_gib": 20}, [advert("a", card("a/1"))])
+    assert by["a/1"]["cuda_visible"] == "GPU-one"
+    _, by = order({"vram_gib": 20}, [advert("a", card("a/1"))], {"a": facts(gpus={})})
+    assert by["a/1"]["why_not"] == "host does not report which GPU this card is"
+
+
+def test_a_card_id_is_the_one_the_nodes_use(monkeypatch):
+    import subprocess
+    from livestack_node import gpu_need
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout="GPU-47a5f0db-5be3-6256-3b6f-14f1ff8742d8\n"))
+    assert list(gpu_need._gpus()) == ["4bac2869"]     # xc-tower-ubuntu/4bac2869
+
+
 def test_a_card_that_can_never_hold_the_job_does_not_wait():
     _, by = order({"vram_gib": 20}, [advert("a", card("a/0", cap=8, free=8)), advert("b", card("b/0", free=4))])
     assert "waits" not in by["a/0"] and by["b/0"]["waits"]
@@ -120,9 +136,10 @@ def test_a_job_no_card_can_ever_take_fails_at_once_naming_each_card():
 
 
 def test_the_started_command_survives_quoting_and_carries_the_lease_bounds():
-    script = gpu_run.remote_script({"device": "a/0", "runner": facts()["runner"]}, "u", owner="me", vram_gib=22,
+    script = gpu_run.remote_script({"device": "a/0", "cuda_visible": "GPU-zero", "runner": facts()["runner"]}, "u", owner="me", vram_gib=22,
                                    workdir="~/my dir", max_seconds=3600, marker="m", command=["echo", "a b; rm $x"])
     assert "--device-id a/0" in script and "--max-seconds 3600" in script and "--min-free-gib 22" in script
+    assert "--setenv=CUDA_VISIBLE_DEVICES=GPU-zero" in script      # it sees only the card it was given
     assert "--working-directory=\"$HOME\"/'my dir'" in script
 
 

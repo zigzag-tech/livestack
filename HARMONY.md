@@ -2836,7 +2836,8 @@ The job starts on the chosen host as a transient user unit under `fenced_exclusi
 so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
 between the plan and the lease sends the job to the next one. Code and data are not moved:
 `--path` limits the choice to hosts that already have them, so a job whose data is on one
-host has one candidate. One card per job.
+host has one candidate. One card per job, and the
+program sees only that card (`CUDA_VISIBLE_DEVICES` is its UUID), as device 0.
 
 Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 10 hours,
 from the model answering every Benchday classifier call; no other card was considered.

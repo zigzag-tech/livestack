@@ -108,6 +108,9 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
         refusal = _host_refusal(need, ram, facts.get(host))
         if refusal:
             row["why_not"] = refusal
+        elif not ((facts.get(host) or {}).get("gpus") or {}).get(device.rsplit("/", 1)[-1]):
+            # The program must see its own card only; a card nobody can point it at is no room.
+            row["why_not"] = "host does not report which GPU this card is"
         elif capacity is None or free is None:
             row["why_not"] = "card memory is not measured"
         elif capacity < want:
@@ -129,10 +132,25 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
                 continue
             tier = 0 if kept == owner else 1 if not evicts else 2
             row.update(fits=True, evicts=evicts, tier=tier,
+                       cuda_visible=facts[host]["gpus"][device.rsplit("/", 1)[-1]],
                        spare_gib=round((capacity - want) / GIB, 1))
     out.sort(key=lambda r: (not r["fits"], r.get("tier", 9), len(r["evicts"]),
                             r.get("spare_gib", 0.0), r["device"]))
     return out
+
+
+def _gpus() -> dict:
+    """Card id suffix -> CUDA device name on this host. The suffix is the one `facade.resolve_device_id`
+    gives a card: sha256 of the UUID as torch reports it, without its `GPU-` prefix."""
+    import hashlib
+    import subprocess
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    uuids = [line.strip() for line in out.splitlines() if line.strip().startswith("GPU-")]
+    return {hashlib.sha256(u[4:].encode()).hexdigest()[:8]: u for u in uuids}
 
 
 def host_facts(paths=()) -> dict:
@@ -143,7 +161,7 @@ def host_facts(paths=()) -> dict:
     import sys
     home = os.path.expanduser("~")
     return {"os": platform.system().lower(), "arch": platform.machine().lower(),
-            "cpus": os.cpu_count(), "disk_free_bytes": shutil.disk_usage(home).free,
+            "cpus": os.cpu_count(), "gpus": _gpus(), "disk_free_bytes": shutil.disk_usage(home).free,
             "paths": {p: os.path.exists(os.path.expanduser(p)) for p in paths},
             # How to start a program under this broker's own livestack release.
             "runner": {"python": sys.executable,
