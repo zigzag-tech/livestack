@@ -59,6 +59,10 @@ DEFAULT_TTL_S = 60.0
 # evidence of nearness, and treating it as such is how a fleet sends work across
 # an ocean on the strength of having no reading.
 _BAND_ORDER = {"<50": 0, "<200": 1, "<600": 2, ">=600": 3, "unknown": 4}
+# Kinds whose model loads in seconds, so a near load beats a warm copy an ocean away
+# (see "SPEECH DOES NOT CROSS AN OCEAN" in `rank`).
+_SPEECH_KINDS = {"asr", "polyasr"}
+_NEAR_BANDS, _FAR_BANDS = {"<50", "<200"}, {"<600", ">=600"}
 
 
 @dataclass(frozen=True)
@@ -266,12 +270,6 @@ def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
     gb = 1e9
     return (f"free {free / gb:.1f} GB + evictable {reclaim / gb:.1f} GB "
             f"< {need / gb:.1f} GB for {unit_kind}")
-
-
-def must_evict(view: dict, node: dict, kind: str) -> bool:
-    """True when loading `kind` here is measured to need an eviction first."""
-    room = _room(view, node, kind)
-    return room is not None and room[0] < room[2]
 
 
 def _host_region(host: dict) -> Optional[str]:
@@ -538,8 +536,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Fresh, serving this kind, and holding nothing yet. Used only when no warm
     # node exists: a cold node costs a load, and a load beats "no target".
     cold: List[RankedTarget] = []
-    # Cold nodes whose load must first evict somebody (`must_evict`).
+    # Nodes measured to need an eviction before loading `kind`, and to have free room for it.
     evicting: set = set()
+    roomy: set = set()
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -617,8 +616,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device cannot fit {kind} now ({short})",
                     **common))
                 continue
-            if must_evict(view, node, kind):
-                evicting.add(target_id)
+            room = _room(view, node, kind)
+            if room is not None:
+                (roomy if room[0] >= room[2] else evicting).add(target_id)
             if not node.get("ready"):
                 # HELD BACK, NOT DISCARDED. For a node whose model loads on
                 # demand, "no unit resident" means cold, not broken — it will
@@ -687,6 +687,19 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                  and finish[c.target_id]["finish_s"] < best_warm]
         eligible += beats
         cold = [c for c in cold if c not in beats]
+    # SPEECH DOES NOT CROSS AN OCEAN TO SAVE A SHORT LOAD. When every warm copy is
+    # measured far, a near cold node with measured free room competes, and the distance
+    # band puts it first; the warm ones stay behind it as the fallback. 2026-12-20: a
+    # 2 s clip went to a "warm" engine 955 ms away that had just unloaded and took 45 s;
+    # the near machine it passed over served the next one cold in 1.8 s. Not for other
+    # kinds: a chat model's load is far longer than the distance it would save.
+    near_cold: set = set()
+    if (kind in _SPEECH_KINDS and eligible
+            and all(t.distance_band in _FAR_BANDS for t in eligible)):
+        near = [c for c in cold if c.distance_band in _NEAR_BANDS and c.target_id in roomy]
+        near_cold = {c.target_id for c in near}
+        eligible += near
+        cold = [c for c in cold if c not in near]
     if not eligible and cold:
         eligible = cold
         cold = []
@@ -763,7 +776,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why = (f"cold, and its load pays for itself: finish≈{est['finish_s']}s "
                    f"(load {est['load_s']}s + {expected_tokens} tok at "
                    f"{est['decode_tok_s']} tok/s); {why}"
-                   if est and warm_count else f"cold, and the only {kind}; {why}")
+                   if est and warm_count else
+                   f"cold, and every warm {kind} is far; {why}" if t.target_id in near_cold
+                   else f"cold, and the only {kind}; {why}")
         elif by_finish and est:
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
         if t.target_id in cold_ids and t.target_id in evicting:

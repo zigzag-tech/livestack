@@ -516,3 +516,41 @@ def test_free_room_does_not_pay_an_ocean():
         "far-free": {"nodes": [_speech("http://far/livestack", 30e9, probe_ms=700.0)]},
     }), "asr")
     assert _order(r) == ["http://near", "http://far"]
+
+
+def _warm_far(**kw):
+    n = _node("http://warm-far/livestack", probe_ms=955.0, **kw)
+    n["units"] = [{"kind": "asr", "resident": True}, {"kind": "llm", "resident": True}]
+    return n
+
+
+def test_speech_loads_nearby_rather_than_cross_an_ocean_to_a_warm_copy():
+    r = rank(_view({"near": {"nodes": [_speech("http://near/livestack", 30e9, probe_ms=22.0)]},
+                    "far": {"nodes": [_warm_far()]}}), "asr")
+    assert _order(r) == ["http://near", "http://warm-far"], "the warm copy stays as the fallback"
+    assert r["targets"][0]["reason"].startswith("cold")     # the caller is told to expect a load
+
+
+@pytest.mark.parametrize("why,near", [
+    ("must evict", lambda: _speech("http://near/livestack", 4e9, 28e9, probe_ms=22.0)),
+    ("room not measured", lambda: _node("http://near/livestack", ready=False, probe_ms=22.0)),
+    ("not near either", lambda: _speech("http://near/livestack", 30e9, probe_ms=400.0)),
+    ("distance unknown", lambda: _speech("http://near/livestack", 30e9)),
+])
+def test_speech_still_goes_to_the_far_warm_copy_when_the_near_load_is_not_a_sure_thing(why, near):
+    r = rank(_view({"near": {"nodes": [near()]}, "far": {"nodes": [_warm_far()]}}), "asr")
+    assert _order(r) == ["http://warm-far"], why
+
+
+def test_a_near_warm_copy_still_beats_a_nearer_cold_one_for_speech():
+    warm = _node("http://warm-near/livestack", probe_ms=120.0)
+    r = rank(_view({"cold": {"nodes": [_speech("http://cold/livestack", 30e9, probe_ms=2.0)]},
+                    "warm": {"nodes": [warm]}, "far": {"nodes": [_warm_far()]}}), "asr")
+    assert _order(r) == ["http://warm-near", "http://warm-far"]
+
+
+def test_other_kinds_still_cross_the_ocean_to_a_warm_copy():
+    near = _speech("http://near/livestack", 30e9, probe_ms=22.0, kinds=("llm",))
+    near["units"] = [{"kind": "llm", "priority": 50, "footprint": {"vram_bytes": 5e9}}]
+    r = rank(_view({"near": {"nodes": [near]}, "far": {"nodes": [_warm_far(kinds=("llm",))]}}), "llm")
+    assert _order(r) == ["http://warm-far"]

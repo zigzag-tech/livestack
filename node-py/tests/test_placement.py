@@ -223,3 +223,12 @@ def test_a_busy_or_higher_priority_co_tenant_is_not_room(log, busy, prio):
     assert by["http://leaky"]["eligible"] is False
     assert "cannot fit" in by["http://leaky"]["ineligible_reason"]
     assert placement.run(p)["chosen"] == "http://a"
+
+
+def test_the_re_rank_keeps_a_near_cold_speech_node_ahead_of_a_far_warm_one(log):
+    near = {**node("http://near", region="cn", ready=False), "device_id": "near/gpu0",
+            "device_mem": {"free": 30e9},
+            "units": [{"kind": "asr", "resident": False, "priority": 10, "footprint": {"vram_bytes": 5e9}}]}
+    p, result = problem(fleet(("b", near), ("a", node("http://far"))))
+    d = placement.run(p)
+    assert ids(d) == [t["target_id"] for t in result["targets"]] == ["http://near", "http://far"]
