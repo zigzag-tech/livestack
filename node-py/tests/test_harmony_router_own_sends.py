@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"))
 import fleet_route  # noqa: E402
 from own_sends import GRACE_S, OwnSends  # noqa: E402
-from unit_queue import Slot, UnitQueue  # noqa: E402
+from unit_queue import Slot, UnitQueue, _Ticket  # noqa: E402
 from test_harmony_router import _Rows, router  # noqa: E402,F401
 
 T = "http://a:8188"
@@ -105,7 +105,7 @@ def test_a_burst_is_priced_as_the_nodes_own_queue_would_price_it(gap_s):
             slot.expected_end = c.now + tokens / 100.0
             node._active.append(slot)
         else:
-            node._tickets.append((object(), tokens / 100.0))
+            node._tickets.append(_Ticket(tokens / 100.0, "normal", c.now))
         in_flight, waiting, wait_s = _queue(own.correct(view))
         assert (in_flight, waiting) == (len(node._active), len(node._tickets))
         # The oracle starts no ticket when a slot frees, so compare while none has.

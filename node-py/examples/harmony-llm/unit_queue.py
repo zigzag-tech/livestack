@@ -1,4 +1,9 @@
-"""Bounded FIFO admission with estimated waits and caller-owned deadlines.
+"""Bounded admission with estimated waits, caller-owned deadlines and urgency.
+
+The most urgent waiter goes first, FIFO within an urgency. `background` work
+never takes a multi-slot unit's last free slot, so someone waiting for an answer
+does not queue behind a batch; after BACKGROUND_PATIENCE_S it counts as normal,
+so a busy unit delays it but cannot starve it.
 
 Estimates are approximate: active work retains its predicted completion time;
 queued work is placed on the earliest available batch slot. Actual elapsed
@@ -8,7 +13,6 @@ measurement exists. A deadline is enforced even if that estimate proves wrong.
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from contextlib import contextmanager
 import heapq
 import math
@@ -17,6 +21,17 @@ import time
 
 DEFAULT_MAX_WAITING = 64
 DEFAULT_MAX_WAIT_S = 300.0
+URGENCY_FIELD = "harmony_urgency"
+URGENCIES = {"interactive": 0, "normal": 1, "background": 2}
+BACKGROUND_PATIENCE_S = 60.0
+
+
+def urgency_of(body: dict | None) -> str:
+    """How soon the caller needs this: `interactive`, `normal` (default) or `background`."""
+    value = (body or {}).get(URGENCY_FIELD, "normal")
+    if not isinstance(value, str) or value not in URGENCIES:
+        raise ValueError(f"{URGENCY_FIELD} must be one of {', '.join(URGENCIES)}")
+    return value
 
 
 def wait_budget(body: dict | None) -> float:
@@ -31,6 +46,16 @@ class QueueFull(Exception):
     def __init__(self, message: str, detail: dict | None = None):
         super().__init__(message)
         self.detail = detail or {"error": "queue_full", "message": message}
+
+
+class _Ticket:
+    def __init__(self, duration: float, urgency: str, now: float):
+        self.duration, self.urgency, self.since = duration, urgency, now
+
+    def rank(self, now: float) -> int:
+        if self.urgency == "background" and now - self.since >= BACKGROUND_PATIENCE_S:
+            return URGENCIES["normal"]
+        return URGENCIES[self.urgency]
 
 
 class Slot:
@@ -57,16 +82,23 @@ class UnitQueue:
         self.max_waiting = max(1, int(max_waiting))
         self._cv = threading.Condition()
         self._active: list[Slot] = []
-        self._tickets: deque = deque()
+        self._tickets: list[_Ticket] = []          # in arrival order
         self._service_s = 60.0
         self._samples = 0
 
-    def _estimate(self, now: float) -> float:
+    def _room_for(self, rank: int) -> bool:
+        spare = 1 if rank == URGENCIES["background"] and self.max_concurrent > 1 else 0
+        return len(self._active) < self.max_concurrent - spare
+
+    def _ahead(self, rank: int, now: float) -> list[_Ticket]:
+        return [t for t in self._tickets if t.rank(now) <= rank]
+
+    def _estimate(self, now: float, rank: int = URGENCIES["normal"]) -> float:
         lanes = [max(now, s.expected_end) for s in self._active]
         lanes += [now] * (self.max_concurrent - len(lanes))
         heapq.heapify(lanes)
-        for _, duration in self._tickets:
-            heapq.heappush(lanes, heapq.heappop(lanes) + duration)
+        for t in sorted(self._ahead(rank, now), key=lambda t: t.rank(now)):
+            heapq.heappush(lanes, heapq.heappop(lanes) + t.duration)
         return max(0.0, lanes[0] - now)
 
     def has_capacity(self) -> bool:
@@ -80,26 +112,31 @@ class UnitQueue:
 
     def acquire(self, service_s: float | None = None,
                 max_wait_s: float = DEFAULT_MAX_WAIT_S,
-                cancel: threading.Event | None = None) -> Slot:
+                cancel: threading.Event | None = None,
+                urgency: str = "normal") -> Slot:
         started = time.monotonic()
         deadline = started + max_wait_s
         with self._cv:
             duration = self._service_s if service_s is None else max(0.001, service_s)
-            estimate = self._estimate(started)
+            rank = URGENCIES[urgency]
+            estimate = self._estimate(started, rank)
             detail = {"unit": self.name, "estimated_wait_s": round(estimate, 3),
                       "estimated_service_s": round(duration, 3), "max_wait_s": max_wait_s,
-                      "approximate": True}
+                      "urgency": urgency, "approximate": True}
             if cancel is not None and cancel.is_set():
                 raise asyncio.CancelledError()
-            if not self._tickets and len(self._active) < self.max_concurrent:
+            if not self._ahead(rank, started) and self._room_for(rank):
                 return self._slot(started, duration)
-            if len(self._tickets) >= self.max_waiting:
+            # Background may fill half the queue, so it can never turn a person away.
+            waiting = sum(t.urgency == "background" for t in self._tickets)
+            if len(self._tickets) >= self.max_waiting or (
+                    urgency == "background" and waiting >= max(1, self.max_waiting // 2)):
                 raise QueueFull(f"{self.name}: queue is full ({len(self._tickets)} waiting, "
                                 f"max_concurrent {self.max_concurrent})", {**detail, "error": "queue_full"})
             if estimate > max_wait_s or max_wait_s == 0:
                 raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
                                 {**detail, "error": "wait_budget_exceeded"})
-            ticket = (object(), duration)
+            ticket = _Ticket(duration, urgency, started)
             self._tickets.append(ticket)
             try:
                 while True:
@@ -109,8 +146,10 @@ class UnitQueue:
                     if remaining <= 0:
                         raise QueueFull(f"{self.name}: queue deadline exceeded",
                                         {**detail, "error": "queue_deadline_exceeded"})
-                    if self._tickets[0] is ticket and len(self._active) < self.max_concurrent:
-                        self._tickets.popleft()
+                    now = time.monotonic()
+                    first = min(self._tickets, key=lambda t: t.rank(now))
+                    if first is ticket and self._room_for(ticket.rank(now)):
+                        self._tickets.remove(ticket)
                         self._cv.notify_all()
                         return self._slot(started, duration)
                     self._cv.wait(min(remaining, 0.1))
@@ -160,6 +199,7 @@ class UnitQueue:
     def status(self) -> dict:
         with self._cv:
             return {"in_flight": len(self._active), "waiting": len(self._tickets),
+                    "waiting_background": sum(t.urgency == "background" for t in self._tickets),
                     "max_concurrent": self.max_concurrent, "max_waiting": self.max_waiting,
                     "estimated_wait_s": round(self._estimate(time.monotonic()), 3),
                     "estimated_service_s": round(self._service_s, 3),

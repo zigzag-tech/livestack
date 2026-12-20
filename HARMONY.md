@@ -2544,7 +2544,7 @@ Jingway: `withStablePrefix(rules, fn)`. (`examples/harmony-llm/prefix_prime.py`)
 between 0 and 3600 seconds (default 300; zero means immediate capacity only).
 A warm batch that is full remains an offer: it does not return `route_stale`
 just for saturation. Admission atomically compares the queue's predicted wait
-with the budget, then waits FIFO for an engine slot. Queue bounds still apply.
+with the budget, then waits for an engine slot (by `harmony_urgency`, then FIFO). Queue bounds still apply.
 An estimate beyond budget gives 429 `wait_budget_exceeded`; an accepted request
 whose actual wait reaches the deadline gives 429 `queue_deadline_exceeded`.
 These are final refusals: routers must not retry them onto a cold replica.
@@ -2570,6 +2570,18 @@ loading another 45-GiB RAM claim there. Other tower LLM units remain declared.
 Pi/Jing explicitly request a 100B-or-larger LLM with a speed preference and a
 300-second queue budget, rather than silently accepting the tower's 27B unit.
 
+
+### How soon the caller needs it: `harmony_urgency` (2026-12-20)
+
+`harmony_urgency` is `interactive` (someone is waiting), `normal` (default) or
+`background` (nobody is). It works on `/v1/chat/completions` and `/v1/classifier`.
+A full unit serves the most urgent waiter first, FIFO within an urgency.
+Background work never takes the last free slot of a unit that runs several at
+once, may fill at most half the queue, and counts as normal after 60 s of
+waiting, so it is delayed but never starved. Nothing already running is stopped.
+State it instead of limiting concurrency in the caller: a caller that holds its
+own requests back hides its demand, so a full unit never looks full and no second
+copy is loaded. Pair it with `harmony_max_wait_s` when a late answer is useless.
 
 ### Optional workload source-turn provenance
 

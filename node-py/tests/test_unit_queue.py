@@ -132,6 +132,72 @@ def test_a_unit_nobody_asked_for_has_capacity():
 
 # -- through the real proxy, with a stub engine that sleeps -------------------
 
+def _line_up(q, order, *urgencies):
+    """Queue one waiter per urgency, in this order; each records itself and leaves."""
+    threads = []
+    for u in urgencies:
+        before = q.status()["waiting"]
+        t = threading.Thread(target=lambda u=u: (lambda s: (order.append(u), s.release()))(q.acquire(urgency=u)))
+        t.start()
+        threads.append(t)
+        until = time.monotonic() + 2
+        while q.status()["waiting"] != before + 1 and time.monotonic() < until:
+            time.sleep(0.005)
+        assert q.status()["waiting"] == before + 1
+    return threads
+
+
+def test_the_most_urgent_waiter_goes_first_and_fifo_within_an_urgency():
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire()
+    threads = _line_up(q, order, "background", "normal", "interactive")
+    held.release()
+    for t in threads:
+        t.join(5)
+    assert order == ["interactive", "normal", "background"]
+
+
+def test_background_leaves_the_last_slot_of_a_batched_unit_free():
+    q, order = UnitQueue("llm", 3), []
+    held = [q.acquire(urgency="background") for _ in range(2)]
+    threads = _line_up(q, order, "background")          # a third waits beside a free slot
+    q.acquire(urgency="interactive").release()          # which a person gets at once
+    assert order == []
+    held[0].release()
+    threads[0].join(5)
+    assert order == ["background"]
+    held[1].release()
+    only = UnitQueue("serial", 1)
+    only.acquire(urgency="background").release()        # one slot: no spare to keep
+
+
+def test_background_is_delayed_not_starved(monkeypatch):
+    import unit_queue
+    monkeypatch.setattr(unit_queue, "BACKGROUND_PATIENCE_S", 0.05)
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire()
+    threads = _line_up(q, order, "background")
+    time.sleep(0.1)
+    threads += _line_up(q, order, "normal")
+    held.release()
+    for t in threads:
+        t.join(5)
+    assert order == ["background", "normal"]
+
+
+def test_background_cannot_fill_the_queue_and_an_estimate_counts_only_who_is_ahead():
+    q, order = UnitQueue("llm", 1, max_waiting=2), []
+    held = q.acquire(service_s=10)
+    threads = _line_up(q, order, "background")
+    with pytest.raises(QueueFull):
+        q.acquire(urgency="background")
+    with pytest.raises(QueueFull) as e:
+        q.acquire(urgency="interactive", max_wait_s=1)
+    assert e.value.detail["estimated_wait_s"] <= 10     # not the background minute behind it
+    held.release()
+    threads[0].join(5)
+
+
 class _Sleepy(BaseHTTPRequestHandler):
     delay = 0.25
     seen = []
@@ -375,3 +441,40 @@ def test_the_node_ranks_itself_on_its_live_state_not_the_snapshot(srv, upstream,
     assert out["fleet"]["trigger"] == "saturated"
     # Priced: the 4 s load wins over the nearer 40 s one; by distance it would not.
     assert out["fleet"]["chosen"] == far
+
+
+def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    seen = []
+    real = srv._QUEUES.acquire_async
+
+    async def spy(*a, **k):
+        seen.append(k.get("urgency"))
+        return await real(*a, **k)
+    monkeypatch.setattr(srv._QUEUES, "acquire_async", spy)
+    client = TestClient(srv.app)
+    ask = {"model": "local", "messages": [{"role": "user", "content": "x"}]}
+    assert client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "background"}).status_code == 200
+    assert client.post("/v1/chat/completions", json=ask).status_code == 200
+    assert seen == ["background", "normal"]
+    assert all("harmony_urgency" not in b for b in _Sleepy.seen)
+    bad = client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "asap"})
+    assert bad.status_code == 400 and "interactive" in bad.text
+
+    sent = []
+
+    async def classify(payload, invoke_chat, heads):
+        assert "harmony_urgency" not in payload
+        return await invoke_chat({"model": "local"})
+
+    class Client:
+        async def post(self, url, json, headers):
+            sent.append(json)
+            return type("R", (), {"status_code": 200, "json": lambda self: {}})()
+
+    async def shared():
+        return Client()
+    monkeypatch.setattr(srv, "simple_jev_classify", classify)
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    assert client.post("/v1/classifier", json={"harmony_urgency": "interactive"}).status_code == 200
+    assert sent == [{"model": "local", "harmony_urgency": "interactive"}]

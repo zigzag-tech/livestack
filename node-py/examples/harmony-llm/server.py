@@ -59,6 +59,7 @@ from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_no
                          fetch_fleets as _fetch_fleets, pick as _pick_embed,
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
+from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
                          fleet_view as _fleet_view, mark_cold as _mark_cold,
@@ -1103,12 +1104,13 @@ def _service_estimate(name, body):
 
 async def _queue_admit(name, body, ctx):
     try:
-        budget = _wait_budget(body)
+        budget, urgency = _wait_budget(body), _urgency_of(body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     try:
         slot = await _QUEUES.acquire_async(name, _max_concurrent(name),
-                                         max_wait_s=budget, service_s=_service_estimate(name, body))
+                                         max_wait_s=budget, service_s=_service_estimate(name, body),
+                                         urgency=urgency)
     except _QueueFull as e:
         raise HTTPException(status_code=429, detail=e.detail)
     ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
@@ -1837,6 +1839,14 @@ async def classifier(request: Request):
         payload = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="classifier body must be JSON") from exc
+    # For the queue, not the prompt: each question's model request carries it.
+    urgency = {}
+    if isinstance(payload, dict) and _URGENCY_FIELD in payload:
+        try:
+            urgency = {_URGENCY_FIELD: _urgency_of(payload)}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        payload = {k: v for k, v in payload.items() if k != _URGENCY_FIELD}
 
     owner = request.headers.get("x-harmony-owner")
     authorization = request.headers.get("authorization")
@@ -1866,7 +1876,7 @@ async def classifier(request: Request):
             headers["authorization"] = authorization
         client = await _shared_client()
         response = await client.post(
-            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json=body, headers=headers)
+            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **urgency}, headers=headers)
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
         return response.json()
@@ -2348,6 +2358,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             regions, ctx["regions_source"] = _request_regions(request, parsed_body)
             try:
                 _wait_budget(parsed_body)
+                _urgency_of(parsed_body)
                 prefix_mark = _prefix.parse(parsed_body)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -2883,7 +2894,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     if prefer:
         _k, ctx["preference_receipt"] = _prefer_key(unit, prefer)
     # PER-UNIT ADMISSION QUEUE (design §4a): the engine admits `max_concurrent`
-    # requests; the rest wait FIFO (bound 64), and the overflow is a 429 naming
+    # requests; the rest wait by `harmony_urgency` (bound 64), and the overflow is a 429 naming
     # the queue state — never an unbounded pile-up inside a saturated engine.
     # `queue_ms` (how long this one waited) goes on the demand record.
     # OFF THE EVENT LOOP: `acquire` BLOCKS while the engine is at its limit
@@ -2997,9 +3008,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
 
     # Named/local requests also carry the queue contract; engines do not.
     if not elsewhere and not fleet_target and isinstance(parsed_body, dict) \
-            and ("harmony_max_wait_s" in parsed_body or _prefix.FIELD in parsed_body):
+            and any(k in parsed_body for k in ("harmony_max_wait_s", _URGENCY_FIELD, _prefix.FIELD)):
         engine_body = json.loads(body)
         engine_body.pop("harmony_max_wait_s", None)
+        engine_body.pop(_URGENCY_FIELD, None)
         engine_body.pop(_prefix.FIELD, None)
         body = json.dumps(engine_body).encode()
     if not elsewhere and not fleet_target:
