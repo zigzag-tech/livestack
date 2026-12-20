@@ -1026,23 +1026,40 @@ async def _await_room(unit: str, body, why: str) -> None:
         remaining = deadline - time.time()
         if remaining <= 0:
             raise _NoRoom(why)
+        seen = dict(manager.evictions)
         res = await _off_loop(lambda: admit(unit, owner_id=f"harmony-llm:{HOST_ID}",
                                             token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                                             queue_wait_s=remaining))
         if res.get("granted"):
             try:
                 await asyncio.get_running_loop().run_in_executor(
-                    _ENSURE_POOL, lambda: _ensure_on_gpu(unit))
+                    _ENSURE_POOL, lambda: _ensure_on_gpu(unit, seen))
                 return
             except _NoRoom as e:
                 why = str(e)
         await asyncio.sleep(min(NO_ROOM_POLL_S, max(0.0, deadline - time.time())))
 
 
-def _ensure_on_gpu(unit: str):
+def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None):
     """The proxy's ensure: counted (`_ensure_while_counted`) and under
-    `_gpu_call`, which fixes the lock order (see `_gpu_call`)."""
-    return _ensure_while_counted(lambda: _gpu_call(lambda: manager.ensure(unit)))
+    `_gpu_call`, which fixes the lock order (see `_gpu_call`).
+
+    `evictions_seen` is `manager.evictions` as it was before this request was
+    admitted (or took the resident shortcut, which skips admission). If `unit`
+    has been evicted since and is not resident, that admission no longer holds:
+    loading it now would start an engine the broker never placed, on a card it
+    may have just drained for an exclusive lease (zz-whitby 2026-12-19 20:58: a
+    request queued behind a busy qwen4_35b restarted it 0 s after the lease
+    drain evicted it, and the leaseholder ran out of memory). Raise NoRoom
+    instead, so the caller asks the broker again. Checked under `_gpu_call`,
+    which evictions also run under, so no eviction can land between the check
+    and the load."""
+    def ensure():
+        if (evictions_seen is not None and unit not in manager.resident
+                and manager.evictions.get(unit, 0) != evictions_seen.get(unit, 0)):
+            raise _NoRoom(f"{unit} was evicted after this request was admitted")
+        return manager.ensure(unit)
+    return _ensure_while_counted(lambda: _gpu_call(ensure))
 
 
 _SERVED: "dict[str, int]" = {}
@@ -1935,7 +1952,9 @@ async def proxy(path: str, request: Request):
            "request_id": (request.headers.get("x-request-id") or "").strip() or _new_request_id(),
            "routed_in": routed, "routed_by": routed.router_id if routed else None,
            "route": request.headers.get("x-harmony-origin"),
-           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner"))}
+           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner")),
+           # Before any residency check or admission: see `_ensure_on_gpu`.
+           "evictions_seen": dict(manager.evictions)}
     try:
         ctx["principal"] = _request_log.principal_label(
             request.headers.get("authorization"), _classifier_principals())
@@ -2917,7 +2936,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # on a full card). A dedicated pool keeps those waits from also
             # starving the default executor the broker calls use.
             await asyncio.get_running_loop().run_in_executor(
-                _ENSURE_POOL, lambda: _ensure_on_gpu(unit))
+                _ENSURE_POOL, lambda: _ensure_on_gpu(unit, ctx.get("evictions_seen")))
         except _NoRoom as e:
             # The card filled between the grant and the start (the broker gave it
             # to another tenant). Ask for room again, within the caller's budget,

@@ -140,7 +140,7 @@ def test_ensure_never_runs_on_the_event_loop(srv):
     queue full, /health dead for ~30 min)."""
     import inspect
     src = inspect.getsource(srv._proxy_impl)
-    assert "run_in_executor(\n                _ENSURE_POOL, lambda: _ensure_on_gpu(unit))" in src
+    assert "run_in_executor(\n                _ENSURE_POOL, lambda: _ensure_on_gpu(unit, ctx.get(\"evictions_seen\")))" in src
 
 
 def test_enable_thinking_false_chooses_the_same_unit_as_without_it(srv, monkeypatch):

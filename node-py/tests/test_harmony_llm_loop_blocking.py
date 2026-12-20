@@ -266,7 +266,7 @@ def test_a_start_refused_for_no_room_asks_for_room_again_until_it_starts(srv, mo
         calls["admit"] += 1
         return {"granted": True, "kind": "flash_next"}
 
-    def ensure(unit):
+    def ensure(unit, evictions_seen=None):
         calls["ensure"] += 1
         if calls["ensure"] < 3:
             raise srv._NoRoom("flash_next: 2.4 GiB free on its card, needs 22.0 GiB")
