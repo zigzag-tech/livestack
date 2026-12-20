@@ -486,3 +486,33 @@ def test_generic_demand_is_not_routed_to_a_trial_unit():
     assert loser.outcome == "filtered" and "trial" in loser.reason, loser.reason
     named = rank(view, "llm", require={"class": "llm", "trial": True})
     assert named["chosen"] == "http://trial"
+
+
+def _speech(peer, free, tenant=None, **kw):
+    n = _node(peer, ready=False, detail="no unit resident", device_id=peer, **kw)
+    n["device_mem"] = {"free": {"vram_bytes": free}}
+    n["units"] = [{"kind": "asr", "priority": 10, "footprint": {"vram_bytes": 5e9}}]
+    if tenant:
+        n["units"].append({"kind": "llm", "priority": 50, "resident": True,
+                           "footprint": {"vram_bytes": tenant}})
+    return n
+
+
+def test_equally_near_cold_nodes_are_ordered_by_free_room_before_queue_depth():
+    """2026-12-20: one near card was full of an LLM, another near machine had 30 GB
+    free. The dictation went to the full one and was refused."""
+    r = rank(_view({
+        "a-full": {"nodes": [_speech("http://full/livestack", 4e9, 28e9, probe_ms=15.0)]},
+        "z-free": {"nodes": [_speech("http://free/livestack", 30e9, probe_ms=22.0,
+                                     load={"in_flight": 1, "in_flight_source": "server"})]},
+    }), "asr")
+    assert _order(r) == ["http://free", "http://full"]
+    assert r["targets"][1]["reason"].startswith("cold") and "must evict" in r["targets"][1]["reason"]
+
+
+def test_free_room_does_not_pay_an_ocean():
+    r = rank(_view({
+        "near-full": {"nodes": [_speech("http://near/livestack", 4e9, 28e9, probe_ms=30.0)]},
+        "far-free": {"nodes": [_speech("http://far/livestack", 30e9, probe_ms=700.0)]},
+    }), "asr")
+    assert _order(r) == ["http://near", "http://far"]

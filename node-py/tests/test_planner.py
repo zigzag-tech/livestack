@@ -1081,3 +1081,37 @@ def test_a_load_takes_a_free_card_before_evicting_on_a_full_one():
     p = plan(w)
     assert [(l.kind, l.device_id) for l in p.of(Load)] == [("flash", "gpu0")]
     assert p.of(Evict) == []
+
+
+def _dictation_and_a_big_model(**placement):
+    us = {"asr": Unit("asr", {"vram": 6}, priority=10, reload_cost=3),
+          "big": Unit("big", {"vram": 20}, priority=50, reload_cost=10)}
+    return dict(units=us, requests=(Request("r1", "big", created_at=1000),), now=1000,
+                placements=(Placement("asr", "large", loaded_at=0, **placement),))
+
+
+def test_a_more_important_unit_steps_aside_when_another_card_has_room():
+    """Dictation loaded on the large card first; then a model only that card can hold
+    arrives. Dictation outranks it, so it may not be dropped -- but it can be moved."""
+    w = WorldState(devices=(gpu("large", cap=24), gpu("small", cap=8)),
+                   **_dictation_and_a_big_model())
+    p = plan(w)
+    assert [g.device_id for g in p.of(Grant) if g.kind == "big"] == ["large"]
+    assert [l.device_id for l in p.of(Load) if l.kind == "asr"] == ["small"]
+
+
+def test_a_more_important_unit_is_never_dropped_or_interrupted_for_a_move():
+    nowhere = {"nowhere to go": ((gpu("large", cap=24),), {}),
+               "other card too small": ((gpu("large", cap=24), gpu("small", cap=5)), {}),
+               "busy": ((gpu("large", cap=24), gpu("small", cap=8)), {"busy": True}),
+               "leased": ((gpu("large", cap=24), gpu("small", cap=8)), {"leases": 1})}
+    for why, (devices, placement) in nowhere.items():
+        p = plan(WorldState(devices=devices, **_dictation_and_a_big_model(**placement)))
+        assert not p.of(Evict) and not p.of(Grant), why
+
+
+def test_a_unit_is_not_moved_to_a_card_under_an_exclusive_lease():
+    w = WorldState(devices=(gpu("large", cap=24), gpu("small", cap=8)),
+                   device_leases={"small": {"state": "exclusive"}},
+                   **_dictation_and_a_big_model())
+    assert not plan(w).of(Evict)

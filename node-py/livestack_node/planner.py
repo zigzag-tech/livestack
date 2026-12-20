@@ -1193,6 +1193,38 @@ def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: i
     return None
 
 
+def _victims_with_a_move(world: _World, device_id: str, need: Res, requester_prio: int,
+                         pol: PlannerPolicy, requester_kind: str = "",
+                         unit: Optional[Unit] = None) -> Optional[List[Placement]]:
+    """``_victims_to_free`` when only a unit MORE important than the request is in the
+    way, and that unit can step aside: idle, unprotected, and another card has free
+    room for it. Priority shields a unit from being dropped, not from being moved: it
+    keeps serving from the other card. (Dictation idle on the 24 GB card, the 8 GB
+    card empty, and a 20 GB model refused, 2026-12-20.)
+
+    One such unit at most, returned FIRST: `plan` relocates victims in this order, so
+    the card it was promised is still free when its turn comes."""
+    units = world.w.units
+    others = _evictable(world, device_id, requester_prio, pol, requester_kind)
+    movable = [p for p in world.resident[device_id].values()
+               if p.kind != requester_kind and p not in others
+               and units[p.kind].residency != Residency.HARD_PIN
+               and not p.busy and p.leases <= 0
+               and not p.span and units[p.kind].max_devices <= 1
+               and not _protected(world, p, units[p.kind], pol, requester_kind)
+               and _relocation_for(world, p, device_id, pol) is not None]
+    for mover in sorted(movable, key=lambda p: units[p.kind].reload_cost):
+        chosen, freed = [mover], _add(dict(world.free(device_id, unit)), world.charge(mover))
+        for p in others:
+            if _fits(need, freed):
+                break
+            chosen.append(p)
+            freed = _add(freed, world.charge(p))
+        if _fits(need, freed):
+            return chosen
+    return None
+
+
 def _residency_floor_blocker(world: _World, device_id: str, need: Res,
                              requester_prio: int, pol: PlannerPolicy,
                              requester_kind: str = "",
@@ -1563,6 +1595,9 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             victims = _victims_to_free(world, d.id, _admission_need(unit, 1), eff_prio, pol,
                                        req.kind, unit=unit)
             if victims is None:
+                victims = _victims_with_a_move(world, d.id, _admission_need(unit, 1), eff_prio,
+                                               pol, req.kind, unit=unit)
+            if victims is None:
                 continue
             preempt_cost = sum(world.w.units[v.kind].reload_cost *
                                (1.0 + max(0.0, float(world.w.demand.get(v.kind, 0.0))))
@@ -1724,7 +1759,10 @@ def _relocation_for(world: _World, victim: Placement, from_device: str,
     for d in world.w.devices:
         if d.id == from_device or d.hosted:
             continue
-        if not _device_matches(d, unit.selector):
+        if not _device_matches(d, unit.selector) or not _can_serve(unit, d):
+            continue
+        if world.w.device_leases.get(d.id, {}).get("state") in {
+                "draining", "exclusive", "expired_draining"}:
             continue
         if not _fits(need, world.free(d.id, unit)):
             continue

@@ -46,7 +46,7 @@ from __future__ import annotations
 import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .preferences import observation, preference_key
 from .requirements import clause_meets
@@ -215,8 +215,9 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
     return None
 
 
-def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
-    """Why the node's device cannot load the unit serving `kind` now, or None.
+def _room(view: dict, node: dict, kind: str) -> Optional[Tuple[float, float, float, str]]:
+    """(free, evictable, need, unit kind) in bytes for loading the unit serving `kind`
+    on the node's device, or None when nothing measured says.
 
     Uses only what the view measures: the device's free memory (`device_mem`,
     published by the node) plus the footprints of idle residents on the SAME
@@ -250,11 +251,27 @@ def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
                 if (isinstance(u, dict) and u.get("resident") and not u.get("busy")
                         and u.get("priority", 100) > prio):
                     reclaim += float((u.get("footprint") or {}).get("vram_bytes") or 0)
+    return float(free), reclaim, float(need), str(unit.get("kind"))
+
+
+def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
+    """Why the node's device cannot load the unit serving `kind` now, even if every
+    lower-priority idle resident left, or None (it can, or nothing measured says)."""
+    room = _room(view, node, kind)
+    if room is None:
+        return None
+    free, reclaim, need, unit_kind = room
     if free + reclaim >= need:
         return None
     gb = 1e9
     return (f"free {free / gb:.1f} GB + evictable {reclaim / gb:.1f} GB "
-            f"< {need / gb:.1f} GB for {unit.get('kind')}")
+            f"< {need / gb:.1f} GB for {unit_kind}")
+
+
+def must_evict(view: dict, node: dict, kind: str) -> bool:
+    """True when loading `kind` here is measured to need an eviction first."""
+    room = _room(view, node, kind)
+    return room is not None and room[0] < room[2]
 
 
 def _host_region(host: dict) -> Optional[str]:
@@ -521,6 +538,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Fresh, serving this kind, and holding nothing yet. Used only when no warm
     # node exists: a cold node costs a load, and a load beats "no target".
     cold: List[RankedTarget] = []
+    # Cold nodes whose load must first evict somebody (`must_evict`).
+    evicting: set = set()
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -598,6 +617,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device cannot fit {kind} now ({short})",
                     **common))
                 continue
+            if must_evict(view, node, kind):
+                evicting.add(target_id)
             if not node.get("ready"):
                 # HELD BACK, NOT DISCARDED. For a node whose model loads on
                 # demand, "no unit resident" means cold, not broken — it will
@@ -708,8 +729,13 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         # SAME band — "roughly equally close" — and never pays an ocean to get
         # it: with it ahead of the band, every Nanjing dictation started on the
         # Vaughan tower, ~1.3 s away, over an idle engine 20 ms away.
+        # Within a band, a cold node with free room before one that must evict for it:
+        # the eviction costs its tenant a reload, and a tenant still in its serve grace
+        # refuses it (2026-12-20: a dictation went first to a card an LLM kept full).
+        # Like a preference it never pays an ocean.
         return ((0, est["finish_s"]) if est else (1, 0.0) if by_finish else (),
                 _BAND_ORDER.get(t.distance_band, 4),
+                t.target_id in cold_ids and t.target_id in evicting,
                 _load_tier(t.load),
                 pref_key,
                 0 if v is not None else 1,      # an opinion outranks silence
@@ -740,6 +766,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                    if est and warm_count else f"cold, and the only {kind}; {why}")
         elif by_finish and est:
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
+        if t.target_id in cold_ids and t.target_id in evicting:
+            why += "; must evict to load"
         receipt = preference_receipts.get(t.target_id, [])
         if receipt:
             decisive = next((p for p in receipt if p.get("matched") or p.get("comparable")), None)
