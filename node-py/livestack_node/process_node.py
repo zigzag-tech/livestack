@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import statistics
 import sys
 import threading
 import time
@@ -539,6 +540,28 @@ def request_log(config):
     return RequestLog(Path(root) / f'{name}.jsonl', float(days) * 86400 if days else None)
 
 
+COLD_SAMPLES = 20
+
+
+def cold_waits_from(demand):
+    """Recent cold-start waits per unit from this node's request log, so a restart does not
+    forget them. An unreadable line or file is no sample, never a zero."""
+    waits = {}
+    if demand.writer is None or not demand.path.exists():
+        return waits
+    try:
+        lines = demand.path.read_text(encoding='utf-8').splitlines()
+    except OSError as exc:
+        log.warning('request log: %s not read: %s', demand.path, exc)
+        return waits
+    for line in lines:
+        try: row = json.loads(line)
+        except ValueError: continue
+        if row.get('cold') and row.get('outcome') == 'served' and isinstance(row.get('waited_s'), (int, float)):
+            waits.setdefault(row['unit'], collections.deque(maxlen=COLD_SAMPLES)).append(float(row['waited_s']))
+    return waits
+
+
 def own_service():
     """This process's service: its systemd unit (`<name>.service`, from its cgroup), or the
     launchd job it runs as (`launchd:<label>`, macOS sets XPC_SERVICE_NAME), or None."""
@@ -612,6 +635,9 @@ class ProcessNode:
         # log those records go to (`request_log`).
         self.asks = {}
         self.demand = request_log(self.config)
+        # What a caller that found the worker unloaded waited until it could be served, per
+        # unit: published as `load.cold_start_s`, so a router can price a cold node.
+        self.cold_waits = cold_waits_from(self.demand)
         self.last_used = time.monotonic()
         # Monotonic end of the last REAL served session since the worker started
         # (None until one ends). Drives the adaptive keep-warm window.
@@ -1239,6 +1265,8 @@ class ProcessNode:
             self._log_ask(ask, 'refused', type(exc).__name__)
             raise
         ask['waited_s'] = time.monotonic() - ask['began']
+        if ask['cold']:
+            self.cold_waits.setdefault(unit, collections.deque(maxlen=COLD_SAMPLES)).append(ask['waited_s'])
         self.asks[token] = ask
         if purpose == 'probe' and self.last_served is not None:
             # People keep a worker warm; a probe every five minutes must not (the Mac's speech
@@ -1545,6 +1573,11 @@ class ProcessNode:
         self._cards_mem = (time.monotonic(), value)
         return value
 
+    def cold_start_s(self):
+        """Per unit, the median wait of its recent cold starts and how many were seen."""
+        return {unit: {'value': round(statistics.median(waits), 2), 'sample_count': len(waits)}
+                for unit, waits in self.cold_waits.items() if waits}
+
     async def capability(self):
         report=await self.residence()
         busy=await self.device_busy()
@@ -1565,6 +1598,7 @@ class ProcessNode:
                     # learning it from a refused session.
                     load={'in_flight':self.active,'in_flight_source':'server',
                           'resident_units':len(self.resident),
+                          **({'cold_start_s':cold} if (cold:=self.cold_start_s()) else {}),
                           **({'device':report['device_mem']} if report.get('device_mem') else {})},
                     worker=report['worker'])
 

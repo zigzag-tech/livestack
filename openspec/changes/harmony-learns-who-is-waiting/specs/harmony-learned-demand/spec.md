@@ -40,3 +40,20 @@ SHALL record the estimates it used in words, and an operator SHALL be able to tu
 
 - **WHEN** a rare request waits behind a unit in constant demand
 - **THEN** it is served within `batch_window_s`
+
+### Requirement: Ways to serve a request are compared by one price
+
+A router SHALL be able to price each candidate in seconds of waiting: travel, the load it
+is expected to pay, and the reload imposed on units it would displace. A figure nobody
+measured SHALL leave the candidate unpriced, never free. In shadow the price SHALL be
+recorded beside the decision and SHALL NOT change it.
+
+#### Scenario: A loaded copy far away, seen a while ago
+
+- **WHEN** a unit was last seen loaded 30 s ago, idles out at 60 s and takes 35 s to start
+- **THEN** its price includes part of that start
+
+#### Scenario: Nobody measured the start
+
+- **WHEN** a cold candidate never reported a cold start
+- **THEN** it is named as unpriced and cannot win on price

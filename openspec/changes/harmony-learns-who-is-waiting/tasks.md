@@ -17,3 +17,9 @@
 - [ ] 7. Act, one host at a time, with a switch back to today's rule
 - [ ] 8. Remove `keep_warm_after_use_s: 600` from the Mac once the learned window holds
 - [ ] 9. `HARMONY.md`, "Eviction is priced in seconds"
+- [x] 10. Nodes publish what a cold start costs a caller (`load.cold_start_s`, the median of
+      the last 20, kept over a restart)
+- [x] 11. `waiting-cost@1` ranks fleet targets by that price, with a replay over logged decisions
+- [ ] 12. Shadow on the speech router; speech nodes rolled so that cold candidates are priced
+- [ ] 13. A week of shadow compared with outcomes; then act for one kind, with the default as fallback
+- [ ] 14. Harm uses the estimator (task 2) and the cheapest way back across the fleet

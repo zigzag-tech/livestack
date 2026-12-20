@@ -19,6 +19,38 @@ Keep-warm is the same question without an R: hold while the expected saving to t
 caller exceeds the price of idle memory. That price is the one number a person sets. It
 is fleet-wide, not per model.
 
+## The same cost between machines (2026-12-20)
+
+The router asks the same question one level up, over ways to serve a request instead of
+units to evict. Every way gets one price, in seconds, and the cheapest wins:
+
+    cost = urgency x (round trips + expected load) + harm to whoever is displaced
+
+- **Expected load** of a unit the view calls loaded is not zero: it is its cold start times
+  the chance that it unloaded since the view was read.
+- **Harm** is `P(wanted again) x urgency x cheapest way back`. The way back is fleet-wide:
+  a displaced unit that is also loaded elsewhere costs little. That gives most of what
+  moving a unit between machines would, without moving one.
+
+Distance before warmth, free room before an eviction, and "speech does not cross an ocean"
+are then results of the price, not separate rules.
+
+`placement_cost.py` (`waiting-cost@1`) is the first half: a `placement/v1` ranker run in
+shadow, with every term measured or the candidate left unpriced. It takes the displaced
+unit as certainly wanted again (no estimator yet, task 2) and does not look for a copy
+elsewhere. `python -m livestack_node.placement_cost <log>` replays it.
+
+Replay over 7,078 logged speech decisions of 2026-12-20, cold starts supplied by hand
+(1.8, 19.7 and 35 s): after that day's two routing changes it agreed with every decision
+it could price; before them it would have moved 101, each to spare an ocean crossing to
+a unit likely to have unloaded.
+
+**A third way out: shrink.** Some units hold memory only for speed (a model with layers
+offloaded to RAM). Making one smaller costs a little speed for good instead of a reload
+now. The case that started this was 0.4 GB short beside a model that fills whatever
+card it is given. A unit could declare the least it needs and what it loses there, and the
+price would compare the three. Not built: one static setting fixed that case.
+
 ## What is learned, from what
 
 | Quantity | Source | Until enough is seen |

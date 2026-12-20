@@ -98,11 +98,24 @@ def _residents(host: dict, devices: set, kind: str) -> dict:
     for n in host.get("nodes") or []:
         if not devices or n.get("device_id") not in devices or _serves(n, kind):
             continue
-        units = [{k: u[k] for k in ("kind", "priority", "resident", "busy", "footprint") if k in u}
+        units = [{**{k: u[k] for k in ("kind", "priority", "resident", "busy", "footprint") if k in u},
+                  **({"reload_s": back} if (back := _reload_s(n, u)) is not None else {})}
                  for u in n.get("units") or [] if isinstance(u, dict) and u.get("resident")]
         if units:
             rows.append({"device_id": n["device_id"], "units": units})
     return {"residents": rows} if rows else {}
+
+
+def _reload_s(node: dict, unit: dict) -> Optional[float]:
+    """What loading this unit again was measured to cost, or None when never measured."""
+    kind = unit.get("kind")
+    cold = ((node.get("load") or {}).get("cold_start_s") or {}).get(kind)
+    per_unit = ((node.get("inventory") or {}).get("units") or {}).get(kind) or {}
+    for row in (cold, (per_unit.get("llm") or {}).get("load_s")):
+        value = row.get("value") if isinstance(row, dict) else row
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            return float(value)
+    return None
 
 
 def _rebuild_view(problem: dict) -> dict:
@@ -151,3 +164,5 @@ def default_v1(problem: dict) -> dict:
 
 
 placement.register(placement.DEFAULT_RANKER, default_v1, trusted=True)
+
+from . import placement_cost  # noqa: E402,F401 - registers `waiting-cost@1`
