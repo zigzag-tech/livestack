@@ -1,0 +1,146 @@
+"""Raw GPU time, asked for by NEED: which card in the fleet should this job take?
+
+A caller that runs its own program (training, an experiment) used to name a card
+(`exclusive_run --device-id zz-whitby/298bce32`), so Harmony could say yes or no but never
+"not there". On 2026-12-19 such a run took the card that served every classifier call,
+while other cards were never considered. Here the caller states what the job needs and
+this ranks the cards. Pure: adverts and host facts in, every card out with a verdict.
+
+Order among cards that can take the job: one reserved for this owner; one that needs no
+eviction; one whose evicted models stay resident on another host's unleased card; last, one that
+would evict a model's only resident copy. Ties go to the tightest fit, which leaves the
+larger cards for larger jobs.
+
+Absence is never a pass: a need the host did not report on refuses that host by name.
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Mapping, Optional
+
+GIB = 2 ** 30
+_NUMBERS = ("vram_gib", "ram_gib", "disk_gib", "cpus")
+_TEXT = ("os", "arch")
+NEED_KEYS = frozenset(_NUMBERS + _TEXT + ("paths",))
+
+
+def validate(need) -> dict:
+    """The need, checked. Unknown keys are refused: a misspelt requirement must not be ignored."""
+    if not isinstance(need, Mapping) or set(need) - NEED_KEYS:
+        raise ValueError(f"need takes only {', '.join(sorted(NEED_KEYS))}")
+    out = {"os": "linux"}
+    for key in _NUMBERS:
+        value = need.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 1e6:
+            raise ValueError(f"{key} must be a positive number")
+        out[key] = float(value)
+    if "vram_gib" not in out:
+        raise ValueError("vram_gib is required")
+    for key in _TEXT:
+        if need.get(key) is not None:
+            if not isinstance(need[key], str) or not need[key]:
+                raise ValueError(f"{key} must be a non-empty string")
+            out[key] = need[key].lower()
+    paths = need.get("paths") or []
+    if (not isinstance(paths, list) or len(paths) > 16
+            or any(not isinstance(p, str) or not p.startswith(("/", "~/")) for p in paths)):
+        raise ValueError("paths must be at most 16 absolute or ~/ paths")
+    out["paths"] = list(paths)
+    return out
+
+
+def _vram(res: Optional[Mapping]) -> Optional[float]:
+    value = (res or {}).get("vram_bytes")
+    return None if value is None else float(value)
+
+
+def _host_refusal(need: Mapping, ram: Optional[float], facts: Optional[Mapping]) -> Optional[str]:
+    facts = facts or {}
+    for key in _TEXT:
+        if key not in need:
+            continue
+        if facts.get(key) is None:
+            return f"host does not report its {key}"
+        if facts[key] != need[key]:
+            return f"{key} is {facts[key]}, the job needs {need[key]}"
+    for key, have, scale in (("ram_gib", ram, GIB), ("disk_gib", facts.get("disk_free_bytes"), GIB),
+                             ("cpus", facts.get("cpus"), 1)):
+        if key not in need:
+            continue
+        if have is None:
+            return f"host does not report {key[:-4] if key.endswith('_gib') else key}"
+        if have / scale < need[key]:
+            return f"{have / scale:.1f} {key} available, the job needs {need[key]:g}"
+    present = facts.get("paths") or {}
+    for path in need.get("paths") or []:
+        if not present.get(path):
+            return f"path {path} is not there" if path in present else f"host does not report path {path}"
+    return None
+
+
+def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], owner: str,
+         reservations: Optional[Mapping[str, str]] = None) -> List[dict]:
+    """Every card in ``adverts``, best first. ``facts`` is host -> what `host_facts` returned."""
+    reservations = reservations or {}
+    cards: Dict[str, tuple] = {}
+    for ad in adverts:
+        for card in ad.get("cards") or []:
+            # A host's own advert outranks another broker's copy of the same card.
+            if card["device"] not in cards or card.get("host") == ad.get("host"):
+                cards[card["device"]] = (ad, card)
+    copies: Dict[str, set] = {}
+    for device, (_ad, card) in cards.items():
+        if card.get("leased") in (None, "shared"):
+            for kind in card.get("residents") or []:
+                # By HOST: one unit split over a host's two cards (FLUX depth) is one copy.
+                copies.setdefault(kind, set()).add(card.get("host"))
+    want = need["vram_gib"] * GIB
+    out = []
+    for device, (ad, card) in cards.items():
+        host = card.get("host")
+        row = {"device": device, "host": host, "fits": False, "evicts": []}
+        out.append(row)
+        kept = reservations.get(device)
+        capacity, free = _vram(card.get("capacity")), _vram(card.get("measured_free"))
+        ram = ((ad.get("hosts") or {}).get(host) or {}).get("ram_bytes")
+        refusal = _host_refusal(need, ram, facts.get(host))
+        if refusal:
+            row["why_not"] = refusal
+        elif capacity is None or free is None:
+            row["why_not"] = "card memory is not measured"
+        elif capacity < want:
+            row["why_not"] = f"{capacity / GIB:.1f} GiB card, the job needs {need['vram_gib']:g}"
+        elif kept and kept != owner:
+            row["why_not"] = f"reserved for {kept}"
+        elif card.get("leased") not in (None, "shared"):
+            row.update(why_not=f"leased by {card.get('leased_by') or 'another job'}", waits=True)
+        else:
+            evicts = sorted(card.get("residents") or []) if free < want else []
+            placed = _vram(card.get("placed")) or 0.0
+            if free + placed < want:
+                row.update(why_not=(f"{free / GIB:.1f} GiB free and {placed / GIB:.1f} GiB evictable, "
+                                    f"the job needs {need['vram_gib']:g}"), waits=True)
+                continue
+            last = [k for k in evicts if len(copies.get(k, ())) < 2]
+            tier = 0 if kept == owner else 1 if not evicts else 3 if last else 2
+            row.update(fits=True, evicts=evicts, evicts_last_copy=last, tier=tier,
+                       spare_gib=round((capacity - want) / GIB, 1))
+    out.sort(key=lambda r: (not r["fits"], r.get("tier", 9), len(r["evicts"]),
+                            r.get("spare_gib", 0.0), r["device"]))
+    return out
+
+
+def host_facts(paths=()) -> dict:
+    """What THIS host can say about itself. Read now; a fact it cannot read is absent."""
+    import os
+    import platform
+    import shutil
+    import sys
+    home = os.path.expanduser("~")
+    return {"os": platform.system().lower(), "arch": platform.machine().lower(),
+            "cpus": os.cpu_count(), "disk_free_bytes": shutil.disk_usage(home).free,
+            "paths": {p: os.path.exists(os.path.expanduser(p)) for p in paths},
+            # How to start a program under this broker's own livestack release.
+            "runner": {"python": sys.executable,
+                       "pythonpath": os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}}

@@ -1690,6 +1690,50 @@ def build_app(broker: HostBroker):
                 unreachable.append(_fleet_gap(named or base, e))
         return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
 
+    @app.post("/harmony/gpu/facts")
+    def gpu_facts(payload: dict = Body(...)):
+        """This host's OS, architecture, CPUs, free disk, and whether the asked paths exist."""
+        from .gpu_need import host_facts, validate
+        try:
+            paths = validate({"vram_gib": 1, "paths": payload.get("paths") or []})["paths"]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"host": broker.host_id, **host_facts(paths)}
+
+    @app.post("/harmony/gpu/plan")
+    def gpu_plan(payload: dict = Body(...)):
+        """Which card should a raw GPU job take? (READ-ONLY.) The caller states a need
+        (`gpu_need.NEED_KEYS`) and its owner, never a host; every card comes back with a
+        verdict. `gpu_run` takes the lease on the chosen one."""
+        from .fleet_placement import load_reservations
+        from .gpu_need import host_facts, rank, validate
+        owner = payload.get("owner")
+        if not isinstance(owner, str) or not owner:
+            raise HTTPException(400, "owner required")
+        try:
+            need = validate(payload.get("need"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        caps = capacity(scope="fleet")
+        facts, bases = {broker.host_id: host_facts(need["paths"])}, {broker.host_id: None}
+        gaps = list(caps["unreachable"])
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            base = base.rstrip("/")
+            try:
+                got = _post_json(base + "/harmony/gpu/facts", {"paths": need["paths"]})
+                facts[got["host"]], bases[got["host"]] = got, base
+            except Exception as e:
+                gaps.append(_fleet_gap(named or base, e))
+        ranked = rank(need, caps["adverts"], facts, owner, load_reservations())
+        best = next((r for r in ranked if r["fits"]), None)
+        for row in ranked:
+            if row["fits"]:
+                row.update(broker=bases.get(row["host"]), runner=facts[row["host"]]["runner"])
+        print(f"[gpu] plan for {owner}: " + (f"{best['device']} evicts={best['evicts']}" if best
+              else "no card fits now"), flush=True)
+        return {"need": need, "owner": owner, "chosen": best, "ranked": ranked, "unreachable": gaps}
+
     @app.post("/harmony/units")
     def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
         """Declare a unit (openspec 3.1): {names, attributes (with class), engine,

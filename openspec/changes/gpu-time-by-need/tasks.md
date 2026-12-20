@@ -1,0 +1,5 @@
+- [x] Ranker, endpoints, runner and their tests
+- [x] HARMONY.md and the runbook name the interface
+- [ ] Roll the host brokers to this release
+- [ ] Prove one real job placed by need
+- [ ] histo launches training through `gpu_run`

@@ -2816,6 +2816,32 @@ view cannot see through is now a named gap in that view's `unreachable` (`"gap":
 "old-build"` on HTTP 404, otherwise `"unreachable"`), logged once per host as
 `[fleet] view gap`, so a partial view never reads as the whole fleet.
 
+## Raw GPU time, asked for by need (2026-12-19)
+
+A program of your own (training, an experiment) that needs a GPU states what it needs and
+Harmony chooses the card. Do not name a host or a card:
+
+    python -m livestack_node.gpu_run --owner <who> --vram-gib 22 --ram-gib 16 --disk-gib 50 \
+        --path '~/histo/.cache/unified/r11' --max-seconds 36000 --workdir '~/histo' -- <command>
+
+`--plan` prints the ranking and runs nothing. `POST /harmony/gpu/plan {owner, need}` is the
+same answer over HTTP: every card, best first, with `why_not`, what it would evict, and
+whether that is a model's only copy. The order: a card reserved for this owner; one that
+needs no eviction; one whose models stay resident on another host; last, a model's only
+copy. Ties go to the tightest fit. Needs: `vram_gib`, `ram_gib`, `disk_gib`, `cpus`, `os`
+(linux unless stated), `arch`, `paths`. A fact a host does not report refuses that host by
+name; an old broker build therefore drops out of every plan until it is upgraded.
+
+The job starts on the chosen host as a transient user unit under `fenced_exclusive_run`,
+so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
+between the plan and the lease sends the job to the next one. Code and data are not moved:
+`--path` limits the choice to hosts that already have them, so a job whose data is on one
+host has one candidate. One card per job.
+
+Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 10 hours,
+from the model answering every Benchday classifier call; no other card was considered.
+`exclusive_run --device-id` (below) remains the mechanism, not the interface.
+
 ## Exclusive runs (ported from the zz-tower0 broker build, 2026-12-02)
 
 `python -m livestack_node.exclusive_run --device-id <card> --owner <who> -- <command>` takes

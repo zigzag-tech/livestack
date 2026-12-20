@@ -18,6 +18,7 @@ routing) Harmony already does.
 | An LLM or embedder that vLLM or Strata can serve | **A. Units file** (config only, no code) | the unit catalog, generated to `/etc/harmony/generated/llm-units.json` on the GPU host and served by `harmony-llm` (`node-py/examples/harmony-llm/`) |
 | Any other model behind a Python server (ASR, TTS, OCR, a custom engine) | **B. `attach()` node** | the server's own `units=[...]` passed to `livestack_node.attach(...)` |
 | An image model (generation, editing, upscaling) on Diffusers or similar | **C. Image worker** | a worker config for `livestack_node.imagegen` (`node-py/examples/harmony-image/README.md`) |
+| Your own GPU program (training, an experiment), not a served model | `python -m livestack_node.gpu_run` with the need; Harmony picks the card | nothing to declare (HARMONY.md, "Raw GPU time, asked for by need") |
 | A CPU job (build, test, render, batch work), not a resident model | **D. Workload handler** | a handler on the workload authority's workers (benchday `docs/harmony-worker-enrolment.md`) |
 
 If more than one fits, prefer the higher row: it means less code and fewer moving parts.
