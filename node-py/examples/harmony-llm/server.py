@@ -1868,7 +1868,10 @@ async def classifier(request: Request):
         except AuthError as e:
             raise HTTPException(status_code=e.status, detail=e.detail)
 
+    waited_ms = 0.0
+
     async def invoke_chat(body: dict) -> dict:
+        nonlocal waited_ms
         headers = {"content-type": "application/json", "x-harmony-origin": "classifier"}
         if owner:
             headers["x-harmony-owner"] = owner
@@ -1879,13 +1882,20 @@ async def classifier(request: Request):
             f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **urgency}, headers=headers)
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
+        waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)
         return response.json()
 
     try:
-        return JSONResponse(await simple_jev_classify(payload, invoke_chat, _decision_heads()))
+        answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
+        return JSONResponse(answer, headers={QUEUE_WAIT_HEADER: str(round(waited_ms))})
     except SimpleJevError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
+# How long a request waited for its engine slot, told to the caller: waiting is not GPU
+# time, and a caller that meters by elapsed time must be able to subtract it. A node that
+# only relayed the request passes the serving node's own value through.
+QUEUE_WAIT_HEADER = "x-arbiter-queue-wait-ms"
 
 _DEMAND_PATHS = {"chat/completions", "completions", "embeddings"}
 
@@ -3283,11 +3293,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             _note_demand(ctx, "ok" if resp.status_code < 400 else "refused",
                          resp.status_code, tail)
 
-    return StreamingResponse(
-        body_iter(), status_code=resp.status_code,
-        headers={k: v for k, v in resp.headers.items()
-                 if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive"}},
-    )
+    out_headers = {k: v for k, v in resp.headers.items()
+                   if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive"}}
+    if ctx.get("queue_ms") is not None:
+        out_headers[QUEUE_WAIT_HEADER] = str(round(ctx["queue_ms"]))
+    return StreamingResponse(body_iter(), status_code=resp.status_code, headers=out_headers)
 
 
 STOP_IDLE_S = 5.0

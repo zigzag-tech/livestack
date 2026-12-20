@@ -270,13 +270,14 @@ def upstream(srv, monkeypatch):
 
 def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
     from fastapi.testclient import TestClient
-    results = {}
+    results, told = {}, []
 
     def call(i):
         client = TestClient(srv.app)
         r = client.post("/v1/chat/completions",
                         json={"model": "local", "messages": [{"role": "user", "content": "x"}]})
         results[i] = r.status_code
+        told.append(int(r.headers["x-arbiter-queue-wait-ms"]))
 
     ts = [threading.Thread(target=call, args=(i,)) for i in range(2)]
     for t in ts:
@@ -291,6 +292,7 @@ def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
     # ONE of them waited behind the other (engine `max_concurrent=1`), and the
     # record says HOW LONG — a saturated unit is visible in its own demand log.
     assert max(waits) > 100
+    assert min(told) < 100 < max(told)                # and so does the answer
 
 
 def test_queue_depth_is_on_the_residence_report(srv, upstream):
@@ -470,11 +472,13 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
     class Client:
         async def post(self, url, json, headers):
             sent.append(json)
-            return type("R", (), {"status_code": 200, "json": lambda self: {}})()
+            return type("R", (), {"status_code": 200, "json": lambda self: {},
+                                  "headers": {"x-arbiter-queue-wait-ms": "40"}})()
 
     async def shared():
         return Client()
     monkeypatch.setattr(srv, "simple_jev_classify", classify)
     monkeypatch.setattr(srv, "_shared_client", shared)
-    assert client.post("/v1/classifier", json={"harmony_urgency": "interactive"}).status_code == 200
+    r = client.post("/v1/classifier", json={"harmony_urgency": "interactive"})
+    assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "40"
     assert sent == [{"model": "local", "harmony_urgency": "interactive"}]
