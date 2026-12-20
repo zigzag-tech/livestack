@@ -101,9 +101,12 @@ class UnitQueue:
             heapq.heappush(lanes, heapq.heappop(lanes) + t.duration)
         return max(0.0, lanes[0] - now)
 
-    def has_capacity(self) -> bool:
+    def has_capacity(self, urgency: str = "normal") -> bool:
+        """Would a request of this urgency start now? Background work may not take the
+        last slot, so a unit with one slot free is full to it."""
+        rank = URGENCIES[urgency]
         with self._cv:
-            return len(self._active) < self.max_concurrent and not self._tickets
+            return self._room_for(rank) and not self._ahead(rank, time.monotonic())
 
     def _slot(self, started: float, duration: float) -> Slot:
         slot = Slot(self, (time.monotonic() - started) * 1000, duration)
@@ -229,8 +232,8 @@ class Queues:
     def try_acquire(self, name: str, max_concurrent: int) -> Slot | None:
         return self._queue(name, max_concurrent).try_acquire()
 
-    def has_capacity(self, name: str, max_concurrent: int) -> bool:
-        return self._queue(name, max_concurrent).has_capacity()
+    def has_capacity(self, name: str, max_concurrent: int, urgency: str = "normal") -> bool:
+        return self._queue(name, max_concurrent).has_capacity(urgency)
 
     def status(self, name: str, max_concurrent: int) -> dict:
         return self._queue(name, max_concurrent).status()

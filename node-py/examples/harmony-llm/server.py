@@ -1171,6 +1171,34 @@ manager, residence = attach(
 )
 
 
+def _as_seen_by(view, urgency):
+    """The fleet view with each unit's queue as a request of this urgency sees it.
+    Background work may not take a unit's last slot, so to it a unit with one slot
+    free is full, and the ranking must look for room elsewhere (2026-12-20: chip
+    and translation requests waited for a slot on a node running 2 of 3 while a
+    copy elsewhere sat idle, because the node did not look full)."""
+    if urgency != "background" or not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+        return view
+
+    def lowered(q):
+        cap = q.get("max_concurrent") if isinstance(q, dict) else None
+        return {**q, "max_concurrent": cap - 1} if isinstance(cap, int) and cap > 1 else q
+
+    hosts = {}
+    for hid, host in view["hosts"].items():
+        nodes = []
+        for n in (host or {}).get("nodes") or []:
+            inv = n.get("inventory") if isinstance(n, dict) else None
+            if isinstance(inv, dict):
+                units = {k: ({**u, "queue": lowered(u.get("queue"))} if isinstance(u, dict) else u)
+                         for k, u in (inv.get("units") or {}).items()}
+                n = {**n, "inventory": {**inv, "units": units,
+                                        **({"queue": lowered(inv["queue"])} if "queue" in inv else {})}}
+            nodes.append(n)
+        hosts[hid] = {**host, "nodes": nodes}
+    return {**view, "hosts": hosts}
+
+
 def _view_with_self(view):
     """The fleet view with THIS node's row as it is now: which units are resident
     and each unit's live queue, from this process rather than the broker's last
@@ -1217,6 +1245,7 @@ async def route_explain(request: Request):
     try:
         prefer = _prefer_from(body)
         _wait_budget(body)
+        urgency = _urgency_of(body)
     except (_PreferenceError, ValueError) as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
     derived = _derived_requirements("chat/completions", body)
@@ -1243,10 +1272,10 @@ async def route_explain(request: Request):
         trigger = _wants_fleet_route(
             prefer, request.headers,
             no_warm_local=(named is None
-                           and not _local_ready(requirement, prefer, unit, regions)),
-            saturated=named is None and _local_saturated(requirement, prefer, unit, regions))
+                           and not _local_ready(requirement, prefer, unit, regions, urgency)),
+            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency))
     if trigger:
-        view = _view_with_self(_fleet_view(FLEET_URL))
+        view = _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency)
         if view is None:
             out["fleet"] = {"decision": "no fleet view", "fleet": FLEET_URL}
         else:
@@ -2135,7 +2164,7 @@ def _local_resident(requirement, prefer, unit, regions) -> list:
     return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
 
 
-def _local_ready(requirement, prefer, unit, regions) -> bool:
+def _local_ready(requirement, prefer, unit, regions, urgency="normal") -> bool:
     """Can THIS node offer resident, UNSATURATED service: a resident, running
     unit that meets the requirement, in a region the request allows, with a free
     slot. False sends the request to be ranked over the fleet.
@@ -2146,15 +2175,15 @@ def _local_ready(requirement, prefer, unit, regions) -> bool:
     same model sat unloaded on node-h (measured load 4 s) and the tower's second
     card. The ranking decides; a full unit still wins when nothing finishes sooner,
     and the request then queues here exactly as before."""
-    return any(_QUEUES.has_capacity(n, _max_concurrent(n))
+    return any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency)
                for n in _local_resident(requirement, prefer, unit, regions))
 
 
-def _local_saturated(requirement, prefer, unit, regions) -> bool:
+def _local_saturated(requirement, prefer, unit, regions, urgency="normal") -> bool:
     """Resident here, but every satisfying unit is full: the trigger is named
     `saturated` rather than `no_warm_local`, so a route record says which."""
     resident = _local_resident(requirement, prefer, unit, regions)
-    return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n)) for n in resident)
+    return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency) for n in resident)
 
 
 def _stale_response(ctx: dict, reason: str, detail: str = ""):
@@ -2368,7 +2397,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             regions, ctx["regions_source"] = _request_regions(request, parsed_body)
             try:
                 _wait_budget(parsed_body)
-                _urgency_of(parsed_body)
                 prefix_mark = _prefix.parse(parsed_body)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -2497,6 +2525,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # travels to pay a load when nothing warm anywhere can serve it.
     fleet_target, fleet_expect, view = None, "cold", None
     trigger = None
+    try:
+        urgency = _urgency_of(parsed_body if isinstance(parsed_body, dict) else None)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     # A caller that NAMED a unit chose it: "nothing warm here" is never a reason
     # to answer with whichever OTHER model is warm elsewhere. It is a reason to
     # use the SAME unit warm elsewhere before cold-loading a second copy here:
@@ -2511,12 +2543,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         routable = named is None or requirement is not None or named_route is not None
         trigger = _wants_fleet_route(
             prefer, request.headers,
-            no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions),
-            saturated=routable and _local_saturated(requirement, prefer, unit, regions))
+            no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions, urgency),
+            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency))
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
     if trigger:
-        view = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+        view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency))
         if view is None:
             ctx["fleet_route"] = {"decision": "no fleet view", "fleet": FLEET_URL,
                                   "trigger": trigger, "request_id": ctx["request_id"]}

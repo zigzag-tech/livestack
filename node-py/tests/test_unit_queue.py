@@ -198,6 +198,26 @@ def test_background_cannot_fill_the_queue_and_an_estimate_counts_only_who_is_ahe
     threads[0].join(5)
 
 
+def test_a_unit_with_only_its_last_slot_free_is_full_to_background_work():
+    q = UnitQueue("llm", 3)
+    held = [q.acquire(), q.acquire()]
+    assert q.has_capacity() and q.has_capacity("interactive")
+    assert not q.has_capacity("background")
+    held[0].release()
+    assert q.has_capacity("background")
+    held[1].release()
+
+
+def test_background_routing_sees_a_full_unit_where_others_see_room(srv):
+    view = {"hosts": {"h": {"nodes": [{"peer": "p", "inventory": {"units": {"u": {
+        "queue": {"in_flight": 2, "waiting": 0, "max_concurrent": 3}}}}}]}}}
+    from livestack_node.fleet_rank import _saturated
+    unit = lambda v: v["hosts"]["h"]["nodes"][0]["inventory"]["units"]["u"]
+    assert not _saturated(unit(srv._as_seen_by(view, "normal")))
+    assert _saturated(unit(srv._as_seen_by(view, "background")))
+    assert unit(view)["queue"]["max_concurrent"] == 3, "the shared view is not changed"
+
+
 class _Sleepy(BaseHTTPRequestHandler):
     delay = 0.25
     seen = []
