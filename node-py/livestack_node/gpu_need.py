@@ -7,8 +7,9 @@ while other cards were never considered. Here the caller states what the job nee
 this ranks the cards. Pure: adverts and host facts in, every card out with a verdict.
 
 Order among cards that can take the job: one reserved for this owner; one that needs no
-eviction; one whose evicted models stay resident on another host's unleased card; last, one that
-would evict a model's only resident copy. Ties go to the tightest fit, which leaves the
+eviction; one whose evicted models stay resident on another host's unleased card. A model's only
+resident copy is never evicted for a raw job: it is in use, or it unloads by itself at its
+idle timeout, so the job waits. Ties go to the tightest fit, which leaves the
 larger cards for larger jobs.
 
 Absence is never a pass: a need the host did not report on refuses that host by name.
@@ -123,8 +124,11 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
                                     f"the job needs {need['vram_gib']:g}"), waits=True)
                 continue
             last = [k for k in evicts if len(copies.get(k, ())) < 2]
-            tier = 0 if kept == owner else 1 if not evicts else 3 if last else 2
-            row.update(fits=True, evicts=evicts, evicts_last_copy=last, tier=tier,
+            if last:
+                row.update(why_not=f"holds the fleet's only resident {', '.join(last)}", waits=True)
+                continue
+            tier = 0 if kept == owner else 1 if not evicts else 2
+            row.update(fits=True, evicts=evicts, tier=tier,
                        spare_gib=round((capacity - want) / GIB, 1))
     out.sort(key=lambda r: (not r["fits"], r.get("tier", 9), len(r["evicts"]),
                             r.get("spare_gib", 0.0), r["device"]))

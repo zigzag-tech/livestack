@@ -2825,10 +2825,10 @@ Harmony chooses the card. Do not name a host or a card:
         --path '~/histo/.cache/unified/r11' --max-seconds 36000 --workdir '~/histo' -- <command>
 
 `--plan` prints the ranking and runs nothing. `POST /harmony/gpu/plan {owner, need}` is the
-same answer over HTTP: every card, best first, with `why_not`, what it would evict, and
-whether that is a model's only copy. The order: a card reserved for this owner; one that
-needs no eviction; one whose models stay resident on another host; last, a model's only
-copy. Ties go to the tightest fit. Needs: `vram_gib`, `ram_gib`, `disk_gib`, `cpus`, `os`
+same answer over HTTP: every card, best first, with `why_not` and what it would evict. The
+order: a card reserved for this owner; one that needs no eviction; one whose models stay
+resident on another host. A model's only resident copy is never evicted for a raw job: the
+job waits (an idle model unloads by itself). Ties go to the tightest fit. Needs: `vram_gib`, `ram_gib`, `disk_gib`, `cpus`, `os`
 (linux unless stated), `arch`, `paths`. A fact a host does not report refuses that host by
 name; an old broker build therefore drops out of every plan until it is upgraded.
 

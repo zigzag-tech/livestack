@@ -32,24 +32,24 @@ def test_an_idle_card_is_chosen_over_one_that_serves_a_model():
     assert rows[0]["device"] == "tower/0" and rows[0]["evicts"] == []
 
 
-def test_a_models_only_copy_is_evicted_last():
+def test_a_models_only_copy_is_never_evicted_the_job_waits():
     rows, by = order({"vram_gib": 20}, [advert("a", card("a/0", free=2, residents=["only"], placed=21)),
                                         advert("b", card("b/0", free=2, residents=["many"], placed=21)),
                                         advert("c", card("c/0", cap=12, free=1, residents=["many"], placed=11))])
-    assert [r["device"] for r in rows[:2]] == ["b/0", "a/0"]
-    assert by["a/0"]["evicts_last_copy"] == ["only"] and by["b/0"]["evicts_last_copy"] == []
+    assert [r["device"] for r in rows if r["fits"]] == ["b/0"] and by["b/0"]["evicts"] == ["many"]
+    assert by["a/0"]["waits"] and "only resident only" in by["a/0"]["why_not"]
 
 
 def test_a_unit_split_over_one_hosts_cards_is_one_copy_and_a_leased_copy_is_none():
     _, by = order({"vram_gib": 20}, [advert("a", card("a/0", free=2, residents=["flux"], placed=21),
                                             card("a/1", free=2, residents=["flux"], placed=21)),
                                      advert("b", card("b/0", residents=["flux"], leased="exclusive", by="x"))])
-    assert by["a/0"]["evicts_last_copy"] == ["flux"]
+    assert by["a/0"]["waits"] and "only resident flux" in by["a/0"]["why_not"]
     assert by["b/0"]["waits"] and by["b/0"]["why_not"] == "leased by x"
 
 
 def test_a_reserved_card_goes_first_to_its_owner_and_never_to_anyone_else():
-    ads = [advert("a", card("a/0")), advert("b", card("b/0", free=5, residents=["m"], placed=18))]
+    ads = [advert("a", card("a/0")), advert("b", card("b/0"))]
     rows, _ = order({"vram_gib": 20}, ads, owner="histo", reservations={"b/0": "histo"})
     assert rows[0]["device"] == "b/0"
     _, by = order({"vram_gib": 20}, ads, reservations={"b/0": "histo"})

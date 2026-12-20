@@ -10,7 +10,7 @@ need that names a host or a card.
 
 #### Scenario: Every fitting card serves a model
 - **WHEN** one card holds a model's only resident copy and another holds a model also resident on a second host
-- **THEN** the card whose model stays available elsewhere is chosen
+- **THEN** the card whose model stays available elsewhere is chosen, and the only copy is never evicted
 
 #### Scenario: A host does not report a needed fact
 - **WHEN** the need states free disk and a host's broker does not report it
