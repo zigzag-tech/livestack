@@ -617,6 +617,9 @@ class ProcessNode:
         # broker can tell a load still coming from one that ended without arriving.
         self.warming = None
         self.need_learned_at = 0.0
+        # When this node last started a load, evicted a unit, or found one gone. A grant
+        # describes the card when the broker answered; after a change here it is stale.
+        self.residence_changed_at = 0.0
         # What each unit was measured to hold, per load and card layout, and what a worker
         # said it needs when it refused a grant (`footprints.py`). Samples taken under an
         # older declaration do not count against a new one.
@@ -875,7 +878,10 @@ class ProcessNode:
         try:
             report = await self._request('GET', '/livestack/residence', timeout=2)
             self.last_child_report = report
-            self.resident = {r['kind'] for r in report.get('units', []) if r.get('resident')}
+            now_resident = {r['kind'] for r in report.get('units', []) if r.get('resident')}
+            if self.resident - now_resident:
+                self.residence_changed_at = time.monotonic()
+            self.resident = now_resident
             self.last_error = None
         except (httpx.HTTPError, ValueError):
             # A slow/unknown worker isn't an empty device. Keep the last known
@@ -938,6 +944,9 @@ class ProcessNode:
         if self._protected():
             raise HTTPException(409, 'worker is busy; retry admission')
         if headers: self.control_headers = headers
+        # A load may evict this worker's other units (polyasr's single executor drops
+        # align to load diarize), so it changes residence even if it then fails.
+        self.residence_changed_at = time.monotonic()
         if devices != self.devices and self._alive():
             await self._stop()      # the plan moved it: a worker's cards are fixed at start
         self.devices = devices
@@ -1122,6 +1131,7 @@ class ProcessNode:
             await self._refresh()
             if self._protected(): raise HTTPException(409, 'active work or lease protects worker')
             if self._alive() and unit in self.resident:
+                self.residence_changed_at = time.monotonic()
                 result = await self._request('POST', '/livestack/model/evict',
                     json={'unit':unit},headers=headers or self.control_headers,timeout=60)
                 self.resident = set(result['resident'])
@@ -1356,6 +1366,16 @@ class ProcessNode:
                     failure = failure or RuntimeError('grant_too_small')
                     deadline = max(deadline, self.need_learned_at
                                    + float(self.config.get('grant_retry_s', 300) or 0))
+                elif ((not self._alive() or unit not in self.resident or granted != self.devices)
+                      and self.residence_changed_at > asked):
+                    # The grant is stale: while this request waited for the lock, a load
+                    # or eviction here changed what holds the card, and the broker has
+                    # planned that room since. Loading under it overcommits the card:
+                    # zz-leaky 2026-12-21, a diarize warm evicted align at 12:39:11.78, the
+                    # broker gave the room to qwen4_35b at 12:39:11.88, and align, loaded
+                    # back under its earlier grant, ran out of memory mid-request. Ask again.
+                    failure = failure or RuntimeError('residence_changed_since_grant')
+                    log.warning('residence changed since the grant; not warming under it')
                 elif not self._alive() or unit not in self.resident or granted != self.devices:
                     # The broker granted without dispatching a warm because its picture of
                     # this node said the unit was resident (it keeps a unit it stopped

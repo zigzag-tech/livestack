@@ -136,6 +136,25 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('asr', self.node.resident)
         self.node.finish(token)
 
+    async def test_a_grant_made_stale_by_an_eviction_is_asked_for_again_not_loaded_under(self):
+        # zz-leaky 2026-12-21: align's grant was answered, then a diarize warm on the same
+        # worker evicted align and the broker gave the room to qwen4_35b. align, loaded
+        # back under its earlier grant, ran out of GPU memory mid-request.
+        import livestack_node.process_node as pn
+        pn.GRANT_RETRY_POLL_S = 0.01
+        asks = []
+        async def admit(unit):
+            asks.append(unit)
+            if len(asks) == 1:
+                await self.node.warm('asr')     # the warm the broker dispatched for this grant
+                await self.node.evict('asr')    # ... then another load took the card
+            return {'granted':True,'device_id':self.cfg['device_id']}
+        self.node.admit = admit
+        token = await self.node.begin('asr')
+        self.assertEqual(len(asks), 2)          # the stale grant was not used
+        self.assertIn('asr', self.node.resident)
+        self.node.finish(token)
+
     async def test_a_degraded_answer_is_asked_again_while_the_caller_can_wait(self):
         # xc-tower-ubuntu 2026-12-04: the broker's planning faulted (an evict it made for a
         # FLUX painting timed out) and it answered degraded; the facade refused a painting
