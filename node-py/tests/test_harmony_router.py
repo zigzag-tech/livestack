@@ -291,6 +291,34 @@ def test_embeddings_follow_the_facades_one_space_rule(router, monkeypatch):
         sink.close()
 
 
+def test_embeddings_pass_a_dead_node_to_the_next_with_the_same_model(router, monkeypatch):
+    # Same model on two nodes: interchangeable. The nearest does not answer, so the
+    # request lands on the next; callers no longer need a node picker of their own.
+    from fastapi.testclient import TestClient
+
+    def emb(base, model, probe):
+        return {"peer": f"{base}/livestack", "state": "fresh", "ready": True, "kinds": ["embed"],
+                "region": "na", "probe_ms": probe, "units": [{"kind": "embed", "resident": True,
+                                                              "attributes": {"class": "embed", "model": model}}]}
+
+    sink = _Node()
+    try:
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(router, "ROUTES", _Rows())
+        view = {"generated_at": time.time(), "hosts": {
+            "near": {"nodes": [emb("http://127.0.0.1:9", "gemma-2", 1.0)]},
+            "far": {"nodes": [emb(sink.base, "gemma-2", 50.0)]}}}
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+        r = TestClient(router.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": "hi"})
+        assert r.status_code == 200 and len(sink.got) == 1
+        dead = {"generated_at": time.time(), "hosts": {"near": {"nodes": [emb("http://127.0.0.1:9", "gemma-2", 1.0)]}}}
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: dead)
+        r = TestClient(router.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": "hi"})
+        assert r.status_code == 502 and "every embed node failed" in r.text
+    finally:
+        sink.close()
+
+
 def test_two_accounts_sharing_a_router_never_see_each_other(wired, monkeypatch):
     """Per-account isolation: each request's credential and owner reach the target
     as that caller sent them, the route record is attributed to that caller, and

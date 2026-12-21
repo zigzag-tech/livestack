@@ -48,7 +48,7 @@ if _HERE not in sys.path:
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
-from fleet_embed import AmbiguousEmbedder, embed_nodes, pick as pick_embed  # noqa: E402
+from fleet_embed import AmbiguousEmbedder, embed_nodes, pick_all as pick_embed_all  # noqa: E402
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
@@ -643,38 +643,51 @@ ROUTABLE = {"chat/completions", "completions", "embeddings", "classifier", *SPEE
 
 async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx: dict):
     """An embeddings need goes to the fleet embed node that meets it -- by the
-    facade's own rule (fleet_embed.pick): an embedding space is a data contract,
+    facade's own rule (fleet_embed.pick_all): an embedding space is a data contract,
     so a need met by embedders of DIFFERENT models is a 400, never a choice by
-    distance. The body is restated in the node's own terms (its model id)."""
+    distance. The body is restated in the node's own terms (its model id).
+
+    Nodes serving the same model are interchangeable, so a node that does not answer,
+    or answers 5xx, passes the request to the next nearest one. Before this the router
+    tried only the nearest, and callers (the Benchday hub) kept their own node picker
+    to step around a dead one instead of stating the need here."""
     view = _view()
     try:
-        node = pick_embed(requirement or {"class": "embed"}, embed_nodes([view]))
+        nodes = pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view]))
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
-    if not node:
+    if not nodes:
         raise HTTPException(status_code=503,
                             detail=f"harmony-router: no embed node meets {requirement}")
-    ctx["fleet_route"] = {"decision": "forward", "chosen": node["base"], "kind": "embed",
-                          "model": node["model"], "request_id": ctx["request_id"],
-                          "trigger": "router", "contract_version": fr.ROUTE_CONTRACT}
-    out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
-    out.pop("harmony_requires", None)
-    out.pop("harmony_regions", None)
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     headers["x-request-id"] = ctx["request_id"]
     timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
-    try:
-        resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
-                                      timeout=timeout)
-    except Exception as e:
-        raise HTTPException(status_code=502,
-                            detail=f"embed node {node['base']} failed: {type(e).__name__}: {e or '(no message)'}")
-    ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused",
-                                 resp.status_code))
-    from fastapi.responses import Response
-    return Response(content=resp.content, status_code=resp.status_code,
-                    media_type=resp.headers.get("content-type", "application/json"))
+    failures = []
+    for node in nodes:
+        ctx["fleet_route"] = {"decision": "forward", "chosen": node["base"], "kind": "embed",
+                              "model": node["model"], "request_id": ctx["request_id"],
+                              "trigger": "router", "contract_version": fr.ROUTE_CONTRACT}
+        out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
+        out.pop("harmony_requires", None)
+        out.pop("harmony_regions", None)
+        try:
+            resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
+                                          timeout=timeout)
+        except Exception as e:
+            failures.append(f"{node['base']}: {type(e).__name__}: {e or '(no message)'}")
+            ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "failed", 502))
+            continue
+        if resp.status_code >= 500 and node is not nodes[-1]:
+            failures.append(f"{node['base']}: HTTP {resp.status_code}")
+            ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", resp.status_code))
+            continue
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused",
+                                     resp.status_code))
+        from fastapi.responses import Response
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "application/json"))
+    raise HTTPException(status_code=502, detail="every embed node failed: " + "; ".join(failures))
 
 
 def header_wait_s(raw) -> float:
