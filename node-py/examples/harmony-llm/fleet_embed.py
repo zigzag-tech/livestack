@@ -48,6 +48,42 @@ def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
     return out
 
 
+class NetDistance:
+    """How far each embed node is from THIS router, by its own calls.
+
+    The view's `probe_ms` is the BROKER's distance. A router on another
+    continent inherits the wrong order from it: from the Tokyo hub (2026-12-21)
+    zz-whitby had probe_ms 16.5 and a 185 ms connect, xc-mac-studio 556 and
+    37 ms. A query embed is ~0.3 s end to end, so that is half its time. Each
+    call records its network time (round trip less the node's `x-compute-ms`)
+    as an EWMA; a node with no sample younger than `ttl` is tried first, in the
+    broker's order, so a new or recovered node gets measured instead of ranked
+    by a guess. Bounded: one entry per node called within `ttl`."""
+
+    def __init__(self, alpha: float = 0.3, ttl: float = 120.0, clock: Callable[[], float] = time.monotonic):
+        self.alpha, self.ttl, self.clock = alpha, ttl, clock
+        self.samples: "dict[str, tuple[float, float]]" = {}   # base -> (ewma_ms, at)
+
+    def record(self, base: str, round_trip_ms: float, compute_ms) -> None:
+        try:
+            compute = float(compute_ms) if compute_ms is not None else 0.0
+        except (TypeError, ValueError):
+            compute = 0.0
+        sample = max(0.0, round_trip_ms - compute)
+        prev = self.samples.get(base)
+        ewma = sample if prev is None else prev[0] + self.alpha * (sample - prev[0])
+        self.samples[base] = (ewma, self.clock())
+
+    def order(self, nodes: "list[dict]") -> "list[dict]":
+        now = self.clock()
+        for base in [b for b, (_, at) in self.samples.items() if now - at > self.ttl]:
+            del self.samples[base]
+        unmeasured = [n for n in nodes if n["base"] not in self.samples]
+        measured = sorted((n for n in nodes if n["base"] in self.samples),
+                          key=lambda n: self.samples[n["base"]][0])
+        return unmeasured + measured
+
+
 class AmbiguousEmbedder(Exception):
     """The need is met by embedders of different MODELS and does not name one."""
 

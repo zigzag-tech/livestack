@@ -234,3 +234,22 @@ def test_a_bare_embedder_model_name_is_a_model_requirement():
 def test_the_fleet_fetch_allows_a_slow_federated_broker():
     import fleet_route
     assert fe.FLEET_FETCH_TIMEOUT_S >= 15 and fleet_route.FLEET_FETCH_TIMEOUT_S >= 15
+
+
+def test_net_distance_ranks_by_this_routers_measurement_not_the_brokers():
+    t = [0.0]
+    d = fe.NetDistance(ttl=120.0, clock=lambda: t[0])
+    near_broker = {"base": "http://whitby", "probe_ms": 16.5}
+    near_me = {"base": "http://mac", "probe_ms": 556.0}
+    nodes = [near_broker, near_me]
+    # Unmeasured first, in the broker's order: both get measured.
+    assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
+    d.record("http://whitby", 190.0, "5")
+    assert [n["base"] for n in d.order(nodes)] == ["http://mac", "http://whitby"]
+    d.record("http://mac", 45.0, "5")
+    assert [n["base"] for n in d.order(nodes)] == ["http://mac", "http://whitby"]
+    # Samples age out, so a node that lost once is measured again.
+    t[0] = 121.0
+    d.record("http://mac", 45.0, None)
+    assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
+    assert set(d.samples) == {"http://mac"}

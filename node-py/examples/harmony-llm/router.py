@@ -48,7 +48,7 @@ if _HERE not in sys.path:
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
-from fleet_embed import AmbiguousEmbedder, embed_nodes, pick_all as pick_embed_all  # noqa: E402
+from fleet_embed import AmbiguousEmbedder, NetDistance, embed_nodes, pick_all as pick_embed_all  # noqa: E402
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
@@ -641,6 +641,10 @@ SPEECH_ATTEMPTS = int(os.environ.get("HARMONY_ROUTER_SPEECH_ATTEMPTS", "0"))
 ROUTABLE = {"chat/completions", "completions", "embeddings", "classifier", *SPEECH_PATHS}
 
 
+# This router's own distance to each embed node; the broker's probe_ms is the broker's.
+EMBED_DISTANCE = NetDistance()
+
+
 async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx: dict):
     """An embeddings need goes to the fleet embed node that meets it -- by the
     facade's own rule (fleet_embed.pick_all): an embedding space is a data contract,
@@ -650,10 +654,11 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     Nodes serving the same model are interchangeable, so a node that does not answer,
     or answers 5xx, passes the request to the next nearest one. Before this the router
     tried only the nearest, and callers (the Benchday hub) kept their own node picker
-    to step around a dead one instead of stating the need here."""
+    to step around a dead one instead of stating the need here. The order is this
+    router's own measured distance (fleet_embed.NetDistance), not the broker's."""
     view = _view()
     try:
-        nodes = pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view]))
+        nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view])))
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
     if not nodes:
@@ -671,6 +676,7 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
         out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
         out.pop("harmony_requires", None)
         out.pop("harmony_regions", None)
+        started = time.monotonic()
         try:
             resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
                                           timeout=timeout)
@@ -682,6 +688,9 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
             failures.append(f"{node['base']}: HTTP {resp.status_code}")
             ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", resp.status_code))
             continue
+        if resp.status_code < 400:
+            EMBED_DISTANCE.record(node["base"], (time.monotonic() - started) * 1000,
+                                  resp.headers.get("x-compute-ms"))
         ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused",
                                      resp.status_code))
         from fastapi.responses import Response
