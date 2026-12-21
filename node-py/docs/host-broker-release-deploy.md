@@ -414,3 +414,12 @@ Follow-up the same day (b25bcc74, 0007916a):
   `main-061c9fdd-keepwarm-devmem-325143e2` while idle (xc-mac-studio publishes no CUDA memory, so it
   stays on the keep-warm release). fleetd's `-peerclose` release also carries eeb59ca6 (forwards
   `device_busy`), so an exclusively leased card is filtered rather than held as the cold fallback.
+
+## Deployed: a grant made stale by a load or eviction is asked again (5cdbdeee), 2026-12-21
+
+zz-leaky `polyasr` only. Release `~/.local/share/harmony-process-node/releases/main-5cdbdeee/process_node.py`
+(main's file at 5cdbdeee, which is the previous `main-bf02a7ee` plus this change), selected by drop-in
+`polyasr.service.d/zzzzzzzzzzzzzzz-stale-grant-5cdbdeee.conf`. Restarted with nothing in flight or resident.
+Proof: a waited align (`X-Harmony-Wait-S: 600`) from zz-tower0 returned 200 in 80 s, with qwen4_35b moved aside.
+Other facades keep their releases. The change matters wherever one worker serves several units that evict each
+other (polyasr's single executor). Roll back: delete the drop-in, daemon-reload, restart polyasr.
