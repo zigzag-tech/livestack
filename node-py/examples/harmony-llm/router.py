@@ -643,6 +643,27 @@ ROUTABLE = {"chat/completions", "completions", "embeddings", "classifier", *SPEE
 
 # This router's own distance to each embed node; the broker's probe_ms is the broker's.
 EMBED_DISTANCE = NetDistance()
+_EMBED_PINGS: "set[str]" = set()   # bases being pinged now; bounded by the view's embed nodes
+
+
+async def _ping_embed_node(base: str) -> None:
+    started = time.monotonic()
+    try:
+        resp = await _upstream().get(f"{base}/health", timeout=5.0)
+        if resp.status_code < 400:
+            EMBED_DISTANCE.record(base, (time.monotonic() - started) * 1000, None)
+    except Exception:
+        pass   # a node that does not answer stays unmeasured, so it stays last
+    finally:
+        _EMBED_PINGS.discard(base)
+
+
+def _measure_embed_nodes(nodes: "list[dict]") -> None:
+    import asyncio
+    for base in EMBED_DISTANCE.unmeasured(nodes):
+        if base not in _EMBED_PINGS:
+            _EMBED_PINGS.add(base)
+            asyncio.get_running_loop().create_task(_ping_embed_node(base))
 
 
 async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx: dict):
@@ -659,6 +680,7 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     view = _view()
     try:
         nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view])))
+        _measure_embed_nodes(nodes)
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
     if not nodes:

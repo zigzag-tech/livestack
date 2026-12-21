@@ -57,9 +57,10 @@ class NetDistance:
     zz-whitby had probe_ms 16.5 and a 185 ms connect, xc-mac-studio 556 and
     37 ms. A query embed is ~0.3 s end to end, so that is half its time. Each
     call records its network time (round trip less the node's `x-compute-ms`)
-    as an EWMA; a node with no sample younger than `ttl` is tried first, in the
-    broker's order, so a new or recovered node gets measured instead of ranked
-    by a guess. Bounded: one entry per node called within `ttl`."""
+    as an EWMA, and a node with no sample younger than `ttl` is measured by a
+    `/health` ping off the request path, so a new or recovered node gets
+    measured instead of ranked by a guess. Bounded: one entry per node
+    measured within `ttl`."""
 
     def __init__(self, alpha: float = 0.3, ttl: float = 120.0, clock: Callable[[], float] = time.monotonic):
         self.alpha, self.ttl, self.clock = alpha, ttl, clock
@@ -76,17 +77,23 @@ class NetDistance:
         self.samples[base] = (ewma, self.clock())
 
     def order(self, nodes: "list[dict]") -> "list[dict]":
+        """Resident before cold, measured (nearest first) before unmeasured
+        (broker order). Measuring a cold node costs a load (12 s seen), and
+        exploring with a real request cost that request 1.5-6 s on 2026-12-21,
+        so unmeasured nodes are measured by `unmeasured()` pings instead and
+        serve only when no measured one answers."""
         now = self.clock()
         for base in [b for b, (_, at) in self.samples.items() if now - at > self.ttl]:
             del self.samples[base]
-        # Resident nodes first: measuring a node that holds the model cold costs a
-        # load (12 s seen on the first rollout), so cold nodes only serve when no
-        # resident one answers.
         out = []
         for group in ([n for n in nodes if n.get("resident", True)], [n for n in nodes if not n.get("resident", True)]):
-            out += [n for n in group if n["base"] not in self.samples]
             out += sorted((n for n in group if n["base"] in self.samples), key=lambda n: self.samples[n["base"]][0])
+            out += [n for n in group if n["base"] not in self.samples]
         return out
+
+    def unmeasured(self, nodes: "list[dict]") -> "list[str]":
+        """Resident nodes with no live sample: what the caller should ping."""
+        return [n["base"] for n in nodes if n.get("resident", True) and n["base"] not in self.samples]
 
 
 class AmbiguousEmbedder(Exception):
