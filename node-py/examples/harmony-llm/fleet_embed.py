@@ -44,7 +44,8 @@ def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
                         continue
                     seen.add((base, attrs["model"]))
                     out.append({"base": base, "model": attrs["model"], "attrs": dict(attrs),
-                                "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base})
+                                "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base,
+                                "resident": u.get("resident") is not False})
     return out
 
 
@@ -78,10 +79,14 @@ class NetDistance:
         now = self.clock()
         for base in [b for b, (_, at) in self.samples.items() if now - at > self.ttl]:
             del self.samples[base]
-        unmeasured = [n for n in nodes if n["base"] not in self.samples]
-        measured = sorted((n for n in nodes if n["base"] in self.samples),
-                          key=lambda n: self.samples[n["base"]][0])
-        return unmeasured + measured
+        # Resident nodes first: measuring a node that holds the model cold costs a
+        # load (12 s seen on the first rollout), so cold nodes only serve when no
+        # resident one answers.
+        out = []
+        for group in ([n for n in nodes if n.get("resident", True)], [n for n in nodes if not n.get("resident", True)]):
+            out += [n for n in group if n["base"] not in self.samples]
+            out += sorted((n for n in group if n["base"] in self.samples), key=lambda n: self.samples[n["base"]][0])
+        return out
 
 
 class AmbiguousEmbedder(Exception):

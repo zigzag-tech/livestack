@@ -253,3 +253,12 @@ def test_net_distance_ranks_by_this_routers_measurement_not_the_brokers():
     d.record("http://mac", 45.0, None)
     assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
     assert set(d.samples) == {"http://mac"}
+
+
+def test_net_distance_tries_resident_nodes_before_cold_ones():
+    d = fe.NetDistance()
+    cold = {"base": "http://leaky", "resident": False}
+    warm = {"base": "http://mac", "resident": True}
+    d.record("http://mac", 400.0, None)
+    assert [n["base"] for n in d.order([cold, warm])] == ["http://mac", "http://leaky"]
+    assert fe.embed_nodes([_fleet(1)])[0]["resident"] is True
