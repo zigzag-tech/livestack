@@ -107,8 +107,9 @@ class AmbiguousEmbedder(Exception):
 
 
 def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
-    """Every node whose unit meets `requires`, nearest first (lowest broker
-    probe; a node that never reported one sorts last, not first).
+    """Every node whose unit meets `requires`, those holding it first (a cold one
+    must load it, and may evict another model to), then nearest first (lowest
+    broker probe; a node that never reported one sorts last, not first).
 
     An embedding space is a data contract: when the satisfying nodes serve
     different models, choosing among them by distance would hand one caller a
@@ -119,7 +120,8 @@ def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
     models = {n["model"] for n in ok}
     if len(models) > 1:
         raise AmbiguousEmbedder(models)
-    return sorted(ok, key=lambda n: (n.get("probe_ms") is None, n.get("probe_ms") or 0.0))
+    return sorted(ok, key=lambda n: (not n.get("resident", True), n.get("probe_ms") is None,
+                                     n.get("probe_ms") or 0.0))
 
 
 def pick(requires: Mapping, nodes: Iterable[Mapping]) -> Optional[dict]:

@@ -122,3 +122,34 @@ def test_a_card_filed_under_its_machine_stays_there_whatever_answers_after():
     assert {d.id: d.host_id for d in broker.snapshot([]).devices} == {"t/a": "t"}
     broker.snapshot([])
     assert len([l for l in lines if "claimed by two hosts" in l]) == 3   # one per stray host
+
+
+def _ram_free_while_flux_loads(monkeypatch, adopt=False):
+    """The host's free RAM as planned while a two-card unit needing 36 GB of it loads."""
+    from livestack_node import meters
+    monkeypatch.setattr(meters, "host_mem", lambda *a, **k: {"available_bytes": 50e9})
+    devs = [Device("t/a", "t", capacity={"vram": 24}), Device("t/b", "t", capacity={"vram": 24})]
+    flux = SpanPeer("t", ["t/a", "t/b"],
+                    Unit("flux", {"vram": 36, "ram_bytes": 36e9}, priority=30, reload_cost=120,
+                         max_devices=2, min_residency_s=60))
+    broker = HostBroker(devs, [flux], clock=lambda: 1000.0,
+                        default_capacity={"host_ram_reserve_bytes": 1e9})
+    broker.host_id = "t"
+    if adopt:
+        flux.loading_units = lambda: {"flux": ("t/a", "t/b")}
+        broker.snapshot([])
+    else:
+        broker.admit(Request("r1", "flux", created_at=1000))
+    w = broker.snapshot([])
+    assert len([p for p in w.placements if p.kind == "flux" and p.loading]) == 2
+    return w.hosts["t"]["ram_bytes"]
+
+
+def test_a_split_load_claims_host_ram_once_not_once_per_card(monkeypatch):
+    # xc-tower-ubuntu 2026-12-22: FLUX depth (36.9 GB of RAM) loading on two cards was charged
+    # 73.8 GB, the host read 0 bytes free, and a 0.47 GB embedder was refused for want of RAM.
+    assert _ram_free_while_flux_loads(monkeypatch) == 50e9 - 1e9 - 36e9
+
+
+def test_an_adopted_split_load_claims_host_ram_once(monkeypatch):
+    assert _ram_free_while_flux_loads(monkeypatch, adopt=True) == 50e9 - 1e9 - 36e9

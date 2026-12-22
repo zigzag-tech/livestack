@@ -267,3 +267,70 @@ def test_net_distance_tries_resident_nodes_before_cold_ones():
     assert [n["base"] for n in d.order([cold, warm])] == ["http://mac", "http://leaky"]
     assert d.unmeasured([cold, warm]) == ["http://mac"]
     assert fe.embed_nodes([_fleet(1)])[0]["resident"] is True
+
+
+class _Refuses(_Node):
+    """The process-node facade's answer when the planner has no room: a 503 with no error type."""
+    calls = 0
+
+    def do_POST(self):
+        type(self).calls += 1
+        self.rfile.read(int(self.headers["content-length"]))
+        out = json.dumps({"detail": "Harmony did not grant this device: insufficient host memory"}).encode()
+        self.send_response(503)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def _serve(handler):
+    httpd = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def _embed(srv, monkeypatch, *fleets):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_fetch_fleets", lambda *_a: list(fleets))
+    return TestClient(srv.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": ["x"]})
+
+
+def test_a_node_that_refuses_the_load_falls_through_to_another(srv, monkeypatch):
+    # xc-tower-ubuntu 2026-12-22: the tower's own cold node had no room and its 503 went to the
+    # caller while zz-joe held the same model resident.
+    near, far = _serve(_Refuses), _serve(_Node)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(near.server_address[1], probe=1.0),
+                   _fleet(far.server_address[1], probe=9.0))
+        assert r.status_code == 200, r.text
+    finally:
+        near.shutdown(); far.shutdown()
+
+
+def test_when_every_node_refuses_the_caller_gets_the_nodes_own_reason(srv, monkeypatch):
+    a, b = _serve(_Refuses), _serve(_Refuses)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(a.server_address[1]), _fleet(b.server_address[1]))
+        assert r.status_code == 503 and "insufficient host memory" in r.text
+    finally:
+        a.shutdown(); b.shutdown()
+
+
+def test_a_node_that_refused_is_not_asked_again_while_another_is_busy(srv, monkeypatch):
+    _Refuses.calls = 0
+    near, busy = _serve(_Refuses), _busy_node(shed=3)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(near.server_address[1], probe=1.0),
+                   _fleet(busy.server_address[1], probe=9.0))
+        assert r.status_code == 200, r.text
+        assert _Refuses.calls == 1
+    finally:
+        near.shutdown(); busy.shutdown()
+
+
+def test_a_resident_node_is_asked_before_a_nearer_cold_one():
+    cold, warm = _fleet(1, probe=1.0), _fleet(2, probe=9.0)
+    cold["hosts"]["h"]["nodes"][0]["units"][0]["resident"] = False
+    warm["hosts"]["h"]["nodes"][0]["units"][0]["resident"] = True
+    assert fe.pick({"class": "embed"}, fe.embed_nodes([cold, warm]))["base"].endswith(":2")

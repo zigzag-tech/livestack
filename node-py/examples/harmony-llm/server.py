@@ -2112,6 +2112,7 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
     timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     deadline = time.monotonic() + float(os.environ.get("HARMONY_EMBED_BUSY_WAIT_S", "30"))
     delay = 0.05
+    refused = None
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             dead, busy_resp = None, None
@@ -2130,9 +2131,18 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
                 if _embed_node_busy(resp):
                     busy_resp = resp
                     continue
+                if resp.status_code >= 500:
+                    # It could not serve (no room to load, a crashed worker). Another node of
+                    # the same model may hold it; this one is not asked again.
+                    refused = resp
+                    nodes = [n for n in nodes if n is not node]
+                    continue
                 return Response(content=resp.content, status_code=resp.status_code,
                                 media_type=resp.headers.get("content-type", "application/json"))
             if busy_resp is None:
+                if refused is not None:     # nobody could serve: the node's own reason
+                    return Response(content=refused.content, status_code=refused.status_code,
+                                    media_type=refused.headers.get("content-type", "application/json"))
                 raise dead                  # every node of the model is down
             if time.monotonic() + delay >= deadline:
                 return Response(content=busy_resp.content, status_code=503,

@@ -739,6 +739,10 @@ class HostBroker:
         for pl in placements:
             if not pl.loading:
                 continue
+            # A split unit has one row per card and one claim on the host's RAM: its
+            # primary row's (planner `_holds_host_share`).
+            if pl.span and pl.device_id != pl.span[0]:
+                continue
             hid = device_hosts.get(pl.device_id)
             if hid is None:
                 continue
