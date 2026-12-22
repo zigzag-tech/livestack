@@ -2583,6 +2583,9 @@ waiting, so it is delayed but never starved. Nothing already running is stopped.
 State it instead of limiting concurrency in the caller: a caller that holds its
 own requests back hides its demand, so a full unit never looks full and no second
 copy is loaded. Pair it with `harmony_max_wait_s` when a late answer is useless.
+On `/v1/classifier`, the questions share this queue budget. Each question receives
+the remaining allowance after the queue waits reported by previous questions.
+Zero still permits immediate service. Neither control enters the model prompt.
 Every answer says how long it queued in `x-arbiter-queue-wait-ms` (the classifier
 sums its questions), so a caller metering GPU time can subtract the wait.
 

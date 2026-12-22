@@ -1868,14 +1868,19 @@ async def classifier(request: Request):
         payload = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="classifier body must be JSON") from exc
-    # For the queue, not the prompt: each question's model request carries it.
-    urgency = {}
-    if isinstance(payload, dict) and _URGENCY_FIELD in payload:
+    # Admission belongs to the classifier request, outside the prompt. Each
+    # question goes through chat and shares the caller's queue allowance.
+    admission = {}
+    wait_s = None
+    if isinstance(payload, dict):
         try:
-            urgency = {_URGENCY_FIELD: _urgency_of(payload)}
+            if _URGENCY_FIELD in payload:
+                admission[_URGENCY_FIELD] = _urgency_of(payload)
+            if "harmony_max_wait_s" in payload:
+                wait_s = _wait_budget(payload)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        payload = {k: v for k, v in payload.items() if k != _URGENCY_FIELD}
+        payload = {k: v for k, v in payload.items() if k not in (_URGENCY_FIELD, "harmony_max_wait_s")}
 
     owner = request.headers.get("x-harmony-owner")
     authorization = request.headers.get("authorization")
@@ -1907,8 +1912,10 @@ async def classifier(request: Request):
         if authorization:
             headers["authorization"] = authorization
         client = await _shared_client()
+        if wait_s is not None:
+            admission["harmony_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
         response = await client.post(
-            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **urgency}, headers=headers)
+            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **admission}, headers=headers)
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
         waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)

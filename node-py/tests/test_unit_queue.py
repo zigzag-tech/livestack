@@ -487,6 +487,9 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
 
     async def classify(payload, invoke_chat, heads):
         assert "harmony_urgency" not in payload
+        assert "harmony_max_wait_s" not in payload
+        if payload.get("two"):
+            await invoke_chat({"model": "local"})
         return await invoke_chat({"model": "local"})
 
     class Client:
@@ -502,3 +505,48 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
     r = client.post("/v1/classifier", json={"harmony_urgency": "interactive"})
     assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "40"
     assert sent == [{"model": "local", "harmony_urgency": "interactive"}]
+    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 2.5})
+    assert r.status_code == 200
+    assert sent[-1] == {"model": "local", "harmony_max_wait_s": 2.5}
+    for invalid in (True, -1, "10", 3601, None):
+        r = client.post("/v1/classifier", json={"harmony_max_wait_s": invalid})
+        assert r.status_code == 400 and "harmony_max_wait_s" in r.text
+    assert len(sent) == 2
+    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
+    assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "80"
+    assert [row["harmony_max_wait_s"] for row in sent[-2:]] == [1.0, 0.96]
+    assert all(row["harmony_urgency"] == "background" for row in sent[-2:])
+
+
+def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monkeypatch):
+    """A busy real chat route must refuse before running an expired ranking."""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class LocalNode:
+        async def post(self, url, **kwargs):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app)) as client:
+                return await client.post(url, **kwargs)
+
+    async def shared():
+        return LocalNode()
+
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    held = srv._QUEUES.acquire("llm_serial", 1)
+    watchdog = threading.Timer(2, held.release)
+    watchdog.start()
+    try:
+        response = TestClient(srv.app).post("/v1/classifier", json={
+            "model": "local", "harmony_urgency": "background", "harmony_max_wait_s": 0,
+            "state": {"turn": "Build completed"},
+            "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
+                                     "criteria": {"a": "inspect build", "b": "inspect logs"}}},
+        })
+        assert response.status_code == 429, response.text
+        assert "wait_budget_exceeded" in response.text
+        assert not _Sleepy.seen
+        assert srv._QUEUES.status("llm_serial", 1)["waiting"] == 0
+    finally:
+        watchdog.cancel()
+        held.release()
