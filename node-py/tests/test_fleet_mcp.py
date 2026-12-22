@@ -20,7 +20,8 @@ def _unit(kind, vram_gb, attrs, resident=False, residency=2):
 
 VIEW = {"hosts": {
     "node_g": {"nodes": [_node("http://w:8188/livestack", "node_g/gpu0", [
-        _unit("flash_next", 21, {"class": "llm", "params_b": 125, "thinking": True}, resident=True)])]},
+        dict(_unit("flash_next", 21, {"class": "llm", "params_b": 125, "thinking": True}, resident=True),
+             busy=False, priority=110)])]},
     "leaky": {"nodes": [_node("http://l:8188/livestack", "leaky/gpu0", [
         _unit("flash_next", 19, {"class": "llm", "params_b": 125})], cap=32, free=31)]},
     "tower": {"nodes": [
@@ -220,3 +221,65 @@ def test_plan_for_resource_shaped_gpu_via_both_surfaces(client, monkeypatch, sha
         assert card["capacity_bytes"] == 24 * GIB
         assert card["free_bytes"] == (0 if shape == "full" else 23 * GIB)
         assert row["verdict"] == ("unknown" if shape == "full" else "fits_now")
+
+
+@pytest.mark.parametrize("case", [
+    "small", "busy", "loading", "spanning", "pinned", "higher_priority", "equal_priority",
+    "duplicate", "busy_replica", "older_measurement", "exclusive_busy", "exclusive_idle",
+    "sufficient", "exact", "one_byte_short", "no_state", "other_card",
+])
+def test_plan_eviction_requires_measured_room(client, monkeypatch, case):
+    # Replay the observed device sizes through both public interfaces. Synthetic
+    # duplicates and byte boundaries cannot be produced deterministically by a live GPU.
+    amount = {"small": 1.5, "spanning": 40.9, "duplicate": 10, "other_card": 10}.get(case, 18)
+    unit = dict(_unit("resident", amount, {"class": "embed"}, True), busy=case == "busy",
+                loading=case == "loading", priority=130)
+    if case == "no_state":
+        unit.pop("busy")
+    if case == "pinned":
+        unit["residency"] = 0
+    if case in ("higher_priority", "equal_priority"):
+        unit["priority"] = 30 if case == "higher_priority" else 110
+    card = "tower/gpu1"
+    free = 4.5 * GIB - int(case == "one_byte_short")
+    if case.startswith("exclusive"):
+        free = 23 * GIB
+        unit.update(priority=30, footprint={"vram_bytes": GIB}, busy=case == "exclusive_busy")
+    first = _node("http://t:8123/livestack", card, [unit], free=free / GIB)
+    nodes = [first]
+    if case in ("duplicate", "busy_replica", "older_measurement", "other_card"):
+        second = dict(unit, busy=case == "busy_replica")
+        if case == "other_card":
+            second["kind"] = "other"
+        nodes.append(_node("http://t:8124/livestack", "tower/gpu2" if case == "other_card" else card,
+                           [second], free=3 if case == "older_measurement" else 4.5))
+    if case == "sufficient":
+        first["units"].extend([dict(_unit("held", 0.5, {"class": "asr"}, True, 0), busy=False),
+                               dict(_unit("extra", 0.5, {"class": "embed"}, True), busy=False, priority=120)])
+    monkeypatch.setitem(VIEW["hosts"], "tower", {"nodes": nodes})
+    body = {"kind": "trial", "host": "tower", "device_id": card, "attributes": {"class": "llm"},
+            "footprint": {"vram_gb": 21.5}, "priority": 110, "exclusive_device": case.startswith("exclusive")}
+    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": body})
+    report = client.post("/fleet/units/plan", json=body).json()
+    assert json.loads(rpc["result"]["content"][0]["text"]) == report
+    row, = report["fit"]
+    warnings = " ".join(report["warnings"])
+    if case in ("sufficient", "exact", "exclusive_idle"):
+        assert row["verdict"] == "fits_after_eviction" and report["ok"]
+        assert "ONLY resident `resident`" in warnings
+        assert "held" not in warnings and "extra" not in warnings
+    else:
+        assert row["verdict"] == ("blocked_by_pins" if case == "pinned" else "insufficient_room")
+        assert "ONLY resident" not in warnings
+        assert not report["ok"]
+        if case == "small":
+            assert "1.5 GiB" in row["why"] and "4.5 GiB" in row["why"]
+
+
+def test_plan_schema_exposes_unit_priority(client):
+    tool, = (t for t in _rpc(client, "tools/list")["result"]["tools"] if t["name"] == "harmony_plan_unit")
+    assert tool["inputSchema"]["properties"]["priority"]["type"] == "integer"
+    bad = {"kind": "new", "host": "leaky", "attributes": {"class": "llm"},
+           "priority": False, "footprint": {"vram_gb": 8}}
+    report = client.post("/fleet/units/plan", json=bad).json()
+    assert not report["ok"] and "priority" in " ".join(report["errors"])

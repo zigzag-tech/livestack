@@ -83,6 +83,7 @@ def _units(view: Mapping) -> List[dict]:
                     "ram_bytes": int((u.get("footprint") or {}).get("ram_bytes") or 0),
                     "resident": bool(u.get("resident")), "busy": bool(u.get("busy")),
                     "residency": u.get("residency"), "priority": u.get("priority"),
+                    "idle": u.get("busy") is False and not u.get("loading") and node.get("state") == "fresh",
                     "device_capacity": _vram_bytes(mem.get("capacity")),
                     "device_free": _vram_bytes(mem.get("free")),
                 })
@@ -203,11 +204,57 @@ def match(view: Mapping, need: Any, *, extra_unit: Optional[dict] = None) -> dic
 
 # --------------------------------------------------------------------------- a proposed unit
 
+def _eviction_advice(residents: List[dict], cap: int, free: int, vram: int,
+                     priority: int, exclusive: bool) -> tuple:
+    """An upper bound on plausible single-card victims. Only the host can grant a load."""
+    by_kind: Dict[str, List[dict]] = {}
+    for u in residents:
+        by_kind.setdefault(u["kind"], []).append(u)
+    pins = [min(u["vram_bytes"] for u in group) for group in by_kind.values()
+            if any(u["residency"] == 0 for u in group)]
+    required = vram + DEVICE_SLACK_BYTES
+    if pins and (exclusive or required > cap - sum(pins)):
+        return "blocked_by_pins", "HARD_PIN units on this card leave too little room", []
+    if free >= required and not (exclusive and residents):
+        return "fits_now", f"{(free - vram) / GIB:.1f} GiB left beside today's residents", []
+    if not by_kind:
+        return "unknown", "too little free memory and no resident unit to evict", []
+
+    # A host can expose a resident via several peers. Do not sum reports of the
+    # same load or treat a pooled footprint larger than this card as local room.
+    candidates = []
+    for kind, group in by_kind.items():
+        if not kind or any(not u["idle"] or u["residency"] not in (1, 2)
+                           or not 0 < u["vram_bytes"] <= cap
+                           or (not exclusive and (type(u["priority"]) is not int
+                                                   or u["priority"] <= priority))
+                           for u in group):
+            continue
+        candidates.append(min(group, key=lambda u: u["vram_bytes"]))
+    if exclusive and len(candidates) != len(by_kind):
+        return "insufficient_room", "the whole device cannot be cleared of active or protected residents", []
+    candidates.sort(key=lambda u: (-(u["priority"] or 0) if not exclusive else 0,
+                                    -u["vram_bytes"], u["kind"]))
+    victims = []
+    reclaim = 0
+    for u in candidates:
+        victims.append(u)
+        reclaim += u["vram_bytes"]
+        if not exclusive and free + reclaim >= required:
+            break
+    if free + reclaim < required:
+        return ("insufficient_room",
+                f"{free / GIB:.1f} GiB free plus {reclaim / GIB:.1f} GiB eligible on this card "
+                f"is below {required / GIB:.1f} GiB including the margin", [])
+    names = ", ".join(f"{u['kind']} ({u['vram_bytes'] / GIB:.1f} GiB)" for u in victims)
+    return "fits_after_eviction", f"possible after evicting {names}, subject to host admission", victims
+
+
 def plan_unit(view: Mapping, proposal: Mapping) -> dict:
     """Judge a proposed unit against the live fleet before anyone writes config.
 
     proposal: {kind, host | device_id, attributes{class,...}, footprint{vram_bytes, ram_bytes},
-               exclusive_device?, residency?, caller_need?}
+               exclusive_device?, priority?, residency?, caller_need?}
     Returns blocking `errors`, advisory `warnings`, per-device `fit`, and what callers would match.
     """
     errors: List[str] = []
@@ -215,6 +262,10 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
     kind = str(proposal.get("kind") or "").strip()
     device_id = proposal.get("device_id")
     host = proposal.get("host") or _host_of(device_id)
+    priority = proposal.get("priority", 100)
+    if type(priority) is not int:
+        errors.append("`priority` must be an integer")
+        priority = 100
     attrs = dict(proposal.get("attributes") or {})
     fp = dict(proposal.get("footprint") or {})
     vram = int(float(fp.get("vram_bytes") or 0) or float(fp.get("vram_gb") or 0) * GIB)
@@ -257,35 +308,25 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         if device_id and dev != device_id:
             continue
         tenants = [u for u in host_units if u["device_id"] == dev]
-        cap = next((u["device_capacity"] for u in tenants if u["device_capacity"]), None)
-        free = next((u["device_free"] for u in tenants if u["device_free"] is not None), None)
+        cap = min((u["device_capacity"] for u in tenants if u["device_capacity"]), default=None)
+        free = min((u["device_free"] for u in tenants if u["device_free"] is not None), default=None)
         if cap is None:
             fit.append({"device_id": dev, "verdict": "unknown", "why": "node reports no device memory"})
             continue
         resident = [u for u in tenants if u["resident"]]
-        pinned = [u for u in tenants if u["residency"] == 0]
-        usable = cap - DEVICE_SLACK_BYTES
-        if vram > usable:
+        victims: List[dict] = []
+        if vram > cap - DEVICE_SLACK_BYTES:
             verdict, why = "never_fits", f"needs {vram / GIB:.1f} GiB, card has {cap / GIB:.1f} GiB"
         elif free is None or free > cap:
             verdict, why = "unknown", "node reports no usable free memory measurement"
-        elif vram <= free - DEVICE_SLACK_BYTES:
-            verdict, why = "fits_now", f"{(free - vram) / GIB:.1f} GiB left beside today's residents"
-        elif not resident:
-            verdict, why = "unknown", "too little free memory and no resident unit to evict"
-        elif vram <= usable - sum(u["vram_bytes"] for u in pinned):
-            verdict = "fits_after_eviction"
-            why = ("the planner must evict " + ", ".join(f"{u['kind']} ({u['vram_bytes'] / GIB:.1f} GiB)"
-                                                         for u in resident) + " to load it")
-            for u in resident:
-                elsewhere = [o for o in units if o["kind"] == u["kind"] and o["resident"]
-                             and o["device_id"] != dev]
-                if not elsewhere:
-                    warnings.append(f"loading on {dev} evicts the fleet's ONLY resident `{u['kind']}`: its "
-                                    "callers cold-load or wait while yours runs. Prefer another card, or agree "
-                                    "it with the unit's owner.")
         else:
-            verdict, why = "blocked_by_pins", "HARD_PIN units on this card leave too little room"
+            verdict, why, victims = _eviction_advice(resident, cap, free, vram, priority,
+                                                      bool(proposal.get("exclusive_device")))
+        for u in victims:
+            if not any(o["kind"] == u["kind"] and o["resident"] and o["device_id"] != dev for o in units):
+                warnings.append(f"loading on {dev} evicts the fleet's ONLY resident `{u['kind']}`: its "
+                                "callers cold-load or wait while yours runs. Prefer another card, or agree "
+                                "it with the unit's owner.")
         row = {"device_id": dev, "capacity_gib": round(cap / GIB, 1),
                "free_gib": None if free is None else round(free / GIB, 1),
                "tenants": [{"kind": u["kind"], "vram_gib": round(u["vram_bytes"] / GIB, 1),
@@ -298,6 +339,8 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         fit.append(row)
     if fit and all(r["verdict"] in ("never_fits", "blocked_by_pins") for r in fit):
         errors.append("it fits no card on this host: pick another host or a smaller quantization")
+    elif fit and all(r["verdict"] in ("never_fits", "blocked_by_pins", "insufficient_room") for r in fit):
+        errors.append("no card has enough eligible space right now. Check again after active work finishes")
     if ram:
         warnings.append(f"declares ram_bytes {ram / GIB:.1f} GiB of host RAM: check the host's free RAM "
                         "(the broker plans it against the host pool)")
@@ -368,6 +411,7 @@ TOOLS = [
          "device_id": {"type": "string", "description": "optional: one card, e.g. node-g/298bce32"},
          "attributes": {"type": "object", "description": "must include class; e.g. {class: imagegen, task: upscale}"},
          "footprint": {"type": "object", "description": "{vram_gb | vram_bytes, ram_gb | ram_bytes}"},
+         "priority": {"type": "integer", "default": 100, "description": "lower numbers take precedence"},
          "exclusive_device": {"type": "boolean"},
          "caller_need": {"type": "string", "description": "the require: string callers will send"}}}},
     {"name": "harmony_match_need",
