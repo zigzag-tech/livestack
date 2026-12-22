@@ -464,7 +464,9 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
     # None here made every such reading `unknown` (node-g 2026-10-18).
     proc = _procs.get(name)
     pid = proc.pid if proc is not None and proc.poll() is None else None
-    row = dict(_engine_for(spec).measure(spec, capture, pid, cmd) or {})
+    engine = _engine_for(spec)
+    row = dict(engine.measure(spec, capture, pid, cmd) or {})
+    engine.check_measurement(spec, row)
     if not row:
         return                          # this engine reports nothing at all
     composition = row.pop("composition", None)
@@ -593,6 +595,7 @@ def _load(name: str = "", device: "str | None" = None,
                 f"{name}: port {spec['port']} is already served by a "
                 f"{engine.name} this node did not start; refusing to load a second "
                 f"copy. Give each node on this host its own HARMONY_LLM_PORT_OFFSET.")
+        engine.check_placement(spec, DEVICE_ID_SELF, device)
         env = engine.env(spec, dict(os.environ))
         cmd = engine.argv(spec, budget)
         started = time.time()
@@ -631,6 +634,12 @@ def _load(name: str = "", device: "str | None" = None,
                     f"(rc={proc.returncode}); see `journalctl -u harmony-llm` "
                     f"for its stderr")
             if _vllm_up(name=name):
+                try:
+                    _record_measurement(name, spec, cmd, capture)
+                except Exception as exc:
+                    _free(name)
+                    _note_start_failure(name, str(exc)[:240])
+                    raise
                 load_s = time.time() - started
                 print(f"[harmony-llm] {engine.name} ready: {name} after {load_s:.1f}s",
                       flush=True)
@@ -640,7 +649,6 @@ def _load(name: str = "", device: "str | None" = None,
                 except OSError as exc:    # evidence, never a reason to fail a load
                     print(f"[harmony-llm] {name}: could not record load time: {exc}",
                           flush=True)
-                _record_measurement(name, spec, cmd, capture)
                 return proc
             time.sleep(2)
         _free(name)

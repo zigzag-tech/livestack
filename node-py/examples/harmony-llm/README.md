@@ -426,6 +426,27 @@ Historical passages in this file and in the archived OpenSpec changes that cite
 measurement narration to use a name that did not exist when it was measured makes
 the evidence harder to trust, not easier.
 
+### Native llama.cpp on Apple silicon
+
+The broker must grant the local `/mlx0` device. Use a Metal-enabled binary and
+one explicit `--device MTL0` in `extra_args`. The engine owns the loopback
+address, port, context, parallelism and full offload setting. Automatic fitting
+is disabled. Linux uses prlimit. Darwin uses a conservative tokenizer limit
+based on the 512 KiB worker stack, including for tools and classifier inputs.
+
+Set both `footprint_gb` and `ram_gb` to cover the working set. Check measured
+host availability and the host reserve in addition to device fit. The startup
+reader retains two placement flags. It must observe the Metal device and full
+layer offload. The server uses the larger of the owned process's resident set
+and its lifetime peak physical footprint from `proc_pid_rusage`. Missing
+placement, unavailable process evidence or a measurement beyond the declared
+bound stops the load and releases the child.
+
+Stage the unit as a trial. Check generic route exclusion, a real admitted
+response, classification, latency and memory under the intended concurrency
+before enabling general service. A catalog dry run supplies no inference
+evidence.
+
 ### One copy per host
 
 When several nodes on one box DO declare the same unit — which the split above

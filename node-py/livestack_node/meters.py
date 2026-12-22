@@ -453,6 +453,10 @@ def _read_host_mem() -> Optional[dict]:
         except Exception:
             pass
     elif sys.platform == "darwin":
+        from .darwin_memory import available_memory
+        available = available_memory(out.get("total_bytes", 0))
+        if available is not None:
+            out["available_bytes"] = available
         try:
             import ctypes
 

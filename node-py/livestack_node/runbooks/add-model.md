@@ -81,6 +81,12 @@ Choosing attributes:
   unless the owner agreed.
 - Host RAM matters for engine units (Strata pages experts from RAM): `ram_gb` is
   planned against the host pool.
+- On Apple silicon compare the unified working set against both the device
+  limit and current host availability after reserve. A device-only fit is
+  insufficient. Native llama.cpp needs `--device MTL0`, a broker grant for
+  the local `/mlx0` device, and `ram_gb` covering `footprint_gb`. Require
+  confirmed full offload and an owned-process measurement in the load
+  evidence. Keep an inconclusive trial out of general service.
 - GPU hosts and their roles: `~/.claude/docs/mesh.md` and `docs/mesh.md` in xc-setup.
 
 ## 4. Write it as tracked config, never only on the host
