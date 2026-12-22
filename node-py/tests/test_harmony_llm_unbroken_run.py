@@ -114,7 +114,8 @@ def test_a_degraded_admit_names_its_reason_instead_of_nothing_satisfies(srv, mon
 def test_a_degraded_admit_waits_on_a_satisfying_unit_this_node_already_started(srv, monkeypatch):
     from fastapi.testclient import TestClient
 
-    async def queue_admit(name, body, ctx):
+    async def queue_admit(name, body, ctx, request):
+        assert callable(request.is_disconnected)
         raise _Served(name)
 
     class _Served(Exception):

@@ -28,6 +28,7 @@ body byte has reached its caller. See openspec change harmony-regional-llm-routi
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -40,6 +41,46 @@ import httpx
 
 from livestack_node import placement
 from livestack_node.placement_default import problem_from_fleet
+
+class CallerGone(Exception):
+    """The transport reported that the request no longer has a reader."""
+
+
+async def while_connected(request, operation, discard):
+    """Wait only after consuming the request body and before streaming.
+
+    Uvicorn reports disconnect via receive. It need not cancel the request
+    task. Give the operation exclusive ownership of any result until it is
+    returned here, including a slot granted while checking the connection.
+    """
+    check = getattr(request, "is_disconnected", None)
+    if check is None:
+        return await operation
+    task = asyncio.ensure_future(operation)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=0.25)
+            if not done and await check():
+                raise CallerGone()
+    except BaseException:
+        task.cancel()
+        # A completed task ignores cancel(). Join before releasing any
+        # resource it won at the same instant the caller left.
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled() and task.exception() is None:
+            await discard(task.result())
+        raise
+    return task.result()
+
+
+async def discard_response(response):
+    await response.aclose()
+
+
+async def discard_routed(result):
+    # The router owns the shared client. Close just this HTTP stream.
+    await result[0].aclose()
+
 
 # Kinds whose units declare a `class` attribute, so "class=<kind>" is a real
 # default requirement. Anything else (speech: polyasr, polytts) ranks on kind alone.

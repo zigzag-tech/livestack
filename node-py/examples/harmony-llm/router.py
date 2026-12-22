@@ -638,7 +638,8 @@ async def proxy(path: str, request: Request):
     try:
         return await _route(path, request, raw, ctx)
     except HTTPException as e:
-        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", e.status_code, cause=_refusal_text(e.detail)))
+        outcome = "abandoned" if e.status_code == 499 else "refused"
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, outcome, e.status_code, cause=_refusal_text(e.detail)))
         raise
 
 
@@ -804,7 +805,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     timeout = httpx.Timeout(timeout_s)
     own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s)
     try:
-        resp, _ = await fr.send_routed(
+        send = fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,
             router_id=ROUTER_ID, request_id=ctx["request_id"], method=request.method,
             path=path, body=raw, headers=headers, params=dict(request.query_params),
@@ -814,8 +815,14 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
             retry_unavailable=speech, client=_upstream())
-    except BaseException as e:      # a caller that hung up cancels us here, too
+        if speech:
+            resp, _ = await send
+        else:
+            resp, _ = await fr.while_connected(request, send, fr.discard_routed)
+    except BaseException as e:
         OWN.end(own)
+        if isinstance(e, fr.CallerGone):
+            raise HTTPException(status_code=499, detail="the caller went away") from e
         if not isinstance(e, fr.RouteFailed):
             raise
         placement.record_outcome(rec["placement"]["problem_id"], target=None, success=False,

@@ -63,6 +63,8 @@ from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_o
 from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _as_seen_by   # noqa: E402
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
+                         CallerGone as _CallerGone, while_connected as _while_connected,
+                         discard_response as _discard_response, discard_routed as _discard_routed,
                          fleet_view as _fleet_view, mark_cold as _mark_cold,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
@@ -1103,7 +1105,11 @@ def _service_estimate(name, body):
     return None
 
 
-async def _queue_admit(name, body, ctx):
+async def _discard_slot(slot):
+    slot.release()
+
+
+async def _queue_admit(name, body, ctx, request=None):
     try:
         budget, urgency = _wait_budget(body), _urgency_of(body)
     except ValueError as e:
@@ -1112,9 +1118,14 @@ async def _queue_admit(name, body, ctx):
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
             budget = max(0.0, budget - broker_ms / 1000)
-        slot = await _QUEUES.acquire_async(name, _max_concurrent(name),
-                                         max_wait_s=budget, service_s=_service_estimate(name, body),
-                                         urgency=urgency)
+        queued_at = time.monotonic()
+        acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
+                                            service_s=_service_estimate(name, body), urgency=urgency)
+        slot = await _while_connected(request, acquisition, _discard_slot)
+    except _CallerGone as e:
+        ctx["unit"] = name
+        ctx["queue_ms"] = broker_ms + (time.monotonic() - queued_at) * 1000
+        raise HTTPException(status_code=499, detail="the caller went away while queued") from e
     except _QueueFull as e:
         raise HTTPException(status_code=429, detail=e.detail)
     ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms + broker_ms
@@ -1891,8 +1902,14 @@ async def classifier(request: Request):
         client = await _shared_client()
         if wait_s is not None:
             admission["harmony_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
-        response = await client.post(
-            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **admission}, headers=headers)
+        # Each classification calls chat over a new HTTP hop. Otherwise the
+        # queue sees this node's client as alive even after the reader leaves.
+        send = client.post(f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions",
+                           json={**body, **admission}, headers=headers)
+        try:
+            response = await _while_connected(request, send, _discard_response)
+        except _CallerGone as e:
+            raise HTTPException(status_code=499, detail="the caller went away during classification") from e
         if response.status_code == 429:
             # Chat already returns a FastAPI detail envelope. Wrapping its
             # serialized body in another detail string hid queue admission
@@ -1982,6 +1999,8 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
 
 
 def _outcome_for(status: int, detail: str = "") -> str:
+    if status == 499:
+        return "abandoned"
     if status == 503 and "nothing satisfies" in detail:
         return "unsatisfied"
     if status == 503 and detail.startswith("unreachable:"):
@@ -2281,10 +2300,6 @@ def _bound_output(path: str, parsed_body, body: bytes) -> bytes:
     return json.dumps(bounded).encode()
 
 
-class _CallerGone(Exception):
-    pass
-
-
 async def _caller_gone(request) -> bool:
     check = getattr(request, "is_disconnected", None)
     return bool(check and await check())
@@ -2324,18 +2339,7 @@ async def _prime_prefix(client, unit: str, path: str, body: bytes, mark, headers
 
 
 async def _send_while_caller_waits(client, req, request):
-    task = asyncio.ensure_future(client.send(req, stream=True))
-    while True:
-        done, _ = await asyncio.wait({task}, timeout=1.0)
-        if done:
-            return task.result()
-        if await _caller_gone(request):
-            task.cancel()
-            try:
-                await task
-            except BaseException:
-                pass
-            raise _CallerGone()
+    return await _while_connected(request, client.send(req, stream=True), _discard_response)
 
 
 def _and_derived(requirement: dict, derived: dict) -> dict:
@@ -2492,6 +2496,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # router chose for being warm. A cold-routed (or unmarked) request keeps
     # today's behaviour.
     routed_in = ctx.get("routed_in")
+    queue_reader = request if path in ("chat/completions", "completions") else None
     warm_only = routed_in is not None and routed_in.expect == "warm"
     if warm_only:
         cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
@@ -2506,7 +2511,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # A resident offer owns a bounded queue. Saturation is not stale
             # capability and must not trigger a cold replica elsewhere.
             unit = min(up, key=lambda n: _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"])
-            slot = await _queue_admit(unit, parsed_body, ctx)
+            slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         if stale:
             return _stale_response(ctx, stale)
         manager.units[unit].busy = True        # pinned against idle eviction while held
@@ -2969,7 +2974,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             print(f"[harmony-llm] refused for {unit}: {_why[:160]}", flush=True)
             raise HTTPException(status_code=400, detail=_why)
     if not fleet_target and not warm_only:
-        _slot = await _queue_admit(unit, parsed_body, ctx)
+        _slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         # How many requests this unit is running, this one included: a batched
         # engine decodes each stream slower, and the speed evidence must say which.
         try:
@@ -3104,12 +3109,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         attempts: list = []
         ctx["fleet_route"]["attempts"] = attempts
 
-        def _rechoose(tried, _view=view):
-            tgt, rec = _fleet_choose(_view, route_require, prefer, SELF_BASE,
-                                     expected_tokens=_expected_tokens(parsed_body),
-                                     regions=regions, exclude=tried, **route_kind)
-            return tgt, (rec.get("expect") or "cold")
-
         ctx["sent_at"] = time.time()
         # A need no unit HERE meets has nowhere else to go: if every target
         # refused before a byte reached the caller (a node restarting refuses
@@ -3123,38 +3122,49 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         except ValueError:
             retry_budget = 0.0
         route_from = time.time()
-        while True:
-            try:
-                resp, client = await _send_routed(
-                    first=(fleet_target, fleet_expect), rechoose=_rechoose,
-                    router_id=HOST_ID, request_id=ctx["request_id"],
-                    method=request.method, path=path, body=body, headers=headers,
-                    params=dict(request.query_params), timeout=timeout, attempts=attempts,
-                    on_stale=lambda t: _mark_cold(FLEET_URL, t))
-                break
-            except _RouteFailed as e:
-                if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
-                    _busy.release()
-                    _release_slot(ctx)
-                    raise HTTPException(status_code=e.status,
-                                        detail={"error": "route_failed", "attempts": e.attempts})
-                await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
-                polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
-                live = polled if polled is not None else view
+        # This facade owns the upstream pool for one forwarded call. Stop
+        # its retries too if the reader leaves between attempts.
+        client = httpx.AsyncClient(timeout=timeout)
+
+        async def forward(target, expect, live):
+            def rechoose(tried):
                 tgt, rec = _fleet_choose(live, route_require, prefer, SELF_BASE,
                                          expected_tokens=_expected_tokens(parsed_body),
-                                         regions=regions, **route_kind)
-                if tgt:
-                    # The node the view still calls warm may have just come back
-                    # cold: send it cold so its own admission may load.
-                    fleet_target, fleet_expect = tgt, "cold"
-                    view = live
+                                         regions=regions, exclude=tried, **route_kind)
+                return tgt, (rec.get("expect") or "cold")
 
-                    def _rechoose(tried, _view=live):
-                        t2, r2 = _fleet_choose(_view, route_require, prefer, SELF_BASE,
-                                               expected_tokens=_expected_tokens(parsed_body),
-                                               regions=regions, exclude=tried, **route_kind)
-                        return t2, (r2.get("expect") or "cold")
+            while True:
+                try:
+                    return await _send_routed(
+                        first=(target, expect), rechoose=rechoose,
+                        router_id=HOST_ID, request_id=ctx["request_id"],
+                        method=request.method, path=path, body=body, headers=headers,
+                        params=dict(request.query_params), timeout=timeout, attempts=attempts,
+                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client)
+                except _RouteFailed as e:
+                    if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
+                        raise HTTPException(status_code=e.status,
+                                            detail={"error": "route_failed", "attempts": e.attempts})
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    latest = polled if polled is not None else live
+                    tgt, _ = _fleet_choose(latest, route_require, prefer, SELF_BASE,
+                                           expected_tokens=_expected_tokens(parsed_body),
+                                           regions=regions, **route_kind)
+                    if tgt:
+                        # A restarted node may no longer hold its resident unit.
+                        target, expect, live = tgt, "cold", latest
+
+        try:
+            resp, _ = await _while_connected(
+                queue_reader, forward(fleet_target, fleet_expect, view), _discard_routed)
+        except BaseException as e:
+            _busy.release()
+            _release_slot(ctx)
+            await client.aclose()
+            if isinstance(e, _CallerGone):
+                raise HTTPException(status_code=499, detail="the caller went away during forwarding") from e
+            raise
     else:
         client = httpx.AsyncClient(timeout=timeout)
         try:
@@ -3168,10 +3178,17 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     raise _CallerGone()
             ctx["sent_at"] = time.time()          # first-token time starts here, not at the queue
             resp = await _send_while_caller_waits(client, req, request)
-        except _CallerGone:
-            await client.aclose()
+        except asyncio.CancelledError:
+            # Parent cancellation is not translated to a reader refusal.
+            # The active request has stopped, so return all capacity.
             _busy.release()
             _release_slot(ctx)
+            await client.aclose()
+            raise
+        except _CallerGone:
+            _busy.release()
+            _release_slot(ctx)
+            await client.aclose()
             print(f"[harmony-llm] {ctx.get('request_id')}: the caller went away; not served", flush=True)
             raise HTTPException(status_code=499, detail="the caller went away")
         except Exception as e:
