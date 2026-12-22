@@ -17,6 +17,8 @@ Busy is refused. Unreadable is refused too (never "probably idle"). Idle must ho
 race with a request arriving in between. `--wait-s` waits, bounded, for idle.
 
 `--broker URL` restarts the HOST BROKER (livestack-hostd) instead, through Harmony's drain:
+First establish the local services systemd will stop with this broker and wait for
+those facades to be idle. Verify them again after draining and after restarting.
 `POST /harmony/drain` fences new admissions (callers are told to ask again), the
 admissions already waiting inside the broker finish, and only a `drained` broker is
 restarted. A broker that predates the drain endpoint is waited on until
@@ -35,7 +37,9 @@ Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart faile
 """
 import argparse
 import json
+import re
 import shlex
+import urllib.parse
 import subprocess
 import sys
 import time
@@ -51,15 +55,22 @@ def _get(base: str, path: str, timeout: float) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def activity(base: str, timeout: float = 5.0) -> "list[str]":
+def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[str]":
     """What is in flight on the node, as reasons; [] means idle. Raises if unreadable."""
     busy = []
     load = (_get(base, "/livestack/capability", timeout).get("load") or {})
     if load.get("in_flight_source") != "server":
         raise RuntimeError(f"capability load is not the server's own count: {load!r}")
+    if strict and (type(load.get("in_flight")) is not int or load["in_flight"] < 0):
+        raise RuntimeError("missing or invalid request count")
     if int(load.get("in_flight") or 0) > 0:
         busy.append(f"{load['in_flight']} request(s) in flight through the facade")
-    for u in _get(base, "/livestack/residence", timeout).get("units") or []:
+    units = _get(base, "/livestack/residence", timeout).get("units")
+    if strict and (not isinstance(units, list) or not units):
+        raise RuntimeError("missing residence records")
+    for u in units or []:
+        if strict and u.get("loading"):
+            busy.append(f"{u.get('kind')}: loading")
         q = u.get("queue")
         if not isinstance(q, dict) and isinstance(u.get("busy"), bool):
             # A process-node facade reports a unit `busy` (its worker is serving) rather than
@@ -69,9 +80,14 @@ def activity(base: str, timeout: float = 5.0) -> "list[str]":
             continue
         if not isinstance(q, dict):
             raise RuntimeError(f"unit {u.get('kind')!r} reports no queue")
+        if strict and any(type(q.get(k)) is not int or q[k] < 0 for k in ("in_flight", "waiting")):
+            raise RuntimeError("missing or invalid queue activity")
         if int(q.get("in_flight") or 0) or int(q.get("waiting") or 0):
             busy.append(f"{u.get('kind')}: {q.get('in_flight')} in flight, {q.get('waiting')} waiting")
-    for name, u in (_get(base, "/health", timeout).get("units") or {}).items():
+    health = _get(base, "/health", timeout)
+    if strict and health.get("status") != "ok":
+        raise RuntimeError("facade health is not ok")
+    for name, u in (health.get("units") or {}).items():
         if u.get("loading"):
             busy.append(f"{name}: loading")
     return busy
@@ -91,7 +107,7 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
     token = uuid.uuid4().hex[:8]
     body = {**body, "reason": f"{body.get('reason') or 'safe-restart'} [{token}]"}
     try:
-        return _post(broker, "/harmony/drain", body, timeout)
+        rec = _post(broker, "/harmony/drain", body, timeout)
     except urllib.error.HTTPError:
         raise
     except (OSError, ValueError) as first:
@@ -108,6 +124,11 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
                 pass
             time.sleep(5.0)
         raise first
+    # hostd returns a matching existing drain instead of creating another.
+    # Never activate or cancel a broker fence that belongs to someone else.
+    if body.get("scope") == "broker" and rec.get("reason") != body["reason"]:
+        raise RuntimeError("broker drain already held by another caller")
+    return rec
 
 
 def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tuple[bool, str]":
@@ -197,6 +218,9 @@ def main(argv=None) -> int:
                          "action restart); needs --node-url. The broker reports done/failed.")
     a = ap.parse_args(argv)
     if a.broker:
+        if not all(0 <= v <= MAX_WAIT_S for v in (a.wait_s, a.quiet_s, a.poll_s, a.ready_timeout_s)):
+            print("safe-restart: invalid broker time bounds", file=sys.stderr)
+            return 2
         return restart_broker(a)
     if a.broker_acts:
         return restart_by_broker(a)
@@ -328,31 +352,185 @@ def restart_by_broker(a) -> int:
     return 2
 
 
-def restart_broker(a) -> int:
-    if a.check:
-        n = _get(a.broker, "/harmony/admissions", 10.0) if _has_admissions(a.broker) else {}
-        print(f"safe-restart: broker admissions {n}")
-        return 0
-    ok, why = drain_broker(a.broker, a.wait_s, a.poll_s, "safe-restart")
-    if not ok:
-        print(f"safe-restart: REFUSED, {why}", file=sys.stderr)
-        return 3
-    cmd = shlex.split(a.restart_cmd) if a.restart_cmd else ["sudo", "-n", "systemctl", "restart",
-                                                            "livestack-hostd"]
-    print(f"safe-restart: broker drained{' (' + why + ')' if why else ''}; running {' '.join(cmd)}",
-          flush=True)
-    started = time.monotonic()
-    if subprocess.run(cmd).returncode != 0:
-        print("safe-restart: restart command FAILED", file=sys.stderr)
-        return 2
-    while time.monotonic() - started < a.ready_timeout_s:
+_HOSTD = "livestack-hostd.service"
+_STOP_EDGES = ("RequiredBy", "BoundBy", "ConsistsOf", "PropagatesStopTo")
+_MAX_LINKED = 8
+
+
+def _service_info(names):
+    fields = ("Id", "MainPID", "ActiveState", *_STOP_EDGES)
+    raw = subprocess.check_output(
+        ["systemctl", "show", "--property=" + ",".join(fields), "--", *sorted(names)],
+        text=True, timeout=5)
+    rows = {}
+    for block in raw.strip().split("\n\n"):
+        row = dict(line.split("=", 1) for line in block.splitlines())
+        if set(row) != set(fields):
+            raise RuntimeError("incomplete service manager evidence")
+        rows[row["Id"]] = row
+    if set(rows) != set(names):
+        raise RuntimeError("unresolved service dependency")
+    return rows
+
+
+def _dependent_services():
+    """List the active services a broker restart also stops, including indirect ones."""
+    pending, seen, active = {_HOSTD}, set(), {}
+    while pending:
+        if len(seen | pending) > _MAX_LINKED + 1:
+            raise RuntimeError("restart dependency graph exceeds the service bound")
+        if any(not name.endswith(".service") or name.startswith("-") for name in pending):
+            raise RuntimeError("unrecognized restart dependency")
+        facts = _service_info(pending)
+        seen.update(pending)
+        pending = set()
+        for name, row in facts.items():
+            if row["ActiveState"] == "inactive" and name != _HOSTD:
+                continue
+            if row["ActiveState"] != "active" or int(row["MainPID"]) <= 1:
+                raise RuntimeError(f"cannot establish main process for {name}")
+            if name != _HOSTD:
+                active[name] = int(row["MainPID"])
+            for edge in _STOP_EDGES:
+                pending.update(set(row.get(edge, "").split()) - seen)
+    return active
+
+
+def _local_ports():
+    # A port number alone is not a service identity. Shared sockets or a
+    # hidden owner must not allow an unrelated process to vouch for a facade.
+    raw = subprocess.check_output(["ss", "-Hltpn"], text=True, timeout=5)
+    table = {}
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] != "LISTEN":
+            continue
+        address, _, port = fields[3].rpartition(":")
+        if address in ("0.0.0.0", "127.0.0.1", "*", "[::]") and port.isdecimal():
+            owners = {int(pid) for pid in re.findall(r"\bpid=(\d+)", line)}
+            table.setdefault(int(port), set()).update(owners or {None})
+    return table
+
+
+def _dependencies(broker):
+    services = _dependent_services()
+    if not services:
+        return {}
+    # The peer catalog is a source of port numbers only. Probe loopback and
+    # require a single listening socket owned by this service's MainPID.
+    registered = set()
+    for peer in _get(broker, "/peers", 5)["peers"]:
+        url = urllib.parse.urlsplit(peer["peer"])
+        if url.scheme == "http" and url.path.rstrip("/") == "/livestack" and url.port:
+            registered.add(url.port)
+    owners = _local_ports()
+    result = {}
+    for name, pid in services.items():
+        ports = [p for p in registered if owners.get(p) == {pid}]
+        if len(ports) != 1:
+            raise RuntimeError(f"no unique registered local listener for {name}")
+        result[name] = (pid, f"http://127.0.0.1:{ports[0]}")
+    return result
+
+
+def _dependent_activity(deps):
+    busy = []
+    for name, (_, url) in deps.items():
         try:
-            _get(a.broker, "/harmony/admissions", 3.0)
-            print(f"safe-restart: broker restarted; answering after {time.monotonic() - started:.0f}s")
+            busy.extend(f"{name}: {why}" for why in activity(url, timeout=3, strict=True))
+        except Exception as e:
+            raise RuntimeError(f"{name} activity unreadable: {e}") from e
+    return busy
+
+
+def _cancel_broker_drain(broker, drain):
+    req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{drain}?outcome=cancelled",
+                                 method="DELETE")
+    urllib.request.urlopen(req, timeout=10).read()
+
+
+def _idle_dependencies(a, deadline):
+    deps = _dependencies(a.broker)
+    if not deps:
+        return {}
+    quiet = None
+    while True:
+        busy = _dependent_activity(deps)
+        now = time.monotonic()
+        if busy:
+            quiet = None
+            if now >= deadline:
+                raise BlockingIOError("; ".join(busy))
+        else:
+            quiet = quiet if quiet is not None else now
+            if now - quiet >= a.quiet_s:
+                print(f"safe-restart: idle dependents: {', '.join(sorted(deps))}", flush=True)
+                return deps
+        if now >= deadline + a.quiet_s:
+            raise BlockingIOError("dependent idle interval did not complete")
+        time.sleep(min(a.poll_s, max(.01, deadline + a.quiet_s - now)))
+        if _dependencies(a.broker) != deps:
+            raise RuntimeError("restart dependencies changed during idle check")
+
+
+def restart_broker(a) -> int:
+    deadline = time.monotonic() + a.wait_s
+    try:
+        deps = _idle_dependencies(a, deadline)
+        if a.check:
+            n = _get(a.broker, "/harmony/admissions", 10.0)
+            print(f"safe-restart: broker admissions {n}")
             return 0
-        except Exception:
-            time.sleep(1.0)
-    print("safe-restart: broker restarted but did not answer", file=sys.stderr)
+        ok, why = drain_broker(a.broker, max(0.0, deadline - time.monotonic()), a.poll_s, "safe-restart")
+        if not ok:
+            raise BlockingIOError(why)
+        if deps and not why:
+            raise RuntimeError("linked services require a named broker drain")
+        acted = False
+        try:
+            if _dependencies(a.broker) != deps:
+                raise RuntimeError("restart dependencies changed during broker drain")
+            busy = _dependent_activity(deps)
+            if busy:
+                raise BlockingIOError("; ".join(busy))
+            if why:
+                state = _get(a.broker, f"/harmony/drain/{why}", 5)
+                if state["state"] != "drained" or state["drain_id"] != why:
+                    raise RuntimeError("broker drain is no longer held")
+            cmd = shlex.split(a.restart_cmd) if a.restart_cmd else [
+                "sudo", "-n", "systemctl", "restart", "livestack-hostd"]
+            print(f"safe-restart: broker drained{' (' + why + ')' if why else ''}; "
+                  f"running {' '.join(cmd)}", flush=True)
+            if subprocess.run(cmd).returncode != 0:
+                raise RuntimeError("restart command FAILED")
+            acted = True
+        finally:
+            if why and not acted:
+                _cancel_broker_drain(a.broker, why)
+    except BlockingIOError as e:
+        print(f"safe-restart: REFUSED, busy: {e}", file=sys.stderr)
+        return 3
+    except Exception as e:
+        print(f"safe-restart: REFUSED, {e}", file=sys.stderr)
+        return 2
+
+    deadline = time.monotonic() + a.ready_timeout_s
+    error = "no readiness sample"
+    while time.monotonic() < deadline:
+        try:
+            status = _get(a.broker, "/harmony/admissions", 3.0)
+            if why and why in status["drains"]:
+                raise RuntimeError("broker drain still held")
+            current = _dependencies(a.broker)
+            if {k: v[1] for k, v in current.items()} != {k: v[1] for k, v in deps.items()}:
+                raise RuntimeError("dependent services have not returned")
+            _dependent_activity(current)  # New work after handover is allowed.
+            print("safe-restart: broker and dependent services answering")
+            return 0
+        except Exception as e:
+            error = str(e)
+            time.sleep(max(0, min(1.0, deadline - time.monotonic())))
+    print(f"safe-restart: readiness check failed: {error}", file=sys.stderr)
     return 2
 
 

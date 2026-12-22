@@ -762,6 +762,18 @@ moment (its restart). Why: a hostd restart dropped an admission waiting inside i
 FLUX painting's round 3 got "Harmony admission unavailable". In-flight loads survive the
 restart (the ledger adopts them).
 
+A service manager may also stop linked services when it restarts the broker.
+On December 22 the broker on zz-joe reported zero admissions while its
+speech recognition facade was still working. A restart propagated to both
+speech services and the recognition service exceeded its stop deadline.
+Use `--broker http://127.0.0.1:8799 --check` on the broker host to check
+the whole scope. The guard resolves the local systemd reverse dependencies
+and requires a registered listener owned by each active service. It waits
+for them to be idle before draining and checks again before restart. An
+unidentified service or shared socket blocks handover. The guard verifies
+health after activation. A request can still arrive between the last check
+and service manager dispatch.
+
 Scopes, durability and owners (2026-12-03, `drains.py`). `POST /harmony/drain {scope,
 target, reason, deadline_s, owner}`: scope `broker` (every admission), `unit` (target: a
 kind) or `node` (target: its URL; fences the kinds the catalog says it serves). A card
