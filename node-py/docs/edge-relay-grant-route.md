@@ -34,3 +34,15 @@ the file; no restart).
 source publisher validates the URL against the authority's own address and refused every grant for ~30 minutes. The authority
 now refuses to start with a global `public_base_url` and more than one `upload_grants` principal
 (`check_grant_origins`); put `upload_base_url` on the one principal that needs a public address instead.
+
+## Uploads through a staging relay are kept (2026-12-22)
+
+With `stage_dir` set, the relay keeps a copy of every whole-object upload it forwards (a grant PUT, or an edge-keyed
+`PUT /v1/workloads/objects/<digest>`; never a resumable `/upload` chunk). It writes the bytes as they pass and keeps
+the copy only when the authority answered 2xx and the bytes hash to the digest in the path. A later download through
+the relay, the worker's first, unranged GET included, is then served from that copy after the usual 1-byte
+authorization probe, so the object crosses the lossy leg once instead of twice. The copy counts against the stage
+bounds (`max_object_bytes`, `max_bytes`, `max_count`, `max_age_seconds`); a failure to write it is an `ERROR` line
+`edge upload copy NOT kept` and never affects the upload. Why: a 137 MB benchday source archive uploaded from China was
+pulled back by the China-side Windows worker 15 minutes later in 656 s (0.2 MB/s). `max_age_seconds` (default 900)
+decides how long a queued job can wait and still find its input on this side; zz-lh-relay sets 3600.
