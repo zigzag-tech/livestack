@@ -18,6 +18,8 @@ import heapq
 import threading
 import time
 
+from unit_queue import occupied_until
+
 # An entry is dropped this long after it was due to end, so a caller that vanished
 # between our send and our answer can never hold a phantom slot.
 GRACE_S = 30.0
@@ -112,7 +114,8 @@ def _corrected(node: dict, delta: int, mine: "list[dict]", now: float) -> dict:
             lanes = [now + mean] * min(others, cap) + [0.0] * max(0, cap - others)
             heapq.heapify(lanes)
             for p, r in sorted(zip(price, mine), key=lambda x: x[1]["start"]):
-                heapq.heapreplace(lanes, max(lanes[0], r["start"]) + p)
+                start = max(lanes[0], r["start"])
+                heapq.heapreplace(lanes, occupied_until(now, start, start + p))
             wait = max(0.0, lanes[0] - now)
         else:                   # it was full already: the line got longer, or shorter
             wait = max(0.0, (q.get("estimated_wait_s") or 0.0) + delta * mean / cap)

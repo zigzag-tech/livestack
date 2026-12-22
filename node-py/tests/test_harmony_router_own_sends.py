@@ -190,6 +190,76 @@ def test_a_burst_does_not_queue_on_one_server_while_another_is_free(router, monk
         n.srv.shutdown()
 
 
+def test_running_sends_past_their_estimate_still_occupy_the_sample():
+    c = _Clock()
+    own, sample = OwnSends(c), _view(_row(at=100))
+    c.now = 101
+    active = [own.begin(T, 200, 300) for _ in range(2)]
+    c.now += 80
+    assert _queue(own.correct(sample)) == (2, 0, 40)
+    assert _queue(sample) == (0, 0, 0)
+    # Queued work receives its forecast from the slot it can start on.
+    waiting = own.begin(T, 200, 300)
+    assert _queue(own.correct(sample)) == (2, 1, 40)
+    own.end(waiting)
+    own.end(active.pop())
+    assert _queue(own.correct(sample)) == (1, 0, 0)
+    own.end(active.pop())
+    assert _queue(own.correct(sample)) == (0, 0, 0)
+
+
+def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(router, monkeypatch):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    fast, free = _SlowNode(), _SlowNode()
+    fast.hold.set()
+    free.hold.set()
+    q = UnitQueue("u", 2)
+    slots = [q.acquire(service_s=11) for _ in range(2)]
+    for slot in slots:
+        slot.started -= 90
+        slot.expected_end -= 90
+    try:
+        a = _row(fast.base, at=time.time(), in_flight=2)
+        b = _row(free.base, at=time.time())
+        for node, rate in ((a, 18.16), (b, 8.27)):
+            node["inventory"]["units"]["u"]["llm"]["decode_tok_s"].update(
+                value=rate, model_revision="measured:test")
+        a["inventory"]["units"]["u"]["queue"] = q.status()
+        view = _view(a, b)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: view)
+        log = _Rows()
+        monkeypatch.setattr(router, "ROUTES", log)
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", OwnSends())
+        body = {"model": "require:class=llm", "messages": [{"role": "user", "content": "check"}],
+                "harmony_urgency": "interactive", "harmony_max_wait_s": 30, "max_tokens": 200}
+        with TestClient(router.app) as client:
+            def route():
+                res = client.post("/v1/chat/completions", json=body)
+                assert res.status_code == 200, res.text
+                return [t["finish_s"] for t in log.rows[-1]["fleet_route"]["targets"]]
+
+            assert route() == pytest.approx([24.2, 56.0], abs=0.9)
+            assert (fast.got, free.got) == (0, 1)
+            slots[0].release()
+            a["load"]["in_flight"] = 1
+            a["inventory"]["units"]["u"]["queue"] = q.status()
+            # Flip occupancy as well. Comparisons are priced only while
+            # some eligible worker is saturated or speed was requested.
+            b["load"]["in_flight"] = 2
+            b["inventory"]["units"]["u"]["queue"].update(in_flight=2, estimated_wait_s=2)
+            assert route() == pytest.approx([11.0, 26.2], abs=0.9)
+            assert (fast.got, free.got) == (1, 1)
+    finally:
+        for slot in slots:
+            slot.release()
+        for peer in (fast, free):
+            peer.srv.shutdown()
+            peer.srv.server_close()
+
+
 def test_classifier_is_priced_per_question_when_the_faster_server_is_full(router, monkeypatch):  # noqa: F811
     """One decision can use an idle slot sooner. A long answer benefits from the fast decoder."""
     from fastapi.testclient import TestClient

@@ -2558,8 +2558,12 @@ counts, sample count, estimate source, and `approximate: true`. The dry run also
 shows `request_service_s`, the caller's budget and whether the offer fits it.
 When measured decode speed exists, output-token bounds and measured first-token
 latency predict each incoming request's service time. The queue simulates the
-batch slots using active expected finish times and earlier FIFO claims. Actual
-elapsed service time updates an EWMA; with no observations it explicitly says
+batch slots using active expected finish times and earlier FIFO claims. When a
+busy slot overruns its forecast, the queue and the router's recent-send
+correction estimate remaining service as half the elapsed time, bounded
+between 1 ms and 60 s. Release immediately removes the charge. Unstarted jobs
+still use their requested service estimates. Actual elapsed service time
+updates an EWMA. With no observations it explicitly says
 `bootstrap_60s`. Estimates can be wrong (prompt size, cache hits and batching
 matter); the actual queue deadline is enforced independently. `finish_estimate`
 adds the advertised wait to cold-load + first-token + decode time. Proxy read

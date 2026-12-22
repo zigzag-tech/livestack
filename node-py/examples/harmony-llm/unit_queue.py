@@ -5,7 +5,7 @@ never takes a multi-slot unit's last free slot, so someone waiting for an answer
 does not queue behind a batch; after BACKGROUND_PATIENCE_S it counts as normal,
 so a busy unit delays it but cannot starve it.
 
-Estimates are approximate: active work retains its predicted completion time;
+Estimates are approximate: overdue work retains a bounded occupancy estimate;
 queued work is placed on the earliest available batch slot. Actual elapsed
 service times update an EWMA, used explicitly as a bootstrap when no token-rate
 measurement exists. A deadline is enforced even if that estimate proves wrong.
@@ -100,6 +100,19 @@ class _Ticket:
         return URGENCIES[self.urgency]
 
 
+def occupied_until(now: float, started: float, expected_end: float) -> float:
+    """Forecast an occupied slot. Only its actual release makes it free.
+
+    At a missed estimate, half the observed elapsed time reduced residual
+    error for short and long workers in chronological service probes.
+    Cap it at one bootstrap interval. A queued job with a future start
+    still contributes only its declared service time.
+    """
+    if expected_end > now:
+        return expected_end
+    return now + min(60.0, max(0.001, (now - started) / 2))
+
+
 class Slot:
     def __init__(self, queue: "UnitQueue", queue_ms: float, service_s: float = 60.0):
         self._queue = queue
@@ -136,7 +149,7 @@ class UnitQueue:
         return [t for t in self._tickets if t.rank(now) <= rank]
 
     def _estimate(self, now: float, rank: int = URGENCIES["normal"]) -> float:
-        lanes = [max(now, s.expected_end) for s in self._active]
+        lanes = [occupied_until(now, s.started, s.expected_end) for s in self._active]
         lanes += [now] * (self.max_concurrent - len(lanes))
         heapq.heapify(lanes)
 

@@ -24,6 +24,33 @@ HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "serve
 
 # -- the queue itself --------------------------------------------------------
 
+def test_an_overdue_request_still_occupies_its_real_slot():
+    # Move the slot's clock origin instead of blocking a test engine for
+    # minutes. Admission, urgency, the estimates and the release are real.
+    q = UnitQueue("u", 2)
+    overdue = q.acquire(service_s=10)
+    overdue.started -= 180
+    overdue.expected_end -= 180
+    status = q.status()
+    assert status["estimated_interactive_wait_s"] == 0
+    assert status["estimated_background_wait_s"] == pytest.approx(60, abs=0.1)
+    other = q.acquire(service_s=10, urgency="interactive")
+    assert 9 <= q.status()["estimated_wait_s"] <= 10
+    other.started -= 80
+    other.expected_end -= 80
+    status = q.status()
+    assert status["estimated_interactive_wait_s"] == pytest.approx(40, abs=1)
+    assert status["estimated_wait_s"] == status["estimated_interactive_wait_s"]
+    with pytest.raises(QueueFull) as exc:
+        q.acquire(max_wait_s=0.1, urgency="interactive")
+    assert exc.value.detail["error"] == "wait_budget_exceeded"
+    assert exc.value.detail["estimated_wait_s"] == pytest.approx(40, abs=1)
+    other.release()
+    assert q.status()["estimated_interactive_wait_s"] == 0
+    overdue.release()
+    assert q.status()["estimated_background_wait_s"] == 0
+
+
 def test_immediate_slots_share_capacity_and_release_idempotently():
     q = Queues()
     first = q.try_acquire("llm", 1)
@@ -379,6 +406,7 @@ def test_background_routing_sees_a_full_unit_where_others_see_room(srv):
 class _Sleepy(BaseHTTPRequestHandler):
     delay = 0.25
     seen = []
+    first_gate = None
 
     def log_message(self, *a):
         pass
@@ -391,6 +419,8 @@ class _Sleepy(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         _Sleepy.seen.append(body)
+        if _Sleepy.first_gate is not None and len(_Sleepy.seen) == 1:
+            assert _Sleepy.first_gate.wait(6), "the test did not release request one"
         time.sleep(_Sleepy.delay)            # an engine at work
         out = json.dumps({"model": body.get("model"),
                           "choices": [{"message": {"content": "4"}}],
@@ -446,9 +476,11 @@ def upstream(srv, monkeypatch):
     httpd.shutdown()
 
 
-def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
+def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
     from fastapi.testclient import TestClient
     results, told = {}, []
+    gate = threading.Event()
+    monkeypatch.setattr(_Sleepy, "first_gate", gate)
 
     def call(i):
         client = TestClient(srv.app)
@@ -460,8 +492,17 @@ def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
     ts = [threading.Thread(target=call, args=(i,)) for i in range(2)]
     for t in ts:
         t.start()
-    for t in ts:
-        t.join(10)
+    # Client startup can consume the entire simulated service time under
+    # load. Start that time only once a real second request is waiting.
+    try:
+        deadline = time.monotonic() + 5
+        while srv._UNITS["llm_serial"].extra_report()["queue"]["waiting"] != 1:
+            assert time.monotonic() < deadline, "did not observe a queued request"
+            time.sleep(0.01)
+    finally:
+        gate.set()
+        for t in ts:
+            t.join(10)
     assert results == {0: 200, 1: 200}
     assert len(_Sleepy.seen) == 2
     srv.DEMAND.flush()
