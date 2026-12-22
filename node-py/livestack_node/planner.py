@@ -1276,6 +1276,15 @@ def _residency_floor_blocker(world: _World, device_id: str, need: Res,
 ARRIVAL_WINDOW_S = 300.0
 
 
+def _pressure_active(world: _World, arrival: Placement) -> bool:
+    """One split process leaves all its cards together. Require idle evidence on each."""
+    for device in arrival.span or (arrival.device_id,):
+        placement = world.resident.get(device, {}).get(arrival.kind)
+        if placement is None or placement.busy or placement.leases > 0 or placement.loading:
+            return True
+    return False
+
+
 def _recent_arrival(world: _World, device_id: str, now: float, pol: PlannerPolicy) -> Optional[Placement]:
     """The resident unit that arrived last on ``device_id``, if it arrived within
     ARRIVAL_WINDOW_S and other units were there before it: the load that pushed the card
@@ -1813,6 +1822,12 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         while any(v < -_EPS for v in W.free(d.id).values()) and guard < 64:
             guard += 1
             if arrival is not None and arrival.kind in W.resident[d.id]:
+                # Eviction precedes all loads on this host. A busy peer
+                # refuses it, blocking even requests for an unrelated card.
+                # Leave this card charged until its arrival is idle. Never
+                # transfer an active arrival's deficit to an older neighbour.
+                if _pressure_active(W, arrival):
+                    break
                 if world.now - arrival.loaded_at < world.units[arrival.kind].min_residency_s:
                     break    # anti-thrash: inside its floor nothing is shed, the others least of all
                 deficit = -min(W.free(d.id).values())
