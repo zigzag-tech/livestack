@@ -186,8 +186,11 @@ class WorkloadWorker:
             raise WorkloadError('transfer timeout must be between control timeout and one hour')
         # Bulk object PUT/GET may cross regions or wait for a configured mirror.
         # Keep that budget separate so control requests still fail fast.
-        transfer_client = WorkloadClient(config['authority'], config['token'], timeout=transfer_timeout,
-                                         edge_key=config.get('edge_key'))
+        # `object_authority` (optional) is the same authority by another URL for object bulk:
+        # with meshlink, a service exposed with --isolate, so bulk rides its own attachment and
+        # cannot starve control traffic or the tunnel heartbeat (docs/transport-routes.md).
+        transfer_client = WorkloadClient(config.get('object_authority') or config['authority'], config['token'],
+                                         timeout=transfer_timeout, edge_key=config.get('edge_key'))
         doors = parse_object_relay(config.get('object_relay'))
         transfer_options = {} if not doors else dict(doors=[
             dict(name=d.name, client=WorkloadClient(d.url, config['token'], timeout=transfer_timeout,

@@ -96,6 +96,38 @@ and the transfer resumes on the next door, then the authority. Names and URLs mu
 and URLs with credentials, a query or a fragment are refused. Fewer than two doors on a cross-region worker is
 reported as `single_route`. A worker picks the change up on its next restart.
 
+## The authority as a meshlink service (`meshlink://`)
+
+A worker or submitter can reach the authority through the host's `meshlinkd` instead of a mesh-VPN
+address (openspec/changes/workloads-over-meshlink). The authority URL names a meshlink service:
+
+    "authority": "meshlink://harmony-workloads",          // the roster names the one host exposing it
+    "authority": "meshlink://harmony-workloads@node-a",   // pinned to host node-a
+    "object_authority": "meshlink://harmony-objects",     // optional: object bulk on its own service
+
+`livestack_node/meshlink_dial.py` opens one stream per HTTP connection with `{"op":"connect"}` on
+`meshlinkd`'s owner-only socket (`$MESHLINK_HOME/meshlinkd.sock`, default `~/.config/meshlink`;
+`LIVESTACK_MESHLINK_SOCKET` overrides it) and runs HTTP/1.1 over it, so every caller of the dial seam
+gets it unchanged. `meshlinkd` picks the path: the target's direct endpoint when reachable, else a
+permitted relay door (`mesh-route-core`). An unpinned service is resolved from the roster (cached 60 s,
+dropped when the resolved host refuses); zero or several hosts fail the dial as `meshlink_no_service`
+/ `meshlink_ambiguous`. A missing daemon fails as `meshlink_unavailable`, a refused stream as
+`meshlink_refused`; both are connection errors (`URLError`), never an empty answer.
+
+Objects: with a `meshlink://` object authority the route set is `meshlink` (priority 0) first, then
+any `object_relay` doors (priority 1, `degraded_path: edge_relay_fallthrough`). A failed meshlink
+stream resumes on the doors at the offset already moved. With an `http(s)` authority nothing changes.
+
+Bulk isolation is a service choice on the authority host: expose the authority twice, control
+without `--isolate`, objects with it, so object bulk has its own attachment and cannot starve the
+heartbeat (meshlink `meshlink-reach` spec, "Bulk traffic cannot starve liveness"):
+
+    meshlinkd expose harmony-workloads <authority-listen-addr> --access hosts
+    meshlinkd expose harmony-objects   <authority-listen-addr> --access hosts --isolate
+
+The worker must run as the user that owns `meshlinkd` (the socket is 0600). Windows has no `meshlinkd`
+yet, so a Windows worker keeps its `http(s)` authority and doors.
+
 ## In-region package sources (`region` label)
 
 Object transfers ride doors (above); package installs ride the region policy in
