@@ -76,6 +76,44 @@ def test_anything_in_flight_refuses_and_never_restarts(node, tmp_path, busy):
     assert _run(node, tmp_path) == (3, False)
 
 
+@pytest.mark.parametrize("sample", [None, True, -1, "0"])
+def test_invalid_open_counter_cannot_authorize_a_restart(node, tmp_path, sample):
+    original = node.body
+
+    def body(path):
+        data = original(path)
+        if path == "/livestack/capability":
+            data["load"]["requests_open"] = sample
+        if path == "/health":
+            data["requests_open"] = 0
+        return data
+
+    node.body = body
+    assert _run(node, tmp_path) == (2, False)
+
+
+def test_legacy_llm_guard_checks_the_listener_before_dispatch(node, tmp_path):
+    import socket
+    import urllib.parse
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux listener handover")
+    original = node.body
+
+    def body(path):
+        data = original(path)
+        if path == "/health":
+            data.update(contract=1, revision="legacy")
+        return data
+
+    node.body = body
+    url = urllib.parse.urlsplit(node.base)
+    with socket.create_connection((url.hostname, url.port), timeout=3) as client:
+        client.sendall(b"POST /v1/classifier HTTP/1.1\r\n")
+        assert _run(node, tmp_path) == (3, False)
+    assert _run(node, tmp_path) == (0, True)
+
+
 def test_idle_restarts(node, tmp_path):
     assert _run(node, tmp_path) == (0, True)
 
@@ -193,3 +231,168 @@ def test_harmony_llm_reports_its_unit_rows_as_its_launch_recipe(tmp_path):
     with TestClient(m.app) as c:
         launch = c.get("/livestack/residence").json()["launch"]
     assert launch["kind"] == "harmony-llm" and launch["units"] == rows
+
+
+# Real HTTP activity and a real restart command. Only the host service graph
+# and the drain receipt are controlled, so these tests cannot stop a service.
+@pytest.fixture
+def linked(node, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    case = SimpleNamespace(events=[], pid=101, linked=True, down_after=False,
+                           port=urlsplit(node.base).port, busy_after_drain=False, fail=False,
+                           marker=tmp_path / "restarted", changed=False)
+    read = sr._get
+    original = node.body
+    node.body = lambda path: {"status": "ok", **original(path)} if path == "/health" else original(path)
+
+    def get(base, path, timeout):
+        if base == "http://broker":
+            if path == "/peers":
+                return {"peers": [{"peer": node.base + "/livestack"}]}
+            if path == "/harmony/drain/owned-drain":
+                return {"state": "drained", "drain_id": "owned-drain"}
+            if path == "/harmony/admissions":
+                return {"in_progress": 0, "drains": []}
+            raise AssertionError(path)
+        if case.down_after and case.marker.exists():
+            raise TimeoutError("dependency is unavailable")
+        return read(base, path, timeout)
+
+    def drain(*args):
+        case.events.append("drain")
+        if case.busy_after_drain:
+            node.queue_in_flight = 1
+        if case.changed:
+            case.pid += 1
+        return True, "owned-drain"
+
+    def graph():
+        return {"speech.service": case.pid} if case.linked else {}
+
+    monkeypatch.setattr(sr, "_get", get)
+    monkeypatch.setattr(sr, "_dependent_services", graph, raising=False)
+    monkeypatch.setattr(sr, "_local_ports", lambda: {case.port: {case.pid}}, raising=False)
+    monkeypatch.setattr(sr, "drain_broker", drain)
+    real = sr.urllib.request.urlopen
+
+    def urlopen(req, timeout=0):
+        if getattr(req, "method", None) == "DELETE":
+            case.events.append(req.full_url)
+            return type("R", (), {"read": lambda self: b"{}"})()
+        return real(req, timeout=timeout)
+
+    monkeypatch.setattr(sr.urllib.request, "urlopen", urlopen)
+    case.run = lambda *more: sr.main(["--broker", "http://broker", "--wait-s", "0",
+                                     "--poll-s", "0.01", "--quiet-s", "0.02", "--ready-timeout-s", "0.06",
+                                     "--restart-cmd", "false" if case.fail else f"touch {case.marker}", *more])
+    return case
+
+
+def test_dependent_request_between_admissions_prevents_broker_fence(linked, node):
+    node.facade_in_flight = 1
+    assert linked.run() == 3
+    assert not linked.marker.exists() and linked.events == []
+
+
+@pytest.mark.parametrize("what", ["activity", "identity", "failed_command"])
+def test_refused_broker_handover_closes_only_its_own_drain(linked, what):
+    linked.busy_after_drain = what == "activity"
+    linked.changed = what == "identity"
+    linked.fail = what == "failed_command"
+    assert linked.run() == (3 if what == "activity" else 2)
+    assert not linked.marker.exists()
+    assert linked.events == ["drain", "http://broker/harmony/drain/owned-drain?outcome=cancelled"]
+
+
+def test_dependent_ownership_and_post_restart_health_are_verified(linked, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(sr, "_local_ports", lambda: {linked.port: {linked.pid, 102}})
+        assert linked.run() == 2
+        assert not linked.marker.exists() and not linked.events
+    linked.down_after = True
+    assert linked.run() == 2 and linked.marker.exists()
+
+
+def test_wait_for_linked_server_before_opening_drain(linked, node):
+    node.facade_in_flight = 1
+    threading.Timer(.09, lambda: setattr(node, "facade_in_flight", 0)).start()
+    assert linked.run("--wait-s", "2") == 0
+    assert linked.marker.exists() and node.facade_in_flight == 0 and linked.events == ["drain"]
+
+
+def test_dependency_graph_deduplicates_edges_and_fails_closed_on_unknown(monkeypatch):
+    main = "livestack-hostd.service"
+    speech = "speech.service"
+    facts = {
+        main: {"Id": main, "ActiveState": "active", "MainPID": "53", "BoundBy": speech, "RequiredBy": speech},
+        speech: {"Id": speech, "ActiveState": "active", "MainPID": "102", "ConsistsOf": main},
+    }
+    monkeypatch.setattr(sr, "_service_info", lambda ids: {name: facts[name] for name in ids})
+    assert sr._dependent_services() == {speech: 102}
+    facts[speech]["MainPID"] = "0"
+    with pytest.raises(RuntimeError, match="speech.service"):
+        sr._dependent_services()
+    facts[main]["BoundBy"] = " ".join(f"large-{i}.service" for i in range(92))
+    with pytest.raises(RuntimeError, match="bound"):
+        sr._dependent_services()
+
+
+def test_no_takeover_or_deletion_of_another_callers_fence(monkeypatch):
+    monkeypatch.setattr(sr, "_dependent_services", lambda: {})
+    monkeypatch.setattr(sr, "_post", lambda *args: {
+        "reason": "safe-restart [different]", "drain_id": "theirs", "state": "drained"})
+    monkeypatch.setattr(sr, "_cancel_broker_drain", lambda *args: pytest.fail("cancelled another drain"))
+    monkeypatch.setattr(sr.subprocess, "run", lambda cmd: pytest.fail("attempted a restart"))
+    assert sr.main(["--broker", "http://broker"]) == 2
+
+
+@pytest.mark.parametrize("path", ["/health", "/livestack/residence", "/livestack/capability"])
+def test_linked_service_with_partial_evidence_cannot_pass(linked, node, path):
+    original = node.body
+    node.body = lambda key: {"load": {"in_flight_source": "server"}} if key == path else original(key)
+    assert linked.run() == 2
+    assert not linked.marker.exists() and not linked.events
+
+
+def test_socket_match_requires_unique_local_process(monkeypatch):
+    monkeypatch.setattr(sr.subprocess, "check_output", lambda *a, **kw:
+        'LISTEN 0 2048 0.0.0.0:8100 0.0.0.0:* users:(("python",pid=52,fd=4))\n'
+        'LISTEN 0 2048 127.0.0.1:8120 0.0.0.0:* users:(("srv",pid=53,fd=5),("srv",pid=54,fd=5))\n'
+        'LISTEN 0 2048 100.64.0.24:8101 0.0.0.0:* users:(("other",pid=55,fd=4))\n'
+        'LISTEN 0 2048 0.0.0.0:8190 0.0.0.0:*\n')
+    assert sr._local_ports() == {8100: {52}, 8120: {53, 54}, 8190: {None}}
+
+
+# The first real HTTP probe can take longer than the entire requested quiet
+# interval. A controlled clock makes this boundary deterministic under load.
+def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
+    from types import SimpleNamespace
+    deps = {"speech.service": (101, "http://speech")}
+    times = []
+    clock = [0.0]
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def probe(current):
+        assert current == deps
+        if not times:
+            advance(1.0)
+        times.append(clock[0])
+        return []
+
+    monkeypatch.setattr(sr, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+    monkeypatch.setattr(sr, "_dependencies", lambda _: deps)
+    monkeypatch.setattr(sr, "_dependent_activity", probe)
+    args = SimpleNamespace(broker="http://broker", quiet_s=0.25, poll_s=0.125)
+    assert sr._idle_dependencies(args, deadline=0) == deps
+    assert times == [1.0, 1.125, 1.25]
+
+    def late_busy(_):
+        return ["in flight"] if len(times) > 3 else probe(deps)
+
+    monkeypatch.setattr(sr, "_dependent_activity", late_busy)
+    with pytest.raises(BlockingIOError, match="in flight"):
+        sr._idle_dependencies(args, deadline=clock[0])

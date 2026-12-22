@@ -31,12 +31,16 @@ import json
 import re
 import os
 import shlex
+import sys
 from typing import Mapping, Optional
 
 import httpx
 
 from . import Engine, terminate_and_wait
 from .strata import StrataEngine
+from . import metal
+
+DARWIN = sys.platform == "darwin"
 
 DEFAULT_MAX_CONCURRENT = 1
 
@@ -86,7 +90,10 @@ def _stack_bytes(spec: dict) -> int:
 
 def max_unbroken_chars(spec: dict) -> int:
     """The longest run without (or of) whitespace this unit's engine is sent."""
-    return _stack_bytes(spec) // (2 * STACK_BYTES_PER_CHAR)
+    # Darwin worker pthreads have a 512 KiB default independent of the
+    # main thread's stack limit. This native bound cannot be raised by config.
+    stack = 512 << 10 if DARWIN else _stack_bytes(spec)
+    return stack // (2 * STACK_BYTES_PER_CHAR)
 
 
 # Content parts that carry media the engine decodes, never tokenizes as text: a base64
@@ -128,6 +135,21 @@ class LlamaCppEngine(Engine):
     name = "llamacpp"
     primes_prefix = True
 
+    def check_placement(self, spec, expected, device):
+        if DARWIN:
+            from livestack_node.meters import host_mem
+            metal.require_placement(spec, expected, device, host_mem(ttl_s=0))
+
+    def check_measurement(self, spec, row):
+        if DARWIN:
+            if row.get("measured") != "llamacpp-metal":
+                raise RuntimeError("Metal placement or process memory unverified")
+            if row["footprint"] > float(spec["footprint_gb"]) * (1 << 30):
+                raise RuntimeError("Metal working set exceeded the declared device claim")
+
+    def capture(self):
+        return metal.PlacementCapture()
+
     def argv(self, spec: dict, budget: "Mapping[str, float] | None" = None,
              total_bytes: Optional[float] = None) -> "list[str]":
         binary = str(spec.get("llamacpp_bin") or "").strip()
@@ -138,9 +160,13 @@ class LlamaCppEngine(Engine):
         slots = _slots(spec)
         # Through prlimit (util-linux), which execs the server: the pid is the
         # server's, and its threads take this stack size as their default.
-        cmd = ["prlimit", f"--stack={_stack_bytes(spec)}", "--",
-               binary, "-m", gguf, "--host", "127.0.0.1", "--port", str(spec["port"]),
+        cmd = [binary, "-m", gguf, "--host", "127.0.0.1", "--port", str(spec["port"]),
                "--alias", str(spec["name"]), "-ngl", "999", "-np", str(slots)]
+        if DARWIN:
+            metal.validate_tokens(_tokens(spec))
+            cmd += ["--fit", "off"]
+        else:
+            cmd = ["prlimit", f"--stack={_stack_bytes(spec)}", "--"] + cmd
         if spec.get("max_model_len"):
             pool = 1 if "--kv-unified" in _tokens(spec) else slots
             cmd += ["-c", str(int(spec["max_model_len"]) * pool)]
@@ -159,6 +185,8 @@ class LlamaCppEngine(Engine):
 
     def measure(self, spec: dict, capture, pid: "int | None",
                 argv: "list[str]") -> Optional[dict]:
+        if DARWIN:
+            return metal.measure(capture, pid)
         family = StrataEngine._family(pid)
         vram = StrataEngine._pid_vram_bytes(family)
         row: dict = {"measured": "unknown", "source": "llamacpp-startup",

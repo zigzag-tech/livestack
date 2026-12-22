@@ -239,7 +239,12 @@ Principals to issue, from the inventory:
 | Principal | Kind | Owner or prefix |
 |---|---|---|
 | `benchday-hub` | delegating | `benchday:` |
-| `attune-hub` | delegating | `attune:` |
+| `attune` | delegating | `attune:` |
+
+(Row name corrected 2026-12-22 from `attune-hub` to `attune`: the principal actually issued in
+NA `/etc/harmony/fleet-principals.json` is `{"name":"attune","delegate_prefix":"attune:"}`,
+carrying token env `ATTUNE_FLEET_TOKEN` and verified admitting with `principal=attune` on the
+NA broker; `attune-hub` is the separate Livestack workload-authority caller principal id.)
 | `media-corpus` | fixed | `media-corpus` |
 | `sorbonne` | fixed | `sorbonne` (the gateway tenant; becomes a workload principal too) |
 | `harmony-llm@<host>`, `polytts@<host>`, `polyasr@<host>` | delegating | `""` (engines relay asserted owners) |

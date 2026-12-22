@@ -562,20 +562,31 @@ def build_app(broker: HostBroker):
 
     app.add_middleware(lambda inner: _CountTransfers(inner))
 
-    @app.middleware("http")
-    async def _count_admissions(request: HTTPRequest, call_next):
-        if request.url.path != "/admit":
-            return await call_next(request)
-        rec = drain_store.fence_for("")
-        if rec is not None and rec["scope"] == "broker":
-            return _fenced(rec, request.headers.get("x-harmony-owner"))
-        with admissions_lock:
-            admissions["in_progress"] += 1
-        try:
-            return await call_next(request)
-        finally:
+    class _CountAdmissions:
+        # Keep the server's receive callable intact. After reading the body,
+        # /admit probes it for disconnects with an already-cancelled scope.
+        # BaseHTTPMiddleware adds an await before receive, so the probe would
+        # always return False, even once the caller had closed its socket.
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http" or scope.get("path") != "/admit":
+                return await self.app(scope, receive, send)
+            rec = drain_store.fence_for("")
+            if rec is not None and rec["scope"] == "broker":
+                request = HTTPRequest(scope)
+                response = _fenced(rec, request.headers.get("x-harmony-owner"))
+                return await response(scope, receive, send)
             with admissions_lock:
-                admissions["in_progress"] -= 1
+                admissions["in_progress"] += 1
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                with admissions_lock:
+                    admissions["in_progress"] -= 1
+
+    app.add_middleware(_CountAdmissions)
 
     @app.get("/harmony/admissions")
     async def admissions_view():
@@ -696,7 +707,7 @@ def build_app(broker: HostBroker):
     @app.post("/admit")
     def admit(http_request: HTTPRequest, payload: dict = Body(...), authorization: str = Header(None)):
         # Unit and node drains fence by kind, which only the body names (the broker scope
-        # is fenced before the body is read, in `_count_admissions`).
+        # is fenced before the body is read, in `_CountAdmissions`).
         kind = payload.get("kind") or ""
         owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
         # Every answer names the request it answers, so a refusal can be traced through

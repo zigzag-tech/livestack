@@ -63,12 +63,13 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
     sr = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sr)
     calls = []
-    states = iter(["fencing", "fencing", "drained"])
+    monkeypatch.setattr(sr, "_dependent_services", lambda: {})
+    states = iter(["fencing", "fencing", "drained", "drained"])
     monkeypatch.setattr(sr, "_post", lambda b, p, body, t: calls.append(("post", p)) or
-                        {"drain_id": "d1", "state": "fencing", "in_progress": 1})
+                        {"drain_id": "d1", "state": "fencing", "in_progress": 1, "reason": body["reason"]})
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states),
                                                      "in_progress": 1}
-                        if p.startswith("/harmony/drain/") else {"in_progress": 0})
+                        if p.startswith("/harmony/drain/") else {"in_progress": 0, "drains": []})
     ran = []
     monkeypatch.setattr(sr.subprocess, "run", lambda cmd: ran.append(cmd) or
                         type("R", (), {"returncode": 0})())
@@ -94,7 +95,7 @@ def test_a_slow_status_read_does_not_end_the_drain_and_a_failed_one_lifts_its_fe
     left the broker fenced (every admission refused) for six minutes."""
     import urllib.request
     sr = _safe_restart()
-    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: {"drain_id": "d1", "state": "fencing"})
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: {"drain_id": "d1", "state": "fencing", "reason": body["reason"]})
     answers = iter([TimeoutError("timed out"), "drained"])
 
     def get(b, p, t):

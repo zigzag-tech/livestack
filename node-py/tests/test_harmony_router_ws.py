@@ -15,6 +15,7 @@ import pytest
 websockets = pytest.importorskip("websockets")
 uvicorn = pytest.importorskip("uvicorn")
 from websockets.asyncio.server import serve  # noqa: E402
+from websockets.exceptions import ConnectionClosed  # noqa: E402
 from websockets.asyncio.client import connect  # noqa: E402
 
 HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
@@ -464,9 +465,10 @@ def test_a_close_after_the_final_is_a_served_session_not_a_refusal(world, router
             try:
                 while True:
                     out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
-            except Exception:
-                pass
-            return out, ws.close_code
+            except ConnectionClosed as closed:
+                # The actual peer close frame is also available on websockets 13.
+                assert closed.rcvd is not None
+                return out, closed.rcvd.code
     frames, code = Loop().run(go())
     assert [f["type"] for f in frames][-2:] == ["final", "done"]
     assert "error" not in [f["type"] for f in frames]

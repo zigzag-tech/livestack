@@ -275,7 +275,14 @@ def node_busy(node_url: str, timeout: float = 5.0) -> List[str]:
     except Exception as e:
         return [f"unreadable: {e}"]
     busy = []
-    n = int(((cap.get("load") or {}).get("in_flight")) or 0)
+    load = cap.get("load") or {}
+    if "requests_open" in load:
+        pending = load["requests_open"]
+        if type(pending) is not int or pending < 0:
+            return ["unreadable: invalid open request count"]
+        if pending:
+            busy.append(f"{pending} open request(s)")
+    n = int(load.get("in_flight") or 0)
     if n:
         busy.append(f"{n} request(s) in flight")
     for u in res.get("units") or []:

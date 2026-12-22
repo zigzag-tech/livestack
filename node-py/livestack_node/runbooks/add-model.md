@@ -30,12 +30,20 @@ Call these first, and paste what they return into your notes:
 1. `harmony_vocabulary`: today's classes, attribute names and values, kinds per
    host, and every card's tenants and free memory.
 2. `harmony_plan_unit` with your proposal:
-   `{kind, host, attributes: {class, ...}, footprint: {vram_gb, ram_gb}, exclusive_device?, caller_need?}`.
+   `{kind, host, attributes: {class, ...}, footprint: {vram_gb, ram_gb}, priority?, exclusive_device?, caller_need?}`.
    Fix every `error`. Read every `warning`, and either act on it or say why not.
    It reports:
-   - fit per card: `fits_now`, `fits_after_eviction` (and what gets evicted), `never_fits`;
+   - current device fit (`fits_now`), candidate evictions (`fits_after_eviction`),
+     measured pressure (`insufficient_room`), pins (`blocked_by_pins`), an impossible
+     footprint (`never_fits`), or missing evidence (`unknown`);
    - kind collisions and new or misspelt attribute names;
    - whether generic demand would start landing on your unit.
+
+Pass the actual unit priority (default 100). Only distinct, idle, lower-priority
+residents with a usable footprint on that card count toward an ordinary eviction
+estimate. An exclusive claim needs every resident to leave. Wait for active work
+when the report shows pressure. The host checks leases, host memory, recent use
+and other live constraints at admission. A fit estimate reserves no capacity.
 
 Choosing attributes:
 
@@ -81,6 +89,12 @@ Choosing attributes:
   unless the owner agreed.
 - Host RAM matters for engine units (Strata pages experts from RAM): `ram_gb` is
   planned against the host pool.
+- On Apple silicon compare the unified working set against both the device
+  limit and current host availability after reserve. A device-only fit is
+  insufficient. Native llama.cpp needs `--device MTL0`, a broker grant for
+  the local `/mlx0` device, and `ram_gb` covering `footprint_gb`. Require
+  confirmed full offload and an owned-process measurement in the load
+  evidence. Keep an inconclusive trial out of general service.
 - GPU hosts and their roles: `~/.claude/docs/mesh.md` and `docs/mesh.md` in xc-setup.
 
 ## 4. Write it as tracked config, never only on the host

@@ -15,7 +15,7 @@ from typing import Callable, Mapping, Optional
 from .announce import node_region as _node_region
 from .grant import GrantTooSmall
 from .lease import Capability
-from .coordinator import ActiveConsumerLeaseError
+from .coordinator import ActiveConsumerLeaseError, ActiveUnitRequestError
 
 
 def _machine_name(fallback: str) -> str:
@@ -545,7 +545,7 @@ def build_router(manager, coordinator, capability: Capability,
             raise HTTPException(status_code=409, detail=f"unit '{unit}' is pinned")
         try:
             gpu_call(lambda: manager.request_evict(unit))
-        except ActiveConsumerLeaseError as error:
+        except (ActiveConsumerLeaseError, ActiveUnitRequestError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         return {"resident": sorted(manager.resident)}
 
@@ -580,7 +580,7 @@ def build_router(manager, coordinator, capability: Capability,
     @router.get("/residence")
     def residence() -> dict:
         """Planner-facing view: every unit's footprint, residency tier, and whether
-        it is resident / busy (an explicit, non-usage lease in flight). Lets a
+        it is resident / busy (occupying an engine slot or explicitly leased). Lets a
         HostBroker build a planner WorldState from any node uniformly."""
         st = coordinator.status()
         busy = {l["kind"] for l in st.get("active_leases", [])
@@ -636,6 +636,13 @@ def build_router(manager, coordinator, capability: Capability,
                     entry.update(extra() or {})
                 except Exception as exc:          # a report must never cost the residence view
                     entry["extra_report_error"] = f"{type(exc).__name__}: {exc}"
+            # Use the same observation as the queue on the wire. A waiter
+            # alone is not an engine owner. Preserve explicit lease protection
+            # even if extra fields report an idle unit.
+            queue = entry.get("queue")
+            running = (queue.get("in_flight") if isinstance(queue, dict) else None)
+            serving = running > 0 if isinstance(running, int) else getattr(unit, "busy", False)
+            entry["busy"] = bool(kind in busy or entry["busy"] or serving)
             grp = getattr(manager.units.get(kind), "spread_group", "")
             if grp:
                 entry["spread_group"] = grp

@@ -92,7 +92,9 @@ def test_the_measurement_is_handed_the_engine_process_it_started(srv, monkeypatc
     import subprocess as sp
     seen = {}
 
-    class _Eng:
+    from engines import Engine
+
+    class _Eng(Engine):
         def measure(self, spec, capture, pid, argv):
             seen["pid"] = pid
             return {"measured": "unknown", "unmatched": ["test"]}

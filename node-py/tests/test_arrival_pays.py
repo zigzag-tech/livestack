@@ -1,7 +1,12 @@
 """Over-budget pressure right after a load sheds that load (footprint_exceeded), never the
 units already resident (zz-leaky 2026-12-03: a qwen TTS load holding more than it declared
 made the broker evict inkling_mini, which was serving five histo stories)."""
-from livestack_node.planner import Device, Evict, Placement, PlannerPolicy, Unit, WorldState, plan
+from dataclasses import replace
+
+import pytest
+
+from livestack_node.planner import (Defer, Device, Evict, Grant, Load, Placement, PlannerPolicy,
+                                    Request, Unit, WorldState, plan)
 
 GB = 1e9
 
@@ -36,7 +41,33 @@ def test_no_pressure_sheds_nothing():
 def test_inside_its_residency_floor_the_arrival_stays_and_nothing_else_is_shed():
     w = world(-0.4)
     units = dict(w.units)
-    from dataclasses import replace
     units["qwen"] = replace(units["qwen"], min_residency_s=60)
     p = plan(replace(w, units=units), PlannerPolicy())
     assert p.of(Evict) == []
+
+
+@pytest.mark.parametrize("state", [{"busy": True}, {"leases": 1}, {"loading": True, "served": False}])
+def test_pressure_cannot_spend_an_active_arrivals_bytes(state):
+    w = world(-0.4)
+    prior, fresh = w.placements
+    target = Unit("test", {"vram_bytes": 2 * GB}, priority=5000)
+    w = replace(w, placements=(prior, replace(fresh, **state)), units={**w.units, "test": target},
+                requests=(Request("r", "test"),))
+    observed = plan(w)
+    assert not observed.of(Evict)
+    assert not observed.of(Grant)
+    assert not observed.of(Load)
+    assert [d.request_id for d in observed.of(Defer)] == ["r"]
+
+def test_split_arrival_uses_busy_state_from_the_other_card():
+    w = world(-0.4)
+    prior, fresh = w.placements
+    second = replace(w.devices[0], id="leaky/g1")
+    span = (fresh.device_id, second.id)
+    first = replace(fresh, span=span, share={"vram_bytes": 5 * GB})
+    other = replace(fresh, span=span, device_id=second.id, busy=True, share={"vram_bytes": 3.7 * GB})
+    w = replace(w, devices=(*w.devices, second), placements=(prior, first, other),
+                units={**w.units, fresh.kind: replace(w.units[fresh.kind], max_devices=2)})
+    assert not plan(w).of(Evict)
+    idle = replace(w, placements=(prior, first, replace(other, busy=False)))
+    assert [(ev.kind, ev.devices) for ev in plan(idle).of(Evict)] == [(fresh.kind, span)]

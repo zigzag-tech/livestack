@@ -89,6 +89,12 @@ class Engine:
     #: prefix must be read once on its own (prefix_prime.py). vLLM reuses by block.
     primes_prefix: bool = False
 
+    def check_placement(self, spec: dict, expected: str, device: Optional[str]) -> None:
+        """Engine-specific preconditions for a new process, before spawning."""
+
+    def check_measurement(self, spec: dict, row: dict) -> None:
+        """Reject a process that did not honor a required placement."""
+
     def capture(self) -> LineCapture:
         """A fresh startup-line capture for one launch."""
         return LineCapture()

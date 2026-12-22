@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change harmony-fleet-units-measured-footprints-drain. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Every load is measured
 
 The process that starts a unit SHALL measure each load: VRAM per card from the driver's per-process accounting, host RAM as the worker cgroup's peak (resident and swap), pinned host memory, and load time from dispatch to resident. Measurements SHALL be keyed by unit identity and placement shape (card count and per-card grant).
@@ -30,3 +32,22 @@ The reservation ledger SHALL record a discrepancy event when a resident unit hol
 - **WHEN** a resident unit's measured hold exceeds its footprint by 2 GB
 - **THEN** a discrepancy event names the unit, the card and the difference, and the next measurement raises the footprint
 
+### Requirement: Pressure relief respects active arrivals
+
+When measured device pressure is attributable to a recent arrival, the pressure pass SHALL leave the arrival resident and fully charged while it is busy, leased or loading. It SHALL NOT select an older resident instead. A shortage on one card SHALL NOT by itself prevent a valid independent grant on another card. The broker SHALL continue recording only actual planned actions in its existing ledger.
+
+#### Scenario: Busy arrival on a different card
+
+- **WHEN** a recent resident overran its footprint and is serving a request, and another request fits a different idle device
+- **THEN** the pressure pass emits no eviction for the busy resident or its neighbour
+- **AND** the independent load and grant proceed through normal admission
+
+#### Scenario: No fictitious capacity
+
+- **WHEN** an active arrival is the only reclaimable capacity for a lower-priority request on its own card
+- **THEN** the planner leaves the bytes charged and defers that request
+
+#### Scenario: Arrival becomes idle
+
+- **WHEN** the next snapshot still shows a shortage and the recent arrival is idle, unleased, fully loaded and beyond its minimum residence
+- **THEN** the pressure pass can again shed that arrival and record the footprint discrepancy

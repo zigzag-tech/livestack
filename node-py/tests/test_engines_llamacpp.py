@@ -20,7 +20,9 @@ def test_the_units_file_selects_it():
     assert isinstance(engine_for(SPEC), LlamaCppEngine)
 
 
-def test_the_launch_line_gives_each_slot_the_declared_window():
+def test_the_launch_line_gives_each_slot_the_declared_window(monkeypatch):
+    # This fixture describes the Linux server, including its prlimit wrapper.
+    monkeypatch.setattr("engines.llamacpp.DARWIN", False)
     argv = LlamaCppEngine().argv(SPEC)
     # Through prlimit, with a stack the tokenizer's recursion cannot overrun.
     assert argv[:3] == ["prlimit", f"--stack={512 << 20}", "--"]
@@ -35,7 +37,8 @@ def test_the_launch_line_gives_each_slot_the_declared_window():
 def test_a_unified_pool_is_the_declared_window_not_one_per_slot():
     """--kv-unified: every slot may use the whole -c, so multiplying it would
     allocate twice the KV the unit declared (and not fit the card)."""
-    argv = LlamaCppEngine().argv(dict(SPEC, extra_args="--jinja --kv-unified"))
+    argv = LlamaCppEngine().argv(dict(SPEC, extra_args="--device MTL0 --jinja --kv-unified"
+                                    if sys.platform == "darwin" else "--jinja --kv-unified"))
     assert argv[argv.index("-np") + 1] == "2"
     assert argv[argv.index("-c") + 1] == "32768"
     assert LlamaCppEngine().launch_attributes(dict(SPEC, extra_args="--kv-unified"))["context_len"] == 32768
@@ -52,6 +55,8 @@ def test_vision_only_with_a_projector_on_disk(tmp_path):
     proj = tmp_path / "mmproj.gguf"
     proj.write_bytes(b"x")
     spec = dict(SPEC, mmproj=str(proj))
+    if sys.platform == "darwin":
+        spec["extra_args"] += " --device MTL0"
     assert e.launch_attributes(spec)["vision"] is True
     assert "--mmproj" in e.argv(spec)
 
@@ -108,7 +113,8 @@ def test_other_engines_send_the_body_as_it_is():
         assert e.prepare_request({}, "chat/completions", _body()) == _body()
 
 
-def test_a_unit_may_set_its_own_stack():
+def test_a_linux_unit_may_set_its_own_stack(monkeypatch):
+    monkeypatch.setattr("engines.llamacpp.DARWIN", False)
     argv = LlamaCppEngine().argv({**SPEC, "stack_mb": 1024})
     assert argv[1] == f"--stack={1024 << 20}"
 
@@ -151,7 +157,8 @@ def test_an_image_part_over_a_megabyte_passes_and_text_beside_it_still_counts():
                                {"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
 
 
-def test_the_refusal_bound_is_half_what_the_stack_holds():
+def test_the_linux_refusal_bound_is_half_what_the_stack_holds(monkeypatch):
+    monkeypatch.setattr("engines.llamacpp.DARWIN", False)
     from engines.llamacpp import STACK_BYTES_PER_CHAR, max_unbroken_chars
     # 512 MiB at the measured ~320 B/char holds ~1.68 M characters; refuse past half.
     assert max_unbroken_chars(SPEC) == (512 << 20) // (2 * STACK_BYTES_PER_CHAR)

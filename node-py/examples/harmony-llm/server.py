@@ -464,7 +464,9 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
     # None here made every such reading `unknown` (node-g 2026-10-18).
     proc = _procs.get(name)
     pid = proc.pid if proc is not None and proc.poll() is None else None
-    row = dict(_engine_for(spec).measure(spec, capture, pid, cmd) or {})
+    engine = _engine_for(spec)
+    row = dict(engine.measure(spec, capture, pid, cmd) or {})
+    engine.check_measurement(spec, row)
     if not row:
         return                          # this engine reports nothing at all
     composition = row.pop("composition", None)
@@ -593,6 +595,7 @@ def _load(name: str = "", device: "str | None" = None,
                 f"{name}: port {spec['port']} is already served by a "
                 f"{engine.name} this node did not start; refusing to load a second "
                 f"copy. Give each node on this host its own HARMONY_LLM_PORT_OFFSET.")
+        engine.check_placement(spec, DEVICE_ID_SELF, device)
         env = engine.env(spec, dict(os.environ))
         cmd = engine.argv(spec, budget)
         started = time.time()
@@ -631,6 +634,12 @@ def _load(name: str = "", device: "str | None" = None,
                     f"(rc={proc.returncode}); see `journalctl -u harmony-llm` "
                     f"for its stderr")
             if _vllm_up(name=name):
+                try:
+                    _record_measurement(name, spec, cmd, capture)
+                except Exception as exc:
+                    _free(name)
+                    _note_start_failure(name, str(exc)[:240])
+                    raise
                 load_s = time.time() - started
                 print(f"[harmony-llm] {engine.name} ready: {name} after {load_s:.1f}s",
                       flush=True)
@@ -640,7 +649,6 @@ def _load(name: str = "", device: "str | None" = None,
                 except OSError as exc:    # evidence, never a reason to fail a load
                     print(f"[harmony-llm] {name}: could not record load time: {exc}",
                           flush=True)
-                _record_measurement(name, spec, cmd, capture)
                 return proc
             time.sleep(2)
         _free(name)
@@ -865,8 +873,18 @@ def _gpu_call(fn):
 from livestack_node import ManagedUnit, ResidencyPolicy, attach, counting  # noqa: E402
 from livestack_node.client import admit  # noqa: E402
 
+
+class _QueuedUnit(ManagedUnit):
+    @property
+    def busy(self) -> bool:
+        # A slot, not the whole facade's proxy load or a waiting ticket, owns
+        # the engine until release. Sample under the queue's own lock. No
+        # separate flag to go stale on a disconnect or concurrent completion.
+        return _QUEUES.status(self.name, _max_concurrent(self.name))["in_flight"] > 0
+
+
 _UNITS = {
-    name: ManagedUnit(
+    name: _QueuedUnit(
         name,
         # `device` is accepted, so livestack passes the planner's placement in
         # (ManagedUnit introspects the loader). A loader without it is called
@@ -980,6 +998,7 @@ def _readiness() -> dict:
         detail = "no unit resident"
     return {
         "ready": bool(live),
+        "load": {"requests_open": _requests_open()},
         "detail": detail,
         "model": ", ".join(SPECS[n]["model"] for n in live) or MODEL,
     }
@@ -990,6 +1009,27 @@ def _readiness() -> dict:
 # many generations are in flight. Count our own, and let the facade label it
 # `in_flight_source: "server"` so a consumer can tell that 0 means idle.
 _busy = counting()
+# Engine occupancy omits clients uploading the body or waiting on the broker.
+# Track them for node drains independently of placement and slot ownership.
+_requests_open = counting()
+
+
+class _CountRequests:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/v1/"):
+            return await self.app(scope, receive, send)
+        # ASGI includes the final response body and preserves disconnects.
+        # A classifier and its internal chat can both be open. Only zero
+        # means the facade has no outstanding HTTP work.
+        with _requests_open:
+            return await self.app(scope, receive, send)
+
+
+app.add_middleware(_CountRequests)
+
 # Per-unit admission queues (design §4a): at most `max_concurrent` in flight,
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues()
@@ -1085,11 +1125,6 @@ def _release_slot(ctx: dict) -> None:
         # `_stamp_lifecycle`), which ends its unserved protection.
         if name:
             _SERVED[name] = _SERVED.get(name, 0) + 1
-        try:
-            if slot._queue.status()["in_flight"] == 0 and name:
-                manager.units[name].busy = False
-        except Exception:
-            pass
 
 def _service_estimate(name, body):
     """Approximate time occupying one batch slot, using measured decode speed.
@@ -1110,12 +1145,7 @@ async def _discard_slot(slot):
     slot.release()
 
 
-async def _queue_admit(name, body, ctx, request=None):
-    try:
-        budget, urgency = _wait_budget(body), _urgency_of(body)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    ctx["unit"] = name
+def _check_drain(ctx, name):
     try:
         fence = _drains.serving_fence(SELF_BASE + "/livestack", name)
     except _drains.DrainSnapshotError as exc:
@@ -1126,6 +1156,15 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["drain_id"] = fence["drain_id"]
         raise HTTPException(status_code=429, detail=fence,
                             headers={"Retry-After": str(fence["retry_after_s"])})
+
+
+async def _queue_admit(name, body, ctx, request=None):
+    try:
+        budget, urgency = _wait_budget(body), _urgency_of(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    ctx["unit"] = name
+    _check_drain(ctx, name)
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
@@ -1764,7 +1803,7 @@ def health():
     # loaded a second copy of a 27B onto the other card. A process that exists
     # but is not yet serving is a CLAIM on that unit, and a claim nobody can see
     # is the same as no claim at all.
-    return {"status": "ok",
+    return {"status": "ok", "requests_open": _requests_open(),
             "units": {n: {"model": SPECS[n]["model"],
                           "resident": _vllm_up(name=n),
                           "loading": n in _procs and not _vllm_up(name=n)}
@@ -2537,7 +2576,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         if stale:
             return _stale_response(ctx, stale)
-        manager.units[unit].busy = True        # pinned against idle eviction while held
         ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
         try:
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
@@ -2724,6 +2762,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # delegating token. Absent header => the caller was anonymous to the
         # hub too, and the admission is charged to the engine's own identity,
         # marked owner_asserted=False so the ledger can tell the two apart.
+        # A requirement does not yet name a unit. A node drain still
+        # covers it, including time spent waiting for a cold placement.
+        _check_drain(ctx, unit if requirement is None else "")
         asserted = (request.headers.get("x-harmony-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
@@ -3004,13 +3045,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
         except Exception:
             ctx["in_flight"] = None
-        # The queue brackets the in-flight window, so it is the unit's busy truth:
-        # a co-tenant acquire refuses to evict a unit that is serving (idle-only
-        # preemption, as the planner has it).
-        try:
-            manager.units[unit].busy = True
-        except Exception:
-            pass
     if elsewhere:
         _busy.acquire()
         url = f"{elsewhere}/v1/{path}"

@@ -3,6 +3,10 @@
 #
 #   scripts/harmony-router-rollout.sh [host…] [--status] [--rev <sha>] [--fleetd-rev <sha>]
 #
+#   scripts/harmony-router-rollout.sh <host> --rev <sha> --guard-from <old-sha> [--check-only]
+# Guarded mode only updates one installed Linux archive router without fleetd.
+# --check-only validates the transfer, source, service, and loadable candidate.
+#
 # With no host: every machine in HOSTS below. A router is a facade with zero units
 # (node-py/examples/harmony-llm/router.py) bound to 127.0.0.1:8188; GPU hosts get
 # none. It is pinned to the revision the SERVING nodes report on their /health,
@@ -78,10 +82,12 @@ if [ -f "$ROLLOUT_HOSTS_FILE" ]; then
   . "$ROLLOUT_HOSTS_FILE"
 fi
 
-STATUS=0; REV=""; FLEETD_REV=""; WANT=()
+STATUS=0; REV=""; FLEETD_REV=""; WANT=(); GUARD_FROM=""; GUARD_MODE=activate
 while [ $# -gt 0 ]; do
   case "$1" in
     --status) STATUS=1 ;;
+    --guard-from) GUARD_FROM="${2:?missing previous revision}"; shift ;;
+    --check-only) GUARD_MODE=check ;;
     --rev) REV="$2"; shift ;;
     --fleetd-rev) FLEETD_REV="$2"; shift ;;
     -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
@@ -293,6 +299,31 @@ ship_archive() {
   git -C "$REPO" archive --format=tar "$rev" node-py | ssh -p "$port" -o BatchMode=yes "$target" \
     'set -e; d="$HOME/.local/share/'"$dir"'/src"; rm -rf "$d"; mkdir -p "$d"; tar -x -C "$d"; echo '"$rev"' > "$d/.archive-rev"'
 }
+
+if [ "$GUARD_MODE" = check ] || [ -n "$GUARD_FROM" ]; then
+  if [ "$STATUS" != 0 ] || [ "${#WANT[@]}" != 1 ] || [ -n "$FLEETD_REV" ] ||
+      [[ ! "$GUARD_FROM" =~ ^[0-9a-f]{7,40}$ || ! "$REV" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "FAILED: guarded rollout requires one host, --guard-from <old-sha> and --rev <sha>" >&2
+    exit 2
+  fi
+  rows=()
+  for row in "${HOSTS[@]}"; do
+    if [ "${row%%|*}" = "${WANT[0]}" ]; then rows+=("$row"); fi
+  done
+  [ "${#rows[@]}" = 1 ] || { echo "FAILED: unknown or ambiguous requester" >&2; exit 2; }
+  IFS='|' read -r name target region fleet fleetd archive <<<"${rows[0]}"
+  [ "$fleetd" = 0 ] && [ "${archive:-}" = archive ] || {
+    echo "FAILED: guard requires an archive requester without fleetd" >&2; exit 2; }
+  prior="$(git -C "$REPO" rev-parse --verify "$GUARD_FROM^{commit}")"
+  pin="$(git -C "$REPO" rev-parse --verify "$REV^{commit}")"
+  echo "== $name (guarded archive)"
+  python3 "$HERE/guard_router_archive.py" send "$target" "$name" "$fleet" "$region" "$prior" "$pin" "$GUARD_MODE"
+  if [ "$GUARD_MODE" = activate ]; then
+    run_on "$target" "$(status_script)"
+    run_on "$target" "$(dry_run)"
+  fi
+  exit 0
+fi
 
 rc=0
 [ "$STATUS" = 1 ] || { [ -n "$REV" ] || REV="$(serving_rev)"

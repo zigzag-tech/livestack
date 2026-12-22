@@ -3476,15 +3476,20 @@ class RestPeer:
             # Requests waiting for it at the node: it serves them before the card
             # switches (planner `_protected`, batched swaps).
             q = u.get("queue") or {}
-            queued = int(q.get("waiting") or 0) + int(q.get("in_flight") or 0)
+            running = int(q.get("in_flight") or 0)
+            queued = int(q.get("waiting") or 0) + running
+            # Older residence reports only put consumer leases in "busy".
+            # Preserve demand, but also protect the actual serving slots
+            # after the planner's batch window has elapsed.
+            busy = bool(u["busy"] or running > 0)
             if len(devices) > 1:
                 # A split copy: one row per card, each charged its own share.
                 for did in devices:
-                    out.append(Placement(u["kind"], did, busy=u["busy"], span=devices,
+                    out.append(Placement(u["kind"], did, busy=busy, span=devices,
                                          share=dict((u.get("shares") or {}).get(did) or {}),
                                          queued=queued))
             else:
-                out.append(Placement(u["kind"], snap["device_id"], busy=u["busy"],
+                out.append(Placement(u["kind"], snap["device_id"], busy=busy,
                                      queued=queued))
         return out
 

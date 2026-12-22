@@ -2085,3 +2085,35 @@ def test_lease_drain_evict_is_written_to_the_decision_ledger(tmp_path):
     assert (out["device_id"], out["needed_bytes"], out["free_bytes"], out["footprint_bytes"]) == (
         "gpu0", 20_000, 15_000, 6_000)
     assert out["lease_id"] == result["lease_id"]
+
+
+def test_active_oversize_arrival_on_one_card_does_not_block_a_grant_on_another(tmp_path):
+    # Reproduce a 409 at the busy peer. HostBroker dispatches pressure
+    # evictions first, so an unrelated worker cannot warm if it reaches it.
+    first = Device("joe/0", "joe", capacity={"vram_bytes": 8e9})
+    second = Device("joe/1", "joe", capacity={"vram_bytes": 8e9}, reserved={"vram_bytes": 0.3e9})
+    llm = FakePeer("joe", first.id, Unit("trial", {"vram_bytes": 5e9}, priority=5000,
+                                        selector={"device_id": first.id}))
+    earlier = FakePeer("joe", second.id, Unit("embed", {"vram_bytes": 1e9}), resident=True)
+    voice = FakePeer("joe", second.id, Unit("voice", {"vram_bytes": 5e9}, min_residency_s=0),
+                     resident=True, busy=True)
+    voice.placements = lambda: [Placement("voice", second.id, loaded_at=890, served=True, busy=voice._busy)]
+    voice.device_memory = lambda: {"vram_bytes": 0.1e9}
+    ledger = JsonlLedger(str(tmp_path / "history.jsonl"))
+    broker = HostBroker([first, second], [earlier, voice, llm], clock=lambda: 1000.0, ledger=ledger)
+    def reject_if_busy(kind):
+        if voice._busy:
+            raise RuntimeError("HTTP 409: busy")
+        FakePeer.evict(voice, kind)
+    voice.evict = reject_if_busy
+    actions = broker.plan_and_apply([Request("r", "trial", created_at=1000)])
+    assert [g.device_id for g in actions.of(Grant)] == [first.id]
+    assert llm.calls == [("warm", "trial")]
+    assert voice.calls == earlier.calls == []
+    decisions = [r["decision"] for r in ledger.read()]
+    assert "grant" in decisions and "evict" not in decisions
+    voice._busy = False
+    broker.plan_and_apply([])
+    assert voice.calls == [("evict", "voice")]
+    assert not earlier.calls
+    assert any(row["decision"] == "evict" and "footprint_exceeded" in str(row) for row in ledger.read())

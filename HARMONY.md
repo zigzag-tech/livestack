@@ -762,6 +762,18 @@ moment (its restart). Why: a hostd restart dropped an admission waiting inside i
 FLUX painting's round 3 got "Harmony admission unavailable". In-flight loads survive the
 restart (the ledger adopts them).
 
+A service manager may also stop linked services when it restarts the broker.
+On December 22 the broker on zz-joe reported zero admissions while its
+speech recognition facade was still working. A restart propagated to both
+speech services and the recognition service exceeded its stop deadline.
+Use `--broker http://127.0.0.1:8799 --check` on the broker host to check
+the whole scope. The guard resolves the local systemd reverse dependencies
+and requires a registered listener owned by each active service. It waits
+for them to be idle before draining and checks again before restart. An
+unidentified service or shared socket blocks handover. The guard verifies
+health after activation. A request can still arrive between the last check
+and service manager dispatch.
+
 Scopes, durability and owners (2026-12-03, `drains.py`). `POST /harmony/drain {scope,
 target, reason, deadline_s, owner}`: scope `broker` (every admission), `unit` (target: a
 kind) or `node` (target: its URL; fences the kinds the catalog says it serves). A card
@@ -867,6 +879,19 @@ includes requests this node FORWARDED to a peer), each unit's queue (`/livestack
 `queue.in_flight` / `queue.waiting`), and any unit loading (`/health`). An unreadable node
 is refused too (exit 2). Idle must hold for `--quiet-s` (default 10 s) before it restarts;
 `--wait-s` waits for idle, bounded at 3600 s. Then it waits for `/health` again.
+
+On December 22 two cold calls lost their connections during a handover despite
+a drained broker and empty engine queues. Calls waiting for a placement by
+requirement can precede both counters. Use the updated guard from the release
+being installed. It reads `requests_open` in the capability load and in
+`/health` across the whole HTTP lifetime. This includes the internal chat that
+a classifier opens. Only a zero count is idle. A node drain also defers new
+cold admissions and records its ID on the refused demand.
+
+For a legacy LLM the guard verifies that the Linux listener has no open clients.
+Run it on the service host in the listener's network namespace, with the default
+loopback base. A persistent connection can delay an upgrade. Never disconnect a
+client to get a quiet window. Keep the broker fence active through verification.
 
 Why (2026-12-02): two restarts judged idle from the journal ("no `POST /v1` line in 90 s")
 cut a live run: a critic call got a 503 on one node, and another node refused connections
@@ -2127,6 +2152,26 @@ scripts/harmony-router-rollout.sh                 # install/update every request
 scripts/harmony-router-rollout.sh --status        # revision, region, dry run per host
 scripts/harmony-router-rollout.sh node-l --rev <sha>
 ```
+
+For a running Linux archive requester with no local fleet broker, stage and
+verify the exact previous and next revisions before activation. Use the
+serving contract's revision for the new pin.
+
+```sh
+scripts/harmony-router-rollout.sh <host> --guard-from <previous-sha> --rev <sha> --check-only
+scripts/harmony-router-rollout.sh <host> --guard-from <previous-sha> --rev <sha>
+```
+
+The guard verifies the existing files, unit, process, loopback listener,
+health and settings. It stages the new source privately, checks its import
+and waits up to 420 seconds for two seconds without a pending or connected
+reader. A second check on the requester covers arrivals during validation.
+A busy deadline leaves the old installation active. This is for a zero-unit
+requester only. Model servers require the host drain. Allow a brief connection
+gap during the restart. The guard does not fence new clients. A failed
+activation retains a single previous source and settings pair in
+`~/.local/share/harmony-router/activation-recovery` and stops further guarded
+changes until the operator reconciles it.
 
 Routers are pinned to the revision the serving nodes report on `/health` (both
 must run the same routed-request contract), **not** to what repo-sync last
