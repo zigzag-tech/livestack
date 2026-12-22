@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import hashlib
+import importlib.resources
 import json
 import logging
 import math
@@ -117,7 +118,8 @@ class WorkloadStore:
         with closing(self.connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA journal_size_limit=16777216")
-            db.executescript(Path(__file__).with_name("schema.sql").read_text())
+            # importlib.resources, not Path(__file__): the package also runs from a zip (benchday runtime.zip).
+            db.executescript(importlib.resources.files(__package__).joinpath("schema.sql").read_text())
             # Additive migrations for databases created before these columns.
             if "labels" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN labels TEXT NOT NULL DEFAULT '{}'")
