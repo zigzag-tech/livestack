@@ -777,6 +777,18 @@ the `drain_id`. Owners are told: the owners of admissions in scope when the drai
 refused during it get `drain-ended`, through `LIVESTACK_DRAIN_NOTIFY_CMD` (one JSON
 document on stdin: event, drain, owners; unset, the broker only logs).
 
+A resident LLM request can reach the serving queue without asking the broker to
+load a model. The facade reads the same local `drains.json` before issuing each
+ticket. Configure the facade and local hostd with the same ledger directory
+and the same advertised node URL. A matching node or unit drain returns HTTP
+429 with `detail.error=draining`, the drain ID, reason and retry interval.
+The demand row carries the drain ID. Work already queued finishes normally.
+A broker-only restart leaves resident service available. The reader accepts a
+missing first ledger, keeps one snapshot across atomic writes until its file
+identity changes and rejects malformed or oversized snapshots (over 1 MiB)
+with HTTP 503 and `drain_snapshot_unavailable`. Investigate the shared ledger
+before starting a new drain if that diagnostic appears.
+
 The broker carries out the action itself (2026-12-03, `drain_actions.py`). `POST
 /harmony/drain {scope: node, target, action, ...}`:
 - `restart`: restart the node's service, then wait until its `/health` answers and its

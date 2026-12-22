@@ -28,6 +28,7 @@ import time
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from livestack_node import drains as _drains
 from livestack_node import request_log as _request_log
 from livestack_node.decisions.simple_jev import SimpleJevError, classify as simple_jev_classify
 from livestack_node.demand_log import (LoadTimes, SpeedStats, UnitCostStore, UsageTail,
@@ -1114,6 +1115,17 @@ async def _queue_admit(name, body, ctx, request=None):
         budget, urgency = _wait_budget(body), _urgency_of(body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    ctx["unit"] = name
+    try:
+        fence = _drains.serving_fence(SELF_BASE + "/livestack", name)
+    except _drains.DrainSnapshotError as exc:
+        ctx["drain_error"] = "drain_snapshot_unavailable"
+        raise HTTPException(status_code=503, detail={"error": ctx["drain_error"],
+                                                     "reason": str(exc)}) from exc
+    if fence is not None:
+        ctx["drain_id"] = fence["drain_id"]
+        raise HTTPException(status_code=429, detail=fence,
+                            headers={"Retry-After": str(fence["retry_after_s"])})
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
@@ -1995,6 +2007,7 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
         route_stale=ctx.get("route_stale"),
         # How long the load waited for task attempts to drain (host_ledger.py).
         drain_ms=ctx.get("drain_ms"),
+        **{k: ctx[k] for k in ("drain_id", "drain_error") if k in ctx},
         outcome=outcome, http_status=status)
 
 

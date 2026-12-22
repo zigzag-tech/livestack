@@ -1,0 +1,122 @@
+"""Exercise the host's actual atomic drain records through both serving paths."""
+import asyncio
+import json
+from pathlib import Path
+import time
+
+import httpx
+import pytest
+
+from livestack_node import drains
+from test_harmony_llm_regional_routing import _Target, node, srv  # noqa: F401
+from test_harmony_reader_disconnect import _listener, _until
+from unit_queue import Queues
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_drain_fences_new_resident_calls_preserving_old_tickets(routed, srv, node, tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    ledger = drains.DrainStore()
+    target = srv.SELF_BASE + "/livestack"
+    name = "llm_title"
+    reply = {"choices": [{"message": {"content": "still running"}}]}
+    engine = _Target([("200", reply), ("200", reply)])
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {name}))
+    monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+    monkeypatch.setattr(srv, "_base_of", lambda unit: engine.base)
+    monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 1)
+    queues = Queues()
+    monkeypatch.setattr(srv, "_QUEUES", queues)
+
+    async def exercise():
+        async with _listener(srv.app) as base, httpx.AsyncClient(timeout=8) as client:
+            def call(rid, budget=5):
+                headers = {"x-request-id": rid}
+                if routed:
+                    headers["x-harmony-routed"] = "test;expect=warm;v=1"
+                return client.post(base + "/v1/chat/completions", headers=headers,
+                                   json={"model": "require:class=llm", "harmony_max_wait_s": budget,
+                                         "messages": [{"role": "user", "content": "hello"}]})
+
+            held = queues.acquire(name, 1, service_s=1)
+            existing = asyncio.create_task(call("queued"))
+            try:
+                await _until(lambda: queues.status(name, 1)["waiting"] == 1, "first request never queued")
+                drain = ledger.start("node", target + "/", [name], "safe restart", 90, None)
+                refused = await call("fenced", 0)
+                assert refused.status_code == 429
+                detail = refused.json()["detail"]
+                assert detail["error"] == "draining" and detail["drain_id"] == drain["drain_id"]
+                assert "safe restart" in detail["reason"]
+                assert refused.headers["retry-after"] == str(detail["retry_after_s"]) == "5"
+                row, = node["demand"]
+                assert row["unit"] == name and row["request_id"] == "fenced"
+                assert row["drain_id"] == drain["drain_id"] and row["outcome"] == "refused"
+                assert row["http_status"] == 429 and row["queue_ms"] is None
+                assert not existing.done() and not engine.got and node["ensure"] == 0
+                assert queues.status(name, 1)["waiting"] == 1
+            finally:
+                held.release()
+                first = await existing
+            assert first.status_code == 200 and first.json() == reply
+            ledger.update(drain["drain_id"], state="cancelled")
+            assert (await call("reopened")).status_code == 200
+            assert [row["rid"] for row in engine.got] == ["queued", "reopened"]
+            assert node["admit"] == 0 and node["ensure"] == 2
+    asyncio.run(exercise())
+
+
+def test_scope_deadline_and_rename_preserve_authority(tmp_path, monkeypatch):
+    # Controlling the clock tests expiry on an unchanged inode deterministically.
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    now = time.time()
+    store = drains.DrainStore(clock=lambda: now)
+    here, elsewhere = "http://this:8188/livestack", "http://peer:8188/livestack"
+    check = lambda: drains.serving_fence(here, "llm_title")
+    assert check() is None
+    store.start("broker", None, [], "host service", 120, None)
+    store.start("node", elsewhere, ["llm_title"], "different node", 120, None)
+    store.start("unit", "other", ["other"], "different unit", 120, None)
+    assert check() is None
+    record = store.start("unit", "llm_title", ["llm_title"], "this kind", 120, None)
+    drain_id = record["drain_id"]
+    assert check()["drain_id"] == drain_id
+    store.update(drain_id, state="drained")
+    assert check()["drain_id"] == drain_id
+    monkeypatch.setattr(drains.time, "time", lambda: now + 121)
+    assert check() is None
+    for state in ("acting", "verifying"):
+        store.update(drain_id, state=state)
+        assert check()["drain_id"] == drain_id
+    store.update(drain_id, state="done")
+    assert check() is None
+    # A new resident unit on the same node cannot defeat a whole-node drain.
+    node_drain = store.start("node", here, ["other"], "node", 300, None)
+    assert check()["drain_id"] == node_drain["drain_id"]
+
+
+@pytest.mark.parametrize("bad", [b"{", b"{}", b'[{"state":"fencing"}]', b'[{"state":"unrecognized"}]',
+                                  b"[" + b" " * (1 << 20) + b"]"])
+def test_bad_snapshot_defers_without_calling_the_engine(bad, srv, node, tmp_path, monkeypatch):
+    # Invalid evidence has a different HTTP and demand outcome from queue pressure.
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    path = Path(drains.default_path())
+    path.write_bytes(bad)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_title"}))
+    monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app),
+                                     base_url="http://node") as client:
+            response = await client.post("/v1/chat/completions",
+                                         headers={"x-harmony-routed": "test;expect=warm;v=1"},
+                                         json={"model": "require:class=llm",
+                                               "messages": [{"role": "user", "content": "hello"}]})
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "drain_snapshot_unavailable"
+        assert node["ensure"] == node["admit"] == 0
+        row, = node["demand"]
+        assert row["drain_error"] == "drain_snapshot_unavailable" and row["unit"] == "llm_title"
+        path.write_text(json.dumps([]))
+        assert drains.serving_fence(srv.SELF_BASE + "/livestack", "llm_title") is None
+    asyncio.run(exercise())
