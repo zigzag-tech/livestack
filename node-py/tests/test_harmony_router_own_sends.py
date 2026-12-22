@@ -188,3 +188,57 @@ def test_a_burst_does_not_queue_on_one_server_while_another_is_free(router, monk
     assert all(r["end"] for r in own._rows)               # every slot given back
     for n in nodes:
         n.srv.shutdown()
+
+
+def test_router_sends_chat_and_classifier_where_background_can_start(router, monkeypatch):  # noqa: F811
+    """The faster worker's only free slot is for a user, not the chip sweep."""
+    from fastapi.testclient import TestClient
+    fast, free = sorted([_SlowNode(), _SlowNode()], key=lambda n: n.base)
+    fast.hold.set()
+    free.hold.set()
+    try:
+        a, b = [_row(n.base, at=time.time(), in_flight=1) for n in (fast, free)]
+        for node in (a, b):
+            node["inventory"]["units"]["u"]["llm"]["decode_tok_s"]["model_revision"] = "measured:test"
+        a["inventory"]["units"]["u"]["queue"]["estimated_background_wait_s"] = 30
+        other = b["inventory"]["units"]["u"]
+        other["queue"].update(max_concurrent=3, estimated_background_wait_s=0)
+        other["llm"]["decode_tok_s"]["value"] = 80
+        view = _view(a, b)
+        original = copy.deepcopy(view)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: view)
+        monkeypatch.setattr(router, "ROUTES", _Rows())
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", OwnSends())
+        body = {"model": "require:class=llm", "max_tokens": 400, "harmony_urgency": "background",
+                "harmony_max_wait_s": 10, "messages": [{"role": "user", "content": "x"}]}
+        with TestClient(router.app) as client:
+            for urgency, target in [("background", free), ("normal", fast), ("interactive", fast)]:
+                r = client.post("/harmony/route", json={**body, "harmony_urgency": urgency})
+                assert r.status_code == 200, r.text
+                assert r.json()["fleet"]["chosen"] == target.base
+            assert (fast.got, free.got) == (0, 0)
+            for path in ("/v1/chat/completions", "/v1/classifier"):
+                r = client.post(path, json=body)
+                assert r.status_code == 200, r.text
+            assert (fast.got, free.got) == (0, 2)
+            assert client.post("/v1/chat/completions", json={**body, "harmony_urgency": "interactive"}).status_code == 200
+            for path in ("/harmony/route", "/v1/chat/completions", "/v1/classifier"):
+                assert client.post(path, json={**body, "harmony_urgency": "asap"}).status_code == 400
+            assert (fast.got, free.got) == (1, 2)
+            # A call sent after sampling occupies the last background lane.
+            # The dry run and the actual router both count it exactly once.
+            pending = router.OWN.begin(free.base, 4000, 120)
+            try:
+                patient = {**body, "harmony_max_wait_s": 45}
+                assert client.post("/harmony/route", json=patient).json()["fleet"]["chosen"] == fast.base
+                assert client.post("/v1/classifier", json=patient).status_code == 200
+                assert (fast.got, free.got) == (2, 2)
+            finally:
+                router.OWN.end(pending)
+            assert view == original
+    finally:
+        for n in (fast, free):
+            n.srv.shutdown()
+            n.srv.server_close()

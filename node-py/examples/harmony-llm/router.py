@@ -35,7 +35,7 @@ import sys
 import time
 
 import httpx
-from unit_queue import wait_budget
+from unit_queue import urgency_of, view_for_urgency, wait_budget
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -386,6 +386,17 @@ def _expected_tokens(body):
     return None
 
 
+def _request_view(kind, body):
+    if kind != "llm":
+        return _view()
+    try:
+        urgency = urgency_of(body if isinstance(body, dict) else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # Price sends newer than the sample against the slots this caller can use.
+    return OWN.correct(view_for_urgency(_view(), urgency))
+
+
 @app.post("/harmony/route")
 async def route_explain(request: Request):
     """DRY RUN: where this chat request would be sent, and why. Sends nothing."""
@@ -397,7 +408,7 @@ async def route_explain(request: Request):
         raise HTTPException(status_code=400, detail="harmony: body must be JSON")
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
-    _tgt, rec = fr.choose(_view(), requirement, prefer, SELF_BASE, kind=kind,
+    _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
                           expected_tokens=_expected_tokens(body), regions=regions)
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
@@ -758,8 +769,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    # Our own sends since each node's sample are counted in; speech is ranked as it was.
-    view = OWN.correct(_view()) if kind == "llm" else _view()
+    view = _request_view(kind, body)
     tokens = _expected_tokens(body)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
                             expected_tokens=tokens, regions=regions)

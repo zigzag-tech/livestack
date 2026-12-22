@@ -2589,6 +2589,14 @@ Zero still permits immediate service. Neither control enters the model prompt.
 Every answer says how long it queued in `x-arbiter-queue-wait-ms` (the classifier
 sums its questions), so a caller metering GPU time can subtract the wait.
 
+Queue samples report `estimated_wait_s` for normal work, plus
+`estimated_background_wait_s` and `estimated_interactive_wait_s`. The router,
+the serving node and the route explanation use the caller's estimate. The
+background estimate accounts for the reserved slot until promotion at 60 s.
+On a three-slot unit with two active requests, a background caller with a
+10 s budget can therefore be refused immediately while interactive work
+starts at once. Local route offers report the effective capacity and wait.
+
 ### Optional workload source-turn provenance
 
 The additive workload submission envelope `provenance: {v:1,kind,turn_id}` is

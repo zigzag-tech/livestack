@@ -34,6 +34,45 @@ def urgency_of(body: dict | None) -> str:
     return value
 
 
+def queue_for_urgency(queue, urgency):
+    """Quote only slots this request may use. Keep the sampled queue intact."""
+    if urgency == "normal" or not isinstance(queue, dict):
+        return queue
+    offer = dict(queue)
+    cap = queue.get("max_concurrent")
+    if urgency == "background" and isinstance(cap, int) and cap > 1:
+        offer["max_concurrent"] = cap - 1
+    estimate = queue.get(f"estimated_{urgency}_wait_s")
+    if isinstance(estimate, (float, int)) and math.isfinite(estimate) and estimate >= 0:
+        offer["estimated_wait_s"] = estimate
+    return offer
+
+
+def view_for_urgency(view, urgency):
+    """Use the same per-unit offers at the router and the serving node."""
+    if urgency == "normal" or not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+        return view
+
+    def priced(inv):
+        if isinstance(inv, dict) and "queue" in inv:
+            return {**inv, "queue": queue_for_urgency(inv["queue"], urgency)}
+        return inv
+
+    hosts = {}
+    for hid, host in view["hosts"].items():
+        nodes = []
+        for node in host.get("nodes") or []:
+            inv = node.get("inventory") if isinstance(node, dict) else None
+            if isinstance(inv, dict):
+                inv = priced(inv)
+                if isinstance(inv.get("units"), dict):
+                    inv = {**inv, "units": {k: priced(u) for k, u in inv["units"].items()}}
+                node = {**node, "inventory": inv}
+            nodes.append(node)
+        hosts[hid] = {**host, "nodes": nodes}
+    return {**view, "hosts": hosts}
+
+
 def wait_budget(body: dict | None) -> float:
     value = (body or {}).get("harmony_max_wait_s", DEFAULT_MAX_WAIT_S)
     if (isinstance(value, bool) or not isinstance(value, (float, int))
@@ -97,9 +136,18 @@ class UnitQueue:
         lanes = [max(now, s.expected_end) for s in self._active]
         lanes += [now] * (self.max_concurrent - len(lanes))
         heapq.heapify(lanes)
+
+        def earliest(priority, since):
+            if priority != URGENCIES["background"] or len(lanes) == 1:
+                return lanes[0]
+            # A background ticket needs two free lanes until it ages to normal.
+            # The smaller child of the heap root is the second free lane.
+            second = min(lanes[1:3])
+            return max(lanes[0], min(second, since + BACKGROUND_PATIENCE_S))
+
         for t in sorted(self._ahead(rank, now), key=lambda t: t.rank(now)):
-            heapq.heappush(lanes, heapq.heappop(lanes) + t.duration)
-        return max(0.0, lanes[0] - now)
+            heapq.heapreplace(lanes, earliest(t.rank(now), t.since) + t.duration)
+        return max(0.0, earliest(rank, now) - now)
 
     def has_capacity(self, urgency: str = "normal") -> bool:
         """Would a request of this urgency start now? Background work may not take the
@@ -201,10 +249,13 @@ class UnitQueue:
 
     def status(self) -> dict:
         with self._cv:
+            now = time.monotonic()
             return {"in_flight": len(self._active), "waiting": len(self._tickets),
                     "waiting_background": sum(t.urgency == "background" for t in self._tickets),
                     "max_concurrent": self.max_concurrent, "max_waiting": self.max_waiting,
-                    "estimated_wait_s": round(self._estimate(time.monotonic()), 3),
+                    "estimated_wait_s": round(self._estimate(now), 3),
+                    "estimated_background_wait_s": round(self._estimate(now, URGENCIES["background"]), 3),
+                    "estimated_interactive_wait_s": round(self._estimate(now, URGENCIES["interactive"]), 3),
                     "estimated_service_s": round(self._service_s, 3),
                     "service_samples": self._samples,
                     "estimate_source": "elapsed_service_ewma" if self._samples else "bootstrap_60s",

@@ -60,6 +60,7 @@ from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_no
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
 from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
+from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _as_seen_by   # noqa: E402
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
                          fleet_view as _fleet_view, mark_cold as _mark_cold,
@@ -1171,34 +1172,6 @@ manager, residence = attach(
 )
 
 
-def _as_seen_by(view, urgency):
-    """The fleet view with each unit's queue as a request of this urgency sees it.
-    Background work may not take a unit's last slot, so to it a unit with one slot
-    free is full, and the ranking must look for room elsewhere (2026-12-20: chip
-    and translation requests waited for a slot on a node running 2 of 3 while a
-    copy elsewhere sat idle, because the node did not look full)."""
-    if urgency != "background" or not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
-        return view
-
-    def lowered(q):
-        cap = q.get("max_concurrent") if isinstance(q, dict) else None
-        return {**q, "max_concurrent": cap - 1} if isinstance(cap, int) and cap > 1 else q
-
-    hosts = {}
-    for hid, host in view["hosts"].items():
-        nodes = []
-        for n in (host or {}).get("nodes") or []:
-            inv = n.get("inventory") if isinstance(n, dict) else None
-            if isinstance(inv, dict):
-                units = {k: ({**u, "queue": lowered(u.get("queue"))} if isinstance(u, dict) else u)
-                         for k, u in (inv.get("units") or {}).items()}
-                n = {**n, "inventory": {**inv, "units": units,
-                                        **({"queue": lowered(inv["queue"])} if "queue" in inv else {})}}
-            nodes.append(n)
-        hosts[hid] = {**host, "nodes": nodes}
-    return {**view, "hosts": hosts}
-
-
 def _view_with_self(view):
     """The fleet view with THIS node's row as it is now: which units are resident
     and each unit's live queue, from this process rather than the broker's last
@@ -1244,7 +1217,7 @@ async def route_explain(request: Request):
     requirement = _requirement_from(body)
     try:
         prefer = _prefer_from(body)
-        _wait_budget(body)
+        budget = _wait_budget(body)
         urgency = _urgency_of(body)
     except (_PreferenceError, ValueError) as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
@@ -1254,14 +1227,15 @@ async def route_explain(request: Request):
     local = []
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
+        offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency)
         local.append({"unit": n,
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
                       "speed": SPEED.summary(n), "preferences": receipt,
-                      "queue_offer": {**_QUEUES.status(n, _max_concurrent(n)),
+                      "queue_offer": {**offer,
                                       "request_service_s": _service_estimate(n, body),
-                                      "caller_max_wait_s": _wait_budget(body),
-                                      "within_wait_budget": _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"] <= _wait_budget(body)}})
+                                      "caller_max_wait_s": budget,
+                                      "within_wait_budget": offer["estimated_wait_s"] <= budget}})
     out = {"node": SELF_BASE, "host": HOST_ID, "hardware": _HARDWARE,
            "requirement": requirement, "prefer": prefer, "local": local}
     regions, regions_source = _request_regions(request, body)

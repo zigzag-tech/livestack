@@ -200,12 +200,72 @@ def test_background_cannot_fill_the_queue_and_an_estimate_counts_only_who_is_ahe
 
 def test_a_unit_with_only_its_last_slot_free_is_full_to_background_work():
     q = UnitQueue("llm", 3)
-    held = [q.acquire(), q.acquire()]
+    held = [q.acquire(service_s=45), q.acquire(service_s=85)]
     assert q.has_capacity() and q.has_capacity("interactive")
     assert not q.has_capacity("background")
+    with pytest.raises(QueueFull) as e:
+        q.acquire(urgency="background", max_wait_s=0)
+    assert 43 <= e.value.detail["estimated_wait_s"] <= 45
+    offered = q.status()
+    assert offered["estimated_wait_s"] == offered["estimated_interactive_wait_s"] == 0
+    assert 43 <= offered["estimated_background_wait_s"] <= 45
     held[0].release()
     assert q.has_capacity("background")
+    assert q.status()["estimated_background_wait_s"] == 0
     held[1].release()
+
+
+def test_background_wait_accounts_for_promotion_and_queued_work():
+    q, order = UnitQueue("llm", 2), []
+    held = q.acquire(service_s=20)
+    threads = _line_up(q, order, "background")
+    try:
+        offered = q.status()
+        # The older waiter takes the second slot to free up at 20 s. A new
+        # background request can use the reserved slot when it ages to normal.
+        assert 59 <= offered["estimated_background_wait_s"] <= 60
+        assert offered["estimated_interactive_wait_s"] == offered["estimated_wait_s"] == 0
+        assert offered["waiting"] == 1
+    finally:
+        held.release()
+        threads[0].join(5)
+    assert order == ["background"]
+
+
+def test_node_route_prices_the_wait_for_the_callers_urgency(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "_max_concurrent", lambda name: 2)
+    held = srv._QUEUES.acquire("llm_serial", 2, service_s=40)
+    try:
+        with TestClient(srv.app) as client:
+            for urgency in ["background", "interactive", "normal"]:
+                response = client.post("/harmony/route", json={
+                    "model": "local", "harmony_max_wait_s": 10, "harmony_urgency": urgency})
+                assert response.status_code == 200, response.text
+                offer = next(r["queue_offer"] for r in response.json()["local"] if r["unit"] == "llm_serial")
+                assert offer["within_wait_budget"] is (urgency != "background")
+                assert offer["estimated_wait_s"] == (pytest.approx(40, abs=2) if urgency == "background" else 0)
+    finally:
+        held.release()
+
+
+def test_interactive_wait_excludes_queued_normal_work(srv):
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire(service_s=15)
+    threads = _line_up(q, order, "normal")
+    try:
+        queue = q.status()
+        view = {"hosts": {"h": {"nodes": [{"inventory": {"queue": queue}}]}}}
+        priced = srv._as_seen_by(view, "interactive")
+        quote = priced["hosts"]["h"]["nodes"][0]["inventory"]["queue"]
+        assert 13 <= quote["estimated_wait_s"] <= 15
+        assert 73 <= queue["estimated_wait_s"] <= 75
+        assert queue["estimated_background_wait_s"] == queue["estimated_wait_s"]
+    finally:
+        held.release()
+        threads[0].join(5)
+    assert order == ["normal"]
 
 
 def test_background_routing_sees_a_full_unit_where_others_see_room(srv):
