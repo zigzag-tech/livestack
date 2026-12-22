@@ -466,9 +466,12 @@ def _idle_dependencies(a, deadline):
             if now - quiet >= a.quiet_s:
                 print(f"safe-restart: idle dependents: {', '.join(sorted(deps))}", flush=True)
                 return deps
-        if now >= deadline + a.quiet_s:
-            raise BlockingIOError("dependent idle interval did not complete")
-        time.sleep(min(a.poll_s, max(.01, deadline + a.quiet_s - now)))
+        # --wait-s bounds waiting for busy work to finish. The separate
+        # quiet interval starts only once idle was observed, even if the
+        # initial graph and HTTP reads took longer than that interval.
+        # Any new activity after the wait deadline still refuses above.
+        until = deadline if quiet is None else quiet + a.quiet_s
+        time.sleep(min(a.poll_s, max(.01, until - now)))
         if _dependencies(a.broker) != deps:
             raise RuntimeError("restart dependencies changed during idle check")
 

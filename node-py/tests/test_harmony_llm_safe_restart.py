@@ -325,3 +325,36 @@ def test_socket_match_requires_unique_local_process(monkeypatch):
         'LISTEN 0 2048 100.64.0.24:8101 0.0.0.0:* users:(("other",pid=55,fd=4))\n'
         'LISTEN 0 2048 0.0.0.0:8190 0.0.0.0:*\n')
     assert sr._local_ports() == {8100: {52}, 8120: {53, 54}, 8190: {None}}
+
+
+# The first real HTTP probe can take longer than the entire requested quiet
+# interval. A controlled clock makes this boundary deterministic under load.
+def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
+    from types import SimpleNamespace
+    deps = {"speech.service": (101, "http://speech")}
+    times = []
+    clock = [0.0]
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def probe(current):
+        assert current == deps
+        if not times:
+            advance(1.0)
+        times.append(clock[0])
+        return []
+
+    monkeypatch.setattr(sr, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=advance))
+    monkeypatch.setattr(sr, "_dependencies", lambda _: deps)
+    monkeypatch.setattr(sr, "_dependent_activity", probe)
+    args = SimpleNamespace(broker="http://broker", quiet_s=0.25, poll_s=0.125)
+    assert sr._idle_dependencies(args, deadline=0) == deps
+    assert times == [1.0, 1.125, 1.25]
+
+    def late_busy(_):
+        return ["in flight"] if len(times) > 3 else probe(deps)
+
+    monkeypatch.setattr(sr, "_dependent_activity", late_busy)
+    with pytest.raises(BlockingIOError, match="in flight"):
+        sr._idle_dependencies(args, deadline=clock[0])

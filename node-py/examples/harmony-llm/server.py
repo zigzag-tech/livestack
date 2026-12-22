@@ -873,8 +873,18 @@ def _gpu_call(fn):
 from livestack_node import ManagedUnit, ResidencyPolicy, attach, counting  # noqa: E402
 from livestack_node.client import admit  # noqa: E402
 
+
+class _QueuedUnit(ManagedUnit):
+    @property
+    def busy(self) -> bool:
+        # A slot, not the whole facade's proxy load or a waiting ticket, owns
+        # the engine until release. Sample under the queue's own lock. No
+        # separate flag to go stale on a disconnect or concurrent completion.
+        return _QUEUES.status(self.name, _max_concurrent(self.name))["in_flight"] > 0
+
+
 _UNITS = {
-    name: ManagedUnit(
+    name: _QueuedUnit(
         name,
         # `device` is accepted, so livestack passes the planner's placement in
         # (ManagedUnit introspects the loader). A loader without it is called
@@ -1093,11 +1103,6 @@ def _release_slot(ctx: dict) -> None:
         # `_stamp_lifecycle`), which ends its unserved protection.
         if name:
             _SERVED[name] = _SERVED.get(name, 0) + 1
-        try:
-            if slot._queue.status()["in_flight"] == 0 and name:
-                manager.units[name].busy = False
-        except Exception:
-            pass
 
 def _service_estimate(name, body):
     """Approximate time occupying one batch slot, using measured decode speed.
@@ -2535,7 +2540,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         if stale:
             return _stale_response(ctx, stale)
-        manager.units[unit].busy = True        # pinned against idle eviction while held
         ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
         try:
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
@@ -3002,13 +3006,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
         except Exception:
             ctx["in_flight"] = None
-        # The queue brackets the in-flight window, so it is the unit's busy truth:
-        # a co-tenant acquire refuses to evict a unit that is serving (idle-only
-        # preemption, as the planner has it).
-        try:
-            manager.units[unit].busy = True
-        except Exception:
-            pass
     if elsewhere:
         _busy.acquire()
         url = f"{elsewhere}/v1/{path}"

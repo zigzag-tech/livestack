@@ -24,6 +24,10 @@ class ActiveConsumerLeaseError(RuntimeError):
     """An accepted consumer still owns this unit; eviction must defer."""
 
 
+class ActiveUnitRequestError(RuntimeError):
+    """An engine request still occupies a slot on this unit."""
+
+
 _HARD_PIN = ResidencyPolicy.HARD_PIN
 
 # Usage leases with a non-positive TTL never expire (mirrors idle_seconds<=0).
@@ -200,7 +204,7 @@ class LivestackCoordinator:
         active = self.broker.active_kinds()
         changed = False
         for name in list(m._resident):
-            if self._pinned(name) or name in active:
+            if self._pinned(name) or name in active or getattr(m.units[name], "busy", False):
                 continue
             m._evict(name)
             self._drop_usage(name)
@@ -234,6 +238,10 @@ class LivestackCoordinator:
             raise ActiveConsumerLeaseError(f"unit '{name}' has an active consumer lease")
         m = self.mgr
         if name in m._resident and not self._pinned(name):
+            # A plan can be older than a request. Recheck the occupied
+            # slots under the same eviction guard before freeing the unit.
+            if getattr(m.units[name], "busy", False):
+                raise ActiveUnitRequestError(f"unit '{name}' has an in-flight request")
             m._evict(name)
             self._drop_usage(name)
 
