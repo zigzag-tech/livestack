@@ -880,6 +880,19 @@ includes requests this node FORWARDED to a peer), each unit's queue (`/livestack
 is refused too (exit 2). Idle must hold for `--quiet-s` (default 10 s) before it restarts;
 `--wait-s` waits for idle, bounded at 3600 s. Then it waits for `/health` again.
 
+On December 22 two cold calls lost their connections during a handover despite
+a drained broker and empty engine queues. Calls waiting for a placement by
+requirement can precede both counters. Use the updated guard from the release
+being installed. It reads `requests_open` in the capability load and in
+`/health` across the whole HTTP lifetime. This includes the internal chat that
+a classifier opens. Only a zero count is idle. A node drain also defers new
+cold admissions and records its ID on the refused demand.
+
+For a legacy LLM the guard verifies that the Linux listener has no open clients.
+Run it on the service host in the listener's network namespace, with the default
+loopback base. A persistent connection can delay an upgrade. Never disconnect a
+client to get a quiet window. Keep the broker fence active through verification.
+
 Why (2026-12-02): two restarts judged idle from the journal ("no `POST /v1` line in 90 s")
 cut a live run: a critic call got a 503 on one node, and another node refused connections
 for 100 s. An access-log line is written when a response starts, so a generation that

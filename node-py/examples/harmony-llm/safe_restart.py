@@ -11,6 +11,8 @@ peer never appears in a local queue at all. The node itself knows; this asks it:
   request the facade is proxying, forwarded ones included (`_busy` in server.py);
 * `GET /livestack/residence` -> each unit's `queue.in_flight` / `queue.waiting`;
 * `GET /health` -> each unit's `loading` (a load someone is waiting on).
+* `load.requests_open` and health `requests_open` count HTTP work before
+  engine admission. Older local LLMs require an idle Linux TCP listener too.
 
 Busy is refused. Unreadable is refused too (never "probably idle"). Idle must hold for
 `--quiet-s` of consecutive checks before the restart, which narrows (does not close) the
@@ -55,6 +57,37 @@ def _get(base: str, path: str, timeout: float) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def local_clients(base: str) -> bool:
+    """Legacy Linux LLMs only counted engine work and forwarding. Check
+    the actual listener for clients waiting before either counter starts.
+    This must run in the listener's network namespace. Long-lived idle
+    connections may delay a handover, so report them explicitly."""
+    url = urllib.parse.urlsplit(base)
+    if url.hostname not in ("127.0.0.1", "::1") or not url.port:
+        raise RuntimeError("legacy listener verification requires a local loopback address")
+    listening = False
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with open(path, encoding="ascii") as table:
+            fields = table.readline().split()
+            if fields[1:2] != ["local_address"] or fields[3:4] != ["st"]:
+                raise RuntimeError("unreadable local TCP table")
+            for number, line in enumerate(table, 1):
+                if number > 65536:
+                    raise RuntimeError("local TCP table exceeds scan limit")
+                row = line.split()
+                if int(row[1].rsplit(":", 1)[1], 16) != url.port:
+                    continue
+                if row[3] == "0A":  # LISTEN
+                    listening = True
+                elif row[3] not in {"04", "05", "06", "07", "09", "0B"}:
+                    # SYN_RECV, ESTABLISHED, CLOSE_WAIT or unknown. A
+                    # socket already closed by the server cannot serve.
+                    return True
+    if not listening:
+        raise RuntimeError("legacy local listener not observed")
+    return False
+
+
 def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[str]":
     """What is in flight on the node, as reasons; [] means idle. Raises if unreadable."""
     busy = []
@@ -87,6 +120,15 @@ def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[
     health = _get(base, "/health", timeout)
     if strict and health.get("status") != "ok":
         raise RuntimeError("facade health is not ok")
+    if "requests_open" in load or "requests_open" in health:
+        samples = (load.get("requests_open"), health.get("requests_open"))
+        if any(type(n) is not int or n < 0 for n in samples):
+            raise RuntimeError("missing or invalid open request count")
+        if max(samples):
+            busy.append(f"{max(samples)} open request(s) through the facade")
+    elif "contract" in health and "units" in health and "revision" in health:
+        if local_clients(base):
+            busy.append("legacy LLM listener has open client connections")
     for name, u in (health.get("units") or {}).items():
         if u.get("loading"):
             busy.append(f"{name}: loading")

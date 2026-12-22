@@ -76,6 +76,44 @@ def test_anything_in_flight_refuses_and_never_restarts(node, tmp_path, busy):
     assert _run(node, tmp_path) == (3, False)
 
 
+@pytest.mark.parametrize("sample", [None, True, -1, "0"])
+def test_invalid_open_counter_cannot_authorize_a_restart(node, tmp_path, sample):
+    original = node.body
+
+    def body(path):
+        data = original(path)
+        if path == "/livestack/capability":
+            data["load"]["requests_open"] = sample
+        if path == "/health":
+            data["requests_open"] = 0
+        return data
+
+    node.body = body
+    assert _run(node, tmp_path) == (2, False)
+
+
+def test_legacy_llm_guard_checks_the_listener_before_dispatch(node, tmp_path):
+    import socket
+    import urllib.parse
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux listener handover")
+    original = node.body
+
+    def body(path):
+        data = original(path)
+        if path == "/health":
+            data.update(contract=1, revision="legacy")
+        return data
+
+    node.body = body
+    url = urllib.parse.urlsplit(node.base)
+    with socket.create_connection((url.hostname, url.port), timeout=3) as client:
+        client.sendall(b"POST /v1/classifier HTTP/1.1\r\n")
+        assert _run(node, tmp_path) == (3, False)
+    assert _run(node, tmp_path) == (0, True)
+
+
 def test_idle_restarts(node, tmp_path):
     assert _run(node, tmp_path) == (0, True)
 

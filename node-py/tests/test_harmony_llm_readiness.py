@@ -19,7 +19,7 @@ SERVER = (pathlib.Path(__file__).resolve().parents[1]
           / "examples" / "harmony-llm" / "server.py")
 
 
-def readiness_with(up, foreign, specs=("llm_title", "embed_multi")):
+def readiness_with(up, foreign, specs=("llm_title", "embed_multi"), clients=0):
     """Run the real `_readiness` body against injected predicates."""
     src = SERVER.read_text()
     # Stop at the first line that starts in column 0: the function body is
@@ -31,6 +31,7 @@ def readiness_with(up, foreign, specs=("llm_title", "embed_multi")):
         "MODEL": "fallback-model",
         "_vllm_up": lambda name=None: name in up,
         "_foreign_listener": lambda name: name in foreign,
+        "_requests_open": lambda: clients,
     }
     exec(m.group(0), ns)
     return ns["_readiness"]()
@@ -62,7 +63,8 @@ def test_it_NAMES_the_misconfiguration_rather_than_going_quiet():
 def test_a_node_with_nothing_loaded_is_cold_not_misconfigured():
     """Cold is normal and the fleet handles it: the unit loads on demand. It
     must not be reported as somebody else's engine."""
-    r = readiness_with(up=set(), foreign=set())
+    r = readiness_with(up=set(), foreign=set(), clients=2)
+    assert r["load"] == {"requests_open": 2}
     assert r["ready"] is False
     assert r["detail"] == "no unit resident"
     assert "PORT_OFFSET" not in r["detail"]

@@ -998,6 +998,7 @@ def _readiness() -> dict:
         detail = "no unit resident"
     return {
         "ready": bool(live),
+        "load": {"requests_open": _requests_open()},
         "detail": detail,
         "model": ", ".join(SPECS[n]["model"] for n in live) or MODEL,
     }
@@ -1008,6 +1009,27 @@ def _readiness() -> dict:
 # many generations are in flight. Count our own, and let the facade label it
 # `in_flight_source: "server"` so a consumer can tell that 0 means idle.
 _busy = counting()
+# Engine occupancy omits clients uploading the body or waiting on the broker.
+# Track them for node drains independently of placement and slot ownership.
+_requests_open = counting()
+
+
+class _CountRequests:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/v1/"):
+            return await self.app(scope, receive, send)
+        # ASGI includes the final response body and preserves disconnects.
+        # A classifier and its internal chat can both be open. Only zero
+        # means the facade has no outstanding HTTP work.
+        with _requests_open:
+            return await self.app(scope, receive, send)
+
+
+app.add_middleware(_CountRequests)
+
 # Per-unit admission queues (design §4a): at most `max_concurrent` in flight,
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues()
@@ -1123,12 +1145,7 @@ async def _discard_slot(slot):
     slot.release()
 
 
-async def _queue_admit(name, body, ctx, request=None):
-    try:
-        budget, urgency = _wait_budget(body), _urgency_of(body)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    ctx["unit"] = name
+def _check_drain(ctx, name):
     try:
         fence = _drains.serving_fence(SELF_BASE + "/livestack", name)
     except _drains.DrainSnapshotError as exc:
@@ -1139,6 +1156,15 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["drain_id"] = fence["drain_id"]
         raise HTTPException(status_code=429, detail=fence,
                             headers={"Retry-After": str(fence["retry_after_s"])})
+
+
+async def _queue_admit(name, body, ctx, request=None):
+    try:
+        budget, urgency = _wait_budget(body), _urgency_of(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    ctx["unit"] = name
+    _check_drain(ctx, name)
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
@@ -1777,7 +1803,7 @@ def health():
     # loaded a second copy of a 27B onto the other card. A process that exists
     # but is not yet serving is a CLAIM on that unit, and a claim nobody can see
     # is the same as no claim at all.
-    return {"status": "ok",
+    return {"status": "ok", "requests_open": _requests_open(),
             "units": {n: {"model": SPECS[n]["model"],
                           "resident": _vllm_up(name=n),
                           "loading": n in _procs and not _vllm_up(name=n)}
@@ -2726,6 +2752,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # delegating token. Absent header => the caller was anonymous to the
         # hub too, and the admission is charged to the engine's own identity,
         # marked owner_asserted=False so the ledger can tell the two apart.
+        # A requirement does not yet name a unit. A node drain still
+        # covers it, including time spent waiting for a cold placement.
+        _check_drain(ctx, unit if requirement is None else "")
         asserted = (request.headers.get("x-harmony-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
