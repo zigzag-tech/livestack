@@ -2128,6 +2128,26 @@ scripts/harmony-router-rollout.sh --status        # revision, region, dry run pe
 scripts/harmony-router-rollout.sh node-l --rev <sha>
 ```
 
+For a running Linux archive requester with no local fleet broker, stage and
+verify the exact previous and next revisions before activation. Use the
+serving contract's revision for the new pin.
+
+```sh
+scripts/harmony-router-rollout.sh <host> --guard-from <previous-sha> --rev <sha> --check-only
+scripts/harmony-router-rollout.sh <host> --guard-from <previous-sha> --rev <sha>
+```
+
+The guard verifies the existing files, unit, process, loopback listener,
+health and settings. It stages the new source privately, checks its import
+and waits up to 420 seconds for two seconds without a pending or connected
+reader. A second check on the requester covers arrivals during validation.
+A busy deadline leaves the old installation active. This is for a zero-unit
+requester only. Model servers require the host drain. Allow a brief connection
+gap during the restart. The guard does not fence new clients. A failed
+activation retains a single previous source and settings pair in
+`~/.local/share/harmony-router/activation-recovery` and stops further guarded
+changes until the operator reconciles it.
+
 Routers are pinned to the revision the serving nodes report on `/health` (both
 must run the same routed-request contract), **not** to what repo-sync last
 pulled: after redeploying a GPU node, run the rollout. It installs a dedicated
