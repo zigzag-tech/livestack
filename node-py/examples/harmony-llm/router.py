@@ -47,6 +47,7 @@ if _HERE not in sys.path:
 
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
+from livestack_node.decisions.simple_jev import MAX_QUESTIONS  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
 from fleet_embed import AmbiguousEmbedder, NetDistance, embed_nodes, pick_all as pick_embed_all  # noqa: E402
 from request_language import derived_requirements, requirement_from  # noqa: E402
@@ -378,7 +379,14 @@ def _record(ctx: dict, view_url: str, rec: dict, trigger: str, regions_source: s
     ctx["fleet_route"] = rec
 
 
-def _expected_tokens(body):
+def _expected_tokens(body, path="chat/completions"):
+    # Simple Jev and Jemm each emit one token per question. Charge that
+    # same bound to placement and to this router's outstanding sends.
+    # Full request validation remains with the serving node.
+    if path == "classifier" and isinstance(body, dict):
+        questions = body.get("questions")
+        if isinstance(questions, dict) and 0 < len(questions) <= MAX_QUESTIONS:
+            return len(questions)
     for key in ("max_completion_tokens", "max_tokens"):
         v = body.get(key) if isinstance(body, dict) else None
         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
@@ -770,7 +778,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
     view = _request_view(kind, body)
-    tokens = _expected_tokens(body)
+    tokens = _expected_tokens(body, path)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
                             expected_tokens=tokens, regions=regions)
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)

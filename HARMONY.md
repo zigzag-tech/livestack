@@ -1751,7 +1751,8 @@ request to a slow host that kept its model over a fast host that had unloaded
 it, however long the answer. For a speed preference `fleet_rank.rank` now
 prices every target as `load (cold only) + first token + tokens / decode`
 (`finish_estimate`), tokens being the request's `max_completion_tokens` /
-`max_tokens`, else 512 (`fleet_route.DEFAULT_EXPECTED_TOKENS`). A cold target
+`max_tokens`, else 512 (`fleet_route.DEFAULT_EXPECTED_TOKENS`). For `/v1/classifier`, one next token per
+question is charged to placement and the router's outstanding sends. A cold target
 that finishes sooner than EVERY warm one joins them, and once one is in the
 running the order is the finish time. Load times are MEASURED: each engine
 start to serving is appended to `~/.cache/livestack/unit-loads.jsonl`

@@ -190,6 +190,59 @@ def test_a_burst_does_not_queue_on_one_server_while_another_is_free(router, monk
         n.srv.shutdown()
 
 
+def test_classifier_is_priced_per_question_when_the_faster_server_is_full(router, monkeypatch):  # noqa: F811
+    """One decision can use an idle slot sooner. A long answer benefits from the fast decoder."""
+    from fastapi.testclient import TestClient
+
+    fast, free = _SlowNode(), _SlowNode()
+    fast.hold.set()
+    free.hold.set()
+    try:
+        a = _row(fast.base, at=time.time(), in_flight=2, wait_s=3.0)
+        b = _row(free.base, at=time.time())
+        for node in (a, b):
+            node["inventory"]["units"]["u"]["llm"]["decode_tok_s"]["model_revision"] = "measured:test"
+        b["inventory"]["units"]["u"]["llm"]["decode_tok_s"]["value"] = 10
+        view = _view(a, b)
+        original = copy.deepcopy(view)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: view)
+        log, sends = _Rows(), OwnSends()
+        monkeypatch.setattr(router, "ROUTES", log)
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", sends)
+        question = {"type": "choice", "criteria": {"a": "Inspect the change", "b": "Run its tests"}}
+        body = {"model": "require:class=llm", "state": {"message": "Review pending."},
+                "questions": {"action": question}, "harmony_urgency": "interactive"}
+        with TestClient(router.app) as client:
+            for sent, n in enumerate((1, 3), start=1):
+                request = {**body, "questions": {str(i): question for i in range(n)}}
+                res = client.post("/v1/classifier", json=request)
+                assert res.status_code == 200, res.text
+                decision = log.rows[-1]["fleet_route"]
+                assert decision["expected_tokens"] == n
+                assert sends._rows[-1]["tokens"] == n
+                assert (fast.got, free.got) == (0, sent)
+            for extra, expected in (({}, 512), ({"max_tokens": 400}, 400)):
+                res = client.post("/v1/chat/completions", json={**body, **extra})
+                assert res.status_code == 200
+                assert log.rows[-1]["fleet_route"]["expected_tokens"] == expected
+            assert (fast.got, free.got) == (2, 2)
+            assert view == original
+    finally:
+        for peer in (fast, free):
+            peer.srv.shutdown()
+            peer.srv.server_close()
+
+
+# Invalid payloads are refused by the real classifier. Only a direct
+# check can observe the price used before the refusal.
+@pytest.mark.parametrize("questions", [None, [], {}, {str(i): {} for i in range(101)}])
+def test_classifier_uses_no_question_count_outside_its_bound(router, questions):  # noqa: F811
+    assert router._expected_tokens({"questions": questions}, "classifier") is None
+    assert router._expected_tokens({"max_completion_tokens": 26}, "chat/completions") == 26
+
+
 def test_router_sends_chat_and_classifier_where_background_can_start(router, monkeypatch):  # noqa: F811
     """The faster worker's only free slot is for a user, not the chip sweep."""
     from fastapi.testclient import TestClient
