@@ -54,14 +54,14 @@ export function fleetHandbacks(deps: HandbackDeps): Record<string, Handback<any,
   const { client, fleetSource, state, now } = deps;
   return {
     read_fleet_view: {
-      description: 'The latest complete raw host-level facts from the authenticated harmony.fleet/1 account stream.',
+      description: 'The latest complete raw host-level facts from the authenticated harmony.fleet/2 account stream.',
       input: z.object({}),
       output: z.object({ generated_at: z.number(), hosts: z.record(z.string(), z.unknown()) }).passthrough(),
       effect: READ_EFFECT,
       run: async () => {
         const observation = await fleetSource.read();
         if (observation.status !== 'fresh' || !observation.view) {
-          throw new Error(`harmony.fleet/1 ${observation.status}: ${observation.reason ?? 'no current view'}`);
+          throw new Error(`harmony.fleet/2 ${observation.status}: ${observation.reason ?? 'no current view'}`);
         }
         return observation.view;
       },

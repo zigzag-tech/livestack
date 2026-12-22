@@ -1,7 +1,7 @@
 # `@livestack/fleetd` — the fleet supervision loop
 
 One tick: read complete, fresh host facts from the authenticated
-`harmony.fleet/1` account stream, ask the broker for a plan, and carry each action
+`harmony.fleet/2` account stream, ask the broker for a plan, and carry each action
 that costs money through a jingway wovine whose gates read **correlated facts**.
 
 The loop supervises; it does not decide. Fleet observation comes from the
@@ -72,7 +72,7 @@ its existing credential store; FleetD passes no credentials in CLI arguments.
 `FLEETD_BENCHDAY_BIN` selects the CLI path (default `benchday`), and
 `FLEETD_BENCHDAY_INSTANCE` selects its dedicated resident instance (default
 `livestack-fleetd`). The source subscribes with Hub route, account scope, and
-`harmony.fleet/1`, then renews every 10 seconds. Hub binds each source envelope
+`harmony.fleet/2`, then renews every 10 seconds. Hub binds each source envelope
 to `subject.machine`; the catalog key `node` describes body-level node facts.
 The consumer caps each committed or staged generation at 256 partials and 1 MiB,
 with each partial at 4,096 serialized bytes. During replacement, both generations
@@ -88,7 +88,7 @@ of worker rows.
 | File | What it owns |
 |---|---|
 | `client.ts` | The broker's three routes, typed. A refusal is a value (`OperationRefused`), and a transport failure (`BrokerUnreachable`) is never flattened into one. |
-| `fleetStream.ts` | The authenticated, account-scoped `harmony.fleet/1` consumer and its bounds / named observation states. |
+| `fleetStream.ts` | The authenticated, account-scoped `harmony.fleet/2` consumer and its bounds / named observation states. |
 | `gates.ts` | The deterministic floor. Correlated facts only. |
 | `workflows.ts` | What code does about a failure it already understands. Nothing here spends. |
 | `handbacks.ts` | The closed effect surface a repair turn may drive. |

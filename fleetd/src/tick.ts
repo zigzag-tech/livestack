@@ -64,7 +64,7 @@ export const ROUTINE_POLICY = [
 
 export interface TickDeps {
   client: FleetClient;
-  /** Authenticated account-scope `harmony.fleet/1` observation source. */
+  /** Authenticated account-scope `harmony.fleet/2` observation source. */
   fleetSource: FleetObservationSource;
   /** The queue this tick is about. The loop does not own it; a caller does. */
   jobs: JobRequest[];
@@ -133,17 +133,17 @@ export async function fleetTick(deps: TickDeps): Promise<TickResult> {
     async (step) => {
       const observation = await step<FleetObservation>({
         id: 'assemble_state',
-        goal: 'Read complete, fresh fleet host facts from the authenticated harmony.fleet/1 account stream.',
+        goal: 'Read complete, fresh fleet host facts from the authenticated harmony.fleet/2 account stream.',
         effect: READ_EFFECT,
         run: async () => {
           fleetObservation = await deps.fleetSource.read();
           return fleetObservation;
         },
         gate: (value) => !value
-          ? [{ rule: 'fleet-stream-unknown', msg: 'harmony.fleet/1 observation source returned no value' }]
+          ? [{ rule: 'fleet-stream-unknown', msg: 'harmony.fleet/2 observation source returned no value' }]
           : value.status === 'fresh'
           ? viewIsFresh(value.view, now(), viewMaxAgeS)
-          : [{ rule: `fleet-stream-${value.status}`, msg: `harmony.fleet/1 ${value.status}: ${value.reason ?? 'observation unavailable'}` }],
+          : [{ rule: `fleet-stream-${value.status}`, msg: `harmony.fleet/2 ${value.status}: ${value.reason ?? 'observation unavailable'}` }],
       });
       if (observation.status !== 'fresh' || !observation.view) {
         throw new Error('fleet_observation_gate_passed_without_fresh_view');
@@ -163,7 +163,7 @@ export async function fleetTick(deps: TickDeps): Promise<TickResult> {
     const blocked = fleetObservation && fleetObservation.status !== 'fresh'
       ? {
           stepId: 'assemble_state',
-          reason: `harmony.fleet/1 ${fleetObservation.status}: ${fleetObservation.reason ?? 'observation unavailable'}`,
+          reason: `harmony.fleet/2 ${fleetObservation.status}: ${fleetObservation.reason ?? 'observation unavailable'}`,
         }
       : 'blocked' in observe
       ? observe.blocked

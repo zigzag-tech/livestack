@@ -2502,7 +2502,7 @@ OFF unless `HARMONY_STREAMS=1` (optional `HARMONY_STREAMS_SOCKET`, `HARMONY_STRE
 | Contract | Kind | Producer / authority |
 |---|---|---|
 | `harmony.host/1` | state, one-per-host | each host broker: unit-declaration digest, mtime, `drift` against the digest a reviewed deployment recorded |
-| `harmony.fleet/1`, `harmony.jobs/1` | state | the fleet broker (`harmony.fleet/1` is one-per-realm; a second broker is refused `authority_conflict`) |
+| `harmony.fleet/2`, `harmony.jobs/1` | state | the fleet broker (`harmony.fleet/2` is one-per-realm; a second broker is refused `authority_conflict`) |
 | `harmony.workload/1` | durable intent, one-per-realm | Livestack's WorkloadStore authority; `submitted < admitted < placed < running < done`, every terminal carries `attribution` (`workload` / `infra` / `unknown`) and a reason, durable in the intent ledger |
 | `harmony.request/1` | durable intent, one-per-host | host and fleet brokers; `require`/`prefer` in the request language, refusals `requirement_inexpressible` (names the clause) vs `unsatisfiable` |
 

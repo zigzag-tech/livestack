@@ -9,7 +9,7 @@
 What each process publishes (see openspec services-own-their-streams):
 
 * every hostd:            harmony.host/1 (unit-declaration digest), harmony.request/1 (host scope)
-* the fleet broker only   harmony.fleet/1 and configured
+* the fleet broker only   harmony.fleet/2 and configured
                            harmony.fleet-rank/1                (LIVESTACK_DISPATCH=observe)
 * the workload authority  harmony.jobs/1 and harmony.workload/1  (livestack_node.workloads.service)
 

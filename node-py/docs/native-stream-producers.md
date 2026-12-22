@@ -9,7 +9,7 @@ The Benchday SDK is vendored unchanged in `streams/benchday_streams/` (header na
 | Contract | Producer | Module |
 |---|---|---|
 | `harmony.host/1` (state, one-per-host) | every hostd | `host_facts.py` |
-| `harmony.fleet/1` (state, one-per-realm) | fleet broker (`LIVESTACK_DISPATCH=observe`) | `fleet_facts.py` |
+| `harmony.fleet/2` (state, one-per-realm) | fleet broker (`LIVESTACK_DISPATCH=observe`) | `fleet_facts.py` |
 | `harmony.jobs/1` (state, per job) | workload authority process | `fleet_facts.job_body` |
 | `harmony.workload/1` (intent, one-per-realm) | workload authority process | `workload_authority.py` |
 | `harmony.request/1` (intent, one-per-host) | every hostd | `request_authority.py` |

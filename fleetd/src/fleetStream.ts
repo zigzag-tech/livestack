@@ -11,7 +11,7 @@ import type { ChildProcess } from 'node:child_process';
 
 import type { FleetView } from './client.js';
 
-export const FLEET_STREAM_CONTRACT = 'harmony.fleet/1';
+export const FLEET_STREAM_CONTRACT = 'harmony.fleet/2';
 export const FLEET_STREAM_SUB = 'livestack-fleetd';
 export const FLEET_STREAM_TTL_MS = 20_000;
 export const MAX_FLEET_PARTIALS = 256;
@@ -358,7 +358,7 @@ export class FleetStreamAccumulator implements FleetObservationSource {
     if (this.accountStatus !== 'matched') return { status: 'unknown', reason: 'waiting for authenticated resident identity' };
     if (this.issue) return { ...this.issue };
     if (!this.latestCoverage || this.partials.size === 0) {
-      return { status: 'unknown', reason: 'waiting for a complete harmony.fleet/1 sample' };
+      return { status: 'unknown', reason: 'waiting for a complete harmony.fleet/2 sample' };
     }
     const now = this.now();
     const hosts = Object.create(null) as FleetView['hosts'];
@@ -411,7 +411,7 @@ export function makeBenchdayFleetStreamSource(
 
   const onFailure = (error: Error) => {
     accumulator.markClientFailure(error.message);
-    log(`[fleetd] harmony.fleet/1 event transport failed: ${error.message.slice(0, 200)}`);
+    log(`[fleetd] harmony.fleet/2 event transport failed: ${error.message.slice(0, 200)}`);
   };
 
   return {
@@ -424,7 +424,7 @@ export function makeBenchdayFleetStreamSource(
         accumulator.setAuthenticatedAccount(identity.account_id);
         const identityRead = await accumulator.read();
         if (identityRead.status === 'degraded') {
-          log(`[fleetd] harmony.fleet/1 ${identityRead.status}: ${identityRead.reason}`);
+          log(`[fleetd] harmony.fleet/2 ${identityRead.status}: ${identityRead.reason}`);
           return;
         }
         follower = options.client.followEvents((event) => {

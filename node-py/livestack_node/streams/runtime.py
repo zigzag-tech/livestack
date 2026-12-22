@@ -27,7 +27,7 @@ from .identity_facts import (
 from . import fleet_rank_stream
 
 HOST = "harmony.host/1"
-FLEET = "harmony.fleet/1"
+FLEET = "harmony.fleet/2"
 JOBS = "harmony.jobs/1"
 WORKLOAD = "harmony.workload/1"
 REQUEST = "harmony.request/1"
@@ -308,7 +308,7 @@ class StreamsRuntime:
         ack = await self.publish_state(FLEET, {"node": self.host}, "ok", body)
         self.fleet_published += 1
         if ack.get("shadowed") and self.fleet_published == 1:
-            self.log("streams: harmony.fleet/1 is in shadow (compared with the adapter, not emitted)")
+            self.log("streams: harmony.fleet/2 is in shadow (compared with the adapter, not emitted)")
 
     async def _fleet_rank_tick(self) -> None:
         loop = asyncio.get_event_loop()

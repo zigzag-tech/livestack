@@ -1,7 +1,7 @@
-"""`harmony.fleet/1` and `harmony.jobs/1` bodies, derived from the broker's own views.
+"""`harmony.fleet/2` and `harmony.jobs/1` bodies, derived from the broker's own views.
 
-`harmony.fleet/1` is governed (one-per-realm): one body per host, the daemon stamps the subject.
-The body is the catalog's `harmony_fleet_1`. It is derived from `GET /fleet` and `GET /status` exactly
+`harmony.fleet/2` is governed (one-per-realm): one body per host, the daemon stamps the subject.
+The body is the catalog's `harmony_fleet_2`. It is derived from `GET /fleet` and `GET /status` exactly
 as the Stage 1 adapter (benchday plugins-v2/harmony.fleet-source, `fleet_body`) derives it; the body
 builder `_body` below is a line-for-line port of that function, and `adapter_body` exposes the port so
 the parity test can pin it.
@@ -163,7 +163,7 @@ def normalise(fleet: dict, status: dict, now_s: float) -> Tuple[dict, dict, str]
 
 
 def fleet_body(fleet: dict, status: dict, now_s: float) -> dict:
-    """The `harmony.fleet/1` body for this broker's host from the real `/fleet` and `/status` documents."""
+    """The `harmony.fleet/2` body for this broker's host from the real `/fleet` and `/status` documents."""
     flat, flat_status, host = normalise(fleet, status, now_s)
     state = flat_status.get("membership_state")
     if state is None:
