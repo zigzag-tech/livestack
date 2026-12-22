@@ -711,6 +711,12 @@ class WorkloadWorker:
             unit_part = worker_unit_report(self.config.get('unit_verifier_dir'), self.handler_inventory)
             if unit_part is not None:
                 report['unit'] = unit_part
+        if self.config.get('report_device_fences', False):
+            # Default off, like report_unit: an authority from before the rollout fence check refuses the key.
+            # The host broker's exclusive device leases (a fenced_exclusive_run training job), so the rollout
+            # planner sees the fence. Linux only: elsewhere no hostd unit is looked for and refusal is `unknown`.
+            from .host_release import FENCE_URL, device_fences
+            report['device_fences'] = device_fences(self.config.get('device_fences_url') or FENCE_URL, timeout=1)
         if self.task_environments is not None:
             profiles, replicas = self.task_environments.report()
             report['environment_profiles'] = profiles

@@ -434,6 +434,9 @@ def build(store, principals):
             reserve_exceeds_free=bool(report.get('disk_unavailable')),
             cpu_signal=report.get('cpu_signal'),
             unit=report.get('unit'),
+            # The host's exclusive device fences as the worker last read them; None = not reported (unknown,
+            # never "no fence"). rollout.plan skips a worker whose host is fenced or unknown.
+            device_fences=report.get('device_fences'),
         )
         refusal = store.policy_refusals.get(worker)
         if refusal and (not row or refusal['at'] >= row['seen']):

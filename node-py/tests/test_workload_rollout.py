@@ -29,11 +29,15 @@ SPEC = dict(version='rollout-spec.v1', mode='observe', workers={}, sets={
     'e2e': dict(selector=dict(id_prefix='node-f-e2e-'), unit=UNIT, min_claiming=2)})
 
 
+CLEAR = dict(state='clear', leases=[])
+TRAINING = dict(state='fenced', leases=[dict(device_id='zz-tower0/047c916a', owner='histo-reader', state='exclusive')])
+
+
 def entry(i, *, handlers=('image', 'build'), image='img-new', reported=None, drain=None, connected=True,
-          state='idle', labels=None, prefix='node-f-e2e-'):
+          state='idle', labels=None, prefix='node-f-e2e-', fences=CLEAR):
     return dict(id=f'{prefix}{i}', connected=connected, state=state, handlers=list(handlers),
                 labels=labels or {}, claim_enabled=not (drain or {}).get('draining'), drain=drain,
-                handler_releases=[dict(handler='image', release=image)], unit=reported)
+                handler_releases=[dict(handler='image', release=image)], unit=reported, device_fences=fences)
 
 
 CURRENT = dict(release=NEW_R, handlers=[H_NEW], verifier=NEW_V)
@@ -114,6 +118,24 @@ def test_hold_stale_and_unknown_are_skipped_and_reported_not_retried():
     assert result['sets']['e2e']['actions'][0]['worker'] == 'node-f-e2e-4'   # first one actually actionable
 
 
+def test_a_fenced_or_unknown_host_is_skipped_by_name_and_a_fenced_canary_makes_the_set_wait():
+    # zz-tower0, 2026-12-23: a 19 h training run holds `fenced_exclusive_run --device-id zz-tower0/047c916a`.
+    entries = fleet({1: dict(fences=TRAINING), 2: dict(fences=None), 3: dict(fences=dict(state='unknown', reason='x')),
+                     4: dict(fences=dict(state='no_broker', leases=[]))})
+    result = plan(entries=entries)['sets']['e2e']
+    skipped = {w: s['skipped'] for w, s in result['states'].items()}
+    assert skipped == {'node-f-e2e-1': 'host_fenced:zz-tower0/047c916a:histo-reader',
+                       'node-f-e2e-2': 'host_fence_unknown',          # not reported: unknown, never "no fence"
+                       'node-f-e2e-3': 'host_fence_unknown:x',
+                       'node-f-e2e-4': None,                          # no host broker installed: no broker-owned lease
+                       'node-f-e2e-5': None}
+    assert [a['worker'] for a in result['actions']] == ['node-f-e2e-4'] * 6
+    spec = copy.deepcopy(SPEC); spec['sets']['e2e']['canary'] = 'node-f-e2e-1'
+    waiting = plan(spec, entries)['sets']['e2e']
+    assert waiting['waiting'] == 'host_fenced:zz-tower0/047c916a:histo-reader' and waiting['actions'] == []
+    assert plan(entries=fleet({i: dict(fences=TRAINING) for i in range(1, 6)}))['sets']['e2e']['actions'] == []
+
+
 def test_canary_is_one_that_serves_every_handler_else_operator_chooses():
     skew = fleet({i: dict(handlers=('image',)) for i in (1, 3, 4, 5)})   # `e2e.task` only on -2
     for e in skew:
@@ -191,10 +213,12 @@ def authority(tmp_path):
     server.shutdown(); server.server_close()
 
 
-def report(unit_part=None):
+def report(unit_part=None, fences=None):
     body = dict(capacity={'cpu': 2}, available={'cpu': 2}, labels={}, handlers=['test.v1'], ready=True)
     if unit_part is not None:
         body['unit'] = unit_part
+    if fences is not None:
+        body['device_fences'] = fences
     return dict(boot='b1', report=body)
 
 
@@ -242,7 +266,7 @@ def test_observe_reports_drift_and_changes_nothing(authority):
     ops.request('rollout/units', dict(manifest=MANIFEST))
     ops.request('rollout/spec', dict(spec=SPEC))
     for worker in W:
-        authority.client(W[worker]).request('worker/report', report(OLD))
+        authority.client(W[worker]).request('worker/report', report(OLD, CLEAR))
     before = ops.request('claims')
     ledger = claims_module.ActionLedger(authority.tmp/'reconciler.jsonl')
     roll = authority.client(ROLL)
@@ -259,6 +283,25 @@ def test_observe_reports_drift_and_changes_nothing(authority):
     status = ops.request('rollout')
     assert status['reconciler_report']['body']['would_do'] == first['would_do']
     assert all(c['draining'] is False for c in ops.request('claims')['claims'])
+    # The fence reaches the planner through the worker report and the roster.
+    fenced, quiet = sorted(W)[:2]
+    authority.client(W[fenced]).request('worker/report', report(OLD, TRAINING))
+    authority.client(W[quiet]).request('worker/report', report(OLD))          # a worker that does not report fences
+    states = reconciler.observe(roll, ledger, intent)[0]['sets']['e2e']['states']
+    assert states[fenced] == 'behind/host_fenced:zz-tower0/047c916a:histo-reader'
+    assert states[quiet] == 'behind/host_fence_unknown'
+
+
+def test_authority_refuses_a_malformed_device_fences_report(authority):
+    client = authority.client(W['node-f-e2e-1'])
+    for bad in (dict(state='maybe'), dict(state='fenced', leases=[]), dict(state='clear', leases=TRAINING['leases']),
+                dict(state='clear', leases=[], extra=1), dict(state='fenced', leases=[dict(device_id='d', owner='o')])):
+        with pytest.raises(WorkloadError):
+            client.request('worker/report', report(fences=bad))
+    client.request('worker/report', report(fences=TRAINING))
+    with authority.server.store.transaction() as db:
+        stored = json.loads(db.execute("SELECT report FROM workers WHERE id='node-f-e2e-1'").fetchone()[0])
+    assert stored['device_fences'] == TRAINING
 
 
 def test_reconciler_cannot_drain_force_or_clear_a_hold_beyond_its_role(authority):

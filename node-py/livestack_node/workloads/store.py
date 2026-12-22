@@ -53,6 +53,21 @@ def validate_cpu_signal(value):
     return value
 
 
+def validate_device_fences(value):
+    """A worker's read of its host's exclusive device fences (host_release.device_fences). Closed and bounded."""
+    lease_keys = {"device_id", "owner", "state"}
+    if (not isinstance(value, dict) or set(value) - {"state", "leases", "reason"} or "state" not in value
+            or value["state"] not in ("clear", "fenced", "no_broker", "unknown")
+            or not isinstance(value.get("leases", []), list) or len(value.get("leases", [])) > 16
+            or not isinstance(value.get("reason", ""), str) or len(value.get("reason", "")) > 200
+            or any(not isinstance(lease, dict) or set(lease) != lease_keys
+                   or any(not isinstance(lease[k], str) or not 0 < len(lease[k]) <= 128 for k in lease_keys)
+                   for lease in value.get("leases", []))
+            or (value["state"] == "fenced") != bool(value.get("leases"))):
+        raise WorkloadError("invalid device_fences report")
+    return value
+
+
 def _limit_breach(result, need):
     """Shared resource-limit classifier used by storage and worker completion."""
     return causes.limit_breach(result, need)
@@ -946,7 +961,7 @@ class WorkloadStore:
                                                           "environment_profiles", "environment_replicas", "handler_inventory",
                                                           "handler_activation_failures", "handler_gc_receipts",
                                                           "handler_platform_skips",
-                                                          "disk_unavailable", "cpu_signal", "unit",
+                                                          "disk_unavailable", "cpu_signal", "unit", "device_fences",
                                                           "local_artifacts", "execution_limit"}:
             raise WorkloadError("invalid worker report")
         capacity, available = resources(report.get("capacity")), resources(report.get("available"))
@@ -974,6 +989,8 @@ class WorkloadStore:
             body['disk_unavailable'] = validate_disk_unavailable(report['disk_unavailable'])
         if 'cpu_signal' in report:
             body['cpu_signal'] = validate_cpu_signal(report['cpu_signal'])
+        if 'device_fences' in report:
+            body['device_fences'] = validate_device_fences(report['device_fences'])
         if 'handler_inventory' in report:
             from .handler_release import validate_worker_inventory
             inventory = validate_worker_inventory(report['handler_inventory'])

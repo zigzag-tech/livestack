@@ -157,6 +157,20 @@ exists), keeps the set's `min_claiming`, and never enables a drain it did not ma
 host, `~/.config/systemd/user/<unit>.service.d/~rollout-release.conf` (`~` sorts after every other name, so it wins
 and nothing else is touched); only the `<release>/node-py` entry of PYTHONPATH changes, other entries are kept.
 
+**Exclusive device fences (2026-12-23, openspec `rollout-honors-device-fences`).** A host where
+`fenced_exclusive_run` holds the host broker's exclusive lease (e.g. a training run on zz-tower0) is never
+staged, drained or switched. The host helper reads `http://127.0.0.1:8799/harmony/device-leases` on every
+`status`. The executor waits with `host_fenced:<device>:<owner>`, or `host_fence_unknown:<reason>` when it
+cannot tell (hostd installed but down, timeout, bad answer). It reads again before `drain`, and `switch` on the
+host refuses on its own just before the restart. A fence met after selection aborts the roll, gives the worker
+back and does not count as an attempt. `no_broker` (connection refused and no `livestack-hostd` unit installed) is
+the only unreachable case read as "no fence". There is no override: roll the host after the fence ends. `rollback`
+does not read fences, because it restores the previous release. Rolling a host by hand follows the same rule: read
+`curl -s 127.0.0.1:8799/harmony/device-leases` on the host before draining and stop if any lease is listed.
+For the observe planner, set `"report_device_fences": true` in a worker's config once its authority has this
+change (an older authority refuses the key). The roster then carries `device_fences`, and `rollout.plan` skips the
+worker as `host_fenced:...`, or as `host_fence_unknown` while it does not report.
+
 Failure after the switch: rollback (delete that drop-in, daemon-reload, restart), the release is REJECTED for that
 worker (`state.rejected`), a failure is counted for the group, and the group is PAUSED after `failure_budget`.
 A rollback that fails leaves the worker drained with `needs_operator` (an expiry never re-enables it) and pauses
