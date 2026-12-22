@@ -702,9 +702,39 @@ def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monke
                                      "criteria": {"a": "inspect build", "b": "inspect logs"}}},
         })
         assert response.status_code == 429, response.text
-        assert "wait_budget_exceeded" in response.text
+        assert response.json()["detail"]["error"] == "wait_budget_exceeded"
+        assert response.json()["detail"]["max_wait_s"] == 0
+        assert response.json()["detail"]["urgency"] == "background"
         assert not _Sleepy.seen
         assert srv._QUEUES.status("llm_serial", 1)["waiting"] == 0
     finally:
         watchdog.cancel()
         held.release()
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ('{"detail":{"error":"queue_full","extra":"private"}}', {"error": "queue_full"}),
+    ('{"detail":{"error":"queue_deadline_exceeded"}}', {"error": "queue_deadline_exceeded"}),
+    ('{"detail":{"error":"account_quota","note":"queue_full"}}', "upstream rate limit"),
+    ('{"detail":"wait_budget_exceeded"}', "upstream rate limit"),
+    ("queue_deadline_exceeded", "upstream rate limit"),
+])
+def test_classifier_preserves_only_structured_queue_diagnoses(srv, monkeypatch, body, expected):
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class LocalNode:
+        async def post(self, url, **kwargs):
+            return httpx.Response(429, text=body)
+
+    async def shared():
+        return LocalNode()
+
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    with TestClient(srv.app) as client:
+        response = client.post("/v1/classifier", json={
+            "model": "local", "state": {"turn": "Build completed"},
+            "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
+                                     "criteria": {"a": "inspect build", "b": "inspect logs"}}},
+        })
+        assert response.status_code == 429
+        assert response.json() == {"detail": expected}

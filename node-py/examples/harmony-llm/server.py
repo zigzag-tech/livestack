@@ -1893,6 +1893,22 @@ async def classifier(request: Request):
             admission["harmony_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
         response = await client.post(
             f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json={**body, **admission}, headers=headers)
+        if response.status_code == 429:
+            # Chat already returns a FastAPI detail envelope. Wrapping its
+            # serialized body in another detail string hid queue admission
+            # from classifier clients and charged their circuit breakers.
+            text = response.text
+            try:
+                data = json.loads(text) if len(text) <= 1000 else None
+            except (ValueError, RecursionError):
+                data = None
+            detail = data.get("detail") if isinstance(data, dict) else None
+            if isinstance(detail, dict) and detail.get("error") in (
+                    "queue_full", "wait_budget_exceeded", "queue_deadline_exceeded"):
+                fields = ("error", "unit", "estimated_wait_s", "estimated_service_s",
+                          "max_wait_s", "urgency", "approximate")
+                raise HTTPException(status_code=429, detail={k: detail[k] for k in fields if k in detail})
+            raise HTTPException(status_code=429, detail="upstream rate limit")
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
         waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)
