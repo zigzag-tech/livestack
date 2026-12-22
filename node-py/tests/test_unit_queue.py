@@ -171,6 +171,104 @@ def test_background_leaves_the_last_slot_of_a_batched_unit_free():
     only.acquire(urgency="background").release()        # one slot: no spare to keep
 
 
+def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    held = srv._QUEUES.acquire("llm_serial", 1, service_s=12)
+    body = {"harmony_max_wait_s": 15, "harmony_urgency": "background"}
+    context = {"broker_wait_ms": 9000}
+    try:
+        with pytest.raises(HTTPException) as refused:
+            asyncio.run(srv._queue_admit("llm_serial", body, context))
+        assert refused.value.status_code == 429
+        assert refused.value.detail["max_wait_s"] == 6
+    finally:
+        held.release()
+    slot = asyncio.run(srv._queue_admit("llm_serial", body, context))
+    try:
+        assert context["queue_ms"] == 9000 + slot.queue_ms
+    finally:
+        slot.release()
+
+
+def test_admission_and_deadline_are_independent_of_the_default_executor():
+    """A parked ticket must not make a chip wait outside its own deadline."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        q = UnitQueue("long", 1, max_waiting=2)
+        held = q.acquire(service_s=0.001)
+        normal = asyncio.create_task(q.acquire_async(max_wait_s=3))
+        while q.status()["waiting"] != 1:
+            await asyncio.sleep(.005)
+        # The normal request used to occupy the only executor thread.
+        # The new request remained invisible even beyond its deadline.
+        fast = asyncio.create_task(q.acquire_async(urgency="interactive", max_wait_s=.05))
+        try:
+            done, _ = await asyncio.wait([fast], timeout=.5)
+            assert fast in done, "expired request still waiting for executor admission"
+            with pytest.raises(QueueFull) as expired:
+                fast.result()
+            assert expired.value.detail["error"] == "queue_deadline_exceeded"
+            assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "broker"), .5) == "broker"
+            assert q.status()["waiting"] == 1
+        finally:
+            fast.cancel()
+            held.release()
+            (await normal).release()
+            await asyncio.gather(fast, return_exceptions=True)
+        assert q.status()["waiting"] == q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_async_waiters_share_priority_and_capacity_and_withdraw_on_cancellation():
+    import asyncio
+
+    async def exercise():
+        q = UnitQueue("chips", 1, max_waiting=2)
+        held = q.acquire(service_s=.01)
+        low = asyncio.create_task(q.acquire_async(urgency="normal", service_s=.01))
+        high = asyncio.create_task(q.acquire_async(urgency="interactive", service_s=.01))
+        while q.status()["waiting"] != 2:
+            await asyncio.sleep(.001)
+        with pytest.raises(QueueFull) as full:
+            await q.acquire_async(urgency="interactive", max_wait_s=1)
+        assert full.value.detail["error"] == "queue_full"
+        await asyncio.to_thread(held.release)
+        winner = await high
+        assert not low.done()
+        low.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await low
+        assert q.status()["waiting"] == 0
+        winner.release()
+        assert q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_async_background_waiter_is_promoted_even_without_a_release(monkeypatch):
+    import asyncio
+    import unit_queue
+    monkeypatch.setattr(unit_queue, "BACKGROUND_PATIENCE_S", .04)
+
+    async def exercise():
+        q = UnitQueue("reserve", 2)
+        held = q.acquire(service_s=3)
+        started = time.monotonic()
+        (await q.acquire_async(urgency="background", max_wait_s=1)).release()
+        assert time.monotonic() - started >= .04
+        held.release()
+        assert q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
 def test_background_is_delayed_not_starved(monkeypatch):
     import unit_queue
     monkeypatch.setattr(unit_queue, "BACKGROUND_PATIENCE_S", 0.05)

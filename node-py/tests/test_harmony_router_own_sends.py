@@ -105,7 +105,7 @@ def test_a_burst_is_priced_as_the_nodes_own_queue_would_price_it(gap_s):
             slot.expected_end = c.now + tokens / 100.0
             node._active.append(slot)
         else:
-            node._tickets.append(_Ticket(tokens / 100.0, "normal", c.now))
+            node._tickets.append(_Ticket(tokens / 100.0, "normal", c.now, c.now + 900, {}))
         in_flight, waiting, wait_s = _queue(own.correct(view))
         assert (in_flight, waiting) == (len(node._active), len(node._tickets))
         # The oracle starts no ticket when a slot frees, so compare while none has.

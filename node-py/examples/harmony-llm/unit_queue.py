@@ -13,6 +13,7 @@ measurement exists. A deadline is enforced even if that estimate proves wrong.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import contextmanager
 import heapq
 import math
@@ -88,7 +89,9 @@ class QueueFull(Exception):
 
 
 class _Ticket:
-    def __init__(self, duration: float, urgency: str, now: float):
+    def __init__(self, duration: float, urgency: str, now: float, deadline: float, detail: dict):
+        self.deadline, self.detail = deadline, detail
+        self.wake: Callable[[], None] | None = None
         self.duration, self.urgency, self.since = duration, urgency, now
 
     def rank(self, now: float) -> int:
@@ -161,70 +164,111 @@ class UnitQueue:
         self._active.append(slot)
         return slot
 
+    def _enter(self, started: float, service_s: float | None, max_wait_s: float,
+               urgency: str) -> Slot | _Ticket:
+        """Caller holds _cv. Sync and async admission share every bound."""
+        duration = self._service_s if service_s is None else max(0.001, service_s)
+        rank = URGENCIES[urgency]
+        now = time.monotonic()
+        if not self._ahead(rank, now) and self._room_for(rank):
+            return self._slot(started, duration)
+        estimate = self._estimate(now, rank)
+        detail = {"unit": self.name, "estimated_wait_s": round(estimate, 3),
+                  "estimated_service_s": round(duration, 3), "max_wait_s": max_wait_s,
+                  "urgency": urgency, "approximate": True}
+        waiting = sum(t.urgency == "background" for t in self._tickets)
+        if len(self._tickets) >= self.max_waiting or (
+                urgency == "background" and waiting >= max(1, self.max_waiting // 2)):
+            raise QueueFull(f"{self.name}: queue is full ({len(self._tickets)} waiting, "
+                            f"max_concurrent {self.max_concurrent})", {**detail, "error": "queue_full"})
+        if estimate > max_wait_s or max_wait_s == 0:
+            raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
+                            {**detail, "error": "wait_budget_exceeded"})
+        ticket = _Ticket(duration, urgency, started, started + max_wait_s, detail)
+        self._tickets.append(ticket)
+        return ticket
+
+    def _wake_next(self) -> None:
+        # Slot.release() can run on another thread. Only the first waiting
+        # ticket can start. Its promotion, withdrawal or start wakes the next.
+        self._cv.notify_all()
+        if self._tickets:
+            now = time.monotonic()
+            head = min(self._tickets, key=lambda t: t.rank(now))
+            if head.wake is not None:
+                head.wake()
+
+    def _withdraw(self, ticket: _Ticket) -> None:
+        if ticket in self._tickets:
+            self._tickets.remove(ticket)
+            self._wake_next()
+
+    def _advance(self, ticket: _Ticket) -> Slot | float:
+        now = time.monotonic()
+        remaining = ticket.deadline - now
+        if remaining <= 0:
+            raise QueueFull(f"{self.name}: queue deadline exceeded",
+                            {**ticket.detail, "error": "queue_deadline_exceeded"})
+        first = min(self._tickets, key=lambda t: t.rank(now))
+        if first is ticket and self._room_for(ticket.rank(now)):
+            slot = self._slot(ticket.since, ticket.duration)
+            self._withdraw(ticket)
+            return slot
+        if ticket.rank(now) == URGENCIES["background"]:
+            remaining = min(remaining, ticket.since + BACKGROUND_PATIENCE_S - now)
+        return remaining
+
     def acquire(self, service_s: float | None = None,
                 max_wait_s: float = DEFAULT_MAX_WAIT_S,
                 cancel: threading.Event | None = None,
                 urgency: str = "normal") -> Slot:
         started = time.monotonic()
-        deadline = started + max_wait_s
         with self._cv:
-            duration = self._service_s if service_s is None else max(0.001, service_s)
-            rank = URGENCIES[urgency]
-            estimate = self._estimate(started, rank)
-            detail = {"unit": self.name, "estimated_wait_s": round(estimate, 3),
-                      "estimated_service_s": round(duration, 3), "max_wait_s": max_wait_s,
-                      "urgency": urgency, "approximate": True}
             if cancel is not None and cancel.is_set():
                 raise asyncio.CancelledError()
-            if not self._ahead(rank, started) and self._room_for(rank):
-                return self._slot(started, duration)
-            # Background may fill half the queue, so it can never turn a person away.
-            waiting = sum(t.urgency == "background" for t in self._tickets)
-            if len(self._tickets) >= self.max_waiting or (
-                    urgency == "background" and waiting >= max(1, self.max_waiting // 2)):
-                raise QueueFull(f"{self.name}: queue is full ({len(self._tickets)} waiting, "
-                                f"max_concurrent {self.max_concurrent})", {**detail, "error": "queue_full"})
-            if estimate > max_wait_s or max_wait_s == 0:
-                raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
-                                {**detail, "error": "wait_budget_exceeded"})
-            ticket = _Ticket(duration, urgency, started)
-            self._tickets.append(ticket)
+            ticket = self._enter(started, service_s, max_wait_s, urgency)
+            if isinstance(ticket, Slot):
+                return ticket
             try:
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise asyncio.CancelledError()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise QueueFull(f"{self.name}: queue deadline exceeded",
-                                        {**detail, "error": "queue_deadline_exceeded"})
-                    now = time.monotonic()
-                    first = min(self._tickets, key=lambda t: t.rank(now))
-                    if first is ticket and self._room_for(ticket.rank(now)):
-                        self._tickets.remove(ticket)
-                        self._cv.notify_all()
-                        return self._slot(started, duration)
-                    self._cv.wait(min(remaining, 0.1))
+                    result = self._advance(ticket)
+                    if isinstance(result, Slot):
+                        return result
+                    self._cv.wait(min(result, 0.1) if cancel is not None else result)
             finally:
-                if ticket in self._tickets:
-                    self._tickets.remove(ticket)
-                    self._cv.notify_all()
+                self._withdraw(ticket)
 
-    async def acquire_async(self, **kwargs) -> Slot:
-        cancel = threading.Event()
-        task = asyncio.create_task(asyncio.to_thread(self.acquire, cancel=cancel, **kwargs))
+    async def acquire_async(self, service_s: float | None = None,
+                            max_wait_s: float = DEFAULT_MAX_WAIT_S,
+                            urgency: str = "normal") -> Slot:
+        # Submit directly to the bounded queue. Waiting in asyncio.to_thread
+        # first gave executor saturation an invisible, unbounded second queue.
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        with self._cv:
+            ticket = self._enter(started, service_s, max_wait_s, urgency)
+            if isinstance(ticket, Slot):
+                return ticket
+            ready = asyncio.Event()
+            ticket.wake = lambda: loop.call_soon_threadsafe(ready.set)
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancel.set()
+            while True:
+                with self._cv:
+                    result = self._advance(ticket)
+                    if isinstance(result, Slot):
+                        return result
+                    ready.clear()
+                # A promotion or deadline also applies if no slot is released.
+                alarm = loop.call_later(result, ready.set)
+                try:
+                    await ready.wait()
+                finally:
+                    alarm.cancel()
+        finally:
             with self._cv:
-                self._cv.notify_all()
-            try:
-                slot = await task
-            except (asyncio.CancelledError, QueueFull):
-                pass
-            else:
-                slot.release()
-            raise
+                self._withdraw(ticket)
 
     def try_acquire(self) -> Slot | None:
         with self._cv:
@@ -245,7 +289,7 @@ class UnitQueue:
         elapsed = max(0.001, time.monotonic() - slot.started)
         self._service_s = elapsed if not self._samples else 0.8 * self._service_s + 0.2 * elapsed
         self._samples += 1
-        self._cv.notify_all()
+        self._wake_next()
 
     def status(self) -> dict:
         with self._cv:

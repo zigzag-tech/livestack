@@ -85,7 +85,9 @@ def test_a_matching_class_is_still_served_as_asked():
 
 def _require_vision(client):
     return client.post("/v1/chat/completions", json={
-        "model": "require:class=llm", "max_tokens": 1,
+        # These checks cover the terminal response, including a permanent
+        # degrade. Do not wait out the 300-second admission lease per case.
+        "model": "require:class=llm", "max_tokens": 1, "harmony_max_wait_s": 0,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": "what is this"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]})

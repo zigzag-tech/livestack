@@ -185,6 +185,60 @@ def test_a_load_refused_for_host_memory_keeps_asking_while_attempts_drain(srv, m
     assert r.status_code == 503 and "another reason" in r.text
 
 
+@pytest.mark.parametrize("reason", ["draining", "host memory", "degraded"])
+def test_explicit_chips_budget_is_shared_by_all_broker_retries(srv, monkeypatch, reason):
+    from fastapi.testclient import TestClient
+    attempts = []
+
+    def admit(*args, **kwargs):
+        attempts.append(kwargs["queue_wait_s"])
+        if len(attempts) >= 4:
+            return {"granted": False, "reason": "repeated beyond caller budget"}
+        if reason == "degraded":
+            return {"granted": True, "degraded": "temporary outage"}
+        if reason == "host memory":
+            return {"granted": False, "defer_reason": "insufficient host memory"}
+        return {"granted": False, "retry_after_s": 0.03, "reason": "draining"}
+
+    monkeypatch.setattr(srv, "admit", admit)
+    monkeypatch.setattr(srv, "DRAIN_POLL_S", .03)
+    monkeypatch.setattr(srv, "NO_ROOM_POLL_S", .03)
+    monkeypatch.setattr(srv, "_held_on_host", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(srv, "_procs", {})
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
+    with TestClient(srv.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": .05,
+            "messages": [{"role": "user", "content": "x"}]})
+    assert response.status_code == 503, response.text
+    assert attempts[0] == .05
+    assert 1 <= len(attempts) <= 2
+    assert all(0 <= b < a for a, b in zip(attempts, attempts[1:]))
+
+
+def test_explicit_zero_cannot_enter_a_host_memory_drain(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+    attempts = []
+
+    def admit(*args, **kwargs):
+        attempts.append(kwargs["queue_wait_s"])
+        return {"granted": False, "reason": "no room",
+                "defer_reason": "insufficient host memory" if len(attempts) == 1 else ""}
+
+    monkeypatch.setattr(srv, "admit", admit)
+    monkeypatch.setattr(srv, "DRAIN_POLL_S", .01)
+    monkeypatch.setattr(srv, "_held_on_host", lambda name: None)
+    monkeypatch.setattr(srv, "_foreign_listener", lambda name: False)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
+    with TestClient(srv.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 0,
+            "messages": [{"role": "user", "content": "x"}]})
+    assert response.status_code == 503, response.text
+    assert attempts == [0]
+
+
 def test_the_drain_wait_is_bounded(srv, monkeypatch):
     from fastapi.testclient import TestClient
     calls = []

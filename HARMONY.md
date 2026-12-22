@@ -2597,6 +2597,20 @@ On a three-slot unit with two active requests, a background caller with a
 10 s budget can therefore be refused immediately while interactive work
 starts at once. Local route offers report the effective capacity and wait.
 
+Asynchronous callers enter the same bounded priority queue directly. The
+deadline includes all time waiting for a slot. A waiter uses a wake-up event
+and a timer for its deadline or promotion, leaving executor threads available
+for broker calls. Cancellation removes the ticket before returning. This
+prevents an unreported backlog behind a busy executor, where waiting once
+began only when a thread became available.
+
+An explicit caller limit also caps retries on broker restarts, degraded
+admissions and host memory deferrals. Each broker retry gets the remaining
+allowance. Time spent on admission is deducted from the engine queue budget
+and reported together with that queue's wait. Immediate capacity still works
+with a zero allowance. The configured drain window continues to apply to
+loads without an explicit caller limit.
+
 ### Optional workload source-turn provenance
 
 The additive workload submission envelope `provenance: {v:1,kind,turn_id}` is

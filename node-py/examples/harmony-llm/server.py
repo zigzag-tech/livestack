@@ -1109,12 +1109,15 @@ async def _queue_admit(name, body, ctx):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     try:
+        broker_ms = ctx.get("broker_wait_ms", 0.0)
+        if isinstance(body, dict) and "harmony_max_wait_s" in body:
+            budget = max(0.0, budget - broker_ms / 1000)
         slot = await _QUEUES.acquire_async(name, _max_concurrent(name),
                                          max_wait_s=budget, service_s=_service_estimate(name, body),
                                          urgency=urgency)
     except _QueueFull as e:
         raise HTTPException(status_code=429, detail=e.detail)
-    ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
+    ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms + broker_ms
     ctx["in_flight"] = _QUEUES.status(name, _max_concurrent(name))["in_flight"]
     return slot
 
@@ -2703,57 +2706,67 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             if requirement is not None and not any(_local_satisfies(n, requirement) for n in SPECS):
                 admit_wait = 0.0
 
-            def _ask():
+            # Repeated grants, memory defers and engine admission share a
+            # caller's explicit allowance. The first broker call may always
+            # try immediate service, even when the wait budget is zero.
+            asked_from = time.monotonic()
+            retry_until = asked_from + admit_wait
+            explicit_wait = isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body
+
+            def _ask(wait_s):
                 return admit(unit if requirement is None else "",
                              requires=requirement,
                              owner_id=asserted or f"harmony-llm:{HOST_ID}",
                              owner_asserted=bool(asserted),
                              token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
-                             queue_wait_s=admit_wait)
-            # A broker draining for a restart answers `retry_after_s`, and a broker in the
-            # seconds of that restart does not answer at all: both are asked again within
-            # the caller's budget instead of being a 503 (2026-12-02, a FLUX painting's
-            # round 3 refused "Harmony admission unavailable" by a broker restart).
-            asked_from = time.time()
-            while True:
-                try:
-                    res = await _off_loop(_ask)
-                except OSError:
-                    if time.time() - asked_from >= admit_wait:
+                             queue_wait_s=wait_s)
+
+            async def _pause(seconds, deadline):
+                # A retry arriving exactly at the deadline cannot start a
+                # fresh wait. Never sleep past the caller's remaining time.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or seconds >= remaining:
+                    return False
+                await asyncio.sleep(max(0, seconds))
+                return time.monotonic() < deadline
+
+            first_attempt = True
+            drain_started = None
+            try:
+                while True:
+                    try:
+                        wait_s = admit_wait if first_attempt else max(0.0, retry_until - time.monotonic())
+                        first_attempt = False
+                        res = await _off_loop(lambda: _ask(wait_s))
+                    except OSError:
+                        if await _pause(2.0, retry_until):
+                            continue
                         raise
-                    await asyncio.sleep(2.0)
-                    continue
-                if (not res.get("granted") and res.get("retry_after_s")
-                        and time.time() - asked_from < admit_wait):
-                    await asyncio.sleep(min(float(res["retry_after_s"]), 30.0))
-                    continue
-                break
-            # DRAIN, DON'T KILL (livestack host_ledger.py): a load refused for
-            # HOST MEMORY is waiting for task attempts on this machine to
-            # finish, and the broker has written it to the host's ledger so no
-            # new attempt is admitted meanwhile. Asking again is what keeps
-            # that entry alive; giving up is what lets it lapse. Bounded by
-            # HARMONY_LLM_DRAIN_WAIT_S, and the wait lands in `queue_ms`.
-            drain_started = time.time()
-            while (not res.get("granted") and "host memory" in str(res.get("defer_reason") or "")
-                   and time.time() - drain_started < DRAIN_WAIT_S):
-                if not ctx.get("drain_logged"):
-                    ctx["drain_logged"] = True
-                    print(f"[harmony-llm] {requirement or unit}: waiting for host RAM "
-                          f"(draining task attempts): {res.get('defer_reason')}", flush=True)
-                await asyncio.sleep(DRAIN_POLL_S)
-                res = await _off_loop(_ask)
-            if ctx.get("drain_logged"):
-                ctx["drain_ms"] = round((time.time() - drain_started) * 1000, 1)
-            # A DEGRADED answer (the broker's plan raised: a peer call timed out)
-            # is a broker hiccup, not a verdict: ask again within the caller's
-            # budget before refusing "arbitration unavailable" (xc-tower-ubuntu
-            # 2026-12-02 06:18:38, a story's critic call refused that way).
-            degraded_from = time.time()
-            while (res.get("granted") and res.get("degraded") and not res.get("kind")
-                   and time.time() - degraded_from < admit_wait):
-                await asyncio.sleep(min(NO_ROOM_POLL_S, max(0.0, admit_wait - (time.time() - degraded_from))))
-                res = await _off_loop(_ask)
+                    if not res.get("granted") and res.get("retry_after_s"):
+                        if await _pause(min(float(res["retry_after_s"]), 30.0), retry_until):
+                            continue
+                    elif not res.get("granted") and "host memory" in str(res.get("defer_reason") or ""):
+                        # Maintain the host's drain while task attempts finish.
+                        # A caller that supplied no shorter limit retains the
+                        # configured host drain window.
+                        if drain_started is None:
+                            drain_started = time.monotonic()
+                            print(f"[harmony-llm] {requirement or unit}: waiting for host RAM "
+                                  f"(draining task attempts): {res.get('defer_reason')}", flush=True)
+                        drain_until = drain_started + DRAIN_WAIT_S
+                        if explicit_wait:
+                            drain_until = min(drain_until, retry_until)
+                        if await _pause(DRAIN_POLL_S, drain_until):
+                            continue
+                    elif res.get("granted") and res.get("degraded") and not res.get("kind"):
+                        if await _pause(NO_ROOM_POLL_S, retry_until):
+                            continue
+                    break
+            finally:
+                finished = time.monotonic()
+                if drain_started is not None:
+                    ctx["drain_ms"] = round((finished - drain_started) * 1000, 1)
+                ctx["broker_wait_ms"] = (finished - asked_from) * 1000
             served = res.get("kind")
             # A GRANT THAT NAMES NO UNIT answers no requirement. It is the degrade
             # shape (`granted: True, device_id: None, degraded: <why>`: no broker
@@ -2976,7 +2989,15 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # to another tenant). Ask for room again, within the caller's budget,
             # rather than start into it or give up at once.
             try:
-                await _await_room(unit, parsed_body, str(e))
+                remaining_body = parsed_body
+                if isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body:
+                    remaining_body = {**parsed_body, "harmony_max_wait_s":
+                                      max(0.0, _wait_budget(parsed_body) - ctx.get("queue_ms", 0.0) / 1000)}
+                room_from = time.monotonic()
+                try:
+                    await _await_room(unit, remaining_body, str(e))
+                finally:
+                    ctx["queue_ms"] = ctx.get("queue_ms", 0.0) + (time.monotonic() - room_from) * 1000
             except Exception as e2:
                 _release_slot(ctx)
                 raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e2}")
