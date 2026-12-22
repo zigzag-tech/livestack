@@ -55,6 +55,15 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 # --------------------------------------------------------------------------- the fleet, flattened
 
+def _vram_bytes(value: Any) -> Optional[int]:
+    """The LLM facade reports bytes and load.device reports a resource vector."""
+    if isinstance(value, Mapping):
+        value = value.get("vram_bytes")
+    if type(value) in (int, float) and 0 <= value < 2**63 and int(value) == value:
+        return int(value)
+    return None
+
+
 def _units(view: Mapping) -> List[dict]:
     """Every declared unit on a node the broker can currently read."""
     out = []
@@ -63,6 +72,8 @@ def _units(view: Mapping) -> List[dict]:
             if node.get("state") not in ("fresh", "suspect"):
                 continue
             mem = node.get("device_mem") or (node.get("load") or {}).get("device") or {}
+            if not isinstance(mem, Mapping):
+                mem = {}
             for u in node.get("units") or []:
                 out.append({
                     "host": host, "node": node.get("peer"), "device_id": node.get("device_id"),
@@ -72,7 +83,8 @@ def _units(view: Mapping) -> List[dict]:
                     "ram_bytes": int((u.get("footprint") or {}).get("ram_bytes") or 0),
                     "resident": bool(u.get("resident")), "busy": bool(u.get("busy")),
                     "residency": u.get("residency"), "priority": u.get("priority"),
-                    "device_capacity": mem.get("capacity"), "device_free": mem.get("free"),
+                    "device_capacity": _vram_bytes(mem.get("capacity")),
+                    "device_free": _vram_bytes(mem.get("free")),
                 })
     return out
 
@@ -255,8 +267,12 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         usable = cap - DEVICE_SLACK_BYTES
         if vram > usable:
             verdict, why = "never_fits", f"needs {vram / GIB:.1f} GiB, card has {cap / GIB:.1f} GiB"
-        elif free is not None and vram <= free - DEVICE_SLACK_BYTES:
+        elif free is None or free > cap:
+            verdict, why = "unknown", "node reports no usable free memory measurement"
+        elif vram <= free - DEVICE_SLACK_BYTES:
             verdict, why = "fits_now", f"{(free - vram) / GIB:.1f} GiB left beside today's residents"
+        elif not resident:
+            verdict, why = "unknown", "too little free memory and no resident unit to evict"
         elif vram <= usable - sum(u["vram_bytes"] for u in pinned):
             verdict = "fits_after_eviction"
             why = ("the planner must evict " + ", ".join(f"{u['kind']} ({u['vram_bytes'] / GIB:.1f} GiB)"

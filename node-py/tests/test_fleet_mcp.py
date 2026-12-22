@@ -1,4 +1,6 @@
 """fleet_mcp: the add-a-model runbook, vocabulary and fit/match checks the broker serves."""
+import json
+
 import pytest
 
 from livestack_node import fleet_mcp as m
@@ -179,3 +181,42 @@ def test_plain_http_mirrors(client):
     assert client.post("/fleet/units/match", json={"need": "x~1"}).status_code == 400
     assert "Pick the route" in client.get("/runbooks/add-model").text
     assert client.get("/runbooks/nope").status_code == 404
+
+
+
+@pytest.mark.parametrize("shape", ["resources", "mixed", "full", "unknown", "invalid-free"])
+def test_plan_for_resource_shaped_gpu_via_both_surfaces(client, monkeypatch, shape):
+    # The speech and perception node on the second chip inference candidate
+    # reports resource vectors in load.device. The LLM facade reports scalars.
+    data = {"capacity": {"vram_bytes": 24 * GIB}, "free": {"vram_bytes": 23 * GIB}}
+    if shape == "mixed":
+        data["capacity"] = 24 * GIB
+    elif shape == "full":
+        data["free"] = {"vram_bytes": 0}
+    elif shape == "invalid-free":
+        data["free"] = {"vram_bytes": -1}
+    elif shape == "unknown":
+        data["capacity"] = {"ram_bytes": 64 * GIB}
+        data["free"] = {"vram_bytes": False}
+    gpu = _node("http://t:8123/livestack", "tower/gpu0",
+                [_unit("speech", 8, {"class": "asr"}, residency=2)])
+    gpu.pop("device_mem")
+    gpu["load"] = {"device": data}
+    monkeypatch.setitem(VIEW["hosts"], "tower", {"nodes": [gpu]})
+    proposal = {"kind": "other", "host": "tower", "device_id": "tower/gpu0",
+                "attributes": {"class": "llm"}, "footprint": {"vram_gb": 21.5}}
+    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": proposal})
+    http = client.post("/fleet/units/plan", json=proposal)
+    assert http.status_code == 200
+    assert json.loads(rpc["result"]["content"][0]["text"]) == http.json()
+    row, = http.json()["fit"]
+    card = client.get("/fleet/units/vocabulary").json()["devices"]["tower/gpu0"]
+    if shape == "unknown":
+        assert row["verdict"] == "unknown"
+        assert card["capacity_bytes"] is None and card["free_bytes"] is None
+    elif shape == "invalid-free":
+        assert row["verdict"] == "unknown" and card["free_bytes"] is None
+    else:
+        assert card["capacity_bytes"] == 24 * GIB
+        assert card["free_bytes"] == (0 if shape == "full" else 23 * GIB)
+        assert row["verdict"] == ("unknown" if shape == "full" else "fits_now")
