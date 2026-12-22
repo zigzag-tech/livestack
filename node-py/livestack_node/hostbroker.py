@@ -692,6 +692,8 @@ class HostBroker:
     # off the top, claims subtracted until the measurement reflects them.
     HOST_RAM_RESERVE_BYTES = 1 << 30
 
+    LOAD_HELD_MAX_AGE_S = 15.0
+
     def _host_pools(self, units: Mapping[str, Unit], placements: List[Placement],
                     device_hosts: Mapping[str, str]):
         """(hosts, host_reserve): host_id -> free RAM (and the reserve already
@@ -735,6 +737,18 @@ class HostBroker:
                     freshest[self.host_id] = (time.time(), float(mine))
             except Exception:
                 pass
+        # What each load holds so far, as its node measures it. A reading much older than
+        # the host's own is not subtracted: that load may be gone and its RAM given back.
+        taken: Dict[Tuple[str, str], float] = {}
+        for key, rep in self.peer_report.items():
+            hid = device_hosts.get(self._peer_device.get(key)) or self._remembered_host(key)
+            if hid not in freshest or freshest[hid][0] - float(rep.get("at") or 0.0) > self.LOAD_HELD_MAX_AGE_S:
+                continue
+            for kind, held in (rep.get("loading_host_bytes") or {}).items():
+                if isinstance(held, (int, float)):
+                    # One copy per kind and host: with two, the smaller is the safe one.
+                    prev = taken.get((hid, kind))
+                    taken[(hid, kind)] = float(held) if prev is None else min(prev, float(held))
         loading: Dict[str, float] = {}
         for pl in placements:
             if not pl.loading:
@@ -748,6 +762,8 @@ class HostBroker:
                 continue
             claim = max(0.0, float((units.get(pl.kind).footprint
                                     if units.get(pl.kind) else {}).get("ram_bytes", 0.0)))
+            # Only the part it has not taken yet: MemAvailable already shows the rest.
+            claim = max(0.0, claim - taken.get((hid, pl.kind), 0.0))
             loading[hid] = loading.get(hid, 0.0) + claim
         # THE OTHER PLANNER'S CLAIMS (host_ledger): a task attempt admitted to
         # this machine may grow to its cap, and MemAvailable shows only what it
@@ -3330,7 +3346,12 @@ class RestPeer:
         nothing at all used to say what a node occupies in host RAM. Read off
         the snapshot the broker already took, so this costs no extra probe."""
         s = self._s() or {}
-        return {k: s[k] for k in ("process_mem", "host_mem", "leak") if s.get(k)}
+        out = {k: s[k] for k in ("process_mem", "host_mem", "leak") if s.get(k)}
+        held = {u["kind"]: u["host_held_bytes"] for u in s.get("units") or []
+                if not u.get("resident") and u.get("host_held_bytes")}
+        if held:
+            out["loading_host_bytes"] = held      # `_host_pools` charges only the rest
+        return out
 
     def reclaim(self):
         """Ask the node to hand its allocator pool back to the driver.

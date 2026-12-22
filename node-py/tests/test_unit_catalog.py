@@ -280,3 +280,26 @@ def test_a_retired_unit_stays_retired_once_its_node_stops_reporting():
     broker.plan_and_apply([])
     assert broker.catalog.view() == []
     assert ("recognize_glm_ocr", peer_key(peer)) in broker.peer_units  # planning still remembers it
+
+
+def test_one_node_leaves_a_unit_and_the_others_keep_serving_it(tmp_path):
+    # 2026-12-22: a trial second qwen4_35b node on xc-tower-ubuntu shared its row with the live
+    # one; the only removal took both.
+    import pytest
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from livestack_node import hostd
+    from test_hostd_admit_wait import _Broker
+    b = _Broker(grant_after=0)
+    b.host_id, b.link_peers, b.link_ms = "xc", [], {}
+    b.catalog = UnitCatalog(tmp_path / "catalog.json")
+    c = TestClient(hostd.build_app(b))
+    live, trial = "http://xc:8188/livestack", "http://xc:8192/livestack"
+    for node, args in ((live, "--live"), (trial, "--trial")):
+        uid = c.post("/harmony/units", json={"names": ["q"], "attributes": {"class": "llm", "model": "q"},
+                                             "host": "xc", "node": node, "launch": {"args": args}}).json()["unit_id"]
+    assert c.delete(f"/harmony/units/{uid}", params={"node": "http://xc:9/livestack"}).status_code == 404
+    assert c.delete(f"/harmony/units/{uid}", params={"node": trial}).json() == {"retired": uid, "node": trial}
+    row = UnitCatalog(tmp_path / "catalog.json").rows[uid]             # persisted
+    assert [v["node"] for v in row["served_by"].values()] == [live]
+    assert row["declared"]["launch"] == {"args": "--live"}             # the recipe of a node that is left

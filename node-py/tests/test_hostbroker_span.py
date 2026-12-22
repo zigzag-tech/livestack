@@ -124,10 +124,10 @@ def test_a_card_filed_under_its_machine_stays_there_whatever_answers_after():
     assert len([l for l in lines if "claimed by two hosts" in l]) == 3   # one per stray host
 
 
-def _ram_free_while_flux_loads(monkeypatch, adopt=False):
+def _ram_free_while_flux_loads(monkeypatch, adopt=False, report=None, avail=50e9):
     """The host's free RAM as planned while a two-card unit needing 36 GB of it loads."""
     from livestack_node import meters
-    monkeypatch.setattr(meters, "host_mem", lambda *a, **k: {"available_bytes": 50e9})
+    monkeypatch.setattr(meters, "host_mem", lambda *a, **k: {"available_bytes": avail})
     devs = [Device("t/a", "t", capacity={"vram": 24}), Device("t/b", "t", capacity={"vram": 24})]
     flux = SpanPeer("t", ["t/a", "t/b"],
                     Unit("flux", {"vram": 36, "ram_bytes": 36e9}, priority=30, reload_cost=120,
@@ -135,6 +135,8 @@ def _ram_free_while_flux_loads(monkeypatch, adopt=False):
     broker = HostBroker(devs, [flux], clock=lambda: 1000.0,
                         default_capacity={"host_ram_reserve_bytes": 1e9})
     broker.host_id = "t"
+    if report is not None:
+        flux.report = lambda: report
     if adopt:
         flux.loading_units = lambda: {"flux": ("t/a", "t/b")}
         broker.snapshot([])
@@ -153,3 +155,29 @@ def test_a_split_load_claims_host_ram_once_not_once_per_card(monkeypatch):
 
 def test_an_adopted_split_load_claims_host_ram_once(monkeypatch):
     assert _ram_free_while_flux_loads(monkeypatch, adopt=True) == 50e9 - 1e9 - 36e9
+
+
+def test_a_load_is_charged_only_the_host_ram_it_has_not_taken_yet(monkeypatch):
+    # MemAvailable already shows what a load has taken. Charging the whole claim as well read 0
+    # free for ~2.5 min of every FLUX load (xc-tower-ubuntu 2026-12-22 17:49-17:52).
+    free = _ram_free_while_flux_loads(monkeypatch, adopt=True, avail=20e9, report={"loading_host_bytes": {"flux": 30e9}})
+    assert free == 20e9 - 1e9 - (36e9 - 30e9)
+
+
+def test_a_load_that_took_more_than_it_declared_gives_nothing_back(monkeypatch):
+    free = _ram_free_while_flux_loads(monkeypatch, adopt=True, avail=10e9, report={"loading_host_bytes": {"flux": 40e9}})
+    assert free == 10e9 - 1e9
+
+
+def test_a_load_nobody_measures_is_charged_in_full(monkeypatch):
+    assert _ram_free_while_flux_loads(monkeypatch, report={"loading_host_bytes": {"flux": None}}) == 50e9 - 1e9 - 36e9
+
+
+def test_a_peer_reports_the_measured_host_ram_of_its_loading_units_only():
+    from livestack_node.hostbroker import RestPeer
+    peer = RestPeer.__new__(RestPeer)
+    peer._s = lambda: {"units": [{"kind": "flux", "loading": True, "host_held_bytes": 7},
+                                 {"kind": "up", "loading": True, "resident": True, "host_held_bytes": 5},
+                                 {"kind": "llm", "resident": False, "host_held_bytes": 3},
+                                 {"kind": "idle", "loading": False, "host_held_bytes": 0}]}
+    assert peer.report()["loading_host_bytes"] == {"flux": 7, "llm": 3}

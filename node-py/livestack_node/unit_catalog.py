@@ -184,6 +184,24 @@ class UnitCatalog:
             self._save()
             return True
 
+    def retire_node(self, uid: str, node: str) -> bool:
+        """Remove one node from a unit's row; the nodes that are left keep serving it. Stop
+        the node first (it lists itself again on its next report). False when the unit is
+        not listed as served by that node."""
+        with self._lock:
+            row = self.rows.get(uid)
+            gone = [k for k, v in (row or {}).get("served_by", {}).items() if v.get("node") == node]
+            if not gone:
+                return False
+            recipes = [row["served_by"].pop(k).get("declared_launch") for k in gone]
+            left = [v for v in row["served_by"].values() if v.get("declared_launch")]
+            if left and (row.get("declared") or {}).get("launch") in recipes:
+                # The row's own recipe was the removed node's: keep the latest one still declared.
+                last = max(left, key=lambda v: v.get("declared_at", 0))
+                row["declared"].update(launch=last["declared_launch"], at=last.get("declared_at"))
+            self._save()
+            return True
+
     def view(self) -> list:
         with self._lock:
             return sorted((dict(r) for r in self.rows.values()),

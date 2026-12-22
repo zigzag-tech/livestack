@@ -953,8 +953,17 @@ def _stopped(name: str) -> bool:
         return True
 
 
+def _host_held(name: str) -> int:
+    """Host RAM the engine this node started holds now. While the unit loads, the broker
+    charges its `ram_bytes` less this (`hostbroker._host_pools`)."""
+    from livestack_node.process_node import worker_host_memory
+    p = _procs.get(name)
+    return worker_host_memory(p.pid)["resident"] if p is not None and p.poll() is None else 0
+
+
 for _name, _u in _UNITS.items():
     _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
+                                        "host_held_bytes": _host_held(n),
                                         "served_count": _SERVED.get(n, 0),
                                         "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
