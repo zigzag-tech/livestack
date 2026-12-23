@@ -267,8 +267,11 @@ def test_the_reason_names_the_terms_a_reader_would_check():
 
 
 def test_the_ranking_becomes_a_valid_ledger_record():
+    _check_ledger(rank(FLEET, "asr"))
+
+
+def _check_ledger(r):
     from livestack_node.ledger import Candidate, Decision
-    r = rank(FLEET, "asr")
     d = Decision(
         emitter="fleet-broker", emitter_id="node-a:8801",
         kind=r["kind"], decision="rank", chosen=r["chosen"], reason=r["reason"],
@@ -486,6 +489,79 @@ def test_generic_demand_is_not_routed_to_a_trial_unit():
     assert loser.outcome == "filtered" and "trial" in loser.reason, loser.reason
     named = rank(view, "llm", require={"class": "llm", "trial": True})
     assert named["chosen"] == "http://trial"
+
+
+# Use the real ranker and reported card figures. The relative order of unit
+# announcements and a changing free-memory sample cannot be forced on a live broker.
+def _card(*units, free=12.7e9):
+    resident = any(unit.get("resident") for unit in units)
+    return dict(_node("http://mixed/livestack", kinds=("llm",), ready=resident,
+                      detail="resident" if resident else "no unit resident", device_id="card"),
+                units=list(units), device_mem={"free": {"vram_bytes": free}})
+
+
+def _model(name, size, *, family, priority=150, trial=True, resident=False, busy=False):
+    return dict(kind=name, priority=priority, resident=resident, busy=busy,
+                footprint={"vram_bytes": size} if size is not None else {},
+                attributes={"class": "llm", "family": family, "trial": trial})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_room_for_chip_trial_uses_only_the_requested_model(reverse):
+    # Two actual cold requests were refused using the first trial's 22.5 GB,
+    # even though the requested model fit beside the speech workload.
+    units = [_model("other", 22.5e9, family="other"),
+             _model("qwen", 9.1e9, family="bench")]
+    if reverse:
+        units.reverse()
+    view = _view({"h": {"nodes": [_card(*units)]}})
+    need = {"class": "llm", "trial": True, "family": "bench"}
+    out = rank(view, "llm", require=need)
+    assert out["chosen"] == "http://mixed"
+    why = out["targets"][0]["reason"]
+    assert why.startswith("cold") and "must evict" not in why
+    _check_ledger(out)
+    assert rank(view, "llm", require={"class": "llm"})["chosen"] is None
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_room_for_generic_demand_excludes_a_smaller_trial(resident):
+    trial = _model("hidden", 4e9, family="bench", resident=resident, priority=50)
+    regular = _model("regular", 20e9, family="ordinary", trial=False)
+    result = rank(_view({"h": {"nodes": [_card(trial, regular)]}}), "llm",
+                  require={"class": "llm"})
+    assert result["chosen"] is None
+    rejection, = result["candidates"]
+    assert rejection.outcome == "filtered"
+    assert "20.0 GB for regular" in rejection.reason
+    _check_ledger(result)
+
+
+@pytest.mark.parametrize("other_size", [None, 0, -1, float("nan"), float("inf"), True, 9e9])
+def test_room_cannot_refuse_a_sibling_that_may_fit(other_size):
+    n = _card(_model("larger", 22.5e9, family="bench"),
+              _model("sibling", other_size, family="bench"))
+    out = rank(_view({"h": {"nodes": [n]}}), "llm", require={"class": "llm", "trial": True})
+    assert out["chosen"] == "http://mixed"
+    assert "must evict" not in out["targets"][0]["reason"]
+
+
+def test_room_reclaim_uses_each_matching_priority_and_only_idle_tenants():
+    # Only the larger high-priority model may evict this tenant. The smaller
+    # low-priority one cannot borrow the other candidate's reclaim budget.
+    tenant = _model("tenant", 8e9, family="other", priority=100, resident=True)
+    n = _card(_model("large", 19e9, family="bench", priority=50),
+              _model("small", 14e9, family="bench", priority=150), tenant)
+    view = _view({"h": {"nodes": [n]}})
+    need = {"class": "llm", "trial": True, "family": "bench"}
+    assert "must evict" in rank(view, "llm", require=need)["targets"][0]["reason"]
+    tenant["busy"] = True
+    assert rank(view, "llm", require=need)["chosen"] is None
+    tenant["busy"] = False
+    n["units"][0]["footprint"]["vram_bytes"] = 24e9
+    assert rank(view, "llm", require=need)["chosen"] is None
+    n["units"][1]["footprint"]["vram_bytes"] = 12.7e9
+    assert "must evict" not in rank(view, "llm", require=need)["targets"][0]["reason"]
 
 
 def _speech(peer, free, tenant=None, **kw):
