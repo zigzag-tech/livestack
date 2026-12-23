@@ -271,3 +271,53 @@ An observe-only fleet view SHALL issue at most six capability reads simultaneous
 - **WHEN** descriptors expire together for a full window of missing peers and a peer with current residence proof
 - **THEN** the peer with current proof can refresh before the missing peers complete
 - **AND** all eligible peers still receive their one descriptor read in that round
+
+### Requirement: Capacity is measured for the requested unit
+
+The router SHALL evaluate a candidate's measured free memory and reclaim against units that can serve the complete request, honoring specialist-only attributes. A resident or cold unit that cannot serve the request SHALL NOT establish warmth, waive a shortfall, or cause a refusal by its own size. Ranking SHALL prefer an eligible unit that fits without eviction over one needing reclaim at the same distance and SHALL retain a node with inconclusive memory evidence for host admission.
+
+#### Scenario: Another model cannot fit
+
+- **WHEN** a cold node has one eligible 9.1 GB unit, an unrelated 22.5 GB unit and 12.7 GB free
+- **THEN** the node is eligible for cold routing regardless of unit declaration order
+
+#### Scenario: A smaller resident cannot serve the request
+
+- **WHEN** all eligible units would exceed measured free memory plus permitted reclaim
+- **AND** an ineligible unit is already resident
+- **THEN** ranking rejects the candidate and records the measured shortfall for an eligible unit
+
+#### Scenario: Room is inconclusive
+
+- **WHEN** one eligible cold unit is too large and another has no measured footprint
+- **THEN** the router does not reject the node for a proven memory shortfall and does not count it as known to fit
+
+### Requirement: Warm LLM placement observes an explicit wait allowance
+
+For a request specifying a JSON queue budget the LLM router SHALL carry the budget through first placement, explanation and default placement replay. Where every candidate in the finish-time comparison is warm and measured, and the normal winner would exceed that budget, it SHALL prefer a worker with a measured immediately available slot under the caller's urgency. It SHALL preserve all hard filters, model requirements, payload, queue budget and attempt limits. The bound applies to queue delay alone. A refusal SHALL be recorded as such.
+
+#### Scenario: A quicker decode cannot start in time
+
+- **WHEN** a caller allows ten seconds in the queue, a warm target has twelve seconds of estimated waiting and a two-second service estimate, and a second warm target can start now but has a twenty-second service estimate
+- **THEN** placement and its explanation pick the second target and distinguish the queue and service components
+
+#### Scenario: A full worker reports zero seconds
+
+- **WHEN** the alternative has no free slot for this urgency, lacks queue evidence, or the winning target exactly meets the wait budget
+- **THEN** the existing ordering is preserved
+
+#### Scenario: The chosen worker refuses admission
+
+- **WHEN** a worker answers HTTP 429 during LLM dispatch
+- **THEN** the router passes the refusal back once, records the attempt as 429 and does not try another worker or trigger a load
+
+### Requirement: Bounded initial discovery for routing
+When background refresh is enabled and a fleet source is configured, a requester SHALL report unavailable for routing until a valid fleet view is available. Incoming routing operations SHALL share one initial wait budget measured from startup of at most three seconds and no greater than the fetch timeout. They SHALL NOT perform discovery themselves, prolong that budget, or extend stale validity. A public health response SHALL conceal the source.
+
+#### Scenario: Cold start with concurrent requests
+- **WHEN** several requests arrive before the initial view is published and it arrives in budget
+- **THEN** the requests proceed through normal selection using the background view and no extra discovery is issued
+
+#### Scenario: Startup deadline and recovery
+- **WHEN** no valid view has arrived within the shared budget
+- **THEN** requests and readiness report an explicit failure without a fresh wait on every request and a later valid background refresh restores normal operation
