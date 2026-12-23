@@ -19,3 +19,8 @@ it by name.
 
 - [x] 3.1 `node-py/docs/transport-routes.md`: the meshlink authority, the two services, the per-host rollout.
 - [ ] 3.2 Per-host rollout (owner approval; not part of this change's code): expose the authority services on the authority host, switch opted-in worker configs, restart them.
+  - 2026-12-23: xc-tower-ubuntu exposes `harmony-workloads` and `harmony-objects --isolate` (both -> 100.64.0.18:8810, access hosts).
+  - 2026-12-23: zz-leaky e2e-1 (canary, 14 jobs clean over ~6 h), then e2e-2 and jingway-1, on livestack-6ccae4cb with
+    `meshlink://` authority + object_authority; object_relay kept as fallback (xc-setup 0ddc2e1 mirrors the templates).
+  - Remaining: zz-tower0, xc-mac-studio (check launchd user owns meshlinkd), China submitters; xc-win-1 after it
+    enrols in meshlink (meshlinkd runs on Windows since meshlink 49de0e3).
