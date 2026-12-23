@@ -317,8 +317,9 @@ def test_queue_refusal_is_final_without_cold_retry():
             attempts = []
             resp, client = await _send((a.base, "warm"), lambda tried: (b.base, "cold"), attempts)
             assert resp.status_code == 429
-            await resp.aclose(); await client.aclose()
-            assert len(attempts) == 1
+            await resp.aclose()
+            await client.aclose()
+            assert attempts == [{"target": a.base, "expect": "warm", "result": "429"}]
         _run(go())
         assert len(a.got) == 1 and b.got == []
     finally:

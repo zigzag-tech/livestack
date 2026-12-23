@@ -173,6 +173,35 @@ def _with_queue(node, in_flight, waiting, wait_s, cap=2):
     return node
 
 
+def test_price_wait_bound_before_finish_only_with_complete_warm_evidence():
+    # One millisecond over the limit must survive display rounding. Missing
+    # observations and contradictory slot counts need a controlled snapshot.
+    busy = _with_queue(_node(NODE_G, True, decode=100), 2, 0, 10.001)
+    spare = _with_queue(_node(TOWER, True, decode=10), 1, 0, 0)
+    view = _view(busy, spare)
+
+    def chosen(budget=10):
+        return rank(view, "llm", now=NOW, expected_tokens=200, max_wait_s=budget)["chosen"]
+
+    assert chosen() == TOWER
+    assert chosen(0) == TOWER
+    assert chosen(10.001) == NODE_G
+    assert chosen(None) == NODE_G
+    q = spare["inventory"]["units"]["flash_next"]["queue"]
+    for name, value in [("in_flight", 2), ("waiting", 1), ("max_concurrent", True),
+                        ("in_flight", None), ("estimated_wait_s", None),
+                        ("estimated_wait_s", 0.1)]:
+        original = q[name]
+        q[name] = value
+        assert chosen() == NODE_G
+        q[name] = original
+    spare["units"][0]["resident"] = False
+    assert chosen() == NODE_G
+    spare["units"][0]["resident"] = True
+    view["generated_at"] = NOW - 11
+    assert chosen() == NODE_G
+
+
 def _indifferent(view, tokens=1):
     """What the hub's Jev and the Overlord send: a class and nothing else."""
     r = rank(view, "llm", now=NOW, require={"class": "llm"}, prefer=[], expected_tokens=tokens)

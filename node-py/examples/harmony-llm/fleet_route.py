@@ -426,7 +426,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
            vantage: "str | None" = None,
            regions: "list[str] | None" = None,
            exclude: "tuple | list" = (),
-           kind: str = "llm") -> "tuple[Optional[str], dict]":
+           kind: str = "llm", max_wait_s: "float | None" = None) -> "tuple[Optional[str], dict]":
     """(base URL to forward to, or None to serve here; the routing record).
 
     The record is the explanation: who won, every ranked target with its
@@ -445,7 +445,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
     # configured ranker's, falling back to default-v1 (livestack_node.placement).
     problem, result = problem_from_fleet(view, kind, vantage=vantage, require=require,
                                          prefer=prefer, regions=regions, expected_tokens=tokens,
-                                         exclude=exclude, now=now)
+                                         exclude=exclude, now=now, max_wait_s=max_wait_s)
     decision = placement.run(problem)
     by_id = {t["target_id"]: t for t in result.get("targets") or []}
     targets = [{**by_id[r["id"]], "rank": i + 1} if r["id"] in by_id else {"target_id": r["id"], "rank": i + 1}
@@ -464,10 +464,12 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
                   if chosen else None,
         "contract_version": ROUTE_CONTRACT,
         "expected_tokens": tokens,
+        **({"max_wait_s": max_wait_s} if max_wait_s is not None else {}),
         "view_generated_at": view.get("generated_at"),
-        "targets": [{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
-                                           "preferences", "finish_s")}
-                    for t in targets],
+        "targets": [{**{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
+                                               "preferences", "finish_s")},
+                     **{k: t[k] for k in ("estimated_wait_s", "estimated_service_s",
+                                          "slot_available") if k in t}} for t in targets],
         "filtered": [{"target_id": c.target_id, "host_id": c.host_id, "reason": c.reason}
                      for c in result.get("candidates") or []
                      if getattr(c, "outcome", "") == "filtered"
@@ -497,10 +499,10 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                       max_attempts: int = 2, retry_unavailable: bool = False,
                       on_busy: "Callable[[str], None] | None" = None,
                       client: "httpx.AsyncClient | None" = None):
-    """Forward to `first = (target base, expect)`; on a refusal that costs no
-    caller-visible byte -- `409 route_stale`, a connection failure before the
-    response, or `429` -- ask `rechoose(excluded targets)` once and try the one
-    target it names. Returns `(response, client)` of the attempt that answered,
+    """Forward to `first = (target base, expect)`. A stale route or a connection
+    failure before the response can ask `rechoose(excluded targets)` once.
+    A queue refusal (429) is final and consumes no further attempts.
+    Returns `(response, client)` of the attempt that answered,
     still unread, for the caller to stream. Raises RouteFailed with every attempt
     when nothing answered. A refusal is only ever acted on BEFORE the first body
     byte reaches the caller (nothing here streams), so a retry cannot replay a
@@ -568,7 +570,8 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                 if ra is not None:
                     retry_after_s = ra if retry_after_s is None else min(retry_after_s, ra)
             if refused is None:
-                attempts.append({"target": target, "expect": expect, "result": "ok"})
+                attempts.append({"target": target, "expect": expect,
+                                 "result": "ok" if resp.status_code < 400 else str(resp.status_code)})
                 return resp, client
             await resp.aclose()
         except Exception as e:
