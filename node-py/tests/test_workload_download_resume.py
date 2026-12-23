@@ -84,3 +84,57 @@ def test_resume_through_real_authority_and_fault_proxy(tmp_path, fault):
     finally:
         proxy.shutdown(); proxy_thread.join(5); proxy.server_close()
         authority.shutdown(); upstream.join(5); authority.server_close()
+
+
+def test_first_request_dropped_before_any_byte_keeps_negotiated_first_block(tmp_path):
+    """The block-encoding header passes through, so the authority answers an unranged GET with its
+    negotiated first block (206, 4 MiB). A drop before any byte halves the client's block; the retry is
+    still unranged and must accept that first block, not compare it with the halved size
+    (seen live 2026-12-23 on a meshlink route: 'download range does not match requested offset')."""
+    store = WorkloadStore(tmp_path/'authority.sqlite', handlers={'test.v1'})
+    authority = WorkloadServer(('127.0.0.1', 0), store, [Principal('owner', 'a'*32, 'caller', ('test.v1',))])
+    upstream = Thread(target=authority.serve_forever, daemon=True); upstream.start()
+    ranges = []
+
+    class DropFirst(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            ranges.append(self.headers.get('Range'))
+            if len(ranges) == 1:
+                self.close_connection = True  # Remote end closed connection without response
+                return
+            conn = http.client.HTTPConnection('127.0.0.1', authority.server_port, timeout=5)
+            try:
+                conn.request('GET', self.path, headers=dict(self.headers))
+                response = conn.getresponse()
+                self.send_response(response.status)
+                for key, value in response.getheaders():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.close_connection = True
+                while chunk := response.read(65536):
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                conn.close()
+
+    proxy = ThreadingHTTPServer(('127.0.0.1', 0), DropFirst)
+    proxy_thread = Thread(target=proxy.serve_forever, daemon=True); proxy_thread.start()
+    try:
+        content = bytes(range(256))*(5*4096)  # 5 MiB: more than the halved block and the first block
+        source = tmp_path/'input'; source.write_bytes(content)
+        receipt = InputTransfer(WorkloadClient(f'http://127.0.0.1:{authority.server_port}', 'a'*32)).put(source)
+        client = WorkloadClient(f'http://127.0.0.1:{proxy.server_port}', 'a'*32)
+        destination = tmp_path/'destination'
+        with destination.open('wb') as out:
+            download_into(client, receipt['digest'], {'Authorization': 'Bearer '+client.token}, out, 64*1024*1024)
+        assert destination.read_bytes() == content
+        assert ranges[:2] == [None, None], 'the retry of a first request is still unranged'
+    finally:
+        proxy.shutdown(); proxy_thread.join(5); proxy.server_close()
+        authority.shutdown(); upstream.join(5); authority.server_close()
