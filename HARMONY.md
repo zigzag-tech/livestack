@@ -2482,6 +2482,18 @@ overwrote its message with "no polytts target in na" — true, and not why.
 
 ### Cold nodes
 
+For a multi-model node, the ranker measures room for units that can serve
+the request. A resident sibling counts as warm only if it meets the same
+requirements. A trial model needs a request that names its specialism.
+For instance, if a card has 12.7 GB free and the requested unit needs
+9.1 GB, listing an unrelated 22.5 GB model first cannot exclude the card.
+
+Each eligible cold unit can reclaim only lower-priority idle residents on
+its own device. A fit without eviction ranks ahead of a fit needing eviction
+within the same distance band. Missing measurements leave the decision to
+the host broker. The fleet records a memory refusal only when every eligible
+unit has a measured shortfall, and names the unit closest to fitting.
+
 A node whose model loads on demand reports `ready: false` when nothing is
 resident. That is cold, not broken, and it used to be filtered out of
 placement entirely — so the first request after an idle eviction had nowhere

@@ -121,7 +121,8 @@ def test_without_a_speed_preference_nothing_changes():
 def test_first_token_counts_when_measured():
     est = finish_estimate({"llm": {"decode_tok_s": _obs(100.0), "first_token_ms": _obs(2000.0),
                                    "load_s": _obs(10.0)}}, 100, True, NOW)
-    assert est == {"finish_s": 13.0, "load_s": 10.0, "decode_tok_s": 100.0}
+    assert est == {"finish_s": 13.0, "load_s": 10.0, "decode_tok_s": 100.0,
+                   "estimated_wait_s": 0.0, "estimated_service_s": 3.0}
     assert finish_estimate({"llm": {"decode_tok_s": _obs(100.0)}}, 100, False, NOW)["finish_s"] == 1.0
     assert finish_estimate({"llm": {"decode_tok_s": _obs(100.0)}}, 100, True, NOW) is None
 

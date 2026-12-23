@@ -64,6 +64,38 @@ def test_a_cn_entry_ranks_a_cn_target_first_even_when_the_broker_sits_in_na():
     assert rec["chosen"] == "http://na-gpu:8188"
 
 
+@pytest.mark.parametrize("other_warm", [False, True])
+def test_regional_trial_route_prices_the_model_requested_and_records_its_refusal(other_warm):
+    # The route record on a fixed fleet view lets us force exactly one byte
+    # of shortfall without consuming a device or displacing speech.
+    n = _node("trial-gpu", "na", other_warm)
+    n.update(device_mem={"free": 12_700_000_000}, device_id="card", units=[
+        {"kind": "other", "resident": other_warm, "priority": 150,
+         "attributes": {"class": "llm", "trial": True, "family": "other"},
+         "footprint": {"vram_bytes": 22_500_000_000}},
+        {"kind": "requested", "resident": False, "priority": 150,
+         "attributes": {"class": "llm", "trial": True, "family": "bench"},
+         "footprint": {"vram_bytes": 9_100_000_000}},
+    ])
+    need = {"class": "llm", "trial": True, "family": "bench"}
+
+    def choose():
+        return fleet_route.choose(_view(n), need, [], "http://na-router:8188", vantage="region:na")
+
+    target, route = choose()
+    assert target == route["chosen"] == "http://trial-gpu:8188"
+    assert route["expect"] == "cold" and route["filtered"] == []
+    n["device_mem"]["free"] = 9_099_999_999
+    target, route = choose()
+    assert target is route["chosen"] is None
+    rejected, = route["filtered"]
+    assert "9.1 GB for requested" in rejected["reason"]
+    n["device_mem"]["free"] += 1
+    assert choose()[1]["expect"] == "cold"
+    n["ready"] = n["units"][1]["resident"] = True
+    assert choose()[1]["expect"] == "warm"
+
+
 def test_expect_says_whether_the_chosen_target_was_warm_in_the_ranking():
     warm = _view(_node("g", "na", True))
     cold = _view(_node("g", "na", False))
