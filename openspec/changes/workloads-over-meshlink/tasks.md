@@ -29,7 +29,7 @@ it by name.
     differs only in `workloads/windows_proc.py`. xc-setup 0132118 records the configs and plists.
   - 2026-12-23: China submitters (`client.json` on xc-mac-studio, zz-tower2, lappy-bellinzona; the Mac's
     benchday-source-infra config too) use a `meshlinkd` loopback forward, `http://127.0.0.1:18810`, so Node and
-    old-checkout Python callers need no change (transport-routes.md). zz-tower0's client.json waits: the host
-    dropped off the network at ~10:24Z before it could be switched.
-  - Remaining: zz-tower0 client.json; xc-win-1 after it
+    old-checkout Python callers need no change (transport-routes.md). zz-tower0's client.json followed at ~12:55Z,
+    after a ~2.5 h network outage there (no reboot); its three workers reconnected over meshlink on their own.
+  - Remaining: xc-win-1 after it
     enrols in meshlink (meshlinkd runs on Windows since meshlink 49de0e3).
