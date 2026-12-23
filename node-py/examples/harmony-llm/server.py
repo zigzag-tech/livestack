@@ -69,7 +69,7 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          fleet_view as _fleet_view, mark_cold as _mark_cold,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
-                         send_routed as _send_routed, view_age_s as _view_age_s,
+                         send_routed as _send_routed, served_by as _served_by, view_age_s as _view_age_s,
                          wants_fleet_route as _wants_fleet_route,
                          with_recent as _with_recent, absent_since as _absent_since,
                          OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
@@ -1951,6 +1951,7 @@ async def classifier(request: Request):
             raise HTTPException(status_code=e.status, detail=e.detail)
 
     waited_ms = 0.0
+    hosts: "set[str | None]" = set()
 
     async def invoke_chat(body: dict) -> dict:
         nonlocal waited_ms
@@ -1989,11 +1990,15 @@ async def classifier(request: Request):
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
         waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)
+        hosts.add(response.headers.get(SERVED_BY_HEADER))
         return response.json()
 
     try:
         answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
-        return JSONResponse(answer, headers={QUEUE_WAIT_HEADER: str(round(waited_ms))})
+        told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
+        if hosts and None not in hosts:      # every question's host, or no claim at all
+            told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
+        return JSONResponse(answer, headers=told)
     except SimpleJevError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2002,6 +2007,10 @@ async def classifier(request: Request):
 # time, and a caller that meters by elapsed time must be able to subtract it. A node that
 # only relayed the request passes the serving node's own value through.
 QUEUE_WAIT_HEADER = "x-arbiter-queue-wait-ms"
+# The fleet host whose engine produced the answer, relayed or not. Absent when this node
+# cannot know, so a caller that must keep data on its own hosts can refuse the answer.
+# The public router drops every x-harmony-* response header.
+SERVED_BY_HEADER = "x-harmony-served-by"
 
 _DEMAND_PATHS = {"chat/completions", "completions", "embeddings"}
 
@@ -2186,6 +2195,7 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
                     nodes = [n for n in nodes if n is not node]
                     continue
                 return Response(content=resp.content, status_code=resp.status_code,
+                                headers={SERVED_BY_HEADER: node["host"]} if node.get("host") else None,
                                 media_type=resp.headers.get("content-type", "application/json"))
             if busy_resp is None:
                 if refused is not None:     # nobody could serve: the node's own reason
@@ -3427,7 +3437,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                          resp.status_code, tail)
 
     out_headers = {k: v for k, v in resp.headers.items()
-                   if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive"}}
+                   if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive",
+                                        SERVED_BY_HEADER}}
+    host = _served_by(HOST_ID, bool(elsewhere), resp.headers.get(SERVED_BY_HEADER),
+                      attempts if fleet_target else [], view)
+    if host:
+        out_headers[SERVED_BY_HEADER] = host
     if ctx.get("queue_ms") is not None:
         out_headers[QUEUE_WAIT_HEADER] = str(round(ctx["queue_ms"]))
     return StreamingResponse(body_iter(), status_code=resp.status_code, headers=out_headers)

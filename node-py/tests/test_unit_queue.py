@@ -682,7 +682,7 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
     bad = client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "asap"})
     assert bad.status_code == 400 and "interactive" in bad.text
 
-    sent = []
+    sent, hosts = [], []
 
     async def classify(payload, invoke_chat, heads):
         assert "harmony_urgency" not in payload
@@ -695,7 +695,7 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
         async def post(self, url, json, headers):
             sent.append(json)
             return type("R", (), {"status_code": 200, "json": lambda self: {},
-                                  "headers": {"x-arbiter-queue-wait-ms": "40"}})()
+                                  "headers": {"x-arbiter-queue-wait-ms": "40", **({"x-harmony-served-by": hosts.pop(0)} if hosts else {})}})()
 
     async def shared():
         return Client()
@@ -714,6 +714,11 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
     r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
     assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "80"
     assert [row["harmony_max_wait_s"] for row in sent[-2:]] == [1.0, 0.96]
+    assert "x-harmony-served-by" not in r.headers
+    for given, told in ((["b", "a"], "a, b"), (["a", "a"], "a"), (["a"], None)):   # one unknown: no claim
+        hosts[:] = given
+        r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
+        assert r.headers.get("x-harmony-served-by") == told
     assert all(row["harmony_urgency"] == "background" for row in sent[-2:])
 
 

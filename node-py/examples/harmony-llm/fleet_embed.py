@@ -23,14 +23,14 @@ from typing import Callable, Iterable, Mapping, Optional
 from livestack_node.requirements import attrs_meet  # noqa: F401  (re-exported: the one comparator)
 
 def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
-    """Live embed units across broker `/fleet` views: [{base, model, attrs,
+    """Live embed units across broker `/fleet` views: [{base, host, model, attrs,
     probe_ms, node}]. A node counts when it is `fresh`, serves kind `embed`,
     and reports `ready`; a unit with no attributes cannot meet any clause and
     is skipped."""
     out: "list[dict]" = []
     seen: set = set()
     for fleet in fleets:
-        for host in (fleet.get("hosts") or {}).values():
+        for host_id, host in (fleet.get("hosts") or {}).items():
             for n in host.get("nodes") or []:
                 if n.get("state") != "fresh" or "embed" not in (n.get("kinds") or []) or not n.get("ready"):
                     continue
@@ -43,7 +43,7 @@ def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
                     if not attrs.get("model") or (base, attrs["model"]) in seen:
                         continue
                     seen.add((base, attrs["model"]))
-                    out.append({"base": base, "model": attrs["model"], "attrs": dict(attrs),
+                    out.append({"base": base, "host": host_id, "model": attrs["model"], "attrs": dict(attrs),
                                 "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base,
                                 "resident": u.get("resident") is not False})
     return out

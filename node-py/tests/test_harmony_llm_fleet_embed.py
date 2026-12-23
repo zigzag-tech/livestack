@@ -104,6 +104,7 @@ def test_the_gateway_forwards_an_embeddings_need_to_the_fleet_node(srv, monkeypa
         r = c.post("/v1/embeddings", json={"model": "require:class=embed,dim=512,multilingual=true",
                                            "input": ["你好"]})
         assert r.status_code == 200, r.text
+        assert r.headers["x-harmony-served-by"] == "h"          # the leaf node says nothing itself
         path, body = _Node.seen[-1]
         assert path == "/v1/embeddings"
         assert body["model"] == "google/embeddinggemma-2"      # the node's name, not our require: string

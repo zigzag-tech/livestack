@@ -330,6 +330,32 @@ def view_age_s(url: str) -> "float | None":
     return None if hit is None else round(time.time() - hit[0], 1)
 
 
+def host_of(view: "dict | None", target_id: str) -> "str | None":
+    """The fleet host id whose node answers at `target_id`, per this view."""
+    for host_id, host in ((view or {}).get("hosts") or {}).items():
+        for n in host.get("nodes") or []:
+            if _same(str(n.get("peer") or "").rsplit("/livestack", 1)[0], target_id):
+                return host_id
+    return None
+
+
+def served_by(own: str, forwarded: bool, upstream: "str | None", attempts: list,
+              view: "dict | None") -> "str | None":
+    """The host whose engine produced an answer, or None when this node cannot know.
+
+    A relaying node repeats what the serving node said. A serving node too old to
+    say is named from the view only if it was routed WARM: a warm target answers
+    from its own resident unit, while a cold one may itself have relayed."""
+    if not forwarded:
+        return own
+    if upstream:
+        return upstream
+    last = attempts[-1] if attempts else {}
+    if last.get("expect") == "warm" and last.get("result") == "ok":
+        return host_of(view, last["target"])
+    return None
+
+
 def mark_cold(url: str, target_id: str) -> None:
     """A target said it holds nothing resident: drop it from the cached view as
     a warm candidate until the next refresh, so the next request does not go

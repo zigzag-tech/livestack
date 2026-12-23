@@ -156,7 +156,7 @@ class _Target:
     """A stand-in serving node: answers with `script` per request, records what
     it was sent."""
 
-    def __init__(self, script, on_request=None):
+    def __init__(self, script, on_request=None, headers=None):
         self.script, self.got = list(script), []
         outer = self
 
@@ -180,6 +180,8 @@ class _Target:
                 out = json.dumps(payload).encode()
                 self.send_response(int(code))
                 self.send_header("content-type", "application/json")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.send_header("content-length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
@@ -595,6 +597,49 @@ def test_an_indifferent_request_with_nothing_warm_here_goes_to_a_warm_peer(srv, 
         assert "view_age_s" in rec and "view_stale" in rec
     finally:
         t.close()
+
+
+SERVED_BY = "x-harmony-served-by"
+
+
+def test_an_answer_from_this_nodes_engine_names_this_host(srv, node, monkeypatch):
+    # The engine's own word is not taken: only this node knows which host it is.
+    t = _Target([("200", {"ok": 1})], headers={SERVED_BY: "somewhere-else"})
+    try:
+        monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_title"}))
+        monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+        monkeypatch.setattr(srv, "_base_of", lambda name: t.base)
+        with _client(srv) as c:
+            r = _chat(c, WARM)
+        assert r.status_code == 200 and r.headers.get_list(SERVED_BY) == [srv.HOST_ID]
+    finally:
+        t.close()
+
+
+@pytest.mark.parametrize("said,expected", [({SERVED_BY: "really-served"}, "really-served"), ({}, "far")])
+def test_a_relayed_answer_names_the_host_that_served_it(srv, node, monkeypatch, said, expected):
+    # What the serving node said; else, routed warm to an older node, the view's name for it.
+    t = _Target([("200", {"ok": 1})], headers=said)
+    try:
+        monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(srv, "_fleet_view", lambda url: _fleet_with(t))
+        with _client(srv) as c:
+            r = _chat(c)
+        assert r.status_code == 200 and r.headers.get_list(SERVED_BY) == [expected]
+    finally:
+        t.close()
+
+
+def test_no_host_is_claimed_when_an_older_node_may_itself_have_relayed():
+    view = {"hosts": {"far": {"nodes": [{"peer": "http://t:1/livestack"}]}}}
+    cold = [{"target": "http://t:1", "expect": "cold", "result": "ok"}]
+    warm = [{"target": "http://t:1", "expect": "warm", "result": "ok"}]
+    assert fleet_route.served_by("me", True, None, cold, view) is None
+    assert fleet_route.served_by("me", True, None, [], view) is None            # a same-host peer
+    assert fleet_route.served_by("me", True, None, warm, {"hosts": {}}) is None  # not in the view
+    assert fleet_route.served_by("me", True, None, cold + warm, view) == "far"   # the last attempt answered
+    assert fleet_route.served_by("me", True, "x", cold, view) == "x"
+    assert fleet_route.served_by("me", False, "x", [], None) == "me"
 
 
 def _unit_node(target, kind, attributes, resident=True):

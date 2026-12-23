@@ -2651,6 +2651,14 @@ Zero still permits immediate service. Neither control enters the model prompt.
 Every answer says how long it queued in `x-arbiter-queue-wait-ms` (the classifier
 sums its questions), so a caller metering GPU time can subtract the wait.
 
+Chat, completion, embedding and classifier answers name the fleet host whose engine
+produced them in `x-harmony-served-by`, also when another node relayed the answer (the
+classifier lists every host its questions used). The header is absent when the gateway
+cannot know: an older node routed cold may itself have relayed. A caller that must keep
+data on certain hosts treats an absent header as a refusal. It names where an answer came
+from, after the request was sent; it does not restrict where a request may go. The public
+router drops it with every other `x-harmony-*` header.
+
 Queue samples report `estimated_wait_s` for normal work, plus
 `estimated_background_wait_s` and `estimated_interactive_wait_s`. The router,
 the serving node and the route explanation use the caller's estimate. The
