@@ -38,12 +38,13 @@ def _view_without(view: dict, exclude) -> dict:
 
 def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional[dict],
                        prefer: list, regions: Optional[List[str]], expected_tokens: Optional[int],
-                       exclude=(), now: Optional[float] = None) -> "tuple[dict, dict]":
+                       exclude=(), now: Optional[float] = None,
+                       max_wait_s: Optional[float] = None) -> "tuple[dict, dict]":
     """(problem, rank_result). `rank_result` is fleet_rank's own answer, returned
     so a caller can keep its explanatory record exactly as it was."""
     view = _view_without(view, exclude)
     result = rank(view, kind, vantage=vantage, require=require, prefer=prefer, now=now,
-                  expected_tokens=expected_tokens, allow_regions=regions)
+                  expected_tokens=expected_tokens, allow_regions=regions, max_wait_s=max_wait_s)
     nodes = {}
     for hid, h in (view.get("hosts") or {}).items():
         for n in h.get("nodes") or []:
@@ -74,7 +75,8 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
              for hid, h in (view.get("hosts") or {}).items()}
     problem = placement.make_problem(
         kind, {"require": require or {}, "prefer": prefer or [], "regions": list(regions or []),
-               "expected_tokens": expected_tokens},
+               "expected_tokens": expected_tokens,
+               **({"max_wait_s": max_wait_s} if max_wait_s is not None else {})},
         cands,
         {"fleet.vantage": vantage, "fleet.hosts": hosts, "fleet.relays": view.get("relays") or {},
          "fleet.generated_at": view.get("generated_at")},
@@ -149,7 +151,7 @@ def default_v1(problem: dict) -> dict:
                   vantage=(problem.get("context") or {}).get("fleet.vantage") or "direct",
                   require=req.get("require") or None, prefer=req.get("prefer") or [],
                   now=problem.get("ts"), expected_tokens=req.get("expected_tokens"),
-                  allow_regions=req.get("regions") or None)
+                  allow_regions=req.get("regions") or None, max_wait_s=req.get("max_wait_s"))
     allowed = set(placement.eligible_ids(problem))
     rows = []
     for t in result["targets"]:

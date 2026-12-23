@@ -513,13 +513,45 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
             "decode_tok_s": decode}
 
 
+def _queue_offer(target: RankedTarget) -> dict:
+    """Read the unit's urgency-adjusted queue, after accounting for local sends.
+
+    A full queue may quote zero seconds after a completion. Only observed
+    headroom establishes that a request of this urgency can start now.
+    """
+    q = (target.inventory or {}).get("queue") or {}
+    if not isinstance(q, dict):
+        return {}
+    wait = q.get("estimated_wait_s")
+    cap, used, waiting = (q.get(k) for k in ("max_concurrent", "in_flight", "waiting"))
+    if (type(wait) not in (int, float) or not 0 <= wait <= 2**53
+            or not all(type(n) is int and n >= 0 for n in (cap, used, waiting)) or not cap):
+        return {}
+    return {"estimated_wait_s": wait,
+            "slot_available": used < cap and waiting == 0 and wait == 0}
+
+
+def _prefer_admission(ordered, offers, budget, sampled, now):
+    """Move one immediately usable model first, leaving hard filters intact."""
+    if (len(ordered) < 2 or type(sampled) not in (float, int) or not 0 <= now - sampled <= 10
+            or not all(offers[t.target_id] for t in ordered)
+            or offers[ordered[0].target_id]["estimated_wait_s"] <= budget):
+        return None
+    for i, target in enumerate(ordered[1:], 1):
+        if offers[target.target_id]["slot_available"]:
+            ordered.insert(0, ordered.pop(i))
+            return target.target_id
+    return None
+
+
 def rank(view: dict, kind: str, vantage: str = "direct",
          now: Optional[float] = None, ttl_s: float = DEFAULT_TTL_S,
          prefer: Optional[List[Dict[str, Any]]] = None,
          require: Optional[Dict[str, Any]] = None,
          expected_tokens: Optional[int] = None,
          allow_regions: Optional[List[str]] = None,
-         allow_unknown_region: bool = False) -> dict:
+         allow_unknown_region: bool = False,
+         max_wait_s: Optional[float] = None) -> dict:
     """Order the fleet's nodes for one `(kind, vantage)`.
 
     `allow_regions` is the caller's region policy and is applied HERE, before
@@ -528,6 +560,10 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     empty the list, then a post-filter would find nothing). A filtered row names
     the clause. A node with no declared region is excluded unless
     `allow_unknown_region`; silence is not a match.
+
+    `max_wait_s` is the caller's explicit allowance for the queue alone.
+    It can change first placement only when a fresh, measured warm slot is
+    available and the fastest warm worker's queue would exceed that limit.
 
     `require` is the request's hard clause map (`{"class": "llm",
     "context_len>=": 131072}` — the planner's `Request.requires` language),
@@ -773,6 +809,15 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 t.target_id)
 
     eligible.sort(key=key)
+    offers = {}
+    promoted = None
+    if kind == "llm" and type(max_wait_s) in (int, float) and 0 <= max_wait_s <= 3600:
+        offers = {t.target_id: _queue_offer(t) for t in eligible if t.target_id not in cold_ids}
+        if by_finish and not cold_ids and all(finish.get(t.target_id) for t in eligible):
+            promoted = _prefer_admission(eligible, offers, max_wait_s, view.get("generated_at"), now)
+        for tid, offer in offers.items():
+            if finish.get(tid):
+                offer["estimated_service_s"] = finish[tid]["estimated_service_s"]
     out: List[RankedTarget] = []
     for i, t in enumerate(eligible):
         v = lv[t.target_id]
@@ -800,6 +845,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
         if t.target_id in cold_ids and t.target_id in evicting:
             why += "; must evict to load"
+        if promoted == t.target_id:
+            why += f"; free slot within {max_wait_s:g}s queue budget"
         receipt = preference_receipts.get(t.target_id, [])
         if receipt:
             decisive = next((p for p in receipt if p.get("matched") or p.get("comparable")), None)
@@ -827,7 +874,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         "prefer": prefer or [],
         "chosen": chosen,
         "reason": _summary(out, rows, kind, vantage, require),
-        "targets": [t.to_wire() for t in out],
+        "targets": [{**t.to_wire(), **offers.get(t.target_id, {})} for t in out],
         "candidates": all_rows,
     }
 
