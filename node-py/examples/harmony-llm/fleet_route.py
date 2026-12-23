@@ -111,7 +111,7 @@ DEFAULT_EXPECTED_TOKENS = 512
 
 _lock = threading.Lock()
 _cache: "dict[str, tuple[float, dict]]" = {}
-_refreshed: "set[str]" = set()   # URLs a start_refresher thread keeps fresh
+_refreshed: "dict[str, int]" = {}  # lifetimes can overlap while the old fetch unwinds
 
 
 class Routed(NamedTuple):
@@ -292,7 +292,7 @@ def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
     return {**view, "hosts": hosts}
 
 
-def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S):
+def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S, *, on_first_view=None):
     """Keep the cached view for `url` fresh from a background thread, so a request
     never waits on the fleet broker. A router far from its broker (node-e ->
     the tower's fleetd: 1-6 s over the mesh) otherwise blocks its event loop on
@@ -301,22 +301,37 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
     STALE_MAX_S, exactly as `fleet_view` does)."""
     stop = threading.Event()
     with _lock:
-        _refreshed.add(url)
+        _refreshed[url] = _refreshed.get(url, 0) + 1
 
     def loop():
+        notify = on_first_view
         while not stop.is_set():
             try:
-                view = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s).json()
-                if isinstance(view, dict) and isinstance(view.get("hosts"), dict):
-                    with _lock:
-                        _cache[url] = (time.time(), view)
-                        _note_seen(url, view, time.time())
-            except Exception:
-                pass
+                response = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s)
+                response.raise_for_status()
+                view = response.json()
+                if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+                    raise ValueError("not a fleet view")
+                if stop.is_set():
+                    break
+                with _lock:
+                    now = time.time()
+                    _note_seen(url, view, now)
+                    _cache[url] = (now, view)
+            except Exception as exc:
+                # A malformed row or a broken connection must not kill refresh.
+                print(json.dumps({"event": "fleet_refresh_failed", "error": type(exc).__name__}), flush=True)
+            else:
+                if notify is not None:
+                    notify()
+                    notify = None
             stop.wait(every_s)
 
         with _lock:
-            _refreshed.discard(url)
+            if _refreshed[url] == 1:
+                del _refreshed[url]
+            else:
+                _refreshed[url] -= 1
 
     t = threading.Thread(target=loop, name="fleet-view-refresher", daemon=True)
     t.start()
