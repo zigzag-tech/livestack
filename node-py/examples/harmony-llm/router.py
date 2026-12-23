@@ -25,6 +25,7 @@ names the vantage; HARMONY_ROUTER_HOST/PORT default 127.0.0.1:8188).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -239,9 +240,33 @@ def _upstream() -> httpx.AsyncClient:
     return _upstream_client[1]
 
 
+_initial_view = None
+_refreshers = []
+
+
+async def _wait_for_initial_view():
+    # Every operation has the same deadline, including those arriving after a
+    # failed first fetch. Cancellation affects only this call's event waiter.
+    if _initial_view is None:
+        return
+    available, deadline = _initial_view
+    remaining = deadline - time.monotonic()
+    if available.is_set() or remaining <= 0:
+        return
+    try:
+        await asyncio.wait_for(available.wait(), remaining)
+    except asyncio.TimeoutError:
+        # Continue to the normal cache read, which records no_fleet_view on failure.
+        return
+
+
 @app.on_event("shutdown")
 async def _close_upstream():
-    global _upstream_client
+    global _upstream_client, _initial_view
+    _initial_view = None
+    for stop in _refreshers:
+        stop.set()
+    _refreshers.clear()
     if _upstream_client is not None:
         client, _upstream_client = _upstream_client[1], None
         await client.aclose()
@@ -249,10 +274,27 @@ async def _close_upstream():
 
 @app.on_event("startup")
 async def _start_view_refresher():
-    if VIEW_REFRESH_S > 0:
-        for url in _fleet_urls():
-            fr.start_refresher(url, VIEW_REFRESH_S,
-                               float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S))))
+    global _initial_view
+    urls = _fleet_urls()
+    if VIEW_REFRESH_S <= 0 or not urls:
+        return
+    timeout = float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S)))
+    loop, available = asyncio.get_running_loop(), asyncio.Event()
+    _initial_view = available, time.monotonic() + min(timeout, 3.0)
+
+    def signal_view():
+        try:
+            loop.call_soon_threadsafe(available.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+
+    for url in urls:
+        _refreshers.append(fr.start_refresher(url, VIEW_REFRESH_S, timeout, on_first_view=signal_view))
+    # Fetchers have registered their URLs, so this can only read the cache.
+    # An overlapping lifetime can already have a valid, unexpired view.
+    if any(fr.fleet_view(url) is not None for url in urls):
+        available.set()
 
 
 def _revision() -> str:
@@ -289,9 +331,9 @@ def health():
         # What a probe behind a public edge may read: up or not. The router id,
         # region and fleet URL name the fleet; the revision stays for rollout readback.
         body = {"status": "ok", "revision": REVISION}
-    if not HEALTH_KIND:
+    if not HEALTH_KIND and _initial_view is None:
         return body
-    if not PUBLIC_ALL:
+    if HEALTH_KIND and not PUBLIC_ALL:
         body["health_kind"] = HEALTH_KIND
     _src, view = _active_view()
     if not PUBLIC_ALL:
@@ -304,6 +346,8 @@ def health():
                                 headers={"Retry-After": str(PUBLIC_RETRY_DEFAULT_S)})
         return JSONResponse({**body, "status": "no_fleet_view",
                              "detail": "no fleet view (unreachable or stale)"}, status_code=503)
+    if not HEALTH_KIND:
+        return body
     target, rec = fr.choose(view, None, [], SELF_BASE, kind=HEALTH_KIND)
     if not target:
         if PUBLIC_ALL:
@@ -425,6 +469,7 @@ async def route_explain(request: Request):
         raise HTTPException(status_code=400, detail="harmony: body must be JSON")
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
+    await _wait_for_initial_view()
     _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
                           expected_tokens=_expected_tokens(body), regions=regions,
                           max_wait_s=_explicit_wait(kind, body))
@@ -542,6 +587,7 @@ async def audio_warm(request: Request):
     elif not (request.headers.get("authorization") or request.url.query):
         raise HTTPException(status_code=401, detail="harmony: warm hint needs a credential")
     regions, _src = _regions(request, None)
+    await _wait_for_initial_view()
     view = _view()
     chosen: list = []
     for _ in range(PREWARM_TARGETS):
@@ -603,6 +649,7 @@ async def models(request: Request):
     one (histo checks `architecture.input_modalities` for image), so a router that 404'd
     here could not stand in for a node."""
     import asyncio
+    await _wait_for_initial_view()
     units = _model_units(_view())
     bases = sorted({b for rows in units.values() for b, _ in rows})
     headers = {k: v for k, v in request.headers.items()
@@ -785,6 +832,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         raise HTTPException(status_code=400, detail=str(e))
     requirement, prefer, kind = _plan(path, body)
     ctx["requirement_hash"] = requirement_hash(requirement)
+    await _wait_for_initial_view()
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
@@ -1053,6 +1101,7 @@ async def ws_transcribe(ws: WebSocket):
             return
         sent.append(first)
         regions, _src = _regions(ws, None)
+        await _wait_for_initial_view()
         view = _view()
         max_attempts = SPEECH_ATTEMPTS if SPEECH_ATTEMPTS > 0 else None
         n = 0
