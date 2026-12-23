@@ -46,10 +46,12 @@ from __future__ import annotations
 import statistics
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
+from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS, _specialist_only
 from .preferences import observation, preference_key
-from .requirements import clause_meets
+from .requirements import attrs_meet, clause_meets
 
 from .ledger import distance_band
 
@@ -219,7 +221,29 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
     return None
 
 
-def _room(view: dict, node: dict, kind: str) -> Optional[Tuple[float, float, float, str]]:
+def _serving_units(node: dict, kind: str) -> List[dict]:
+    """A unit name or class is more specific than the node's service name."""
+    units = [u for u in node.get("units") or [] if isinstance(u, dict)]
+    named = [u for u in units
+             if u.get("kind") == kind or (u.get("attributes") or {}).get("class") == kind]
+    # A facade such as polyasr can name a service none of its units names.
+    return named or (units if kind in (node.get("kinds") or []) else [])
+
+
+def _held_back(unit: dict, require: dict) -> bool:
+    return _specialist_only(SimpleNamespace(attributes=unit.get("attributes") or {}), require)
+
+
+def _matching_units(node: dict, kind: str, require: Optional[dict]) -> List[dict]:
+    units = _serving_units(node, kind)
+    if not require:
+        return units
+    return [u for u in units if not _held_back(u, require)
+            and attrs_meet(u.get("attributes") or {}, require)]
+
+
+def _room(view: dict, node: dict, kind: str,
+          require: Optional[dict] = None) -> Optional[Tuple[float, float, float, str]]:
     """(free, evictable, need, unit kind) in bytes for loading the unit serving `kind`
     on the node's device, or None when nothing measured says.
 
@@ -234,34 +258,58 @@ def _room(view: dict, node: dict, kind: str) -> Optional[Tuple[float, float, flo
     # itself (2026-12-04: a dict-only read raised on every LLM route through a router).
     if isinstance(free, dict):
         free = free.get("vram_bytes")
-    if isinstance(free, bool) or not isinstance(free, (int, float)):
+
+    def measured(value):
+        return type(value) in (int, float) and 0 <= value <= 2**64 - 1
+
+    if not measured(free):
         return None
-    units = [u for u in node.get("units") or [] if isinstance(u, dict)]
-    serving = [u for u in units
-               if (u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind] or units
+    serving = _matching_units(node, kind, require)
     if not serving or any(u.get("resident") for u in serving):
         return None
-    unit = min(serving, key=lambda u: u.get("priority", 100))
-    need = (unit.get("footprint") or {}).get("vram_bytes")
-    if not isinstance(need, (int, float)) or need <= 0:
-        return None
-    prio, device = unit.get("priority", 100), node.get("device_id")
-    reclaim = 0.0
+
+    # A busy tenant or one on another card can never fund this load. Keep
+    # priorities separate: each possible load can reclaim a different set.
+    device = node.get("device_id")
+    idle = []
     for host in (view.get("hosts") or {}).values():
         for other in (host or {}).get("nodes") or []:
             if not device or other.get("device_id") != device:
                 continue
             for u in other.get("units") or []:
-                if (isinstance(u, dict) and u.get("resident") and not u.get("busy")
-                        and u.get("priority", 100) > prio):
-                    reclaim += float((u.get("footprint") or {}).get("vram_bytes") or 0)
-    return float(free), reclaim, float(need), str(unit.get("kind"))
+                if isinstance(u, dict) and u.get("resident") and not u.get("busy"):
+                    size = (u.get("footprint") or {}).get("vram_bytes")
+                    if measured(size):
+                        idle.append((u.get("priority", 100), size))
+
+    # A single eligible unit with free room is enough. An unknown sibling
+    # cannot establish an eviction or a refusal. For a proven shortfall,
+    # report the closest fit, independent of the order of announcements.
+    options = []
+    unknown = False
+    for unit in serving:
+        need = (unit.get("footprint") or {}).get("vram_bytes")
+        if not measured(need) or need == 0:
+            unknown = True
+            continue
+        priority = unit.get("priority", 100)
+        reclaim = sum(size for prio, size in idle if prio > priority)
+        room = (float(free), float(reclaim), float(need), str(unit.get("kind")))
+        key = (need > free, max(0, need - free - reclaim), need, room[3])
+        options.append((key, room))
+    if not options:
+        return None
+    _, best = min(options)
+    return None if unknown and best[2] > free else best
 
 
-def cannot_fit(view: dict, node: dict, kind: str) -> Optional[str]:
-    """Why the node's device cannot load the unit serving `kind` now, even if every
-    lower-priority idle resident left, or None (it can, or nothing measured says)."""
-    room = _room(view, node, kind)
+def cannot_fit(view: dict, node: dict, kind: str,
+               require: Optional[dict] = None) -> Optional[str]:
+    """Describe a proven shortfall, or leave admission to the host broker."""
+    return _shortfall(_room(view, node, kind, require))
+
+
+def _shortfall(room: Optional[Tuple[float, float, float, str]]) -> Optional[str]:
     if room is None:
         return None
     free, reclaim, need, unit_kind = room
@@ -331,32 +379,12 @@ def warm_for(node: dict, kind: str,
         # ranked a cold, unclassed polyasr facade (zz-joe, Canada) ahead of honest
         # cold cn nodes for every cn dictation, 2026-12-04.
         return False
-    classed = [u for u in units
-               if isinstance(u, dict) and (u.get("attributes") or {}).get("class")]
-    if not classed:
-        return None                      # nothing to judge on; today's behaviour
-    if (kind in (node.get("kinds") or []) and
-            not any((u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind
-                    for u in classed)):
-        # `kind` is the NODE's own kind (`polyasr`), a vocabulary its units do not
-        # use (they are `asr`/`align`, class `speech`). Without this, a classed
-        # speech node was never warm for `polyasr`, resident or not, so it lost to
-        # any node that published no class at all.
-        return any(u.get("resident")
-                   and all(_clause_meets(u.get("attributes") or {}, key, want)
-                           for key, want in (require or {}).items())
-                   for u in classed)
-    # `kind` is a class (`llm`) or a unit's own name (`flash_next`), the same
-    # two vocabularies `_serves` accepts; a unit asked for by name is warm when
-    # that unit is resident.
-    return any(u.get("resident")
-               and ((u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind)
-               and all(_clause_meets(u.get("attributes") or {}, key, want)
-                       for key, want in (require or {}).items())
-               for u in classed)
+    if not any(isinstance(u, dict) and (u.get("attributes") or {}).get("class") for u in units):
+        return None                      # nothing to judge on
+    return any(u.get("resident") for u in _matching_units(node, kind, require))
 
 
-def _unit_evidence(node: dict, require: Optional[Dict[str, Any]],
+def _unit_evidence(node: dict, kind: str, require: Optional[Dict[str, Any]],
                    prefer: Optional[List[Dict[str, Any]]], now: float):
     """The inventory `prefer` should read for this node: the BEST unit that can
     serve the request, when the node publishes per-unit evidence.
@@ -375,12 +403,7 @@ def _unit_evidence(node: dict, require: Optional[Dict[str, Any]],
     if not isinstance(per_unit, dict):
         return inv
     best = None
-    for u in node.get("units") or []:
-        if not isinstance(u, dict):
-            continue
-        attrs = u.get("attributes") or {}
-        if not all(_clause_meets(attrs, key, want) for key, want in (require or {}).items()):
-            continue
+    for u in _matching_units(node, kind, require):
         unit_inv = per_unit.get(u.get("kind"))
         if not isinstance(unit_inv, dict):
             continue
@@ -412,10 +435,7 @@ def _render_clause(key: str, want: Any) -> str:
     return f"{name}{op or '='}{want}"
 
 
-from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS  # noqa: E402
-
-
-def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
+def _requirement_gap(node: dict, kind: str, require: Dict[str, Any]) -> Optional[str]:
     """The clauses that kept this node out, rendered for a reason line — or
     None when some ONE unit meets every clause.
 
@@ -426,14 +446,11 @@ def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
     first, in stated order) and falls back to naming the whole ask when the
     failure only shows across units.
     """
-    units = [u for u in (node.get("units") or []) if isinstance(u, dict)]
+    units = _serving_units(node, kind)
     # A specialist unit (`trial`, `ocr`, ...) answers only demand that names its
     # specialism: the planner's rule, applied here too, or the router forwards
     # generic demand to a node that refuses it (a trial LLM, 2026-12-19).
-    from types import SimpleNamespace
-    from .planner import _specialist_only
-    held = [u for u in units
-            if _specialist_only(SimpleNamespace(attributes=u.get("attributes") or {}), require)]
+    held = [u for u in units if _held_back(u, require)]
     if units and len(held) == len(units):
         names = sorted({a for u in held for a, v in (u.get("attributes") or {}).items()
                         if a in _SPECIALIST_ATTRS and v not in (None, False, "false", "0", "no")})
@@ -496,13 +513,45 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
             "decode_tok_s": decode}
 
 
+def _queue_offer(target: RankedTarget) -> dict:
+    """Read the unit's urgency-adjusted queue, after accounting for local sends.
+
+    A full queue may quote zero seconds after a completion. Only observed
+    headroom establishes that a request of this urgency can start now.
+    """
+    q = (target.inventory or {}).get("queue") or {}
+    if not isinstance(q, dict):
+        return {}
+    wait = q.get("estimated_wait_s")
+    cap, used, waiting = (q.get(k) for k in ("max_concurrent", "in_flight", "waiting"))
+    if (type(wait) not in (int, float) or not 0 <= wait <= 2**53
+            or not all(type(n) is int and n >= 0 for n in (cap, used, waiting)) or not cap):
+        return {}
+    return {"estimated_wait_s": wait,
+            "slot_available": used < cap and waiting == 0 and wait == 0}
+
+
+def _prefer_admission(ordered, offers, budget, sampled, now):
+    """Move one immediately usable model first, leaving hard filters intact."""
+    if (len(ordered) < 2 or type(sampled) not in (float, int) or not 0 <= now - sampled <= 10
+            or not all(offers[t.target_id] for t in ordered)
+            or offers[ordered[0].target_id]["estimated_wait_s"] <= budget):
+        return None
+    for i, target in enumerate(ordered[1:], 1):
+        if offers[target.target_id]["slot_available"]:
+            ordered.insert(0, ordered.pop(i))
+            return target.target_id
+    return None
+
+
 def rank(view: dict, kind: str, vantage: str = "direct",
          now: Optional[float] = None, ttl_s: float = DEFAULT_TTL_S,
          prefer: Optional[List[Dict[str, Any]]] = None,
          require: Optional[Dict[str, Any]] = None,
          expected_tokens: Optional[int] = None,
          allow_regions: Optional[List[str]] = None,
-         allow_unknown_region: bool = False) -> dict:
+         allow_unknown_region: bool = False,
+         max_wait_s: Optional[float] = None) -> dict:
     """Order the fleet's nodes for one `(kind, vantage)`.
 
     `allow_regions` is the caller's region policy and is applied HERE, before
@@ -511,6 +560,10 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     empty the list, then a post-filter would find nothing). A filtered row names
     the clause. A node with no declared region is excluded unless
     `allow_unknown_region`; silence is not a match.
+
+    `max_wait_s` is the caller's explicit allowance for the queue alone.
+    It can change first placement only when a fresh, measured warm slot is
+    available and the fastest warm worker's queue would exceed that limit.
 
     `require` is the request's hard clause map (`{"class": "llm",
     "context_len>=": 131072}` — the planner's `Request.requires` language),
@@ -551,7 +604,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 target_id=target_id, node=peer, host_id=host_id,
                 region=node.get("region"),
                 device_id=node.get("device_id"), state=node.get("state", "mia"),
-                inventory=_unit_evidence(node, require, prefer, now),
+                inventory=_unit_evidence(node, kind, require, prefer, now),
                 ready=bool(node.get("ready")), distance_ms=dist,
                 distance_band=band, load=load,
                 inputs_at=view.get("generated_at"),
@@ -582,7 +635,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             # and it gates the cold path too: a node whose declared units fail
             # the clause can never serve it, however willing a load would be.
             if require:
-                gap = _requirement_gap(node, require)
+                gap = _requirement_gap(node, kind, require)
                 if gap:
                     rows.append(RankedTarget(
                         outcome="filtered",
@@ -605,7 +658,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device busy ({str(node['device_busy'])[:120]})",
                     **common))
                 continue
-            short = cannot_fit(view, node, kind)
+            room = _room(view, node, kind, require)
+            short = _shortfall(room)
             if short:
                 # The device cannot hold the unit now, even if every lower-priority
                 # idle resident on it left: a load would be refused, so the node is
@@ -616,7 +670,6 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device cannot fit {kind} now ({short})",
                     **common))
                 continue
-            room = _room(view, node, kind)
             if room is not None:
                 (roomy if room[0] >= room[2] else evicting).add(target_id)
             if not node.get("ready"):
@@ -756,6 +809,15 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 t.target_id)
 
     eligible.sort(key=key)
+    offers = {}
+    promoted = None
+    if kind == "llm" and type(max_wait_s) in (int, float) and 0 <= max_wait_s <= 3600:
+        offers = {t.target_id: _queue_offer(t) for t in eligible if t.target_id not in cold_ids}
+        if by_finish and not cold_ids and all(finish.get(t.target_id) for t in eligible):
+            promoted = _prefer_admission(eligible, offers, max_wait_s, view.get("generated_at"), now)
+        for tid, offer in offers.items():
+            if finish.get(tid):
+                offer["estimated_service_s"] = finish[tid]["estimated_service_s"]
     out: List[RankedTarget] = []
     for i, t in enumerate(eligible):
         v = lv[t.target_id]
@@ -783,6 +845,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
         if t.target_id in cold_ids and t.target_id in evicting:
             why += "; must evict to load"
+        if promoted == t.target_id:
+            why += f"; free slot within {max_wait_s:g}s queue budget"
         receipt = preference_receipts.get(t.target_id, [])
         if receipt:
             decisive = next((p for p in receipt if p.get("matched") or p.get("comparable")), None)
@@ -810,7 +874,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         "prefer": prefer or [],
         "chosen": chosen,
         "reason": _summary(out, rows, kind, vantage, require),
-        "targets": [t.to_wire() for t in out],
+        "targets": [{**t.to_wire(), **offers.get(t.target_id, {})} for t in out],
         "candidates": all_rows,
     }
 

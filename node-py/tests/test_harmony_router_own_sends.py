@@ -313,7 +313,8 @@ def test_classifier_uses_no_question_count_outside_its_bound(router, questions):
     assert router._expected_tokens({"max_completion_tokens": 26}, "chat/completions") == 26
 
 
-def test_router_sends_chat_and_classifier_where_background_can_start(router, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("wait,rate", [(30, 80), (12, 20)])
+def test_router_sends_chat_and_classifier_where_background_can_start(router, monkeypatch, wait, rate):  # noqa: F811
     """The faster worker's only free slot is for a user, not the chip sweep."""
     from fastapi.testclient import TestClient
     fast, free = sorted([_SlowNode(), _SlowNode()], key=lambda n: n.base)
@@ -323,10 +324,10 @@ def test_router_sends_chat_and_classifier_where_background_can_start(router, mon
         a, b = [_row(n.base, at=time.time(), in_flight=1) for n in (fast, free)]
         for node in (a, b):
             node["inventory"]["units"]["u"]["llm"]["decode_tok_s"]["model_revision"] = "measured:test"
-        a["inventory"]["units"]["u"]["queue"]["estimated_background_wait_s"] = 30
+        a["inventory"]["units"]["u"]["queue"]["estimated_background_wait_s"] = wait
         other = b["inventory"]["units"]["u"]
         other["queue"].update(max_concurrent=3, estimated_background_wait_s=0)
-        other["llm"]["decode_tok_s"]["value"] = 80
+        other["llm"]["decode_tok_s"]["value"] = rate
         view = _view(a, b)
         original = copy.deepcopy(view)
         monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
@@ -341,11 +342,22 @@ def test_router_sends_chat_and_classifier_where_background_can_start(router, mon
                 r = client.post("/harmony/route", json={**body, "harmony_urgency": urgency})
                 assert r.status_code == 200, r.text
                 assert r.json()["fleet"]["chosen"] == target.base
+                if urgency == "background" and wait == 12:
+                    targets = r.json()["fleet"]["targets"]
+                    assert targets[0]["estimated_service_s"] == 20
+                    assert targets[0]["estimated_wait_s"] == 0 and targets[0]["slot_available"]
+                    assert targets[1]["estimated_wait_s"] == 12 and not targets[1]["slot_available"]
+                    assert "queue budget" in targets[0]["reason"]
+            if wait == 12:
+                patient = {**body, "harmony_max_wait_s": 12}
+                assert client.post("/harmony/route", json=patient).json()["fleet"]["chosen"] == fast.base
             assert (fast.got, free.got) == (0, 0)
             for path in ("/v1/chat/completions", "/v1/classifier"):
                 r = client.post(path, json=body)
                 assert r.status_code == 200, r.text
             assert (fast.got, free.got) == (0, 2)
+            route = router.ROUTES.rows[-1]["fleet_route"]
+            assert route["max_wait_s"] == 10 and route["chosen"] == free.base
             assert client.post("/v1/chat/completions", json={**body, "harmony_urgency": "interactive"}).status_code == 200
             for path in ("/harmony/route", "/v1/chat/completions", "/v1/classifier"):
                 assert client.post(path, json={**body, "harmony_urgency": "asap"}).status_code == 400

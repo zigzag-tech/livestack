@@ -394,6 +394,15 @@ def _expected_tokens(body, path="chat/completions"):
     return None
 
 
+def _explicit_wait(kind, body):
+    if kind == "llm" and isinstance(body, dict) and "harmony_max_wait_s" in body:
+        try:
+            return wait_budget(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    return None
+
+
 def _request_view(kind, body):
     if kind != "llm":
         return _view()
@@ -417,7 +426,8 @@ async def route_explain(request: Request):
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
     _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
-                          expected_tokens=_expected_tokens(body), regions=regions)
+                          expected_tokens=_expected_tokens(body), regions=regions,
+                          max_wait_s=_explicit_wait(kind, body))
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     return JSONResponse({"router": ROUTER_ID, "revision": REVISION, "requirement": requirement,
@@ -780,8 +790,9 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     regions, source = _regions(request, body)
     view = _request_view(kind, body)
     tokens = _expected_tokens(body, path)
+    queue_limit = _explicit_wait(kind, body)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                            expected_tokens=tokens, regions=regions)
+                            expected_tokens=tokens, regions=regions, max_wait_s=queue_limit)
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     if not target:
         raise HTTPException(status_code=503,
@@ -794,7 +805,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
 
     def rechoose(tried):
         tgt, r = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                           expected_tokens=tokens, regions=regions, exclude=tried)
+                           expected_tokens=tokens, regions=regions, exclude=tried,
+                           max_wait_s=queue_limit)
         return tgt, (r.get("expect") or "cold")
 
     # Caller headers travel as they came: credentials and owner assertions are the
