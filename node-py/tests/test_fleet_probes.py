@@ -1,0 +1,372 @@
+"""Real facade connections and membership transitions on loopback only."""
+import json
+import threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+from livestack_node.hostbroker import HostBroker, RestPeer
+from livestack_node.membership import MembershipPolicy
+
+
+@pytest.fixture
+def facades():
+    data = SimpleNamespace(
+        stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
+        fast=threading.Event(), pending=threading.Event(), arrived=threading.Event(), release=threading.Event(),
+        lock=threading.Lock(),
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if not self.path.endswith(('/livestack/residence', '/livestack/capability')):
+                self.send_error(404)
+                return
+            n = int(self.path.split('/')[1])
+            with data.lock:
+                data.reads[n] += 1
+                data.live += 1
+                data.high = max(data.high, data.live)
+                if data.live >= 6:
+                    data.arrived.set()
+            try:
+                if n in data.stalled:
+                    data.pending.set()
+                    if not data.release.wait(4):
+                        self.send_error(504)
+                        return
+                if n in data.failed:
+                    self.send_error(503)
+                    return
+                node = str(data.nodes.get(n, n))
+                encoded = json.dumps(dict(
+                    ready=True, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
+                    units=[dict(kind='model-' + node, residency=2, busy=False, resident=True,
+                                footprint={'vram_bytes': 1024})],
+                )).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                if n == 1 and self.path.endswith('/capability'):
+                    data.fast.set()
+            finally:
+                with data.lock:
+                    data.live -= 1
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        data.peers = [RestPeer(f'http://127.0.0.1:{server.server_port}/{n:02d}/livestack')
+                      for n in range(14)]
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05})
+        thread.start()
+        try:
+            yield data
+        finally:
+            data.release.set()
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+
+
+def test_slow_first_server_does_not_age_a_healthy_server_out_of_routing(facades):
+    a, b = facades.peers[:2]
+    now = [0.0]
+    renewed = threading.Event()
+    broker = HostBroker(peers=[a, b], dispatch=False, clock=lambda: now[0],
+                        log=lambda s: renewed.set() if b.base in s and 'is back' in s else None,
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=900))
+    broker.snapshot()
+    now[0] += 61
+    broker.roster.tick()
+    assert broker.roster.state_of(b.base) == 'suspect'
+    facades.stalled.add(0)
+    with ThreadPoolExecutor(1) as worker:
+        snap = worker.submit(broker.snapshot)
+        try:
+            assert facades.pending.wait(2)
+            assert renewed.wait(1.2), 'healthy model still queued behind a stalled residence read'
+            assert broker.roster.state_of(b.base) == 'fresh'
+            assert broker.roster.state_of(a.base) == 'suspect'
+            assert not snap.done()
+        finally:
+            facades.release.set()
+        world = snap.result(timeout=3)
+    assert [p.kind for p in world.placements] == ['model-0', 'model-1']
+    assert facades.reads == {0: 2, 1: 2}
+
+
+def test_canonical_order_and_concurrency_bound(facades):
+    facades.stalled.update(range(14))
+    broker = HostBroker(peers=facades.peers[::-1], dispatch=False)
+    with ThreadPoolExecutor(1) as worker:
+        snap = worker.submit(broker.snapshot)
+        try:
+            assert facades.arrived.wait(2), 'a slow first server blocked independent observations'
+        finally:
+            facades.release.set()
+        world = snap.result(timeout=5)
+    assert facades.high == 6
+    assert facades.reads == {i: 1 for i in range(14)}
+    assert [p.kind for p in world.placements] == ['model-' + str(i) for i in range(14)]
+
+
+def test_failure_preserves_backoff_and_remembered_residence_without_certifying_life(facades):
+    first, alias, healthy = facades.peers[:3]
+    facades.nodes[1] = 0
+    now = [0.0]
+    broker = HostBroker(peers=[first, alias, healthy], dispatch=False, clock=lambda: now[0],
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=900))
+    assert len(broker.snapshot().placements) == 2
+    facades.failed.add(0)
+    now[0] += 61
+    world = broker.snapshot()
+    assert facades.reads == {0: 2, 1: 1, 2: 2}
+    assert broker.roster.state_of(first.base) == 'suspect'
+    assert broker.roster.state_of(healthy.base) == 'fresh'
+    assert broker.peer_alias[alias.base] == first.base
+    assert [p.kind for p in world.placements] == ['model-0', 'model-2']
+    assert '503' in broker._last_probe_error[first.base]
+    now[0] += 1
+    broker.snapshot()
+    assert facades.reads == {0: 2, 1: 1, 2: 3}
+    now[0] += 31
+    facades.failed.clear()
+    broker.snapshot()
+    assert broker.roster.state_of(first.base) == 'fresh'
+    assert facades.reads == {0: 3, 1: 1, 2: 4}
+
+
+def test_dispatching_broker_does_not_overlap_residence_reads(facades):
+    facades.stalled.add(0)
+    broker = HostBroker(peers=facades.peers[:4], dispatch=True)
+    with ThreadPoolExecutor(1) as worker:
+        snap = worker.submit(broker.snapshot)
+        try:
+            assert facades.pending.wait(2)
+            assert not facades.arrived.wait(.1)
+            assert facades.reads == {0: 1}
+        finally:
+            facades.release.set()
+        assert len(snap.result(timeout=4).placements) == 4
+    assert facades.high == 1
+
+
+def test_an_inflight_observation_cannot_certify_a_replacement_registration(facades):
+    old = facades.peers[0]
+    now = [0.]
+    broker = HostBroker(peers=[old], dispatch=False, clock=lambda: now[0],
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=90,
+                                                    prune_after_s=120, prune_seeds=True))
+    facades.stalled.add(0)
+    with ThreadPoolExecutor(1) as worker:
+        snap = worker.submit(broker.snapshot)
+        try:
+            assert facades.pending.wait(2)
+            now[0] = 121
+            assert broker.prune_absent() == [old.base]
+            broker.register_url(old.base, RestPeer)
+            now[0] += 61
+        finally:
+            facades.release.set()
+        assert not snap.result(timeout=3).placements
+    assert broker.roster.state_of(old.base) == 'suspect'
+    assert old.base not in broker._last_good and old.base not in broker.probe_ms
+    assert len(broker.snapshot().placements) == 1
+    assert broker.roster.state_of(old.base) == 'fresh'
+
+
+def test_observers_share_the_same_limit_and_preserve_read_order(facades):
+    facades.stalled.update(range(14))
+    broker = HostBroker(peers=facades.peers, dispatch=False)
+    with ThreadPoolExecutor(2) as worker:
+        first = worker.submit(broker.snapshot)
+        try:
+            assert facades.arrived.wait(2)
+            second = worker.submit(broker.snapshot)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=.15)
+            assert sum(facades.reads.values()) == 6
+        finally:
+            facades.release.set()
+        assert first.result(timeout=4).placements == second.result(timeout=4).placements
+    assert facades.high == 6
+    assert facades.reads == {i: 2 for i in range(14)}
+    assert not [t for t in threading.enumerate() if t.name.startswith("fleet-read")]
+
+
+def test_a_batch_completion_cannot_move_the_time_of_an_earlier_proof(facades):
+    slow, fast = facades.peers[:2]
+    now = [0.]
+    ready = threading.Event()
+    broker = HostBroker(peers=[slow, fast], dispatch=False, clock=lambda: now[0],
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=180),
+                        log=lambda msg: ready.set() if fast.base in msg and 'is back' in msg else None)
+    now[0] = 65
+    broker.roster.tick()
+    facades.stalled.add(0)
+    with ThreadPoolExecutor(1) as worker:
+        snap = worker.submit(broker.snapshot)
+        try:
+            assert facades.pending.wait(2)
+            assert ready.wait(1.2)
+            now[0] += 61
+        finally:
+            facades.release.set()
+        snap.result(timeout=3)
+    assert broker.roster.state_of(fast.base) == 'suspect'
+    assert broker.roster.state_of(slow.base) == 'fresh'
+
+
+def readiness(view):
+    return {node['peer']: node for host in view['hosts'].values() for node in host['nodes']}
+
+
+def test_concurrent_view_shows_available_proof_without_blocking_or_duplicate_probes(facades):
+    slow, fast = facades.peers[:2]
+    broker = HostBroker(peers=[slow, fast], dispatch=False)
+    broker.snapshot()
+    facades.reads.clear()
+    facades.stalled.add(0)
+    with ThreadPoolExecutor(2) as worker:
+        first = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(2)
+            assert facades.fast.wait(1), 'healthy descriptor is blocked on the first server'
+            assert not first.done()
+            # Wait for the successful response to reach the controller's cache.
+            for _ in range(40):
+                if fast.base in broker._capabilities:
+                    break
+                facades.release.wait(.01)
+            second = readiness(worker.submit(broker.fleet_view).result(timeout=1))
+            assert second[fast.base]['ready'] is True
+            assert second[slow.base]['ready'] is False
+            assert second[slow.base]['detail'] == 'capability_pending'
+            assert facades.reads == {0: 1, 1: 1}
+        finally:
+            facades.release.set()
+        final = readiness(first.result(timeout=4))
+    assert final[slow.base]['ready'] is True
+    assert final[fast.base]['ready'] is True
+    assert all(r['ready'] for r in readiness(broker.fleet_view()).values())
+    assert facades.reads == {0: 1, 1: 1}
+
+
+def test_fleet_readiness_limit_and_failure_do_not_extend_expired_proof(facades):
+    broker = HostBroker(peers=facades.peers, dispatch=False)
+    broker.snapshot()
+    facades.reads.clear()
+    facades.high = 0
+    facades.arrived.clear()
+    facades.stalled.update(range(14))
+    with ThreadPoolExecutor(2) as worker:
+        first = worker.submit(broker.fleet_view)
+        try:
+            assert facades.arrived.wait(2)
+            second = readiness(worker.submit(broker.fleet_view).result(timeout=1))
+            assert len(second) == 14
+            assert all(r['ready'] is False for r in second.values())
+            assert sum(facades.reads.values()) == 6
+        finally:
+            facades.release.set()
+        assert all(x['ready'] for x in readiness(first.result(timeout=6)).values())
+    assert facades.high == 6
+    assert facades.reads == {i: 1 for i in range(14)}
+    peer = facades.peers[1]
+    broker._capability_at[peer.base] -= broker.capability_ttl_s + 1
+    facades.failed.add(1)
+    broken = readiness(broker.fleet_view())[peer.base]
+    assert not broken['ready'] and broken['detail'] == 'capability_failed'
+    assert not readiness(broker.fleet_view())[peer.base]['ready']
+    assert facades.reads[1] == 2
+    assert len(facades.reads) == 14
+
+
+def test_failed_capability_after_success_is_not_a_cached_success(facades):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.snapshot()
+    assert readiness(broker.fleet_view())[peer.base]['ready']
+    broker._capability_at[peer.base] -= broker.capability_ttl_s + 1
+    facades.failed.add(0)
+    broken = readiness(broker.fleet_view())[peer.base]
+    assert broken['ready'] is False
+    assert broken['detail'] == 'capability_failed'
+    assert not readiness(broker.fleet_view())[peer.base]['ready']
+    assert facades.reads[0] == 3
+
+
+def test_a_non_cached_success_is_visible_once_per_request(facades):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.capability_ttl_s = 0
+    for _ in range(2):
+        assert readiness(broker.fleet_view())[peer.base]['ready'] is True
+    assert facades.reads == {0: 2}
+
+
+def test_prune_during_descriptor_read_drops_the_prior_observation(facades):
+    peer = facades.peers[0]
+    now = [0.]
+    broker = HostBroker(peers=[peer], dispatch=False, clock=lambda: now[0],
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=90,
+                                                    prune_after_s=120, prune_seeds=True))
+    broker.snapshot()
+    assert readiness(broker.fleet_view())[peer.base]['ready']
+    broker._capability_at[peer.base] -= broker.capability_ttl_s + 1
+    facades.stalled.add(0)
+    with ThreadPoolExecutor(1) as worker:
+        first = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(2)
+            now[0] = 121
+            assert broker.prune_absent() == [peer.base]
+            broker.register_url(peer.base, RestPeer)
+        finally:
+            facades.release.set()
+        assert not readiness(first.result(timeout=3))[peer.base].get('ready')
+    assert peer.base not in broker._capability_at
+    assert peer.base not in broker._capabilities
+    assert peer.base not in broker._capability_observed_at_ms
+    assert peer.base not in broker.probe_ms
+    assert readiness(broker.fleet_view())[peer.base]['ready'] is True
+
+
+def test_live_descriptor_is_not_queued_behind_a_full_window_of_missing_peers(facades):
+    peers, now = facades.peers[:7], [0.]
+    broker = HostBroker(peers=peers, dispatch=False, clock=lambda: now[0],
+                        membership=MembershipPolicy(suspect_after_s=60, mia_after_s=90))
+    broker.snapshot()
+    assert all(x['ready'] for x in readiness(broker.fleet_view()).values())
+    now[0] += 100
+    for peer in peers:
+        broker._capability_at[peer.base] -= broker.capability_ttl_s + 1
+    broker.roster.mark_seen(peers[-1].base)
+    assert broker.roster.state_of(peers[0].base) == 'mia'
+    facades.reads.clear()
+    facades.arrived.clear()
+    facades.stalled.update(range(6))
+    with ThreadPoolExecutor(1) as worker:
+        refresh = worker.submit(broker.fleet_view)
+        try:
+            assert facades.arrived.wait(2)
+            # Six in flight can include our healthy server. Wait for the
+            # controller to consume its reply before asking for a second view.
+            for _ in range(50):
+                if facades.reads[6] and sum(facades.reads.values()) == 7:
+                    break
+                facades.release.wait(.01)
+            overlapping = readiness(broker.fleet_view())
+            assert overlapping[peers[-1].base]['ready'] is True
+            assert all(overlapping[p.base]['detail'] == 'capability_pending' for p in peers[:-1])
+        finally:
+            facades.release.set()
+        assert all(x['ready'] for x in readiness(refresh.result(timeout=4)).values())
+    assert facades.reads == {i: 1 for i in range(7)}

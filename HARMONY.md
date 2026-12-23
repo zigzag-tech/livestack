@@ -147,6 +147,19 @@ node that was down produced one identical log line per reconcile tick — 92,089
 of them and 9.2 MB on one host — with no way to tell three weeks of absence from
 three seconds.
 
+The observe-only fleet broker reads up to six independent residence endpoints
+at a time. It records health as each response arrives, then builds the plan
+in canonical peer order. Overlapping fleet snapshots share that limit. Known
+aliases and peers in backoff do not consume a slot. Only a successful read
+from the same registration establishes life. Host brokers that dispatch work
+keep sequential reads.
+
+The observe-only fleet view shares a separate window of six capability
+reads between callers. Current peers with measured residence respond first
+when many descriptors expire together. A concurrent reader sees completed
+observations within the cache lifetime. A missing response is reported as
+`capability_pending` or `capability_failed` and cannot confer readiness.
+
 A **registered** peer is pruned after a bounded absence (it will re-announce);
 a **seeded** peer never is, because an operator writing it down said it ought to
 exist. `GET /peers` reports state, how long each has been unseen, and the last

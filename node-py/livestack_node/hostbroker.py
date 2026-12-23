@@ -32,6 +32,7 @@ from .planner import (
     Load, Evict, Grant, Defer, Plan, MEASURED_SOURCES,
 )
 from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_interval
+from .fleet_probes import FailedProbe, observations, observe_capabilities, observed_capability
 from .reservations import ReservationLedger
 from .ledger import Candidate, Decision, JsonlLedger
 from .device_leases import DeviceLeaseStore
@@ -390,6 +391,9 @@ class HostBroker:
         # depth split whose primary was that same card. The dispatch itself stays
         # outside: a warm can take minutes, and a node it reaches may admit back.
         self._plan_lock = threading.Lock()
+        # Direct observations and planning share each peer's residence cache.
+        self._fleet_read_lock = threading.Lock()
+        self._view_refresh_lock = threading.Lock()
         # (kind, device) of loads this broker is still committing or sending: their
         # node has not been asked yet, so its "not loading" is not news (`settled`).
         self._dispatching: set = set()
@@ -1100,6 +1104,10 @@ class HostBroker:
                 self._close_peer(p)
         self.peers = [p for p in self.peers if peer_key(p) != key]
         self._last_probe_error.pop(key, None)
+        self._capabilities.pop(key, None)
+        self._capability_at.pop(key, None)
+        self._capability_observed_at_ms.pop(key, None)
+        self.probe_ms.pop(key, None)
         self._probe_degradation.pop(key, None)
         self.peer_report.pop(key, None)
 
@@ -1212,6 +1220,12 @@ class HostBroker:
     def snapshot(self, requests: Optional[List[Request]] = None,
                  last_evicted_at: Optional[Mapping[str, float]] = None,
                  device_lease_id: Optional[str] = None) -> WorldState:
+        if self.dispatch:
+            return self._snapshot(requests, last_evicted_at, device_lease_id)
+        with self._fleet_read_lock:
+            return self._snapshot(requests, last_evicted_at, device_lease_id)
+
+    def _snapshot(self, requests, last_evicted_at, device_lease_id):
         # Keyed by (kind, peer) so two nodes serving one kind on one host are
         # both recorded rather than the second being dropped by a setdefault.
         # Folded to the planner's per-kind map by aggregate_units() below.
@@ -1259,49 +1273,47 @@ class HostBroker:
             known = self._node_id_seen.get(peer_key(peer))
             if known:
                 canonical.setdefault(known, peer_key(peer))
-        for p in ordered:
-            key = peer_key(p)
-            known_nid = self._node_id_seen.get(key)
-            if known_nid and canonical.get(known_nid) not in (None, key):
-                self.peer_alias[key] = canonical[known_nid]
-                continue
-            # Backoff: a peer already known absent is probed on the roster's slow
-            # cadence, not on every reconcile tick. This is what makes holding a
-            # peer that is not there free rather than costly — and it is why
-            # seeds can be kept indefinitely without paying a connect per cycle.
-            if not self.roster.due_for_probe(key):
-                continue
-            probe_started = time.monotonic()
-            try:
-                peer_units = p.units()
-                peer_placements = p.placements()
-            except Exception as e:
-                # A peer that is down/slow/erroring must NOT blind the whole arbiter.
-                # Skip it and plan over the survivors: the surviving peers' driver-level
-                # measured_free still reflects this peer's VRAM (mem_get_info counts all
-                # processes on the card), so co-resident eviction stays safe instead of
-                # snapshot aborting -> the caller fail-opening -> OOM.
-                #
-                # The failure is recorded, NOT logged here: printing per cycle is
-                # what produced 92,089 identical lines and 9.2 MB of log while one
-                # peer was down. mark_probed logs the fresh→suspect→mia
-                # transitions, which is where the information actually is.
-                self._last_probe_error[key] = str(e)
+        registrations = dict(self.roster._records) if not self.dispatch else {}
+
+        def due():
+            seen = set()
+            for p in ordered:
+                key = peer_key(p)
+                known_nid = self._node_id_seen.get(key)
+                if known_nid and canonical.get(known_nid) not in (None, key):
+                    self.peer_alias[key] = canonical[known_nid]
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                registration = registrations.get(key)
+                if not self.dispatch and (registration is None or
+                                          self.roster._records.get(key) is not registration):
+                    continue
+                if self.roster.due_for_probe(key):
+                    yield key, p, registration
+
+        def record(key, result, registration):
+            if not self.dispatch and self.roster._records.get(key) is not registration:
+                return False
+            if isinstance(result, FailedProbe):
+                self._last_probe_error[key] = result.detail
                 self.roster.mark_probed(key)
-                degradation = getattr(e, "degradation", None)
-                if degradation is not None:
-                    # A NAMED degradation: the dial died at the relay door and
-                    # the node was never asked (tunnel down, quota refused).
-                    # Demote on the EVENT — suspect now, fast re-probe — rather
-                    # than waiting `suspect_after_s` of silence to say what the
-                    # exception already said. AFTER mark_probed, which notes
-                    # the age-derived state: run first it would flip a
-                    # fresh-aged peer straight back to fresh. Placements are
-                    # kept by `_remembered_peer` until mia, exactly as for an
-                    # age-based suspect, so a relay restart cannot evict.
-                    self._probe_degradation[key] = degradation
-                    self.roster.mark_degraded(
-                        key, probe_every_s=self.mesh_suspect_probe_s)
+                # A named mesh refusal demotes immediately. Retain placements
+                # until mia and use the existing accelerated re-probe cadence.
+                if result.degradation is not None:
+                    self._probe_degradation[key] = result.degradation
+                    self.roster.mark_degraded(key, probe_every_s=self.mesh_suspect_probe_s)
+            else:
+                self._record_probe_ms(key, result.elapsed_ms)
+                self.roster.mark_seen(key)
+                self._probe_degradation.pop(key, None)
+            return True
+
+        for key, p, registration, result in observations(due(), record, dispatch=self.dispatch):
+            if not self.dispatch and self.roster._records.get(key) is not registration:
+                continue
+            if isinstance(result, FailedProbe):
                 # UNREACHABLE IS NOT EMPTY. Dropping the peer dropped its
                 # PLACEMENTS too, so the planner concluded its card held nothing
                 # and re-placed units that were sitting right there. On this host
@@ -1320,9 +1332,7 @@ class HostBroker:
                     for pl in remembered["placements"]:
                         discovered.setdefault(pl.device_id, self._remembered_host(key))
                 continue
-            self._record_probe_ms(key, (time.monotonic() - probe_started) * 1000.0)
-            self.roster.mark_seen(key)
-            self._probe_degradation.pop(key, None)
+            peer_units, peer_placements = result.units, result.placements
             # Last good read, so a peer that stops ANSWERING is not mistaken for
             # a peer that stops HOLDING. See `_remembered_peer`.
             try:
@@ -2615,7 +2625,7 @@ class HostBroker:
             "conflicting_observation": 0,
         }
         conflicted = set()
-        for key, cap in self._capabilities.items():
+        for key, cap in list(self._capabilities.items()):
             if not isinstance(cap, dict):
                 continue
             identity_id = cap.get("identity_id")
@@ -2667,10 +2677,18 @@ class HostBroker:
         now = time.time()
         rows_by_host: Dict[str, List[dict]] = {}
         by_key = {peer_key(p): p for p in self.peers}
+        if not self.dispatch:
+            uncached = observe_capabilities(self, by_key, now)
+        # A slow endpoint must not freeze a peer's membership before its
+        # residence reading succeeds, or keep a lost node fresh by accident.
+        as_of = time.time()
         for row in self.membership_snapshot():
             key = row["peer"]
             peer = by_key.get(key)
-            cap = self._capability_of(peer, key, now) if peer is not None else None
+            if self.dispatch:
+                cap = self._capability_of(peer, key, now) if peer is not None else None
+            else:
+                cap = observed_capability(self, key, as_of, uncached)
             node = {
                 "peer": key,
                 "source": row.get("source"),

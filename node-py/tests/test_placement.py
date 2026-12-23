@@ -21,13 +21,13 @@ class Log:
 @pytest.fixture
 def log(monkeypatch):
     lg = Log()
-    placement.set_decision_log(lg)
+    # Test registrations are local to this fixture. Deleting all non-default
+    # rankers also deleted the waiting-cost policy imported during collection.
+    monkeypatch.setattr(placement, "_REGISTRY", placement._REGISTRY.copy())
+    monkeypatch.setattr(placement, "_LOG", lg)
     for v in ("HARMONY_PLACEMENT_RANKERS", "HARMONY_PLACEMENT_SHADOW"):
         monkeypatch.delenv(v, raising=False)
-    yield lg
-    placement.set_decision_log(None)
-    for n in [n for n in placement.registered() if n != placement.DEFAULT_RANKER]:
-        placement._REGISTRY.pop(n)
+    return lg
 
 
 def node(peer, region="na", ready=True, in_flight=0, busy=None):
