@@ -22,5 +22,10 @@ it by name.
   - 2026-12-23: xc-tower-ubuntu exposes `harmony-workloads` and `harmony-objects --isolate` (both -> 100.64.0.18:8810, access hosts).
   - 2026-12-23: zz-leaky e2e-1 (canary, 14 jobs clean over ~6 h), then e2e-2 and jingway-1, on livestack-6ccae4cb with
     `meshlink://` authority + object_authority; object_relay kept as fallback (xc-setup 0ddc2e1 mirrors the templates).
-  - Remaining: zz-tower0, xc-mac-studio (check launchd user owns meshlinkd), China submitters; xc-win-1 after it
+  - 2026-12-23: zz-tower0 benchday-cn, unchain-cn and policy-lab-cn workers, same release (its pydantic `_deps` from the
+    previous 8923e025 release) and config shape; xc-setup 7c81ea8 records the worker configs.
+  - 2026-12-23: xc-mac-studio-apple and -apple-2 (launchd, Xcode Python 3.9) on `livestack-6ccae4cb+py39f11a8ec3`;
+    meshlinkd runs as the same user (`local.meshlinkd`). The compilation verifier SDKs stay at 6704afbf: verifier-drift
+    differs only in `workloads/windows_proc.py`. xc-setup 0132118 records the configs and plists.
+  - Remaining: China submitters; xc-win-1 after it
     enrols in meshlink (meshlinkd runs on Windows since meshlink 49de0e3).
