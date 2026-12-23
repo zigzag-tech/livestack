@@ -27,5 +27,9 @@ it by name.
   - 2026-12-23: xc-mac-studio-apple and -apple-2 (launchd, Xcode Python 3.9) on `livestack-6ccae4cb+py39f11a8ec3`;
     meshlinkd runs as the same user (`local.meshlinkd`). The compilation verifier SDKs stay at 6704afbf: verifier-drift
     differs only in `workloads/windows_proc.py`. xc-setup 0132118 records the configs and plists.
-  - Remaining: China submitters; xc-win-1 after it
+  - 2026-12-23: China submitters (`client.json` on xc-mac-studio, zz-tower2, lappy-bellinzona; the Mac's
+    benchday-source-infra config too) use a `meshlinkd` loopback forward, `http://127.0.0.1:18810`, so Node and
+    old-checkout Python callers need no change (transport-routes.md). zz-tower0's client.json waits: the host
+    dropped off the network at ~10:24Z before it could be switched.
+  - Remaining: zz-tower0 client.json; xc-win-1 after it
     enrols in meshlink (meshlinkd runs on Windows since meshlink 49de0e3).

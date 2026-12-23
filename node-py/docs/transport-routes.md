@@ -128,6 +128,18 @@ heartbeat (meshlink `meshlink-reach` spec, "Bulk traffic cannot starve liveness"
 The worker must run as the user that owns `meshlinkd` (the socket is 0600). Windows has no `meshlinkd`
 yet, so a Windows worker keeps its `http(s)` authority and doors.
 
+Submitters whose callers do not all speak `meshlink://` (Node `fetch` callers, Python from an older
+checkout) reach the same service through a persistent `meshlinkd` loopback forward instead, and keep
+a plain `http://` authority:
+
+    meshlinkd forward add harmony-workloads <authority-host>/harmony-workloads --port 18810
+    "authority": "http://127.0.0.1:18810"
+
+`meshlinkd run` picks up `forwards.json` changes without a restart. Path choice stays meshlink's; only
+the per-caller dial is replaced by one loopback socket. The forward carries control and object traffic
+on the one (non-isolated) service, as the direct address did. Probe: an unauthenticated
+`GET /v1/workloads/workers` through the forward answers 401 when the authority is reached.
+
 ## In-region package sources (`region` label)
 
 Object transfers ride doors (above); package installs ride the region policy in
