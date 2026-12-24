@@ -471,6 +471,9 @@ def srv(tmp_path_factory):
 @pytest.fixture()
 def upstream(srv, monkeypatch):
     _Sleepy.seen = []
+    # The application fixture is module-scoped, the measured samples belong
+    # to the engine lifetime we start for each scenario.
+    monkeypatch.setattr(srv, "_SERVICE_HISTORY", srv.ServiceHistory())
     httpd = HTTPServer(("127.0.0.1", 0), _Sleepy)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -483,6 +486,58 @@ def upstream(srv, monkeypatch):
                                                         "device_id": srv.DEVICE_ID_SELF})
     yield base
     httpd.shutdown()
+
+
+def test_real_launch_capacity_and_the_queue_declaration_agree(srv, monkeypatch):
+    raw = {"name": "shared", "model": "model", "engine": "llamacpp",
+           "llamacpp_bin": "/example/llama-server", "gguf": "/example/weights",
+           "max_model_len": 131072, "extra_args": "--kv-unified --jinja",
+           "attributes": {"class": "llm", "max_concurrent": 5}, "short_slots": 2}
+
+    def load(**overrides):
+        monkeypatch.setattr(srv, "_UNITS_ENV", json.dumps([{**raw, **overrides}]))
+        return srv._unit_specs()[0]
+
+    spec = load()
+    argv = srv._engine_for(spec).argv(spec)
+    assert argv[argv.index("-np") + 1] == "5" and argv[argv.index("-c") + 1] == "131072"
+    assert spec["short_slots"] == 2 and "short_slots" not in spec["attributes"]
+    for overrides in [{"short_slots": 5}, {"short_slots": True}, {"short_slots": -1},
+                      {"attributes": {"max_concurrent": "5"}},
+                      {"extra_args": "--parallel=2"}, {"extra_args": "--kv-unified -np 2"}]:
+        with pytest.raises(ValueError, match="short_slots"):
+            load(**overrides)
+
+
+def test_bounded_admission_matches_the_worker_offer_under_load(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 5)
+    monkeypatch.setattr(srv, "_QUEUES", Queues(reserves={name: 2}))
+    held = [srv._QUEUES.acquire(name, 5, service_s=30) for _ in range(3)]
+    body = {"model": "local", "messages": [{"role": "user", "content": "check this result"}],
+            "max_tokens": 200, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
+            "harmony_max_wait_s": 0, "harmony_urgency": "background"}
+    try:
+        with TestClient(srv.app) as client:
+            for changes, expected in [({"max_tokens": 257}, 429), ({"stream": True}, 429), ({}, 200)]:
+                ask = {**body, **changes}
+                dry = client.post("/harmony/route", json=ask)
+                assert dry.status_code == 200, dry.text
+                offer = dry.json()["local"][0]["queue_offer"]
+                assert offer["within_wait_budget"] == (expected == 200)
+                assert offer["bounded_text"] == (expected == 200)
+                response = client.post("/v1/chat/completions", json=ask)
+                assert response.status_code == expected, response.text
+                srv.DEMAND.flush()
+                receipt = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+                assert receipt["bounded_text"] is offer["bounded_text"]
+                assert receipt["service_price"] == offer["service_price"]
+        assert len(_Sleepy.seen) == 1 and _Sleepy.seen[0]["max_tokens"] == 200
+        assert srv._QUEUES.status(name, 5)["in_flight"] == 3
+    finally:
+        for slot in held:
+            slot.release()
 
 
 def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatch):

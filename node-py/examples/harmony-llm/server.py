@@ -61,6 +61,8 @@ from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_no
                          fetch_fleets as _fetch_fleets, pick as _pick_embed,
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
 from service_history import ServiceHistory   # noqa: E402
+from bounded_text import bounded_text as _bounded_text   # noqa: E402
+from unit_queue import validate_short_slots as _short_slots   # noqa: E402
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
 from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
 from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _as_seen_by   # noqa: E402
@@ -185,6 +187,18 @@ def _unit_specs() -> "list[dict]":
                  "exclusive_device": False}]
     out = []
     for spec in json.loads(_UNITS_ENV):
+        attributes = _attributes_for(spec)
+        reserve = spec.get("short_slots", 0)
+        if "short_slots" in spec:
+            _short_slots(reserve, int(attributes.get("max_concurrent") or 1))
+        if reserve and spec.get("engine") == "llamacpp":
+            # llama-server accepts repeated flags. A late override would
+            # separate the queue ceiling from the real slot count.
+            capacity = (spec.get("attributes") or {}).get("max_concurrent")
+            flags = shlex.split(spec.get("extra_args", "")) or EXTRA_ARGS
+            if type(capacity) is not int or capacity < 1 or any(
+                    f.split("=", 1)[0] in ("-np", "--parallel") for f in flags):
+                raise ValueError("short_slots requires integer attributes.max_concurrent and no parallel override")
         out.append({
             "name": spec["name"],
             "model": spec["model"],
@@ -244,7 +258,8 @@ def _unit_specs() -> "list[dict]":
             # What this unit IS, for requests that state a requirement rather
             # than a name. Carried verbatim to the broker; the planner compares,
             # it never interprets.
-            "attributes": _attributes_for(spec),
+            "attributes": attributes,
+            "short_slots": reserve,
             "adapters": dict(spec.get("adapters") or {}),
             # Label heads the classifier may apply to this unit's replies
             # (options.head); name -> .npz file.
@@ -1046,7 +1061,7 @@ app.add_middleware(_CountRequests)
 
 # Per-unit admission queues (design §4a): at most `max_concurrent` in flight,
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
-_QUEUES = _Queues()
+_QUEUES = _Queues(reserves={n: s.get("short_slots", 0) for n, s in SPECS.items()})
 _SERVICE_HISTORY = ServiceHistory()
 
 
@@ -1195,9 +1210,12 @@ async def _queue_admit(name, body, ctx, request=None):
         price = _SERVICE_HISTORY.quote(
             name, body if ctx.get("path") == "chat/completions" else None,
             _service_estimate(name, body), classifier=ctx.get("route") == "classifier")
+        short = ctx.get("path") == "chat/completions" and _bounded_text(body)
         ctx["service_price"] = price
+        ctx["bounded_text"] = short
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
-                                            service_s=price["seconds"], urgency=urgency)
+                                            service_s=price["seconds"], urgency=urgency,
+                                            short=short)
         slot = await _while_connected(request, acquisition, _discard_slot)
     except _CallerGone as e:
         ctx["unit"] = name
@@ -1315,10 +1333,11 @@ async def route_explain(request: Request):
     derived = _derived_requirements("chat/completions", body)
     if requirement is not None and derived:
         requirement = _and_derived(requirement, derived)
+    short = _bounded_text(body)
     local = []
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
-        offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency)
+        offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency, short)
         price = _SERVICE_HISTORY.quote(
             n, body, _service_estimate(n, body),
             classifier=request.headers.get("x-harmony-origin") == "classifier")
@@ -1326,7 +1345,7 @@ async def route_explain(request: Request):
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
                       "speed": SPEED.summary(n), "preferences": receipt,
-                      "queue_offer": {**offer,
+                      "queue_offer": {**offer, "bounded_text": short,
                                       "request_service_s": price["seconds"], "service_price": price,
                                       "caller_max_wait_s": budget,
                                       "within_wait_budget": offer["estimated_wait_s"] <= budget}})
@@ -1340,11 +1359,11 @@ async def route_explain(request: Request):
         trigger = _wants_fleet_route(
             prefer, request.headers,
             no_warm_local=(named is None
-                           and not _local_ready(requirement, prefer, unit, regions, urgency)),
-            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency),
+                           and not _local_ready(requirement, prefer, unit, regions, urgency, short)),
+            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency, short),
             slow=named is None and _local_slow(requirement, prefer, unit, regions, _expected_tokens(body)))
     if trigger:
-        view = _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency)
+        view = _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short)
         if view is None:
             out["fleet"] = {"decision": "no fleet view", "fleet": FLEET_URL}
         else:
@@ -2066,7 +2085,7 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
                       in_flight=ctx.get("in_flight") or 1)
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
-        service_price=ctx.get("service_price"),
+        service_price=ctx.get("service_price"), bounded_text=ctx.get("bounded_text"),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
@@ -2294,7 +2313,7 @@ def _local_resident(requirement, prefer, unit, regions) -> list:
     return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
 
 
-def _local_ready(requirement, prefer, unit, regions, urgency="normal") -> bool:
+def _local_ready(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
     """Can THIS node offer resident, UNSATURATED service: a resident, running
     unit that meets the requirement, in a region the request allows, with a free
     slot. False sends the request to be ranked over the fleet.
@@ -2305,15 +2324,15 @@ def _local_ready(requirement, prefer, unit, regions, urgency="normal") -> bool:
     same model sat unloaded on node-h (measured load 4 s) and the tower's second
     card. The ranking decides; a full unit still wins when nothing finishes sooner,
     and the request then queues here exactly as before."""
-    return any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency)
+    return any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency, short)
                for n in _local_resident(requirement, prefer, unit, regions))
 
 
-def _local_saturated(requirement, prefer, unit, regions, urgency="normal") -> bool:
+def _local_saturated(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
     """Resident here, but every satisfying unit is full: the trigger is named
     `saturated` rather than `no_warm_local`, so a route record says which."""
     resident = _local_resident(requirement, prefer, unit, regions)
-    return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency) for n in resident)
+    return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency, short) for n in resident)
 
 
 def _local_slow(requirement, prefer, unit, regions, tokens) -> bool:
@@ -2673,6 +2692,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     trigger = None
     try:
         urgency = _urgency_of(parsed_body if isinstance(parsed_body, dict) else None)
+        short = ctx.get("path") == "chat/completions" and _bounded_text(parsed_body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     # A caller that NAMED a unit chose it: "nothing warm here" is never a reason
@@ -2689,15 +2709,15 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         routable = named is None or requirement is not None or named_route is not None
         trigger = _wants_fleet_route(
             prefer, request.headers,
-            no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions, urgency),
-            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency),
+            no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions, urgency, short),
+            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency, short),
             slow=routable and _local_slow(requirement, prefer, unit, regions, _expected_tokens(parsed_body)))
     if trigger:
         _say_slow()
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
     if trigger:
-        view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency))
+        view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
         if view is None:
             ctx["fleet_route"] = {"decision": "no fleet view", "fleet": FLEET_URL,
                                   "trigger": trigger, "request_id": ctx["request_id"]}
@@ -2721,7 +2741,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                        and time.time() - waited_from + FLEET_REMEMBERED_POLL_S <= patience):
                     await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
                     polled = await _off_loop(
-                        lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency))
+                        lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
                     if polled is not None:
                         view = polled
                         fleet_target, ctx["fleet_route"] = _fleet_choose(
@@ -2849,7 +2869,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                       and _vllm_up(name=n)), None)
         # Residency remains valid when the batch fills. Admit to that unit's
         # bounded queue instead of asking the placement planner for a replica.
-        if local is not None and not _QUEUES.has_capacity(local, _max_concurrent(local)):
+        if local is not None and not _QUEUES.has_capacity(local, _max_concurrent(local), urgency, short):
             ctx["shortcut"] = f"resident {local}: queued within caller wait budget"
         if local:
             unit, already_here = local, True

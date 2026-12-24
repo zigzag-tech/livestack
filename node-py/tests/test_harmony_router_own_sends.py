@@ -208,6 +208,46 @@ def test_running_sends_past_their_estimate_still_occupy_the_sample():
     assert _queue(own.correct(sample)) == (0, 0, 0)
 
 
+def test_held_general_tickets_do_not_hide_real_protected_capacity(router, monkeypatch):  # noqa: F811
+    import asyncio
+    from livestack_node.fleet_rank import _saturated
+
+    async def exercise():
+        q = UnitQueue("u", 5, short_slots=2)
+        held = [q.acquire(service_s=30) for _ in range(3)]
+        ticket = asyncio.create_task(q.acquire_async(max_wait_s=40, urgency="interactive"))
+        try:
+            await asyncio.sleep(0)
+            a = _row(at=time.time(), in_flight=3, waiting=1)
+            a["inventory"]["units"]["u"]["queue"] = q.status()
+            snapshot = _view(a)
+            monkeypatch.setattr(router, "_view", lambda: snapshot)
+            monkeypatch.setattr(router, "OWN", OwnSends())
+            request = {"model": "require:class=llm", "max_tokens": 200, "harmony_urgency": "background",
+                       "messages": [{"role": "user", "content": "inspect the changed file"}]}
+
+            def offer(body, path="chat/completions"):
+                view = router._request_view("llm", body, path)
+                return view["hosts"]["h0"]["nodes"][0]["inventory"]["units"]["u"]
+
+            assert not _saturated(offer(request))
+            assert offer(request)["queue"]["waiting_total"] == 1
+            assert offer(request)["queue"]["estimated_wait_s"] == 0
+            assert _saturated(offer(dict(request, stream=True)))
+            assert _saturated(offer(dict(request, max_tokens=1024)))
+            assert _saturated(offer(request, "completions"))
+            assert _queue(snapshot)[:2] == (3, 1)
+            assert q.has_capacity("background", short=True)
+            assert not q.has_capacity("background")
+        finally:
+            ticket.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ticket
+            for slot in held:
+                slot.release()
+    asyncio.run(exercise())
+
+
 def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(router, monkeypatch):  # noqa: F811
     from fastapi.testclient import TestClient
 

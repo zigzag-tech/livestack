@@ -36,6 +36,7 @@ import sys
 import time
 
 import httpx
+from bounded_text import bounded_text
 from unit_queue import urgency_of, view_for_urgency, wait_budget
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -448,7 +449,7 @@ def _explicit_wait(kind, body):
     return None
 
 
-def _request_view(kind, body):
+def _request_view(kind, body, path="chat/completions"):
     if kind != "llm":
         return _view()
     try:
@@ -456,7 +457,8 @@ def _request_view(kind, body):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     # Price sends newer than the sample against the slots this caller can use.
-    return OWN.correct(view_for_urgency(_view(), urgency))
+    short = path == "chat/completions" and bounded_text(body)
+    return OWN.correct(view_for_urgency(_view(), urgency, short))
 
 
 @app.post("/harmony/route")
@@ -837,7 +839,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    view = _request_view(kind, body)
+    view = _request_view(kind, body, path)
     tokens = _expected_tokens(body, path)
     queue_limit = _explicit_wait(kind, body)
     target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
