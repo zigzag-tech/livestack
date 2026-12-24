@@ -1,6 +1,8 @@
 """A cold HTTP call can own a socket with zero engine slots or active named grants."""
 import asyncio
 import contextlib
+import json
+from pathlib import Path
 import socket
 import threading
 
@@ -104,10 +106,21 @@ def test_legacy_listener_cannot_be_idle_with_an_accepted_connection():
         assert not sr.local_clients(base)
 
 
-@pytest.mark.parametrize("disconnect, streaming", [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize("ending, streaming", [
+    ("complete", True), ("complete", False),
+    ("disconnect", True), ("disconnect", False), ("truncated", False),
+])
 def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
-        disconnect, streaming, srv, node, tmp_path, monkeypatch):
+        ending, streaming, srv, node, tmp_path, monkeypatch):
+    from livestack_node.demand_log import demand_log_from_env
+
     _local(srv, node, tmp_path, monkeypatch)
+    disconnect = ending == "disconnect"
+    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("HARMONY_DEMAND_LOG_AGE_DAYS", "1")
+    demand = demand_log_from_env("body-outcome")
+    monkeypatch.setattr(srv, "DEMAND", demand)
+    monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
     name = "llm_title"
     history = srv.ServiceHistory()
     monkeypatch.setattr(srv, "_SERVICE_HISTORY", history)
@@ -123,9 +136,13 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
             assert scope["type"] == "http"
             while (await receive()).get("more_body"):
                 pass
-            await send({"type": "http.response.start", "status": 200,
-                        "headers": [(b"content-type", b"text/event-stream")]})
-            await send({"type": "http.response.body", "body": b'data: {"choices":[]}\n\n',
+            headers = [(b"content-type", b"text/event-stream")]
+            if ending == "truncated":
+                headers.append((b"content-length", b"8192"))
+            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            # A plausible timing is present even if the rest of the body never arrives.
+            chunk = b'data: {"choices":[],"timings":{"predicted_per_second":23.5}}\n\n'
+            await send({"type": "http.response.body", "body": chunk,
                         "more_body": True})
             if disconnect:
                 msg = await asyncio.wait_for(receive(), 5)
@@ -133,6 +150,8 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                 gone.set()
             else:
                 await asyncio.wait_for(release.wait(), 5)
+                if ending == "truncated":
+                    return  # real server closes with fewer bytes than advertised
                 await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
 
         async with _listener(engine) as upstream, _listener(srv.app) as base:
@@ -149,14 +168,28 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                     assert srv._QUEUES.status(name, 1)["in_flight"] == 1
                     if not disconnect:
                         release.set()
-                        assert b"[DONE]" in b"".join([b async for b in chunks])
+                        if ending == "truncated":
+                            with pytest.raises(httpx.RemoteProtocolError):
+                                _ = [b async for b in chunks]
+                        else:
+                            assert b"[DONE]" in b"".join([b async for b in chunks])
                 if disconnect:
                     await asyncio.wait_for(gone.wait(), 6)
                 await _until(lambda: not srv._requests_open(), "open request counter leaked")
                 assert srv._busy() == 0
                 assert srv._QUEUES.status(name, 1)["in_flight"] == 0
-                assert history.quote(name, {"max_tokens": 200}, 50)["samples"] == 0
+                completed = ending == "complete"
+                samples = history.quote(name, {"max_tokens": 200}, 50)["samples"]
+                assert samples == int(completed and not streaming)
                 assert await asyncio.to_thread(sr.activity, base) == []
+                await _until(lambda: demand.written == 1, "missing terminal demand")
+                [row] = [json.loads(line) for line in Path(demand.path).read_text().splitlines()]
+                expected = {"complete": ("ok", 200), "truncated": ("transport", 502),
+                            "disconnect": ("abandoned", 499)}
+                assert (row["outcome"], row["http_status"]) == expected[ending]
+                assert row["decode_tok_s"] == (23.5 if completed else None)
+                assert bool(srv.SPEED.summary(name)) == completed
+                assert srv.SpeedStats().seed(demand.path) == int(completed)
 
     asyncio.run(exercise())
 
