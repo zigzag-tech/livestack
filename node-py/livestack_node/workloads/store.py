@@ -20,7 +20,7 @@ import time
 import uuid
 
 from . import causes, metrics_schema, resource_history, build_delivery
-from .model import (TRANSIENT_LABEL, Limits, failure_signature, WorkloadError, encode, host_view, identity, labels, name, resources,
+from .model import (Limits, failure_signature, WorkloadError, encode, host_view, identity, labels, name, resources,
                     RefusedAfterCommit, ScopeClosed, scope_key, scope_lease, submission)
 from .environment_receipts import validate as validate_environment_receipt
 from .decision_records import completion_record
@@ -1676,14 +1676,14 @@ class WorkloadStore:
                            "WHERE job=? AND state='queued'", (self.clock(), job_id))
             return self._job(db, job_id)
 
-    def _transient_losses(self, db, job_id):
-        """How many of this job's attempts ended because a transient worker went away."""
+    def _worker_losses(self, db, job_id):
+        """How many of this job's attempts ended because their worker went dark."""
         return sum(1 for row in db.execute("SELECT result FROM attempts WHERE job=? AND result IS NOT NULL", (job_id,))
-                   if ((json.loads(row["result"]) or {}).get("result") or {}).get("transient_loss") is True)
+                   if ((json.loads(row["result"]) or {}).get("result") or {}).get("worker_loss") is True)
 
     def _spent(self, db, job_id, fence):
-        """Attempts that count against `limits.attempts`: all but the excused transient losses."""
-        return fence - min(self._transient_losses(db, job_id), self.limits.transient_losses)
+        """Attempts that count against `limits.attempts`: all but the excused worker losses."""
+        return fence - min(self._worker_losses(db, job_id), self.limits.worker_losses)
 
     def _terminal_result(self, db, job_id, reason):
         """The verdict every terminal row must carry. Absence and failure must
@@ -1694,21 +1694,17 @@ class WorkloadStore:
                       self.limits.record_bytes)
 
     def _abandon(self, db, attempt, now, reason):
-        raw = self._terminal_result(db, attempt["job"], reason)
-        worker = db.execute("SELECT report FROM workers WHERE id=?", (attempt["worker"],)).fetchone()
-        transient = bool(worker) and (json.loads(worker["report"]).get("labels") or {}).get(TRANSIENT_LABEL) == "true"
-        if transient:
-            lost = json.loads(raw)
-            lost["result"]["transient_loss"] = True
-            raw = encode(lost, self.limits.record_bytes)
+        lost = json.loads(self._terminal_result(db, attempt["job"], reason))
+        lost["result"]["worker_loss"] = True
+        raw = encode(lost, self.limits.record_bytes)
         # COALESCE: the first terminal reason for an attempt is the true one.
         db.execute("UPDATE attempts SET state='cleanup',result=COALESCE(result,?) WHERE id=?", (raw, attempt["id"]))
         db.execute("UPDATE workers SET ready=0 WHERE id=?", (attempt["worker"],))
         state = "queued" if self._spent(db, attempt["job"], attempt["fence"]) < self.limits.attempts else "failed"
-        if transient and state == "queued":
-            reason = ("requeued: transient worker %s went away (%s), loss %d of %d"
-                      % (attempt["worker"], reason, self._transient_losses(db, attempt["job"]),
-                         self.limits.transient_losses))
+        if state == "queued":
+            reason = ("requeued: worker %s went dark (%s), loss %d; %d do not count as attempts"
+                      % (attempt["worker"], reason, self._worker_losses(db, attempt["job"]),
+                         self.limits.worker_losses))
         cause = (encode(causes.make("worker_lost", {"detail": reason[:160], "worker": attempt["worker"]}),
                         causes.CAUSE_BYTES) if state == "failed" else None)
         db.execute("UPDATE jobs SET state=?,reason=?,result=?,cause=?,updated=? WHERE id=? AND fence=? AND state='running'",
