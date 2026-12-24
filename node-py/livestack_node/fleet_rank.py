@@ -166,8 +166,16 @@ def _load_tier(load: Optional[Dict[str, Any]]) -> int:
     return 1 if isinstance(n, (int, float)) and n >= BUSY_IN_FLIGHT else 0
 
 
-def _region_median_distance(view: dict, region_name: str, node_host: Optional[str]) -> Optional[float]:
-    """Median measured link ms from hosts in `region_name` to `node_host`, or None."""
+def _region_median_distance(view: dict, region_name: str, node_host: Optional[str],
+                            local_if_member: bool = False) -> Optional[float]:
+    """Median measured link ms from hosts in `region_name` to `node_host`, or None.
+
+    `links` rows measure OTHER hosts, never self, so a node on a single-host
+    region has no measured self-link. Only when `local_if_member` (a `region:<r>`
+    vantage asking about a target physically IN region `r`, which is local to
+    the region by construction) may a member with no measured pair read as local
+    0 ms. A `host:<id>` vantage never gets a fabricated 0 ms for another host:
+    unmeasured there stays None (explicit uncertainty)."""
     name = region_name.lower()
     links: List[float] = []
     for host_id, host in (view.get("hosts") or {}).items():
@@ -178,10 +186,10 @@ def _region_median_distance(view: dict, region_name: str, node_host: Optional[st
         if isinstance(ms, (int, float)):
             links.append(float(ms))
     if not links:
-        # A node on the region's OWN host is in the region: nothing needs
-        # measuring to know that. (Only when the region has no measured pair.)
         own = (view.get("hosts") or {}).get(node_host) or {}
-        return 0.0 if node_host and _host_region(own) == name else None
+        if local_if_member and node_host and _host_region(own) == name:
+            return 0.0
+        return None
     return statistics.median(links)
 
 
@@ -192,6 +200,8 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
     * `direct` — the fleet broker's own `probe_ms`. Honest but single-vantage.
     * `host:<id>` — that host's own measured link row; when that pair has no
       row, the median of that host's region links (never another region's).
+      `0.0` for `host:<id>` is returned ONLY for the asking host itself; a `region:<r>`
+      vantage treats a target physically in region `r` as region-local.
       Zero to itself: a node on the asking host is local.
     * `relay:<id>` — the relay's own measured distance to the node's host, when
       the relay reports one.
@@ -227,7 +237,7 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
         ms = (row.get("links") or {}).get(node_host)
         return float(ms) if isinstance(ms, (int, float)) else None
     if scope == "region":
-        return _region_median_distance(view, name, node_host)
+        return _region_median_distance(view, name, node_host, local_if_member=True)
     return None
 
 def _serving_units(node: dict, kind: str) -> List[dict]:
