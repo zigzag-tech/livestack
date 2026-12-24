@@ -117,7 +117,10 @@ class FakeNode:
     async def _start(self, handler):
         return await serve(handler, "127.0.0.1", 0)
 
-    def row(self, streaming="native", in_flight=0, resident=True):
+    def row(self, streaming="native", in_flight=0, resident=True, first_speaker=False):
+        if first_speaker:
+            return {**self.row(streaming, in_flight, resident), "kinds": ["polyasr_first_speaker"],
+                    "units": [{"kind": "asr_first_speaker", "resident": resident}]}
         return {"peer": f"http://127.0.0.1:{self.port}/livestack", "state": "fresh", "ready": True,
                 "kinds": ["polyasr"], "region": "na", "detail": "x", "load": {"in_flight": in_flight},
                 "inventory": {"asr": {"streaming": streaming}},
@@ -595,3 +598,52 @@ def test_a_lost_fleet_source_falls_back_to_the_next_and_says_so(router, monkeypa
     views["http://fallback.invalid:8801"] = None
     assert router._active_view() == (None, None)
     assert '"no_fleet_view"' in capfd.readouterr().out
+
+
+FIRST_SPEAKER = {"first_speaker": True}
+
+
+def test_a_first_speaker_engine_is_never_offered_unless_the_router_names_it(world):
+    url, (special, plain) = world(("ok", FIRST_SPEAKER), ("ok", {"in_flight": 5}))
+    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+    assert (special.starts, plain.starts) == (0, 1)
+    url, _ = world(("ok", FIRST_SPEAKER))
+    assert Loop().run(_dictate(url))[0]["type"] == "error"
+
+
+def test_the_dictation_door_prefers_the_first_speaker_engine(world, router, monkeypatch):
+    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
+    url, (plain, special) = world(("ok", {}), ("ok", {"in_flight": 1, **FIRST_SPEAKER}))
+    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+    assert (plain.starts, special.starts) == (0, 1)
+
+
+def test_the_dictation_door_falls_back_to_an_ordinary_engine(world, router, monkeypatch):
+    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
+    # refused: the audio is replayed on the ordinary engine
+    url, (special, plain) = world(("busy", FIRST_SPEAKER), ("ok", {}))
+    assert "partial" in [m["type"] for m in Loop().run(_dictate(url))]
+    assert (special.starts, plain.starts) == (1, 1)
+    # none in the fleet at all
+    url, (plain,) = world(("ok", {}))
+    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+
+
+@pytest.mark.parametrize("path,first", [("audio/transcriptions", "special"), ("align", "plain")])
+def test_batch_dictation_takes_the_same_door_and_alignment_does_not(world, router, monkeypatch, path, first):
+    import httpx
+    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
+    url, (special, plain) = world(("ok", FIRST_SPEAKER), ("ok", {}))
+    sent = []
+
+    async def send_routed(first, **kw):
+        sent.append(first[0])
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(router.fr, "send_routed", send_routed)
+    try:
+        httpx.post(url.replace("ws://", "http://").replace("/ws/transcribe", f"/v1/{path}"),
+                   files={"file": ("a.wav", b"x")}, timeout=5)
+    except httpx.HTTPError:
+        pass
+    want = special if first == "special" else plain
+    assert sent == [f"http://127.0.0.1:{want.port}"]

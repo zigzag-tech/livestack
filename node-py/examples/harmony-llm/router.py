@@ -594,8 +594,7 @@ async def audio_warm(request: Request):
     view = _view()
     chosen: list = []
     for _ in range(PREWARM_TARGETS):
-        target, _rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
-                                 regions=regions, exclude=chosen)
+        target, _rec = _choose_dictation(view, regions=regions, exclude=chosen)
         if not target:
             break
         chosen.append(target)
@@ -715,6 +714,25 @@ async def proxy(path: str, request: Request):
 # the audio with its start and end, POST /v1/align, served by every polyasr backend):
 # a caller that needs word timings states it by the endpoint, as transcription does.
 SPEECH_PATHS = {"audio/transcriptions": "polyasr", "align": "polyasr"}
+# Node kinds tried before the ordinary `polyasr` for dictation (/ws/transcribe and
+# audio/transcriptions), in order. `polyasr_first_speaker` writes only the person who
+# speaks first: right for one person dictating, wrong for a meeting, so it is an own node
+# kind nothing else can match, and only a router whose callers are all dictation (the
+# Benchday relay door) names it. Empty = off. An ordinary engine is always the fallback.
+DICTATION_KINDS_FIRST = [k.strip() for k in os.environ.get("HARMONY_ROUTER_DICTATION_KINDS_FIRST", "").split(",")
+                         if k.strip()]
+
+
+def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
+    """fr.choose for one dictation: the preferred node kinds, then `polyasr`."""
+    for kind in [*DICTATION_KINDS_FIRST, "polyasr"]:
+        target, rec = fr.choose(view, None, WS_DEFAULT_PREFER if prefer is None else prefer, SELF_BASE,
+                                kind=kind, exclude=exclude, **kw)
+        if target:
+            break
+    return target, rec
+
+
 # Optional operator override of the placement attempt policy for speech (the
 # policy itself comes from the ranker, clamped: placement.clamp_attempt_policy).
 SPEECH_ATTEMPTS = int(os.environ.get("HARMONY_ROUTER_SPEECH_ATTEMPTS", "0"))
@@ -842,8 +860,15 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     view = _request_view(kind, body, path)
     tokens = _expected_tokens(body, path)
     queue_limit = _explicit_wait(kind, body)
-    target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                            expected_tokens=tokens, regions=regions, max_wait_s=queue_limit)
+
+    def choose(exclude=()):
+        if path == "audio/transcriptions":
+            return _choose_dictation(view, exclude, prefer, expected_tokens=tokens, regions=regions,
+                                     max_wait_s=queue_limit)
+        return fr.choose(view, requirement, prefer, SELF_BASE, kind=kind, expected_tokens=tokens,
+                         regions=regions, exclude=exclude, max_wait_s=queue_limit)
+
+    target, rec = choose()
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     if not target:
         raise HTTPException(status_code=503,
@@ -855,9 +880,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     speech = path in SPEECH_PATHS
 
     def rechoose(tried):
-        tgt, r = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                           expected_tokens=tokens, regions=regions, exclude=tried,
-                           max_wait_s=queue_limit)
+        tgt, r = choose(tried)
         return tgt, (r.get("expect") or "cold")
 
     # Caller headers travel as they came: credentials and owner assertions are the
@@ -1092,8 +1115,7 @@ def _choose_speech_target(view: dict, regions, session_id, tried: list):
     if not tried and session_blocked:
         candidates.append(list(tried))
     for ex in candidates:
-        target, rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
-                                regions=regions, exclude=ex)
+        target, rec = _choose_dictation(view, regions=regions, exclude=ex)
         if target:
             return target, rec
     return None, rec
@@ -1203,7 +1225,7 @@ def _target_cold(view: dict, target: str) -> bool:
             peer = str(node.get("peer") or "")
             if (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/") != target.rstrip("/"):
                 continue
-            asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") == "asr"]
+            asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")]
             return bool(asr) and not any(u.get("resident") for u in asr)
     return False
 

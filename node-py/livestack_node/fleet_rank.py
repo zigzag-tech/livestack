@@ -63,7 +63,7 @@ DEFAULT_TTL_S = 60.0
 _BAND_ORDER = {"<50": 0, "<200": 1, "<600": 2, ">=600": 3, "unknown": 4}
 # Kinds whose model loads in seconds, so a near load beats a warm copy an ocean away
 # (see "SPEECH DOES NOT CROSS AN OCEAN" in `rank`).
-_SPEECH_KINDS = {"asr", "polyasr"}
+_SPEECH_KINDS = {"asr", "polyasr", "polyasr_first_speaker"}
 # Text-to-speech engines serve one request at a time, so their `in_flight` IS a queue.
 _TTS_KINDS = {"polytts", "qwen", "voxcpm", "cosyvoice", "dots"}
 TTS_DEEP_QUEUE = 4

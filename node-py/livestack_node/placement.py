@@ -97,7 +97,7 @@ def eligible_ids(problem: dict) -> List[str]:
 
 def default_attempt_policy(kind: str) -> dict:
     # Speech is a person waiting: a few cheap round trips, then say why.
-    n = 3 if kind in ("polyasr", "polytts", "asr", "tts") else 2
+    n = 3 if kind in ("polyasr", "polyasr_first_speaker", "polytts", "asr", "tts") else 2
     return {"max_attempts": n, "per_attempt_timeout_s": None,
             "retry_after": {"min_s": RETRY_AFTER_MIN_S, "max_s": RETRY_AFTER_MAX_S}}
 
