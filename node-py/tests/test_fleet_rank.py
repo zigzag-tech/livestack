@@ -627,7 +627,7 @@ def test_a_near_warm_copy_still_beats_a_nearer_cold_one_for_speech():
 
 def _voice(peer, in_flight, resident, probe_ms, kind="voxcpm"):
     n = _node(peer, probe_ms=probe_ms, kinds=(kind,), load={"in_flight": in_flight, "in_flight_source": "server"})
-    n["units"] = [{"kind": kind, "resident": resident}]
+    n["units"] = [{"kind": kind, "resident": resident, "attributes": {"class": "speech"}}]
     return n
 
 
