@@ -307,6 +307,8 @@ def build_app(broker: HostBroker):
     from fastapi.responses import HTMLResponse, JSONResponse
 
     from .ui import page as ui_page
+    from .observer_startup import StartupInventory
+    startup_inventory = StartupInventory(observer=getattr(broker, "dispatch", None) is False)
     app = FastAPI(title="Livestack Harmony broker")
     # One journal line per mutating request and per auth refusal, with source
     # address and principal name — the evidence the R.3 inventory gate reads
@@ -1813,6 +1815,7 @@ def build_app(broker: HostBroker):
         what it cannot reach can only report health, which is not what anyone
         opens it to find out.
         """
+        checking_startup = startup_inventory.pending
         if not broker.ensure_first_inventory():
             raise HTTPException(status_code=503, detail="fleet_inventory_pending")
         view = broker.fleet_view()
@@ -1856,6 +1859,13 @@ def build_app(broker: HostBroker):
             # missing native module, a record stream dropping or unavailable.
             view["policy"] = runtime.status()
             view["degraded"] = list(view["policy"]["degraded"])
+        if checking_startup:
+            missing = startup_inventory.inspect(view)
+            if missing:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"reason": "fleet_registration_pending", "missing_classes": missing},
+                    headers={"Retry-After": "1"})
         return view
 
     @app.get("/fleet/rank")
