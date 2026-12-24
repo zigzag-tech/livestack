@@ -960,7 +960,13 @@ WS_DEFAULT_PREFER: list = []
 # only bounds an endless warming stream.
 SPEECH_COLD_ADMISSION_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_COLD_ADMISSION_TIMEOUT_S", "45"))
 SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
-SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "5"))
+# With partials already shown the client's own coverage deadline is 20s: allow slow
+# seals up to 12s. With NO partial seen the client gives up at 5s, so bail at 4s first.
+SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "12"))
+SPEECH_NO_PARTIAL_STOP_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", "4"))
+# Upper bound on non-warming time after attach with audio sent and still no partial,
+# even if ack/decodedSeq advances (prevents silent decode backlog from stalling forever).
+SPEECH_NO_PARTIAL_MAX_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_MAX_S", "15"))
 # Per-placement broker admission budget forwarded to the process-node facade.
 SPEECH_ADMIT_WAIT_S = os.environ.get("HARMONY_SPEECH_ADMIT_WAIT_S", "6").strip()
 # Cross-socket failed-target memory (local router + explicit peer speech routers).
@@ -1329,6 +1335,8 @@ async def ws_transcribe(ws: WebSocket):
                 t_up = asyncio.create_task(up.recv())
                 attempt_t0 = time.time()
                 last_signal_at = time.time()
+                last_warming_at = 0.0
+                last_started_at = 0.0
                 max_decoded = -1
                 audio_frames_up = sum(1 for m in sent if m.get("bytes") is not None)
                 stop_sent_at = time.time() if _has_stop_frame(sent) else None
@@ -1400,6 +1408,10 @@ async def ws_transcribe(ws: WebSocket):
                         if typ == "partial":
                             got_partial = True
                             last_signal_at = now_u
+                        elif typ == "warming":
+                            last_warming_at = now_u
+                        elif typ in ("started", "resumed"):
+                            last_started_at = now_u
                         if not committed and typ == "error":
                             try:
                                 refused = json.loads(msg).get("error") or "error"
@@ -1432,7 +1444,7 @@ async def ws_transcribe(ws: WebSocket):
                             # window must move) but only ever forward a higher one, so acks
                             # stay monotonic when a re-placed node acks the replay again.
                             try:
-                                d_ack = json.loads(clean)
+                                d_ack = json.loads(msg)
                                 seq = int(d_ack.get("ackSeq"))
                             except Exception:
                                 seq, d_ack = None, {}
@@ -1454,7 +1466,9 @@ async def ws_transcribe(ws: WebSocket):
                         t_up = asyncio.create_task(up.recv())
                     if refused is None and not got_final:
                         now_u = time.time()
-                        if stop_sent_at is not None and now_u - stop_sent_at > SPEECH_STOP_FINAL_TIMEOUT_S:
+                        stop_budget = (SPEECH_STOP_FINAL_TIMEOUT_S if got_partial
+                                       else min(SPEECH_STOP_FINAL_TIMEOUT_S, SPEECH_NO_PARTIAL_STOP_TIMEOUT_S))
+                        if stop_sent_at is not None and now_u - stop_sent_at > stop_budget:
                             report_target_failure(target, session_id)
                             if not committed and replayable and (max_attempts is None or n < max_attempts):
                                 refused = "upstream_final_timeout"
@@ -1472,11 +1486,16 @@ async def ws_transcribe(ws: WebSocket):
                                 pass
                             return
                         if not got_partial:
+                            warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
                             cold_ceiling = now_u - attempt_t0 > SPEECH_COLD_ADMISSION_TIMEOUT_S
                             idle_stall = (audio_frames_up > 0
                                           and now_u - last_signal_at > SPEECH_PRE_PARTIAL_TIMEOUT_S)
-                            if cold_ceiling or idle_stall:
-                                stall_cause = ("upstream_cold_admission_timeout" if cold_ceiling else "upstream_partial_stall")
+                            no_partial_cap = (audio_frames_up > 0 and not warming_active
+                                              and now_u - (last_started_at or attempt_t0) > SPEECH_NO_PARTIAL_MAX_S)
+                            if cold_ceiling or idle_stall or no_partial_cap:
+                                stall_cause = ("upstream_cold_admission_timeout" if cold_ceiling
+                                               else "upstream_no_partial_cap" if no_partial_cap
+                                               else "upstream_partial_stall")
                                 report_target_failure(target, session_id)
                                 refused = stall_cause
                                 break
