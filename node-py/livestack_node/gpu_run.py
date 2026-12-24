@@ -81,15 +81,20 @@ def attempt(choice, broker, **job):
     unit = 'harmony-gpu-' + uuid.uuid4().hex[:12]
     marker = 'harmony-gpu-started-' + unit
     address = _address(choice, broker)
-    child = subprocess.Popen(_argv(address, remote_script(choice, unit, marker=marker, **job)),
-                             stderr=subprocess.PIPE, start_new_session=True)
+    return supervise(_argv(address, remote_script(choice, unit, marker=marker, **job)), marker,
+                     _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'))
+
+
+def supervise(argv, marker, stop_argv, stdin=None):
+    """(started, status) of a remote unit: `marker` on its stderr means the job itself began; a signal here runs
+    `stop_argv`."""
+    child = subprocess.Popen(argv, stdin=stdin, stderr=subprocess.PIPE, start_new_session=True)
     stopping = []
 
     def stop(number, _frame):
         if not stopping:
             stopping.append(number)
-            subprocess.Popen(_argv(address, 'XDG_RUNTIME_DIR=/run/user/$(id -u) '
-                                            f'systemctl --user stop {unit}'), start_new_session=True)
+            subprocess.Popen(stop_argv, start_new_session=True)
 
     old = {s: signal.signal(s, stop) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     started = False

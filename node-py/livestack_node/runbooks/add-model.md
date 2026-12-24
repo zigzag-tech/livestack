@@ -21,6 +21,9 @@ routing) Harmony already does.
 | Your own GPU program (training, an experiment), not a served model | `python -m livestack_node.gpu_run` with the need; Harmony picks the card | nothing to declare (HARMONY.md, "Raw GPU time, asked for by need") |
 | A CPU job (build, test, render, batch work), not a resident model | **D. Workload handler** | a handler on the workload authority's workers (benchday `docs/harmony-worker-enrolment.md`) |
 
+A one-off program of your own is none of these: `gpu_run` (needs a GPU) and `host_run` (RAM and cores only) place it by need
+(livestack `HARMONY.md`).
+
 If more than one fits, prefer the higher row: it means less code and fewer moving parts.
 
 ## 2. Look before you write

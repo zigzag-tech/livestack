@@ -3035,6 +3035,22 @@ Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 
 from the model answering every Benchday classifier call; no other card was considered.
 `exclusive_run --device-id` (below) remains the mechanism, not the interface.
 
+## Host RAM and cores, asked for by need (2026-12-25)
+
+A heavy program with no GPU in it (a build, a bake, a type check) states its need the same way:
+
+    python -m livestack_node.host_run --owner <who> --ram-gib 24 --cpus 8 --path '~/repo' \
+        --max-seconds 7200 --workdir '~/repo' -- <command>
+
+`--plan` prints the ranking. The hosts are those in `/etc/livestack/fleet-brokers`; the ones that fit are tried
+emptiest first. On the host the need is an `attempt` entry in the RAM ledger, so model loads and workload attempts
+leave that room alone, and it is the program's own ceiling (`MemoryMax`, no swap, `CPUQuota`). Cores count as free only
+if neither the load nor another host run's claim uses them. Losing the connection stops the program. `host_run` sends
+its holder (`host_hold.py`) along, so a host needs no new release, only a broker with `/harmony/gpu/facts`.
+
+Why: on 2026-12-25 six film builds and three type checks ran on the box they were typed on, zz-tower2, and swapped it
+until Benchday was unreachable, while zz-leaky had 90 GB and 30 cores idle and there was no way to ask for them.
+
 ## Exclusive runs (ported from the zz-tower0 broker build, 2026-12-02)
 
 `python -m livestack_node.exclusive_run --device-id <card> --owner <who> -- <command>` takes

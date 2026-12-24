@@ -24,8 +24,8 @@ _TEXT = ("os", "arch")
 NEED_KEYS = frozenset(_NUMBERS + _TEXT + ("paths",))
 
 
-def validate(need) -> dict:
-    """The need, checked. Unknown keys are refused: a misspelt requirement must not be ignored."""
+def validate(need, gpu: bool = True) -> dict:
+    """The need, checked; `gpu=False` is `host_run`'s, which names no VRAM. Unknown keys are refused: a misspelt requirement must not be ignored."""
     if not isinstance(need, Mapping) or set(need) - NEED_KEYS:
         raise ValueError(f"need takes only {', '.join(sorted(NEED_KEYS))}")
     out = {"os": "linux"}
@@ -36,7 +36,9 @@ def validate(need) -> dict:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 1e6:
             raise ValueError(f"{key} must be a positive number")
         out[key] = float(value)
-    if "vram_gib" not in out:
+    if not gpu and "vram_gib" in out:
+        raise ValueError("a host run takes no vram_gib: use gpu_run")
+    if gpu and "vram_gib" not in out:
         raise ValueError("vram_gib is required")
     for key in _TEXT:
         if need.get(key) is not None:
