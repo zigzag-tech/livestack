@@ -60,6 +60,7 @@ from selection import unit_inventory as _unit_inventory  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_nodes,  # noqa: E402
                          fetch_fleets as _fetch_fleets, pick as _pick_embed,
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
+from service_history import ServiceHistory   # noqa: E402
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
 from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
 from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _as_seen_by   # noqa: E402
@@ -1046,6 +1047,7 @@ app.add_middleware(_CountRequests)
 # Per-unit admission queues (design §4a): at most `max_concurrent` in flight,
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues()
+_SERVICE_HISTORY = ServiceHistory()
 
 
 from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
@@ -1190,8 +1192,11 @@ async def _queue_admit(name, body, ctx, request=None):
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
             budget = max(0.0, budget - broker_ms / 1000)
         queued_at = time.monotonic()
+        price = _SERVICE_HISTORY.quote(name, body if ctx.get("path") == "chat/completions" else None,
+                                       _service_estimate(name, body))
+        ctx["service_price"] = price
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
-                                            service_s=_service_estimate(name, body), urgency=urgency)
+                                            service_s=price["seconds"], urgency=urgency)
         slot = await _while_connected(request, acquisition, _discard_slot)
     except _CallerGone as e:
         ctx["unit"] = name
@@ -1313,12 +1318,13 @@ async def route_explain(request: Request):
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
         offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency)
+        price = _SERVICE_HISTORY.quote(n, body, _service_estimate(n, body))
         local.append({"unit": n,
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
                       "speed": SPEED.summary(n), "preferences": receipt,
                       "queue_offer": {**offer,
-                                      "request_service_s": _service_estimate(n, body),
+                                      "request_service_s": price["seconds"], "service_price": price,
                                       "caller_max_wait_s": budget,
                                       "within_wait_budget": offer["estimated_wait_s"] <= budget}})
     out = {"node": SELF_BASE, "host": HOST_ID, "hardware": _HARDWARE,
@@ -2057,6 +2063,7 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
                       in_flight=ctx.get("in_flight") or 1)
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
+        service_price=ctx.get("service_price"),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
@@ -3521,6 +3528,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 out = stamper.flush()
                 if out:
                     yield out
+            # Only a complete, local reply can teach the queue. This point is
+            # never reached if the stream was cut or its reader went away.
+            slot, price = ctx.get("queue_slot"), ctx.get("service_price")
+            if (slot is not None and price and price["limit"] is not None and
+                    resp.status_code == 200 and not fleet_target and not elsewhere):
+                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started)
         finally:
             await resp.aclose()
             await client.aclose()

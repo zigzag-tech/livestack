@@ -104,11 +104,13 @@ def test_legacy_listener_cannot_be_idle_with_an_accepted_connection():
         assert not sr.local_clients(base)
 
 
-@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("disconnect, streaming", [(False, True), (True, True), (True, False)])
 def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
-        disconnect, srv, node, tmp_path, monkeypatch):
+        disconnect, streaming, srv, node, tmp_path, monkeypatch):
     _local(srv, node, tmp_path, monkeypatch)
     name = "llm_title"
+    history = srv.ServiceHistory()
+    monkeypatch.setattr(srv, "_SERVICE_HISTORY", history)
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {name}))
     monkeypatch.setattr(srv, "_vllm_up", lambda *a, **kw: True)
     monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 1)
@@ -138,7 +140,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
             async with httpx.AsyncClient(timeout=8) as client:
                 async with client.stream("POST", base + "/v1/chat/completions",
                                          headers={"x-harmony-routed": "test;expect=warm;v=1"},
-                                         json={"model": "require:class=llm", "stream": True,
+                                         json={"model": "require:class=llm", "stream": streaming, "max_tokens": 200,
                                                "messages": [{"role": "user", "content": "check"}]}) as r:
                     assert r.status_code == 200
                     chunks = r.aiter_raw()
@@ -153,6 +155,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                 await _until(lambda: not srv._requests_open(), "open request counter leaked")
                 assert srv._busy() == 0
                 assert srv._QUEUES.status(name, 1)["in_flight"] == 0
+                assert history.quote(name, {"max_tokens": 200}, 50)["samples"] == 0
                 assert await asyncio.to_thread(sr.activity, base) == []
 
     asyncio.run(exercise())

@@ -485,6 +485,54 @@ def upstream(srv, monkeypatch):
     httpd.shutdown()
 
 
+def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatch):
+    """Actual proxy, local explanation, engine requests and persisted records."""
+    from fastapi.testclient import TestClient
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
+    srv.SPEED.observe(name, 4, 0)
+    monkeypatch.setattr(_Sleepy, "delay", 0.01)
+    body = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 200}
+
+    with TestClient(srv.app) as client:
+        def offer(request):
+            result = client.post("/harmony/route", json=request)
+            assert result.status_code == 200, result.text
+            return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
+
+        for _ in range(12):
+            response = client.post("/v1/chat/completions", json=body)
+            assert response.status_code == 200, response.text
+        corrected = offer(body)
+        assert 0 < corrected["request_service_s"] < 5
+        assert corrected["service_price"]["source"] == "short_duration"
+        assert corrected["service_price"]["samples"] == 12
+        assert corrected["service_price"]["decode_s"] == 50
+        # Reading the offer must not count as another observation.
+        assert offer(body)["service_price"] == corrected["service_price"]
+        assert offer(dict(body, max_tokens=201))["request_service_s"] == 50.25
+        assert offer(dict(body, stream=True))["request_service_s"] == 50
+
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        assert len(_Sleepy.seen) == 13
+        assert all(x["max_tokens"] == 200 and "service_price" not in x for x in _Sleepy.seen)
+        srv.DEMAND.flush()
+        row = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+        assert row["service_price"] == corrected["service_price"]
+        assert row["service_price"]["seconds"] == corrected["request_service_s"]
+        assert row["queue_ms"] is not None
+        held = srv._QUEUES.acquire(name, 1, service_s=1)
+        try:
+            refused = client.post("/v1/chat/completions", json=dict(body, harmony_max_wait_s=0))
+            assert refused.status_code == 429
+            assert len(_Sleepy.seen) == 13
+            assert offer(body)["service_price"]["samples"] == 13
+        finally:
+            held.release()
+
+
 def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
     from fastapi.testclient import TestClient
     results, told = {}, []
