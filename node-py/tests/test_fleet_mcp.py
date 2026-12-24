@@ -220,7 +220,7 @@ def test_plan_for_resource_shaped_gpu_via_both_surfaces(client, monkeypatch, sha
     else:
         assert card["capacity_bytes"] == 24 * GIB
         assert card["free_bytes"] == (0 if shape == "full" else 23 * GIB)
-        assert row["verdict"] == ("unknown" if shape == "full" else "fits_now")
+        assert row["verdict"] == "insufficient_room"
 
 
 @pytest.mark.parametrize("case", [
@@ -231,7 +231,9 @@ def test_plan_for_resource_shaped_gpu_via_both_surfaces(client, monkeypatch, sha
 def test_plan_eviction_requires_measured_room(client, monkeypatch, case):
     # Replay the observed device sizes through both public interfaces. Synthetic
     # duplicates and byte boundaries cannot be produced deterministically by a live GPU.
-    amount = {"small": 1.5, "spanning": 40.9, "duplicate": 10, "other_card": 10}.get(case, 18)
+    # For the exact case, 4.5 free plus 17 reclaimed covers the 21.5 GiB unit.
+    # Reclaim the default decimal reserve as well.
+    amount = {"small": 1.5, "spanning": 40.9, "duplicate": 10, "other_card": 10}.get(case, 17 + 2_000_000_000 / GIB)
     unit = dict(_unit("resident", amount, {"class": "embed"}, True), busy=case == "busy",
                 loading=case == "loading", priority=130)
     if case == "no_state":
@@ -274,6 +276,47 @@ def test_plan_eviction_requires_measured_room(client, monkeypatch, case):
         assert not report["ok"]
         if case == "small":
             assert "1.5 GiB" in row["why"] and "4.5 GiB" in row["why"]
+
+
+@pytest.mark.parametrize("size,free,verdict", [
+    (int(21.5 * GIB), 23859 * (1 << 20), "insufficient_room"),
+    (int(21.25 * GIB), 23859 * (1 << 20), "fits_now"),
+    (20 * GIB, 20 * GIB + 2_000_000_000, "fits_now"),
+    (20 * GIB, 20 * GIB + 1_999_999_999, "insufficient_room"),
+    (GIB // 2, GIB, "fits_now"),
+    (GIB // 2, GIB - 1, "insufficient_room"),
+])
+def test_declared_room_matches_host_plan(client, monkeypatch, size, free, verdict):
+    # A one-byte boundary cannot be held steady on live hardware. Run both
+    # endpoints against the same reading as an isolated, non-dispatching host.
+    from livestack_node.hostbroker import HostBroker
+    from livestack_node.planner import Device, Unit, WorldState, _World
+
+    host = HostBroker(dispatch=False)
+    device = Device("tower/gpu0", "tower", {"vram_bytes": 24 * GIB},
+                    reserved={"vram_bytes": host.default_capacity["reserved"]})
+    proposal = Unit("trial", {"vram_bytes": size})
+    state = WorldState((device,), {proposal.kind: proposal},
+                       measured_free={device.id: {"vram_bytes": free}})
+    plan = _World(state)
+    initial = plan.free(device.id, proposal)["vram_bytes"]
+    node = _node("http://t:8123/livestack", device.id, [_unit("speech", 8, {"class": "asr"})],
+                 free=free / GIB)
+    monkeypatch.setitem(VIEW["hosts"], "tower", {"nodes": [node]})
+    before = json.dumps(VIEW, sort_keys=True)
+    body = {"kind": proposal.kind, "host": "tower", "device_id": device.id,
+            "attributes": {"class": "llm"}, "footprint": proposal.footprint}
+    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": body})
+    report = client.post("/fleet/units/plan", json=body).json()
+    assert json.loads(rpc["result"]["content"][0]["text"]) == report
+    row, = report["fit"]
+    assert (row["verdict"] == "fits_now") == (size <= initial)
+    assert row["verdict"] == verdict
+    assert report["ok"] == (size <= initial)
+    if not report["ok"]:
+        assert "deploy" not in report["next"]
+    assert row["assumed_reserve_bytes"] == free - initial
+    assert json.dumps(VIEW, sort_keys=True) == before
 
 
 def test_plan_schema_exposes_unit_priority(client):

@@ -73,6 +73,8 @@ def _magnitude(r: Res) -> float:
 # and together swap the host. Routing is a fixed set: every dimension not named
 # here is device-scoped (harmony-engine-units design §3).
 HOST_DIMS = frozenset({"ram_bytes"})
+# Decimal GB, matching host configuration. A declared load needs activation room.
+DEFAULT_DEVICE_RESERVE_BYTES = 2_000_000_000
 
 
 def _device_dims(r: Res) -> Dict[str, float]:

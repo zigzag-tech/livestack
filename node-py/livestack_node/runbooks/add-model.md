@@ -45,6 +45,13 @@ estimate. An exclusive claim needs every resident to leave. Wait for active work
 when the report shows pressure. The host checks leases, host memory, recent use
 and other live constraints at admission. A fit estimate reserves no capacity.
 
+The plan reports measured free GiB before the reserve. Each measured row
+also gives `assumed_reserve_bytes`. A proposed GPU load uses the host default
+of 2,000,000,000 bytes, capped at the proposed bytes on an empty device.
+With residents the estimate conservatively allows the full reserve. A host
+can override it. Check its actual capacity before loading. Compare exact
+bytes when a proposal is close to the limit.
+
 Choosing attributes:
 
 - **Reuse names that exist** (`class`, `family`, `params_b`, `context_len`,

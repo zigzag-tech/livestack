@@ -34,14 +34,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from types import SimpleNamespace
 
-from .planner import _SPECIALIST_ONLY_ATTRS, _specialist_only
+from .planner import DEFAULT_DEVICE_RESERVE_BYTES, _SPECIALIST_ONLY_ATTRS, _specialist_only
 from .requirements import attrs_meet, split_key
 
 RUNBOOK_DIR = Path(__file__).parent / "runbooks"
 GIB = 1024 ** 3
-# Kept free on a card when judging "fits": CUDA context, allocator slack, and the
-# activation peak a declared footprint underestimates. A guess, stated as one.
-DEVICE_SLACK_BYTES = 1 * GIB
 # The router (localhost ingress) forwards only these paths; anything else needs
 # its own ingress, or the router taught a new path.
 ROUTED_CLASSES = {"llm": "chat/completions, completions", "embed": "embeddings"}
@@ -205,20 +202,21 @@ def match(view: Mapping, need: Any, *, extra_unit: Optional[dict] = None) -> dic
 # --------------------------------------------------------------------------- a proposed unit
 
 def _eviction_advice(residents: List[dict], cap: int, free: int, vram: int,
-                     priority: int, exclusive: bool) -> tuple:
+                     priority: int, exclusive: bool, reserve: int) -> tuple:
     """An upper bound on plausible single-card victims. Only the host can grant a load."""
     by_kind: Dict[str, List[dict]] = {}
     for u in residents:
         by_kind.setdefault(u["kind"], []).append(u)
     pins = [min(u["vram_bytes"] for u in group) for group in by_kind.values()
             if any(u["residency"] == 0 for u in group)]
-    required = vram + DEVICE_SLACK_BYTES
+    required = vram + reserve
     if pins and (exclusive or required > cap - sum(pins)):
         return "blocked_by_pins", "HARD_PIN units on this card leave too little room", []
     if free >= required and not (exclusive and residents):
-        return "fits_now", f"{(free - vram) / GIB:.1f} GiB left beside today's residents", []
+        return "fits_now", f"{(free - required) / GIB:.1f} GiB left after the assumed reserve", []
     if not by_kind:
-        return "unknown", "too little free memory and no resident unit to evict", []
+        return ("insufficient_room",
+                f"{free} bytes free, {required} required including reserve, no local victim", [])
 
     # A host can expose a resident via several peers. Do not sum reports of the
     # same load or treat a pooled footprint larger than this card as local room.
@@ -315,19 +313,25 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
             continue
         resident = [u for u in tenants if u["resident"]]
         victims: List[dict] = []
-        if vram > cap - DEVICE_SLACK_BYTES:
-            verdict, why = "never_fits", f"needs {vram / GIB:.1f} GiB, card has {cap / GIB:.1f} GiB"
+        # The view reports physical bytes. Declarations still owe the host
+        # reserve. _World.reserve caps it at declared demand on an empty card.
+        # Peers do not report each resident's effective reserve or overrides.
+        alone = min(DEFAULT_DEVICE_RESERVE_BYTES, max(vram, 0))
+        reserve = DEFAULT_DEVICE_RESERVE_BYTES if resident and vram > 0 else alone
+        if vram + alone > cap:
+            verdict, why = "never_fits", f"needs {vram + alone} bytes including reserve, card has {cap}"
         elif free is None or free > cap:
             verdict, why = "unknown", "node reports no usable free memory measurement"
         else:
             verdict, why, victims = _eviction_advice(resident, cap, free, vram, priority,
-                                                      bool(proposal.get("exclusive_device")))
+                                                      bool(proposal.get("exclusive_device")), reserve)
         for u in victims:
             if not any(o["kind"] == u["kind"] and o["resident"] and o["device_id"] != dev for o in units):
                 warnings.append(f"loading on {dev} evicts the fleet's ONLY resident `{u['kind']}`: its "
                                 "callers cold-load or wait while yours runs. Prefer another card, or agree "
                                 "it with the unit's owner.")
         row = {"device_id": dev, "capacity_gib": round(cap / GIB, 1),
+               "assumed_reserve_bytes": reserve,
                "free_gib": None if free is None else round(free / GIB, 1),
                "tenants": [{"kind": u["kind"], "vram_gib": round(u["vram_bytes"] / GIB, 1),
                             "resident": u["resident"], "residency": u["residency"]} for u in tenants],
@@ -371,8 +375,9 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
                             f"also be able to land on `{kind}`. If it should not answer that demand, declare a "
                             "specialist-only attribute (planner._SPECIALIST_ONLY_ATTRS) and have callers require it.")
     return {"ok": not errors, "errors": errors, "warnings": warnings, "fit": fit, "callers": callers,
-            "next": "Write the unit into the host's tracked config, deploy at idle, then verify with "
-                    "`match_need` and one real request (runbook steps 5-7)."}
+            "next": ("Resolve the reported errors and plan again." if errors else
+                     "Write the unit into the host's tracked config, deploy at idle, then verify with "
+                     "`match_need` and one real request (runbook steps 5-7).")}
 
 
 # --------------------------------------------------------------------------- runbooks
