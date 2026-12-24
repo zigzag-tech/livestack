@@ -166,13 +166,33 @@ def _load_tier(load: Optional[Dict[str, Any]]) -> int:
     return 1 if isinstance(n, (int, float)) and n >= BUSY_IN_FLIGHT else 0
 
 
+def _region_median_distance(view: dict, region_name: str, node_host: Optional[str]) -> Optional[float]:
+    """Median measured link ms from hosts in `region_name` to `node_host`, or None."""
+    name = region_name.lower()
+    links: List[float] = []
+    for host_id, host in (view.get("hosts") or {}).items():
+        host = host or {}
+        if _host_region(host) != name:
+            continue
+        ms = (host.get("links") or {}).get(node_host)
+        if isinstance(ms, (int, float)):
+            links.append(float(ms))
+    if not links:
+        # A node on the region's OWN host is in the region: nothing needs
+        # measuring to know that. (Only when the region has no measured pair.)
+        own = (view.get("hosts") or {}).get(node_host) or {}
+        return 0.0 if node_host and _host_region(own) == name else None
+    return statistics.median(links)
+
+
 def distance_to(view: dict, node_host: Optional[str], node_row: dict,
                 vantage: str) -> Optional[float]:
     """Measured distance from `vantage` to this node, or None for no opinion.
 
     * `direct` — the fleet broker's own `probe_ms`. Honest but single-vantage.
-    * `host:<id>` — that host's own measured link row. Zero to itself: a node on
-      the asking host is local, and no probe is needed to know that.
+    * `host:<id>` — that host's own measured link row; when that pair has no
+      row, the median of that host's region links (never another region's).
+      Zero to itself: a node on the asking host is local.
     * `relay:<id>` — the relay's own measured distance to the node's host, when
       the relay reports one.
     * `region:<r>` — the MEDIAN of the measured link rows of the hosts in
@@ -183,7 +203,8 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
       Unmeasured pairs contribute nothing; no row at all means no opinion.
 
     None means UNMEASURED, which sorts last. It never becomes a default: a
-    default distance is a guess wearing a measurement's clothes.
+    default distance is a guess wearing a measurement's clothes. None of these
+    vantages is a region eligibility filter: `allow_regions` is separate.
     """
     if vantage in ("direct", "", None):
         ms = node_row.get("probe_ms")
@@ -196,33 +217,18 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
             return 0.0
         row = (view.get("hosts", {}).get(name, {}) or {}).get("links") or {}
         ms = row.get(node_host)
-        return float(ms) if isinstance(ms, (int, float)) else None
+        if isinstance(ms, (int, float)):
+            return float(ms)
+        own_host = (view.get("hosts") or {}).get(name) or {}
+        own_region = _host_region(own_host)
+        return _region_median_distance(view, own_region, node_host) if own_region else None
     if scope == "relay":
         row = (view.get("relays", {}) or {}).get(name) or {}
         ms = (row.get("links") or {}).get(node_host)
         return float(ms) if isinstance(ms, (int, float)) else None
     if scope == "region":
-        name = name.lower()
-        links: List[float] = []
-        for host_id, host in (view.get("hosts") or {}).items():
-            host = host or {}
-            if _host_region(host) != name:
-                continue
-            ms = (host.get("links") or {}).get(node_host)
-            if isinstance(ms, (int, float)):
-                links.append(float(ms))
-        if not links:
-            # A node on the region's OWN host is in the region: nothing needs
-            # measuring to know that, as with `host:<id>` to itself. (Only when
-            # the region has no measured pair at all; otherwise the median stands.)
-            own = (view.get("hosts") or {}).get(node_host) or {}
-            return 0.0 if node_host and _host_region(own) == name else None
-        # Median (statistics.median): one fast outlier host must not define a
-        # region, and an even member count averages rather than picks the
-        # larger.
-        return statistics.median(links)
+        return _region_median_distance(view, name, node_host)
     return None
-
 
 def _serving_units(node: dict, kind: str) -> List[dict]:
     """A unit name or class is more specific than the node's service name."""
