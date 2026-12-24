@@ -44,14 +44,24 @@ Use the lower median (nearest-rank p50) after twelve successful observations and
 
 ### Independent timing check
 
-At 13:35:31 UTC on 24 December 2026 we froze the above lower bound, cap and evaluation criteria ahead of the 13:36–14:36 UTC hour. Require at least 12 comparable one-token prices, observed full occupancy, lower mean absolute errors for both service and next slot, and no increase in false overestimates at 10 or 30 seconds. Use only completions already visible when the charge was made, starting at the last serving restart. All one-token requests in this trace carried the classifier marker. We had one contributing node. A second node served no comparable work.
+At 13:35:31 UTC on 24 December 2026 we froze the above lower bound, cap and evaluation criteria ahead of the 13:36–14:36 UTC hour. Require at least 12 comparable one-token prices, observed full occupancy, lower mean absolute errors for both service and next slot, and no increase in false overestimates at 10 or 30 seconds. Use only completions already visible when the charge was made, starting at the last serving restart. The initial report covered the first available node only. At 15:13 we verified an activation on the faster worker at 13:51:31, inside the registered hour. We also read back five arrivals recorded after the initial extraction on the first node. The analysis below supersedes the one-node result. The time window, admission criteria, price rule and comparison thresholds are unchanged.
 
-There were 524 arrivals, with 282 refusals, 12 client disconnects and one cut off at the end. Five successful one-token arrivals lacked an exact prior sample-count match and were left out. Exclude intervals where successful overlaps exceed the three physical slots (16) or occupancy is uncertain (41). Rows measure different questions and are not additive.
+Use the recorded charge and completion time on each node. Reconstruct the exact pre-change one-token sample count from prior completions, then compute the candidate with its separate classifier group. Require a positive finite measured price with at least 12 preceding samples. A service comparison includes unchanged eligible prices. For remaining time, count each affected running call at each arrival. For next slot, count an arrival once when three priced calls were running, at least one charge changed, and no censored work made the overlap uncertain. Apply the existing overrun rule to both estimates. Do not use a later finish to price an earlier arrival.
 
-| Timing prediction | Comparable observations | Original MAE (s) | Proposed MAE (s) | False overestimates at 10 and 30 s, both methods |
-| --- | ---: | ---: | ---: | ---: |
-| Classifier duration | 102 | 16.934 | 13.101 | 0 and 0 |
-| Remaining time at arrival | 187 | 26.898 | 26.326 | 10 and 9 |
-| Next free slot with all three occupied | 94 | 10.308 | 9.602 | 3 and 4 |
+- On zz-leaky there were 529 arrivals, including 282 refusals, 12 recorded abandonments and six requests still unfinished at the cutoff. The latter include all five late records. Five successful one-token calls lacked an exact sample-count match. Exclude 16 arrivals with excess apparent occupancy and 42 with uncertain overlap from next-slot scoring.
+- On zz-whitby there were 661 arrivals, with 101 refusals and four recorded abandonments. Eight one-token calls were ordinary chat, including two successes. A further 17 successful classifier calls lacked a populated price or enough samples and one lacked a sample-count match. Six of the 149 comparable prices changed.
+- The tower contributed no comparable service. The earlier software could label a body interrupted after successful headers as served. A recorded success in this study is evidence of time held, without proof of delivery.
+
+| Worker | Timing prediction | Observations | Original MAE (s) | Proposed MAE (s) | False overestimates at 10 and 30 s, both methods |
+| --- | --- | ---: | ---: | ---: | ---: |
+| zz-leaky | Classifier duration | 102 | 16.934 | 13.101 | 0 and 0 |
+| zz-leaky | Remaining time at arrival | 188 | 26.819 | 26.250 | 11 and 9 |
+| zz-leaky | Next free slot | 94 | 10.308 | 9.602 | 3 and 4 |
+| zz-whitby | Classifier duration | 149 | 0.643 | 0.625 | 0 and 0 |
+| zz-whitby | Remaining time at arrival | 8 | 0.302 | 0.104 | 0 and 0 |
+| zz-whitby | Next free slot | 7 | 0.332 | 0.108 | 0 and 0 |
+| Pooled | Classifier duration | 251 | 7.263 | 5.695 | 0 and 0 |
+| Pooled | Remaining time at arrival | 196 | 25.737 | 25.183 | 11 and 9 |
+| Pooled | Next free slot | 101 | 9.616 | 8.944 | 3 and 4 |
 
 These are observational predictions. The sample omits the counterfactual service time of refused calls. It does not establish a reduction in actual refusals or better user outcomes. Check those outcomes after guarded activation and inspect cold starts and independent nodes separately.

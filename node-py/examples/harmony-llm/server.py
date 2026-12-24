@@ -3518,6 +3518,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # caller, not until the upstream accepted it — a generation that is still
         # producing tokens is still occupying the card.
         tail = UsageTail()
+        # The upstream status only describes the headers. These accounting
+        # outcomes cannot change the status already sent to the caller.
+        result = ("transport", 502, None)
         try:
             async for chunk in resp.aiter_raw():
                 tail.feed(chunk)
@@ -3537,13 +3540,20 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             if (slot is not None and price and price["limit"] is not None and
                     resp.status_code == 200 and not fleet_target and not elsewhere):
                 _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started)
+            result = ("ok" if resp.status_code < 400 else "refused", resp.status_code, tail)
+        except (asyncio.CancelledError, GeneratorExit):
+            result = ("abandoned", 499, None)
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            _busy.release()
-            _release_slot(ctx)
-            _note_demand(ctx, "ok" if resp.status_code < 400 else "refused",
-                         resp.status_code, tail)
+            try:
+                try:
+                    await resp.aclose()
+                finally:
+                    await client.aclose()
+            finally:
+                _busy.release()
+                _release_slot(ctx)
+                _note_demand(ctx, *result)
 
     out_headers = {k: v for k, v in resp.headers.items()
                    if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive",
