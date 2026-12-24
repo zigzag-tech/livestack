@@ -182,7 +182,8 @@ def _public_response(request_id: str, status: int, detail, headers=None, surface
     out_status = PUBLIC_VOCAB[code]
     _log_public_error(request_id, surface, status, code, detail)
     out_headers = {"x-request-id": request_id}
-    if code == "unavailable":
+    if code == "unavailable" or (code == "rate_limited" and any(
+            k.lower() == "retry-after" for k in (headers or {}))):
         out_headers["Retry-After"] = str(_retry_after_s(headers))
     return JSONResponse({"error": code, "request_id": request_id},
                         status_code=out_status, headers=out_headers)

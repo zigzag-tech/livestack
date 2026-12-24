@@ -9,6 +9,7 @@ limit with an EMPTY queue.
 """
 import importlib.util
 import json
+import math
 import sys
 import threading
 import time
@@ -210,6 +211,9 @@ def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, m
             asyncio.run(srv._queue_admit("llm_serial", body, context))
         assert refused.value.status_code == 429
         assert refused.value.detail["max_wait_s"] == 6
+        # public-tokyo 2026-12-22: 429s without this were retried every 0.15 s for hours.
+        wait = refused.value.detail["estimated_wait_s"]
+        assert refused.value.headers == {"Retry-After": str(math.ceil(wait - 6))}
     finally:
         held.release()
     slot = asyncio.run(srv._queue_admit("llm_serial", body, context))
@@ -217,6 +221,11 @@ def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, m
         assert context["queue_ms"] == 9000 + slot.queue_ms
     finally:
         slot.release()
+
+
+@pytest.mark.parametrize("wait,budget,expected", [(0.0, 300.0, "1"), (72.2, 10.0, "63"), (9000, 0, "300")])
+def test_a_queue_refusal_names_when_to_come_back(srv, wait, budget, expected):
+    assert srv._retry_after({"estimated_wait_s": wait, "max_wait_s": budget}) == {"Retry-After": expected}
 
 
 def test_admission_and_deadline_are_independent_of_the_default_executor():
@@ -770,7 +779,7 @@ def test_classifier_preserves_only_structured_queue_diagnoses(srv, monkeypatch, 
 
     class LocalNode:
         async def post(self, url, **kwargs):
-            return httpx.Response(429, text=body)
+            return httpx.Response(429, text=body, headers={"Retry-After": "7"})
 
     async def shared():
         return LocalNode()
@@ -782,7 +791,7 @@ def test_classifier_preserves_only_structured_queue_diagnoses(srv, monkeypatch, 
             "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
                                      "criteria": {"a": "inspect build", "b": "inspect logs"}}},
         })
-        assert response.status_code == 429
+        assert response.status_code == 429 and response.headers["retry-after"] == "7"
         assert response.json() == {"detail": expected}
 
 

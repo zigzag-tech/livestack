@@ -1991,7 +1991,8 @@ only (tokens + route hints); no audio or transcript is stored by it or by the ro
   path speak a fixed vocabulary: `unauthorized` 401, `rate_limited` 429, `too_large` 413,
   `bad_request` 400, `unavailable` 503, as `{"error": <code>, "request_id": <id>}` and an
   `x-request-id` header. `unavailable` always carries `Retry-After` (the shortest advertised
-  busy window, clamped 1..300 s, else 30). An engine's own 4xx/5xx is mapped, never passed
+  busy window, clamped 1..300 s, else 30); `rate_limited` carries it when the node sent one
+  (a full queue does: the estimated wait beyond the caller's own budget). An engine's own 4xx/5xx is mapped, never passed
   through; success responses keep only `content-type`/`content-encoding`/`cache-control`.
   uvicorn runs with `server_header=False`; no `X-Harmony-*` is ever set toward the client side.
   WebSocket: error frame `{"type":"error","error":<code>,"requestId":…,"retryAfterS":30}` then

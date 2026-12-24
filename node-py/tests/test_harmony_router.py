@@ -616,7 +616,7 @@ def _leaky_world(router, monkeypatch, *nodes):
 
 @pytest.mark.parametrize("status,retry_after,expect", [
     (503, "20", "unavailable"), (503, None, "unavailable"), (500, None, "unavailable"),
-    (401, None, "unauthorized"), (429, None, "rate_limited"), (413, None, "too_large"),
+    (401, None, "unauthorized"), (429, None, "rate_limited"), (429, "20", "rate_limited"), (413, None, "too_large"),
     (400, None, "bad_request"), (422, None, "bad_request")])
 def test_no_upstream_failure_text_or_header_reaches_the_client(router, monkeypatch, status, retry_after, expect):
     node = _LeakyNode(status, retry_after)
@@ -630,7 +630,7 @@ def test_no_upstream_failure_text_or_header_reaches_the_client(router, monkeypat
             assert leak not in whole, leak
         assert "server" not in r.headers or "ENGINE" not in r.headers["server"]
         assert not [h for h in r.headers if h.lower().startswith("x-harmony")]
-        assert (expect == "unavailable") == ("retry-after" in r.headers)
+        assert (expect == "unavailable" or retry_after is not None) == ("retry-after" in r.headers)
     finally:
         node.close()
 

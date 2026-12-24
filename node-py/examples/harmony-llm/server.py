@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import os
 import json
+import math
 import re
 import shlex
 import signal
@@ -1170,6 +1171,13 @@ def _check_drain(ctx, name):
                             headers={"Retry-After": str(fence["retry_after_s"])})
 
 
+def _retry_after(detail) -> dict:
+    """When a refused caller's own wait budget would fit the queue, clamped 1..300 s.
+    A 429 without it was retried every 0.15 s for hours (public-tokyo, 2026-12-22)."""
+    wait = float(detail["estimated_wait_s"]) - float(detail["max_wait_s"])
+    return {"Retry-After": str(int(max(1, min(300, math.ceil(wait)))))}
+
+
 async def _queue_admit(name, body, ctx, request=None):
     try:
         budget, urgency = _wait_budget(body), _urgency_of(body)
@@ -1190,7 +1198,7 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["queue_ms"] = broker_ms + (time.monotonic() - queued_at) * 1000
         raise HTTPException(status_code=499, detail="the caller went away while queued") from e
     except _QueueFull as e:
-        raise HTTPException(status_code=429, detail=e.detail)
+        raise HTTPException(status_code=429, detail=e.detail, headers=_retry_after(e.detail))
     ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms + broker_ms
     ctx["in_flight"] = _QUEUES.status(name, _max_concurrent(name))["in_flight"]
     return slot
@@ -1986,6 +1994,7 @@ async def classifier(request: Request):
             # serialized body in another detail string hid queue admission
             # from classifier clients and charged their circuit breakers.
             text = response.text
+            retry = {"Retry-After": response.headers["Retry-After"]} if "Retry-After" in response.headers else None
             try:
                 data = json.loads(text) if len(text) <= 1000 else None
             except (ValueError, RecursionError):
@@ -1995,8 +2004,9 @@ async def classifier(request: Request):
                     "queue_full", "wait_budget_exceeded", "queue_deadline_exceeded"):
                 fields = ("error", "unit", "estimated_wait_s", "estimated_service_s",
                           "max_wait_s", "urgency", "approximate")
-                raise HTTPException(status_code=429, detail={k: detail[k] for k in fields if k in detail})
-            raise HTTPException(status_code=429, detail="upstream rate limit")
+                raise HTTPException(status_code=429, headers=retry,
+                                    detail={k: detail[k] for k in fields if k in detail})
+            raise HTTPException(status_code=429, detail="upstream rate limit", headers=retry)
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
         waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)
