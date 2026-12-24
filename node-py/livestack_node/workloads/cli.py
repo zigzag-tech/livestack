@@ -62,6 +62,8 @@ def main():
     enable = commands.add_parser('enable', help='let a worker take work again')
     enable.add_argument('worker'); enable.add_argument('--owner'); enable.add_argument('--reason', default='')
     enable.add_argument('--if-generation', type=int); enable.add_argument('--force', action='store_true')
+    forget = commands.add_parser('forget', help='forget a retired worker registration (no principal, silent)')
+    forget.add_argument('worker'); forget.add_argument('--owner'); forget.add_argument('--reason', default='')
     host_hold = commands.add_parser('host-hold', help='hold a physical host out of new placements, '
                                     'with no expiry, until its owner releases it')
     host_release = commands.add_parser('host-release', help='let a held host take new placements again')
@@ -147,6 +149,10 @@ def main():
                 else:
                     body['until'] = args.until
             result = client.request(f'claims/{args.worker}/{args.operation}', body)
+        elif args.operation == 'forget':
+            result = client.request(f'claims/{args.worker}/forget', dict(
+                owner=args.owner or os.environ.get('LIVESTACK_CLAIM_OWNER') or f'cli:{getpass.getuser()}',
+                reason=args.reason))
         elif args.operation in ('host-hold', 'host-release'):
             body = {k: v for k, v in dict(
                 owner=args.owner or os.environ.get('LIVESTACK_CLAIM_OWNER') or f'cli:{getpass.getuser()}',

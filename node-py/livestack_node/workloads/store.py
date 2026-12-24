@@ -1906,12 +1906,29 @@ class WorkloadStore:
                 doomed.append(row)
         return doomed
 
+    @staticmethod
+    def _prune_forgotten(db):
+        """Forgotten registrations (claims.forget): a report since the forget un-forgets it; otherwise the
+        row goes once no attempt references it (attempts.worker is a foreign key). Runs after the job
+        prune, whose cascade removes the attempts that held it."""
+        db.execute('DELETE FROM forgotten_workers WHERE NOT EXISTS (SELECT 1 FROM workers w '
+                   'WHERE w.id=forgotten_workers.worker AND w.seen<=forgotten_workers.seen)')
+        gone = [r[0] for r in db.execute(
+            'SELECT f.worker FROM forgotten_workers f WHERE NOT EXISTS '
+            '(SELECT 1 FROM attempts a WHERE a.worker=f.worker)')]
+        if gone:
+            marks = ','.join('?' * len(gone))
+            db.execute(f'DELETE FROM worker_claims WHERE worker IN ({marks})', gone)
+            db.execute(f'DELETE FROM workers WHERE id IN ({marks})', gone)
+            db.execute(f'DELETE FROM forgotten_workers WHERE worker IN ({marks})', gone)
+
     def _prune(self, db, now):
         db.execute('DELETE FROM shared_jobs WHERE expires<=?', (now,))
         db.execute('DELETE FROM shared_objects WHERE expires<=?', (now,))
         db.execute('DELETE FROM local_artifacts WHERE expires<=?', (now,))
         db.execute('DELETE FROM build_history WHERE at<?', (now-build_delivery.HISTORY_AGE,))
         if self.limits.terminal_seconds is None and self.retention_tiers is None:
+            self._prune_forgotten(db)
             return  # Missing destructive window fails closed; submission still enforces a hard cap.
         for row in self._prune_candidates(db, now):
             db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
@@ -1923,6 +1940,7 @@ class WorkloadStore:
             db.execute("DELETE FROM scopes WHERE state='closed' AND updated<? AND NOT EXISTS "
                        "(SELECT 1 FROM jobs WHERE jobs.owner=scopes.owner AND jobs.scope=scopes.key)",
                        (now - self.limits.terminal_seconds,))
+        self._prune_forgotten(db)
 
     def retention_plan(self):
         """Dry run of the job part of a retention pass: counts per outcome. Deletes nothing."""

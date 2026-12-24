@@ -383,7 +383,9 @@ def build(store, principals):
     now = store.clock()
     fresh = store.limits.fresh_seconds
     with store.transaction() as db:
-        rows = db.execute('SELECT id, host, boot, report, seen, ready FROM workers ORDER BY id LIMIT ?',
+        rows = db.execute('SELECT id, host, boot, report, seen, ready FROM workers WHERE NOT EXISTS '
+                          '(SELECT 1 FROM forgotten_workers f WHERE f.worker=workers.id AND f.seen>=workers.seen) '
+                          'ORDER BY id LIMIT ?',
                           (store.limits.workers,)).fetchall()
         claim_rows = {r['worker']: r for r in db.execute('SELECT * FROM worker_claims')}
         withheld = claims.draining(db, now, {p.id: p for p in principals})

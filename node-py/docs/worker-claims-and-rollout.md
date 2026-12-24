@@ -24,10 +24,25 @@ of an admin (operator) or `rollout` principal.
 - A drain never touches a running attempt (it keeps its lease, heartbeats and completes).
 - `needs_operator` (set by the reconciler after a failed rollback) does not expire into service; only an
   admin `enable` clears it.
-- Ledger: `<state_dir>/rollout-actions.jsonl` (`drain`, `enable`, `drain_expired`, `claim_imported`,
+- Ledger: `<state_dir>/rollout-actions.jsonl` (`drain`, `enable`, `drain_expired`, `forget`, `claim_imported`,
   `file_claim_edit`, `rollout_spec`), bounded 8 MiB x 3 files.
 
 Legacy `authority.json` `claim_enabled` + SIGHUP keeps working (see `authority-principal-reload.md`).
+
+## Forgetting a retired worker (`forget`, admin only)
+
+    forget WORKER --owner NAME --reason "host retired"
+
+A worker whose principal was removed keeps its registration row, and the roster reports it as
+`registered_not_configured` for ever; nothing else removes it. `forget` is for that case and is refused
+otherwise: `worker_configured` (remove the principal from `authority.json` and SIGHUP first),
+`worker_connected` (it reported within `fresh_seconds`), `worker_has_active_attempts` (a running attempt
+or one in cleanup; a cleanup hold ends only when the worker confirms it), `unknown_worker`. With no
+attempt history the row (and its claim row) is deleted at once; otherwise it is recorded in
+`forgotten_workers`, hidden from the roster at once, and the retention pass deletes it once the job
+prune has removed its attempts (`attempts.worker` is a foreign key, so job history is never rewritten).
+A report after the forget (the worker re-enrolled) brings it back. Ledger: `forget` with `deleted` and
+`pending_attempts`.
 
 ## Deployment unit (`deployment-unit.v1`)
 
