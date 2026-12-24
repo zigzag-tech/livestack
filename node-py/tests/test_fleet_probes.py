@@ -15,7 +15,7 @@ from livestack_node.membership import MembershipPolicy
 @pytest.fixture
 def facades():
     data = SimpleNamespace(
-        stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
+        embedding=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
         fast=threading.Event(), pending=threading.Event(), arrived=threading.Event(), release=threading.Event(),
         lock=threading.Lock(),
     )
@@ -46,8 +46,11 @@ def facades():
                     return
                 node = str(data.nodes.get(n, n))
                 encoded = json.dumps(dict(
-                    ready=True, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
+                    kind='embed' if n in data.embedding else 'llm',
+                    ready=n not in data.unready, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
                     units=[dict(kind='model-' + node, residency=2, busy=False, resident=True,
+                                attributes=({'class': 'embed', 'model': 'test-vectors'}
+                                            if n in data.embedding else {}),
                                 footprint={'vram_bytes': 1024})],
                 )).encode()
                 self.send_response(200)
@@ -370,3 +373,84 @@ def test_live_descriptor_is_not_queued_behind_a_full_window_of_missing_peers(fac
             facades.release.set()
         assert all(x['ready'] for x in readiness(refresh.result(timeout=4)).values())
     assert facades.reads == {i: 1 for i in range(7)}
+
+
+def test_four_embedding_nodes_renew_while_the_proof_is_still_valid(facades, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    from fleet_embed import embed_nodes, pick_all
+
+    peers = facades.peers[:4]
+    facades.embedding.update(range(4))
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.capability_ttl_s = 15
+    broker.snapshot()
+
+    def matches(view):
+        return pick_all({'class': 'embed', 'model': 'test-vectors'}, embed_nodes([view]))
+
+    assert len(matches(broker.fleet_view())) == 4
+    facades.reads.clear()
+    facades.stalled.update(range(4))
+    for peer in peers:
+        broker._capability_at[peer.base] -= 11
+    before = dict(broker._capability_at)
+    with ThreadPoolExecutor(2) as worker:
+        refreshing = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(1), 'all four renewals are postponed until hard expiry'
+            # No recursive wait, no fabricated timestamp, no duplicate I/O.
+            overlap = worker.submit(broker.fleet_view).result(timeout=1)
+            assert len(matches(overlap)) == 4
+            assert broker._capability_at == before
+            for peer in peers:
+                broker._capability_at[peer.base] -= 5
+            expired = worker.submit(broker.fleet_view).result(timeout=1)
+            assert matches(expired) == []
+            assert all(n['detail'] == 'capability_pending' for n in readiness(expired).values())
+        finally:
+            facades.release.set()
+        assert len(matches(refreshing.result(timeout=3))) == 4
+    assert len(matches(broker.fleet_view())) == 4
+    assert facades.reads == {i: 1 for i in range(4)}
+
+
+def test_early_capability_failure_supersedes_positive_immediately(facades):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.capability_ttl_s = 15
+    broker.snapshot()
+    assert readiness(broker.fleet_view())[peer.base]['ready']
+    broker._capability_at[peer.base] -= 11
+    facades.failed.add(0)
+    facades.reads.clear()
+    row = readiness(broker.fleet_view())[peer.base]
+    assert row['ready'] is False and row['detail'] == 'capability_failed'
+    assert peer.base not in broker._capability_observed_at_ms
+    broker._capability_at[peer.base] -= 11
+    facades.failed.clear()
+    assert not readiness(broker.fleet_view())[peer.base]['ready']
+    assert facades.reads == {0: 1}
+
+
+@pytest.mark.parametrize('ttl,elapsed,dispatch,expected', [
+    (15, 7, False, 0), (15, 11, False, 1), (9, 7, False, 1),
+    (60, 51, False, 0), (60, 57, False, 1), (15, 11, True, 0),
+])
+def test_refresh_lead_is_bounded_and_only_for_live_ready_observers(
+        facades, ttl, elapsed, dispatch, expected):
+    active, unready, unmeasured = facades.peers[:3]
+    facades.unready.add(1)
+    broker = HostBroker(peers=[active, unready, unmeasured], dispatch=dispatch)
+    broker.capability_ttl_s = ttl
+    broker.snapshot()
+    first = readiness(broker.fleet_view())
+    assert first[active.base]['ready'] and not first[unready.base]['ready']
+    broker.probe_ms.pop(unmeasured.base)
+    facades.reads.clear()
+    for peer in (active, unready, unmeasured):
+        broker._capability_at[peer.base] -= elapsed
+    second = readiness(broker.fleet_view())
+    assert second[active.base]['ready'] and not second[unready.base]['ready']
+    assert facades.reads[0] == expected
+    assert facades.reads[1] == facades.reads[2] == 0
