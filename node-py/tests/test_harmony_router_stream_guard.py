@@ -60,7 +60,13 @@ class FakeNode:
                     if isinstance(m, str):
                         d = json.loads(m)
                         typ = d.get("type")
-                        if typ == "start":
+                        if typ == "stop" and self.mode == "unproven_final":
+                            sid_v = d.get("sessionId") or "s"
+                            await ws.send(json.dumps({"type": "final", "sessionId": sid_v,
+                                                      "stopId": d.get("stopId") or "st", "text": "guess only"}))
+                            await ws.send(json.dumps({"type": "done", "sessionId": sid_v,
+                                                      "stopId": d.get("stopId") or "st"}))
+                        elif typ == "start":
                             self.starts += 1
                             await ws.send(json.dumps({"type": "started", "protocol": 1,
                                                       "sessionId": d.get("sessionId") or "s", "ackSeq": -1}))
@@ -80,6 +86,9 @@ class FakeNode:
                                                       "recognizedThroughSeq": 10}))
                             await ws.send(json.dumps({"type": "done", "sessionId": sid_v,
                                                       "stopId": d.get("stopId") or "st"}))
+                    elif isinstance(m, bytes) and self.mode == "unproven_final":
+                        # handled on stop below so start/audio ordering matches
+                        pass
                     elif isinstance(m, bytes):
                         if self.mode == "slow_final_after_partial" and not partial_sent:
                             partial_sent = True
@@ -437,3 +446,34 @@ def test_decodedseq_trickle_without_partial_hits_no_partial_cap(world, router, m
         return None
 
     assert Loop().run(go()) == "from-b"
+
+
+def test_unproven_final_on_v2_client_is_not_recorded_or_learned_as_ok(world, router, monkeypatch):
+    routes, placements = _spy_outcomes(router, monkeypatch)
+    url, _ = world(("unproven_final", 0))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-unproven",
+                                      "control": 2}))
+            await ws.send(b"\x00" * 64)
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-unproven",
+                                      "stopId": "u1", "finalCapturedSeq": 1}))
+            got_final = False
+            end = time.monotonic() + 5
+            while time.monotonic() < end and not got_final:
+                try:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), max(0.05, end - time.monotonic())))
+                except Exception:
+                    break
+                if m.get("type") == "final":
+                    got_final = True  # wire delivery unchanged; client v2 gate decides recovery
+        return got_final
+
+    assert Loop().run(go()) is True
+    for _ in range(30):
+        if routes:
+            break
+        time.sleep(0.05)
+    assert routes and routes[-1]["outcome"] != "ok", routes
+    assert not any(kw.get("success") for _a, kw in placements), placements
