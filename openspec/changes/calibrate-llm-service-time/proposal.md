@@ -7,6 +7,7 @@ The per-unit admission design in `_plans/harmony-engine-units.md` describes a bo
 ## What Changes
 
 - Correct severe overestimates on short, single, non-streaming replies using recent completed service durations for the exact unit and output limit.
+- Account for prompt and prefill cost when one-token classifier requests are severely underpriced. Keep them separate from ordinary chat.
 - Expose the same pricing evidence on local route explanations and the serving node's bounded demand records.
 - Retain all existing admission, cancellation, dispatch, and scheduling rules.
 

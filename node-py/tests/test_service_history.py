@@ -74,3 +74,42 @@ def test_a_corrected_price_can_neither_give_away_a_slot_nor_extend_a_deadline():
     finally:
         slot.release()
     assert queue.status()["in_flight"] == 0
+
+
+def test_only_expensive_one_token_classifications_can_raise_a_charge():
+    now = 0
+    history = ServiceHistory(lambda: now)
+    body = {"max_tokens": 1}
+
+    def quote(cost=0.02, **extra):
+        return history.quote("llm", dict(body, **extra), cost, classifier=True)
+
+    for duration in [3] * 6 + [8] * 5:
+        history.observe("llm", quote(), duration)
+    assert quote()["samples"] == 11 and quote()["seconds"] == 0.02
+    history.observe("llm", quote(), 8)
+    # The lower median is 3, not the mean of the two middle observations.
+    measured = quote()
+    assert measured["source"] == "classifier_duration"
+    assert measured["seconds"] == 3 and measured["decode_s"] == 0.02
+    assert quote(1.5)["seconds"] == 1.5
+    assert quote(17)["seconds"] == 8  # Existing p90 reduction still applies.
+    for cost in (None, 0, -1, float("inf"), float("nan")):
+        assert quote(cost)["seconds"] is cost
+    assert history.quote("llm", {"max_completion_tokens": 1}, 0.02, classifier=True) == measured
+    assert history.quote("elsewhere", body, 0.02, classifier=True)["samples"] == 0
+    for extra in ({"stream": True}, {"max_tokens": 2}, {"n": 2}, {"max_tokens": True}):
+        assert quote(**extra)["samples"] == 0
+    plain = history.quote("llm", body, 0.02)
+    assert plain["samples"] == 0 and plain["seconds"] == 0.02
+    for _ in range(12):
+        history.observe("llm", plain, 4)
+        history.observe("llm", quote(max_tokens=2), 4)
+    assert history.quote("llm", body, 0.02)["seconds"] == 0.02
+    assert quote(max_tokens=2)["seconds"] == 0.02
+    assert quote() == measured
+    history.observe("llm", measured, 8)
+    assert quote()["seconds"] == 5
+    assert quote(2.5)["seconds"] == 2.5  # Apply the cap before checking the ratio.
+    now = 3600
+    assert quote()["samples"] == 0 and quote()["seconds"] == 0.02
