@@ -11,6 +11,17 @@ The production authority's `authority.json` sets only `terminal_seconds` under
 is what makes the new limit live. An explicit `limits.attempts` in the config
 would override it.
 
+## Transient workers
+
+A worker on a machine that goes offline without notice (a laptop) declares the
+label `"transient": "true"` in its config. When such a worker is lost while it
+holds a job (lease expired, or it returns with a new session), the loss does not
+count against `Limits.attempts`: the job is requeued with
+`requeued: transient worker <id> went away (...), loss <n> of <max>`. At most
+`Limits.transient_losses` (8) losses are excused per job, and the job's own
+deadline and `max_queue_age_seconds` still apply. An `infrastructure` outcome
+the worker itself reports counts as before. The work restarts from the beginning.
+
 ## Worker avoidance
 
 A requeued job is not placed again on a worker whose earlier attempt of the SAME

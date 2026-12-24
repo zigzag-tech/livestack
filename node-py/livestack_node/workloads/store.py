@@ -20,7 +20,7 @@ import time
 import uuid
 
 from . import causes, metrics_schema, resource_history, build_delivery
-from .model import (Limits, failure_signature, WorkloadError, encode, host_view, identity, labels, name, resources,
+from .model import (TRANSIENT_LABEL, Limits, failure_signature, WorkloadError, encode, host_view, identity, labels, name, resources,
                     RefusedAfterCommit, ScopeClosed, scope_key, scope_lease, submission)
 from .environment_receipts import validate as validate_environment_receipt
 from .decision_records import completion_record
@@ -1501,11 +1501,12 @@ class WorkloadStore:
                 reason = breach["detail"]
                 # The typed cause rides on the job result; the attempt keeps the raw completion.
                 job_raw = encode(dict(completion, cause=breach), self.limits.record_bytes)
-            elif outcome == "infrastructure" and fence < self.limits.attempts:
+            elif outcome == "infrastructure" and self._spent(db, job["id"], fence) < self.limits.attempts:
                 state, reason = "queued", "infrastructure retry"
             if state != "queued":
                 derived = (success_terminal["cause"] if success_terminal is not None else
-                           causes.derive(outcome, result, breach=breach, fence=fence, attempts=self.limits.attempts))
+                           causes.derive(outcome, result, breach=breach, fence=self._spent(db, job["id"], fence),
+                                         attempts=self.limits.attempts))
                 # A handler that failed on its own code says what broke instead of leaving `reason` empty.
                 reason = reason or causes.reason_of(derived)
                 cause = encode(derived, causes.CAUSE_BYTES)
@@ -1675,6 +1676,15 @@ class WorkloadStore:
                            "WHERE job=? AND state='queued'", (self.clock(), job_id))
             return self._job(db, job_id)
 
+    def _transient_losses(self, db, job_id):
+        """How many of this job's attempts ended because a transient worker went away."""
+        return sum(1 for row in db.execute("SELECT result FROM attempts WHERE job=? AND result IS NOT NULL", (job_id,))
+                   if ((json.loads(row["result"]) or {}).get("result") or {}).get("transient_loss") is True)
+
+    def _spent(self, db, job_id, fence):
+        """Attempts that count against `limits.attempts`: all but the excused transient losses."""
+        return fence - min(self._transient_losses(db, job_id), self.limits.transient_losses)
+
     def _terminal_result(self, db, job_id, reason):
         """The verdict every terminal row must carry. Absence and failure must
         never look alike: an abandoned attempt names what ended it."""
@@ -1685,10 +1695,20 @@ class WorkloadStore:
 
     def _abandon(self, db, attempt, now, reason):
         raw = self._terminal_result(db, attempt["job"], reason)
+        worker = db.execute("SELECT report FROM workers WHERE id=?", (attempt["worker"],)).fetchone()
+        transient = bool(worker) and (json.loads(worker["report"]).get("labels") or {}).get(TRANSIENT_LABEL) == "true"
+        if transient:
+            lost = json.loads(raw)
+            lost["result"]["transient_loss"] = True
+            raw = encode(lost, self.limits.record_bytes)
         # COALESCE: the first terminal reason for an attempt is the true one.
         db.execute("UPDATE attempts SET state='cleanup',result=COALESCE(result,?) WHERE id=?", (raw, attempt["id"]))
         db.execute("UPDATE workers SET ready=0 WHERE id=?", (attempt["worker"],))
-        state = "queued" if attempt["fence"] < self.limits.attempts else "failed"
+        state = "queued" if self._spent(db, attempt["job"], attempt["fence"]) < self.limits.attempts else "failed"
+        if transient and state == "queued":
+            reason = ("requeued: transient worker %s went away (%s), loss %d of %d"
+                      % (attempt["worker"], reason, self._transient_losses(db, attempt["job"]),
+                         self.limits.transient_losses))
         cause = (encode(causes.make("worker_lost", {"detail": reason[:160], "worker": attempt["worker"]}),
                         causes.CAUSE_BYTES) if state == "failed" else None)
         db.execute("UPDATE jobs SET state=?,reason=?,result=?,cause=?,updated=? WHERE id=? AND fence=? AND state='running'",

@@ -969,3 +969,85 @@ def test_starved_job_holds_only_the_host_closest_to_fitting_it(harness):
     assert claimed and claimed['job_id'] == young['id'], 'h1 is not the host being held for the starved job'
     assert store.get('owner', big['id'])['state'] == 'queued'
     assert store.claim('f2', 'boot1') is None, 'h2, the closest host, stays held for the starved job'
+
+
+def register_as(store, worker, host, boot='boot1', *, transient=False, cleaned=()):
+    return store.register(worker, host, boot, dict(
+        capacity={'cpu': 4, 'ram': 8}, available={'cpu': 4, 'ram': 8},
+        labels={'os': 'linux', **({'transient': 'true'} if transient else {})},
+        handlers=['test.v1'], ready=True), cleaned=cleaned)
+
+
+def lose(store, now, worker, host, *, transient, how='offline', cycle=0):
+    """One claim that ends because the machine went away, then its return."""
+    a = store.claim(worker, 'boot%d' % cycle)
+    assert a, 'the returning worker takes the job again'
+    if how == 'offline':  # asleep: its lease lapses, then the same process returns and reports the stop
+        now[0] += 1000
+        store.sweep()
+    register_as(store, worker, host, 'boot%d' % (cycle+1), transient=transient)
+    register_as(store, worker, host, 'boot%d' % (cycle+1), transient=transient, cleaned=[a['attempt_id']])
+    return a
+
+
+@pytest.mark.parametrize('how', ['offline', 'reboot'])
+def test_a_transient_worker_going_away_does_not_spend_the_jobs_attempts(harness, how):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap', 'boot0', transient=True)
+    job = store.submit('owner', request())
+    for cycle in range(4):
+        lose(store, now, 'laptop', 'lap', transient=True, how=how, cycle=cycle)
+        seen = store.get('owner', job['id'])
+        assert seen['state'] == 'queued', cycle
+        assert 'transient worker laptop went away' in seen['reason']
+    a = store.claim('laptop', 'boot4')
+    assert a['fence'] == 5
+    assert complete(store, a)['state'] == 'succeeded'
+
+
+def test_transient_losses_leave_the_ordinary_attempt_budget_untouched(harness):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap', 'boot0', transient=True)
+    store.submit('owner', request())
+    lose(store, now, 'laptop', 'lap', transient=True)
+    assert infra(store, store.claim('laptop', 'boot1'))['state'] == 'queued'
+    lose(store, now, 'laptop', 'lap', transient=True, cycle=1)
+    assert infra(store, store.claim('laptop', 'boot2'))['state'] == 'failed', 'a reported fault still spends one'
+
+
+def test_transient_losses_are_bounded(harness):
+    _, now, path = harness
+    store = WorkloadStore(path, handlers={'test.v1'}, clock=lambda: now[0], limits=Limits(transient_losses=2))
+    register_as(store, 'laptop', 'lap', 'boot0', transient=True)
+    job = store.submit('owner', request())
+    states = []
+    for cycle in range(4):
+        lose(store, now, 'laptop', 'lap', transient=True, cycle=cycle)
+        states.append(store.get('owner', job['id'])['state'])
+    assert states == ['queued', 'queued', 'queued', 'failed']
+
+
+def test_losing_an_ordinary_worker_still_spends_an_attempt(harness):
+    store, now, _ = harness
+    register_as(store, 'w1', 'host1', 'boot0')
+    job = store.submit('owner', request())
+    lose(store, now, 'w1', 'host1', transient=False)
+    lose(store, now, 'w1', 'host1', transient=False, cycle=1)
+    assert store.get('owner', job['id'])['state'] == 'failed'
+
+
+def test_a_lost_transient_job_moves_to_another_worker(harness):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap', transient=True)
+    job = store.submit('owner', request())
+    late = store.claim('laptop', 'boot1')
+    now[0] += 1000
+    register_as(store, 'w2', 'host2')
+    b = store.claim('w2', 'boot1')
+    assert b['job_id'] == job['id'] and b['fence'] == 2
+    try:  # the laptop wakes and reports the attempt it no longer owns
+        complete(store, late)
+    except WorkloadError:
+        pass
+    assert store.get('owner', job['id'])['state'] == 'running'
+    assert complete(store, b)['state'] == 'succeeded'
