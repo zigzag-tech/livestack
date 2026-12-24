@@ -1,7 +1,7 @@
 # harmony-drain-restart Specification
 
 ## Purpose
-TBD - created by archiving change harmony-fleet-units-measured-footprints-drain. Update Purpose after archive.
+Let a service finish admitted work before a restart. Harmony coordinates ownership of the drain, directs new requests away from the service and verifies that it is ready before lifting the fence.
 
 ## Requirements
 

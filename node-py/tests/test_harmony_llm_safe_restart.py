@@ -175,7 +175,7 @@ def test_a_process_node_facade_is_read_by_its_busy_flag(node, tmp_path):
 def test_a_fenced_restart_drains_the_node_at_its_broker_and_closes_the_drain(node, tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(sr, "_post", lambda b, p, body, t: calls.append(("POST", p, body["scope"], body["target"]))
-                        or {"drain_id": "n1", "kinds": ["inkling_mini"]})
+                        or {**body, "drain_id": "n1", "kinds": ["inkling_mini"]})
     real = sr.urllib.request.urlopen
 
     def urlopen(req, timeout=0):
@@ -199,7 +199,7 @@ def test_the_broker_can_carry_out_the_whole_restart(monkeypatch):
     """openspec 2.5: safe_restart only asks the broker and reports what it says."""
     asked = []
     monkeypatch.setattr(sr, "_post", lambda b, p, body, t: asked.append(body) or
-                        {"drain_id": "d1", "state": "fencing", "service": "n.service"})
+                        {**body, "drain_id": "d1", "state": "fencing", "service": "n.service"})
     states = iter(["fencing", "acting", "verifying", "done"])
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states)})
     assert sr.main(["--broker-acts", "http://b", "--node-url", "http://n:1/livestack", "--unit", "n",
@@ -337,6 +337,62 @@ def test_dependency_graph_deduplicates_edges_and_fails_closed_on_unknown(monkeyp
     facts[main]["BoundBy"] = " ".join(f"large-{i}.service" for i in range(92))
     with pytest.raises(RuntimeError, match="bound"):
         sr._dependent_services()
+
+
+@pytest.mark.parametrize("flag", ["--fence", "--broker-acts"])
+def test_existing_node_drain_is_not_our_restart(node, tmp_path, monkeypatch, flag):
+    """hostd returns its existing scope match, including the original reason."""
+    from livestack_node.drains import DrainStore
+
+    store = DrainStore(str(tmp_path / "drains.json"))
+    prior = store.start("node", node.base, ["inkling_mini"], "maintenance", 60, None)
+    posted, deletes, reads = [], [], []
+    original = sr.urllib.request.urlopen
+
+    def open_at_broker(_url, path, body, _timeout):
+        assert path == "/harmony/drain"
+        posted.append(body)
+        return store.open_matching(body["scope"], body["target"])
+
+    def observe(request, timeout=0):
+        if getattr(request, "method", None) == "DELETE":
+            deletes.append(request.full_url)
+            return type("R", (), {"read": lambda self: b"{}"})()
+        return original(request, timeout=timeout)
+
+    monkeypatch.setattr(sr, "_post", open_at_broker)
+    monkeypatch.setattr(sr.urllib.request, "urlopen", observe)
+    if flag == "--broker-acts":
+        monkeypatch.setattr(sr, "_get", lambda *args: reads.append(args) or {**prior, "state": "done"})
+    outcome = _run(node, tmp_path, flag, "http://broker", "--node-url", node.base)
+    assert len(posted) == 1
+    assert (outcome, deletes, reads) == ((2, False), [], [])
+    assert store.open_matching("node", node.base) == prior
+
+
+def test_drain_timeout_recovers_only_our_exact_node_and_reason(monkeypatch):
+    # Only a lost response can exercise the second path without cancelling a
+    # real drain. The first two records must not be mistaken for our request.
+    opened = {}
+
+    def lose_response(base, path, body, timeout):
+        opened.update(body)
+        raise TimeoutError()
+
+    def recover(base, path, timeout):
+        if path == "/harmony/admissions":
+            return {"drains": ["other", "looks-like-us", "ours"]}
+        rec = {**opened, "drain_id": path.rsplit("/", 1)[1]}
+        if rec["drain_id"] == "other":
+            rec["target"] = "http://another/livestack"
+        if rec["drain_id"] == "looks-like-us":
+            rec["reason"] += " (previous)"
+        return rec
+
+    monkeypatch.setattr(sr, "_post", lose_response)
+    monkeypatch.setattr(sr, "_get", recover)
+    result = sr.open_drain("http://broker", {"scope": "node", "target": "http://n/livestack"})
+    assert result["drain_id"] == "ours"
 
 
 def test_no_takeover_or_deletion_of_another_callers_fence(monkeypatch):
