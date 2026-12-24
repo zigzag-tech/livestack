@@ -53,6 +53,15 @@ def test_a_refused_host_is_passed_over_for_the_next():
     assert asked == [("a", "http://a"), ("b", "http://b")]
 
 
+def test_the_caller_moves_its_data_once_the_host_is_known():
+    did = []
+    rows = [{"host": "a", "fits": True}, {"host": "b", "fits": True}]
+    status = host_run.run(NEED, {"a": "http://a", "b": "http://b"}, wait_seconds=0, planner=lambda *_: rows, before="push", after="fetch",
+                          here=lambda c, h, b: did.append((c, h)) or (c == "push" and h == "a"),
+                          attempter=lambda choice, base, **_: did.append(("run", choice["host"])) or (True, 3))
+    assert status == 3 and did == [("push", "a"), ("push", "b"), ("run", "b"), ("fetch", "b")]
+
+
 def hold(tmp_path, *command, **popen):
     root = Path(host_run.__file__).parents[1]
     return subprocess.Popen([sys.executable, "-m", "livestack_node.host_hold", "--attempt", "a" * 32, "--owner", "t", "--ram-gib", "0.01",

@@ -11,7 +11,8 @@ ceiling on the program itself (`MemoryMax`, no swap, `CPUQuota`), so it can take
 asked for and no more. `--plan` prints the ranking and runs nothing.
 
 The program is a transient systemd user unit; interrupting this command, or losing the
-connection, stops it. Code and data are the caller's to have in place, named by `--path`.
+connection, stops it. Code and data are the caller's: `--path` limits the choice to hosts
+that have them, `--before`/`--after` move what changes once the host is known.
 `--reach-back PORT` lends the job one service of the caller's own machine for as long as it runs.
 """
 import argparse
@@ -102,14 +103,26 @@ def attempt(choice, base, *, reach_back=(), **job):
                      _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'), stdin=subprocess.PIPE)
 
 
-def run(need, fleet, *, wait_seconds, planner=plan, attempter=attempt, sleep=time.sleep, clock=time.monotonic, **job):
+def _here(command, host, base):
+    """A caller's own command, on this machine, told which host was chosen."""
+    address = urllib.request.urlparse(base).hostname
+    return subprocess.run(['/bin/sh', '-c', command], env={**os.environ, 'HARMONY_HOST': host, 'HARMONY_ADDRESS': address}).returncode
+
+
+def run(need, fleet, *, before=None, after=None, here=_here, wait_seconds, planner=plan, attempter=attempt, sleep=time.sleep, clock=time.monotonic, **job):
     deadline = clock() + wait_seconds
     while True:
         ranked = planner(need, fleet)
         for choice in (r for r in ranked if r['fits']):
             print(f"Harmony chose {choice['host']}", file=sys.stderr, flush=True)
+            if before and here(before, choice['host'], fleet[choice['host']]):
+                choice['why_not'] = 'the --before command failed'
+                continue
             started, status = attempter(choice, fleet[choice['host']], need=need, **job)
             if started:
+                if after and here(after, choice['host'], fleet[choice['host']]):
+                    print(f"the --after command failed; the program itself ended {status}", file=sys.stderr)
+                    return status or 1
                 return status
             choice['why_not'] = f'not granted (exit {status})'
         if clock() >= deadline:
@@ -131,6 +144,8 @@ def main():
     p.add_argument('--max-seconds', type=float, help='required to run')
     p.add_argument('--wait-seconds', type=float, default=7200)
     p.add_argument('--fleet', default=os.environ.get('LIVESTACK_FLEET_BROKERS_FILE', FLEET_FILE))
+    p.add_argument('--before', metavar='CMD', help='run here once a host is chosen (HARMONY_HOST, HARMONY_ADDRESS): bring it up to date')
+    p.add_argument('--after', metavar='CMD', help='run here when the program has ended, passed or not: fetch its results')
     p.add_argument('--reach-back', type=int, action='append', default=[], metavar='PORT',
                    help="a port on this machine's 127.0.0.1 the job reaches at the same address; repeatable")
     p.add_argument('--plan', action='store_true', help='print the ranking; run nothing')
@@ -147,7 +162,8 @@ def main():
         if not command or not a.max_seconds or a.max_seconds <= 0:
             p.error('a command and --max-seconds are required')
         status = run(need, fleet, wait_seconds=a.wait_seconds, owner=a.owner, workdir=a.workdir,
-                     max_seconds=a.max_seconds, command=command, reach_back=a.reach_back)
+                     max_seconds=a.max_seconds, command=command, reach_back=a.reach_back,
+                     before=a.before, after=a.after)
     except (OSError, ValueError) as e:
         print(f'Harmony host run failed: {e}', file=sys.stderr)
         status = REFUSED
