@@ -454,3 +454,84 @@ def test_refresh_lead_is_bounded_and_only_for_live_ready_observers(
     assert second[active.base]['ready'] and not second[unready.base]['ready']
     assert facades.reads[0] == expected
     assert facades.reads[1] == facades.reads[2] == 0
+
+
+def fleet_client(monkeypatch, broker):
+    from fastapi.testclient import TestClient
+    from livestack_node.hostd import build_app
+
+    monkeypatch.setenv('LIVESTACK_REPLAN_INTERVAL', '0')
+    return TestClient(build_app(broker))
+
+
+@pytest.mark.parametrize('prior', [False, True])
+def test_first_http_view_has_measured_model_before_reconcile(facades, monkeypatch, prior):
+    peer = facades.peers[0]
+    facades.embedding.add(0)
+    broker = HostBroker(peers=[peer], dispatch=False)
+    if prior:
+        broker.snapshot()
+    with fleet_client(monkeypatch, broker) as client:
+        for _ in range(3):
+            answer = client.get('/fleet')
+            assert answer.status_code == 200
+            row = readiness(answer.json())[peer.base]
+            assert row['state'] == 'fresh' and row['ready']
+            assert row.get('units'), 'initial fleet view reported ready with no unit'
+            assert row['units'][0]['attributes']['model'] == 'test-vectors'
+    # One residence and one descriptor, whether HTTP or the periodic observer starts first.
+    assert facades.reads == {0: 2}
+
+
+@pytest.mark.parametrize('first_http', [False, True])
+def test_cold_http_inventory_is_single_flight_and_nonblocking(facades, monkeypatch, first_http):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    facades.stalled.add(0)
+    with fleet_client(monkeypatch, broker) as client, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.get, '/fleet') if first_http else pool.submit(broker.snapshot)
+        try:
+            assert facades.pending.wait(2)
+            second = pool.submit(client.get, '/fleet').result(timeout=1)
+            assert second.status_code == 503
+            assert second.json()['detail'] == 'fleet_inventory_pending'
+            assert not first.done()
+            assert facades.reads == {0: 1}
+        finally:
+            facades.release.set()
+        first.result(timeout=3)
+        row = readiness(client.get('/fleet').json())[peer.base]
+        assert row['ready'] and row['units']
+    assert facades.reads == {0: 2}
+
+
+def test_failed_first_peer_keeps_membership_without_a_probe_per_reader(facades, monkeypatch):
+    facades.failed.add(0)
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    with fleet_client(monkeypatch, broker) as client:
+        for _ in range(3):
+            res = client.get('/fleet')
+            assert res.status_code == 200
+            row = readiness(res.json())[peer.base]
+            assert not row.get('units') and row['ready'] is False
+    assert facades.reads == {0: 2}
+
+
+def test_empty_view_does_not_consume_first_inventory(facades, monkeypatch):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[], dispatch=False)
+    with fleet_client(monkeypatch, broker) as client:
+        assert not readiness(client.get('/fleet').json())
+        assert not facades.reads
+        broker.register_url(peer.base, RestPeer)
+        assert readiness(client.get('/fleet').json())[peer.base].get('units')
+    assert facades.reads == {0: 2}
+
+
+def test_host_read_does_not_initiate_inventory(facades, monkeypatch):
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=True)
+    with fleet_client(monkeypatch, broker) as client:
+        assert readiness(client.get('/fleet').json())[peer.base]['ready']
+    assert facades.reads == {0: 1}
