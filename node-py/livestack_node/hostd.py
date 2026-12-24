@@ -131,9 +131,11 @@ from .mesh_peer import MeshPeer, RelayRoute, facade_id
 from . import meshlink_runtime, relay_control
 from .membership import MembershipPolicy, RosterFull, policy_from_env
 from .fleet_scheduler import SchedulerPolicy
-from .planner import Defer, Device, Request, Residency, Unit, Evict, Grant, Load, plan as _plan
+from .planner import (DEFAULT_DEVICE_RESERVE_BYTES, Defer, Device, Request, Residency,
+                      Unit, Evict, Grant, Load, plan as _plan)
 
 GB = 1_000_000_000
+DEFAULT_RESERVED_GB = DEFAULT_DEVICE_RESERVE_BYTES / GB
 
 # `wait_s` on POST /admit: the longest a caller may ask to be held, and how often
 # a held request is planned again.
@@ -234,7 +236,7 @@ def _relay_ids_for(urls) -> Dict[str, str]:
 
 
 def build_broker(peer_urls: List[str], device_config=None,
-                 default_vram_gb: float = 24.0, default_reserved_gb: float = 2.0,
+                 default_vram_gb: float = 24.0, default_reserved_gb: float = DEFAULT_RESERVED_GB,
                  membership=None, extra_units=None, dispatch: bool = True,
                  ledger=None, emitter_id: str = "host-broker",
                  node_control_token: Optional[str] = None,
@@ -2615,7 +2617,7 @@ def main():
                                       if k in c}
                 continue
             device_config[did] = {"vram_bytes": int(float(c["vram_gb"]) * GB),
-                                  "reserved": int(float(c.get("reserved_gb", 2)) * GB)}
+                                  "reserved": int(float(c.get("reserved_gb", DEFAULT_RESERVED_GB)) * GB)}
     # Kinds no peer reports — e.g. "build" on a peerless BUILD-host broker:
     # {"build": {"priority": 20}}. Without this, admit() defers "unknown kind".
     extra_units = {}
@@ -2742,7 +2744,7 @@ def main():
     broker = build_broker(
         peer_urls, device_config=device_config,
         default_vram_gb=float(os.environ.get("LIVESTACK_VRAM_GB", "24")),
-        default_reserved_gb=float(os.environ.get("LIVESTACK_RESERVED_GB", "2")),
+        default_reserved_gb=float(os.environ.get("LIVESTACK_RESERVED_GB", str(DEFAULT_RESERVED_GB))),
         membership=membership,
         extra_units=extra_units,
         dispatch=dispatch, ledger=ledger, emitter_id=emitter_id,

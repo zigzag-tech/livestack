@@ -28,7 +28,7 @@ from dataclasses import replace
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .planner import (
-    Device, Placement, Request, Unit, WorldState, PlannerPolicy, plan, Residency,
+    DEFAULT_DEVICE_RESERVE_BYTES, Device, Placement, Request, Unit, WorldState, PlannerPolicy, plan, Residency,
     Load, Evict, Grant, Defer, Plan, MEASURED_SOURCES,
 )
 from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_interval
@@ -526,7 +526,7 @@ class HostBroker:
         self.reclaim_backoff_max_s = float(
             os.environ.get("LIVESTACK_RECLAIM_BACKOFF_MAX", "3600"))
         self.default_capacity = default_capacity or {"vram_bytes": 24_000_000_000,
-                                                     "reserved": 2_000_000_000}
+                                                     "reserved": DEFAULT_DEVICE_RESERVE_BYTES}
         # Membership: who is on this host, and who has gone. Peers passed to the
         # constructor are SEEDS (an operator said they ought to exist); peers
         # that arrive via register_url() announced themselves and are pruneable.

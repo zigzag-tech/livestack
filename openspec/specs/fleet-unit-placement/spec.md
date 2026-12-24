@@ -1,7 +1,7 @@
 # fleet-unit-placement Specification
 
 ## Purpose
-TBD - created by archiving change harmony-fleet-units-measured-footprints-drain. Update Purpose after archive.
+Define how the fleet describes a unit, estimates whether it fits and selects a host. Each host checks its own resources and grants any placement.
 
 ## Requirements
 
