@@ -157,8 +157,12 @@ keep sequential reads.
 The observe-only fleet view shares a separate window of six capability
 reads between callers. Current peers with measured residence respond first
 when many descriptors expire together. A concurrent reader sees completed
-observations within the cache lifetime. A missing response is reported as
-`capability_pending` or `capability_failed` and cannot confer readiness.
+observations within the cache lifetime. A fresh, measured peer with an
+explicitly ready descriptor can renew during the last third of its lifetime,
+up to five seconds early. That does not move the original deadline. A failure
+immediately invalidates the old observation. An expired descriptor without a
+replacement reports `capability_pending` and a failed read reports
+`capability_failed`. Neither can confer readiness.
 
 A **registered** peer is pruned after a bounded absence (it will re-announce);
 a **seeded** peer never is, because an operator writing it down said it ought to

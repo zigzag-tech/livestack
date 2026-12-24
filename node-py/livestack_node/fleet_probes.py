@@ -100,6 +100,19 @@ def _due(broker, key, now):
     return last is None or now - last >= broker.capability_ttl_s
 
 
+def _refresh_due(broker, key, now, active):
+    """Schedule a positive, measured peer before the hard read deadline.
+
+    An overlapping fleet read cannot wait on a descriptor (it can itself
+    be called by one). Let it see the remaining *original* lifetime while
+    a renewal is running. Failed or negative replies wait the full TTL.
+    """
+    ttl = broker.capability_ttl_s
+    if ttl > 0 and key in active and broker._capabilities.get(key, {}).get("ready") is True:
+        return _due(broker, key, now + min(5.0, ttl / 3))
+    return _due(broker, key, now)
+
+
 def observe_capabilities(broker, peers, now):
     """Only one poll drives I/O. A capability can itself call the fleet,
     so waiting on the owner of the refresh would deadlock that server.
@@ -119,7 +132,8 @@ def observe_capabilities(broker, peers, now):
                 peer = peers[key]
                 registration = registrations.get(key)
                 if (registration is not None and broker.roster._records.get(key) is registration
-                        and callable(getattr(peer, 'capability', None)) and _due(broker, key, now)):
+                        and callable(getattr(peer, 'capability', None))
+                        and _refresh_due(broker, key, now, active)):
                     yield key, peer, registration
 
         for (key, _, registration), value in _completed(due(), _descriptor):
