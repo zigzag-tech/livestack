@@ -784,3 +784,105 @@ def test_classifier_preserves_only_structured_queue_diagnoses(srv, monkeypatch, 
         })
         assert response.status_code == 429
         assert response.json() == {"detail": expected}
+
+
+def _collapsed_self(srv, monkeypatch, rate=1.6):
+    orig = srv._inventory_for
+    obs = {"value": rate, "sample_count": 5, "measured_at": time.time(), "ttl_s": 86400.0,
+           "model_revision": "measured:test"}
+    monkeypatch.setattr(srv, "_inventory_for",
+                        lambda n: {**orig(n), "llm": {**(orig(n).get("llm") or {}), "decode_tok_s": obs}})
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.test")
+    monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.02)
+
+
+FAST = "http://100.64.0.99:8188"
+
+
+def _with_fast(srv, ready=True, free=None):
+    """This node beside a fast one; `free` bytes on its card (its unit needs 20 GB)."""
+    fast = _fleet_node(FAST, ready)
+    fast["probe_ms"] = 868.0
+    if free is not None:
+        fast["device_mem"] = {"free": free}
+        fast["units"][0]["footprint"] = {"vram_bytes": 20e9}
+    return {"generated_at": time.time(), "hosts": {
+        "self": {"nodes": [_fleet_node(srv.SELF_BASE, True)]}, "fast": {"nodes": [fast]}}}
+
+
+LONG = {"model": "require:class=llm", "max_tokens": 2500, "harmony_urgency": "background",
+        "messages": [{"role": "user", "content": "x"}]}
+
+
+def test_a_collapsed_unit_with_a_free_slot_sends_a_long_answer_to_the_fast_node(srv, upstream, monkeypatch):
+    """2026-12-23: 1.6 tok/s with a free slot counted as ready, so a 25-minute answer
+    stayed here beside a node doing 67 tok/s."""
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    monkeypatch.setattr(srv, "_fleet_view", lambda url, *a, **k: _with_fast(srv))
+    ask = lambda b: TestClient(srv.app).post("/harmony/route", json=b).json()["fleet"]
+    assert (ask(LONG)["trigger"], ask(LONG)["chosen"]) == ("slow", FAST)
+    assert ask({**LONG, "max_tokens": 4})["decision"] == "not routed"
+    _collapsed_self(srv, monkeypatch, rate=50.0)
+    assert ask(LONG)["decision"] == "not routed"
+
+
+def _sent_to_fast(srv, monkeypatch):
+    import httpx
+    sent = []
+
+    async def send_routed(*, first, body, **k):
+        sent.append((first[0], json.loads(body)))
+        return httpx.Response(200, headers={"content-type": "application/json"},
+                              stream=httpx.ByteStream(b'{"choices": [{"message": {"content": "4"}}]}'),
+                              request=httpx.Request("POST", first[0])), first[0]
+    monkeypatch.setattr(srv, "_send_routed", send_routed)
+    return sent
+
+
+def test_background_work_waits_for_a_fast_node_that_is_coming_back(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    sent, looks = _sent_to_fast(srv, monkeypatch), []
+
+    def view(url, *a, **k):
+        looks.append(1)
+        return _with_fast(srv, ready=len(looks) > 3, free=1e9 if len(looks) <= 3 else None)
+    monkeypatch.setattr(srv, "_fleet_view", view)
+    r = TestClient(srv.app).post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 20})
+    assert r.status_code == 200
+    assert [t for t, _ in sent] == [FAST] and not _Sleepy.seen
+    # The time spent waiting came out of the caller's allowance.
+    assert 19 < sent[0][1]["harmony_max_wait_s"] < 20
+
+
+def test_the_wait_for_a_fast_node_is_bounded_and_only_for_background_work(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    sent, looks = _sent_to_fast(srv, monkeypatch), []
+
+    def view(url, *a, **k):
+        looks.append(1)
+        return _with_fast(srv, ready=False, free=1e9)
+    monkeypatch.setattr(srv, "_fleet_view", view)
+    client = TestClient(srv.app)
+    assert client.post("/v1/chat/completions", json={**LONG, "harmony_urgency": "normal"}).status_code == 200
+    assert len(looks) == 1 and len(_Sleepy.seen) == 1          # someone may be waiting: served at once
+    t0 = time.monotonic()
+    assert client.post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 1}).status_code == 200
+    assert 0.3 < time.monotonic() - t0 < 3                      # half the allowance, then what there is
+    assert len(_Sleepy.seen) == 2 and not sent
+
+
+def test_a_collapsed_unit_is_named_in_health(srv, upstream, monkeypatch, capsys):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "_SLOW_SAID", {})
+    monkeypatch.setattr(srv.SPEED, "summary", lambda n: {"decode_tok_s": 1.6})
+    assert TestClient(srv.app).get("/health").json()["slow_units"] == {"llm_serial": 1.6}
+    srv._say_slow(), srv._say_slow()
+    assert capsys.readouterr().out.count("FAULT slow_unit") == 1
+    monkeypatch.setattr(srv.SPEED, "summary", lambda n: {"decode_tok_s": 60.0})
+    assert TestClient(srv.app).get("/health").json()["slow_units"] == {}
