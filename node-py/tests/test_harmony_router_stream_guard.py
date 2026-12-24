@@ -79,6 +79,24 @@ class FakeNode:
                                                       "text": "hello there"}))
                         elif self.mode == "ok_from_b":
                             await ws.send(json.dumps({"type": "partial", "partial": "from-b", "text": "from-b"}))
+                        elif self.mode == "slow_warm" and not partial_sent:
+                            partial_sent = True
+
+                            async def emit_cold():
+                                for k in range(8):
+                                    await asyncio.sleep(0.1)
+                                    try:
+                                        await ws.send(json.dumps({"type": "warming", "elapsedMs": (k + 1) * 100}))
+                                    except Exception:
+                                        return
+                                await asyncio.sleep(0.2)
+                                try:
+                                    await ws.send(json.dumps({"type": "partial", "partial": "from-cold-warm",
+                                                              "text": "from-cold-warm"}))
+                                except Exception:
+                                    pass
+
+                            asyncio.create_task(emit_cold())
             except ConnectionClosed:
                 pass
 
@@ -207,7 +225,7 @@ def test_final_only_session_is_ok_without_first_partial_ms(world, router, monkey
 def test_stalled_connected_upstream_fails_over_to_other_engine_and_cools_target(world, router, monkeypatch):
     routes, placements = _spy_outcomes(router, monkeypatch)
     monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 0.4, raising=False)
-    monkeypatch.setattr(router, "SPEECH_ATTEMPT_TIMEOUT_S", 4.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 4.0, raising=False)
     url, (hang, ok) = world(("hang", 0), ("ok_from_b", 1))
 
     async def dictate_once(sid):
@@ -304,3 +322,24 @@ def test_cooldown_endpoint_validates_stores_and_peer_fanout(router, monkeypatch)
 
 def test_speech_router_has_no_native_streaming_preference(router):
     assert router.WS_DEFAULT_PREFER == []
+
+
+def test_warming_heartbeats_keep_cold_load_alive_past_idle_budget(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 0.4, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_ATTEMPT_TIMEOUT_S", 0.5, raising=False)  # legacy short cap ignored
+    url, (cold,) = world(("slow_warm", 0))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-slow-warm"}))
+            await ws.send(b"\x00" * 64)
+            end = time.monotonic() + 4.0
+            while time.monotonic() < end:
+                m = json.loads(await asyncio.wait_for(ws.recv(), max(0.05, end - time.monotonic())))
+                if m.get("type") == "partial":
+                    return m.get("partial")
+        return None
+
+    assert Loop().run(go()) == "from-cold-warm"
+    assert cold.starts == 1, "healthy slow cold load was needlessly re-placed"
