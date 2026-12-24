@@ -72,8 +72,34 @@ class FakeNode:
                                                       "stopId": d.get("stopId") or "st"}))
                         elif typ == "stop" and self.mode == "stall_final":
                             continue  # accept stop and never finalize
+                        elif typ == "stop" and self.mode == "slow_final_after_partial":
+                            await asyncio.sleep(5.3)
+                            sid_v = d.get("sessionId") or "s"
+                            await ws.send(json.dumps({"type": "final", "sessionId": sid_v,
+                                                      "stopId": d.get("stopId") or "st", "text": "late-but-good",
+                                                      "recognizedThroughSeq": 10}))
+                            await ws.send(json.dumps({"type": "done", "sessionId": sid_v,
+                                                      "stopId": d.get("stopId") or "st"}))
                     elif isinstance(m, bytes):
-                        if self.mode in ("partial_only", "stall_final") and not partial_sent:
+                        if self.mode == "slow_final_after_partial" and not partial_sent:
+                            partial_sent = True
+                            await ws.send(json.dumps({"type": "partial", "partial": "p1", "text": "p1"}))
+                        elif self.mode == "decoded_trickle_no_partial" and not partial_sent:
+                            partial_sent = True
+
+                            async def trickle():
+                                k = 0
+                                try:
+                                    while True:
+                                        await asyncio.sleep(0.12)
+                                        k += 1
+                                        await ws.send(json.dumps({"type": "ack", "ackSeq": min(k, 50),
+                                                                  "decodedSeq": k}))
+                                except Exception:
+                                    pass
+
+                            asyncio.create_task(trickle())
+                        elif self.mode in ("partial_only", "stall_final") and not partial_sent:
                             partial_sent = True
                             await ws.send(json.dumps({"type": "partial", "partial": "hello there",
                                                       "text": "hello there"}))
@@ -343,3 +369,71 @@ def test_warming_heartbeats_keep_cold_load_alive_past_idle_budget(world, router,
 
     assert Loop().run(go()) == "from-cold-warm"
     assert cold.starts == 1, "healthy slow cold load was needlessly re-placed"
+
+
+def test_partial_seen_stop_final_allowed_past_old_5s_cap(world, router):
+    # Client's own coverage deadline is 20s once partials flowed; a 5.3s seal is fine.
+    url, _ = world(("slow_final_after_partial", 0))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-slow-seal"}))
+            await ws.send(b"\x00" * 64)
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-slow-seal", "stopId": "ss1", "finalCapturedSeq": 1}))
+            end = time.monotonic() + 12
+            while time.monotonic() < end:
+                m = json.loads(await asyncio.wait_for(ws.recv(), max(0.05, end - time.monotonic())))
+                if m.get("type") == "final":
+                    return m.get("text")
+                if m.get("type") == "error":
+                    return "ERR:" + str(m.get("error"))
+            return None
+
+    assert Loop().run(go()) == "late-but-good"
+
+
+def test_no_partial_stop_stall_bails_before_client_5s_deadline(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", 1.0, raising=False)
+    url, (node,) = world(("stall_no_partial_final", 0))
+
+    async def go():
+        t0 = time.monotonic()
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-np-stop"}))
+            await ws.send(b"\x00" * 64)
+            # send stop immediately after first frame batch
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-np-stop", "stopId": "x", "finalCapturedSeq": 1}))
+            try:
+                while True:
+                    await asyncio.wait_for(ws.recv(), 8)
+            except ConnectionClosed:
+                return time.monotonic() - t0
+        return time.monotonic() - t0
+
+    dt = Loop().run(go())
+    assert dt < 2.0, f"router waited {dt:.2f}s on no-partial stop stall (expected ~1s budget)"
+
+
+def test_decodedseq_trickle_without_partial_hits_no_partial_cap(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_MAX_S", 0.8, raising=False)
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 20.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 20.0, raising=False)
+    url, (trickler, healthy) = world(("decoded_trickle_no_partial", 0), ("ok_from_b", 1))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-trickle"}))
+            for i in range(10):
+                await ws.send(b"\x00" * 64)
+                await asyncio.sleep(0.05)
+            end = time.monotonic() + 4.0
+            while time.monotonic() < end:
+                try:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), max(0.05, end - time.monotonic())))
+                except asyncio.TimeoutError:
+                    return None
+                if m.get("type") == "partial":
+                    return m.get("partial")
+        return None
+
+    assert Loop().run(go()) == "from-b"
