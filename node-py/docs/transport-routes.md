@@ -125,8 +125,10 @@ heartbeat (meshlink `meshlink-reach` spec, "Bulk traffic cannot starve liveness"
     meshlinkd expose harmony-workloads <authority-listen-addr> --access hosts
     meshlinkd expose harmony-objects   <authority-listen-addr> --access hosts --isolate
 
-The worker must run as the user that owns `meshlinkd` (the socket is 0600). Windows has no `meshlinkd`
-yet, so a Windows worker keeps its `http(s)` authority and doors.
+The worker must run as the user that owns `meshlinkd` (the socket is 0600). On Windows the API is a
+named pipe that answers only `meshlinkd`'s own account, and the worker service runs as its own account
+(`harmony-worker`), so a Windows worker uses the loopback forward below instead; so do WSL workers on
+the same host, which reach Windows loopback under `networkingMode=mirrored`.
 
 Submitters whose callers do not all speak `meshlink://` (Node `fetch` callers, Python from an older
 checkout) reach the same service through a persistent `meshlinkd` loopback forward instead, and keep

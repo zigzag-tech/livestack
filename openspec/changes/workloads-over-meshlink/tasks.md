@@ -34,5 +34,8 @@ it by name.
   - 2026-12-23: all eight meshlink workers rolled to livestack-69e2c62e (Mac: `+py39f11a8ec3`), which fixes a retried
     first download refusing the authority's negotiated first block (seen on a meshlink route, hidden by the relay
     fallback). Backups `*.bak-dlfix-20261223`; xc-setup 50b94af records the Mac plists.
-  - Remaining: xc-win-1 after it
-    enrols in meshlink (meshlinkd runs on Windows since meshlink 49de0e3).
+  - 2026-12-24: xc-win-1 enrolled (Administrator's `meshlinkd`, S4U task; meshlink 9f06b6e fixes install.ps1
+    over SSH). Its three workers (xc-win-1-native as `harmony-worker`, xc-win-1-wsl, xc-win-1-wsl-2 in WSL) use a
+    loopback forward `harmony-workloads` on 127.0.0.1:18810 (transport-routes.md); backups `*.bak-meshlink-20261224`.
+    Its direct path is off (bind 0.0.0.0:47790 refused; owner not found), so it is relay-only for now.
+  - Remaining: soak, then drop `object_relay` and retire the edge relay.
