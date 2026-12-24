@@ -403,3 +403,41 @@ After reading a completion or chat body the node SHALL cancel its pending broker
 
 - **WHEN** the broker gives a definitive refusal or an ordinary grant
 - **THEN** the proxy handles that answer without extra attempts or a different target
+
+### Requirement: Active readiness is renewed before expiry
+
+An observe-only fleet broker with a positive descriptor lifetime SHALL allow an active peer with measured residence, fresh membership and an explicit ready descriptor to renew during the last third of its lifetime, at most five seconds early. The existing concurrency limit and single refresh owner SHALL apply. Scheduling SHALL NOT extend a descriptor lifetime. A missing, failed or negative observation SHALL NOT be advanced for renewal. A dispatching host SHALL retain its existing cadence.
+
+#### Scenario: A second reader arrives during renewal
+
+- **WHEN** an ordinary fleet read starts a renewal of an active peer before expiry and the response has not completed
+- **THEN** a concurrent reader can see the original positive observation only for its remaining lifetime
+- **AND** no duplicate read or wait is started
+
+#### Scenario: Renewal cannot establish readiness
+
+- **WHEN** the original deadline passes without a new proof or the renewal fails earlier
+- **THEN** the observer reports pending or failed readiness respectively
+- **AND** only a new positive observation from the current registration can supply readiness again
+
+### Requirement: Cold observer publication requires an inventory
+
+For an observe-only broker with registered or seeded peers, the first successful HTTP fleet response SHALL follow a completed residence snapshot in that process. The first reader MAY perform one such snapshot under the normal observation lock. A reader overlapping an incomplete first observation SHALL NOT wait on the owner or start another snapshot. It SHALL return a named temporary failure. This rule SHALL NOT cause additional observations on dispatching hosts, empty rosters or subsequent reads.
+
+#### Scenario: A reader precedes the first reconcile
+
+- **WHEN** a healthy peer provides its model attributes only through residence and the first read arrives before the periodic reconcile
+- **THEN** the view includes its measured unit with normal membership and descriptor checks
+- **AND** later reads use the ordinary observer state
+
+#### Scenario: A cold peer is still being measured
+
+- **WHEN** a second reader arrives before the initial observation completes
+- **THEN** it gets HTTP 503 with a named pending condition and no further probe
+- **AND** once the owner finishes a normal read can succeed
+
+#### Scenario: A peer is not reporting
+
+- **WHEN** a completed snapshot finds no usable units
+- **THEN** the observer preserves the ordinary membership and failure information
+- **AND** it does not probe again on every fleet read
