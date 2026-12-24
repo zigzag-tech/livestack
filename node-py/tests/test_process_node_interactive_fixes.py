@@ -186,3 +186,18 @@ async def test_foreign_listener_on_worker_port_is_never_killed(tmp_path):
     finally:
         os.killpg(foreign.pid, signal.SIGKILL)
         foreign.wait(timeout=5)
+
+
+@pytest.mark.anyio
+async def test_facade_warm_load_records_cold_start_sample_for_unit(monkeypatch):
+    n = make_node()
+    monkeypatch.setattr(n, "_start", lambda *a, **kw: asyncio.sleep(0))
+
+    async def fake_request(method, path, **kw):
+        return {"resident": ["asr"]}
+
+    monkeypatch.setattr(n, "_request", fake_request)
+    assert n.cold_start_s() == {}
+    await n.warm("asr")
+    cs = n.cold_start_s()
+    assert "asr" in cs and cs["asr"]["sample_count"] == 1 and cs["asr"]["value"] >= 0
