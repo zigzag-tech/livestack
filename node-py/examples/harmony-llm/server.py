@@ -892,6 +892,7 @@ def _gpu_call(fn):
 
 from livestack_node import ManagedUnit, ResidencyPolicy, attach, counting  # noqa: E402
 from livestack_node.client import admit  # noqa: E402
+from livestack_node.transport import Cancel as _Cancel  # noqa: E402
 
 
 class _QueuedUnit(ManagedUnit):
@@ -1087,7 +1088,33 @@ def _ensure_while_counted(ensure):
         raise
 
 
-async def _await_room(unit: str, body, why: str) -> None:
+async def _nothing_held(_):
+    # A nonexclusive admission has no lease or other handle to return.
+    pass
+
+
+async def _admit_while_connected(request, *args, **kwargs):
+    """Cancel the broker socket too. Canceling a run_in_executor future
+    alone leaves hostd waiting for a connection that is still open."""
+    if getattr(request, "is_disconnected", None) is None:
+        return await _off_loop(lambda: admit(*args, **kwargs))
+    if await _caller_gone(request):
+        raise _CallerGone()
+    cut = _Cancel()
+    try:
+        answer = await _while_connected(
+            request, _off_loop(lambda: admit(*args, **kwargs, cancel=cut)), _nothing_held)
+    except BaseException:
+        cut.cancel()
+        raise
+    # A fast reply (or one racing the disconnect) can win without a
+    # single poll. Never turn a known disconnect into a fresh engine load.
+    if await _caller_gone(request):
+        raise _CallerGone()
+    return answer
+
+
+async def _await_room(unit: str, body, why: str, request=None) -> None:
     """Re-admit `unit` (the broker may evict an idle tenant for it) and start it,
     until it starts or the caller's wait budget runs out; then raise NoRoom."""
     try:
@@ -1102,9 +1129,9 @@ async def _await_room(unit: str, body, why: str) -> None:
         if remaining <= 0:
             raise _NoRoom(why)
         seen = dict(manager.evictions)
-        res = await _off_loop(lambda: admit(unit, owner_id=f"harmony-llm:{HOST_ID}",
-                                            token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
-                                            queue_wait_s=remaining))
+        res = await _admit_while_connected(
+            request, unit, owner_id=f"harmony-llm:{HOST_ID}", token=_FLEET_TOKEN,
+            timeout=ADMIT_TIMEOUT, queue_wait_s=remaining)
         if res.get("granted"):
             try:
                 await asyncio.get_running_loop().run_in_executor(
@@ -1112,7 +1139,8 @@ async def _await_room(unit: str, body, why: str) -> None:
                 return
             except _NoRoom as e:
                 why = str(e)
-        await asyncio.sleep(min(NO_ROOM_POLL_S, max(0.0, deadline - time.time())))
+        pause = min(NO_ROOM_POLL_S, max(0.0, deadline - time.time()))
+        await _while_connected(request, asyncio.sleep(pause), _nothing_held)
 
 
 def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None):
@@ -2749,11 +2777,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                             expected_tokens=_expected_tokens(parsed_body), regions=regions,
                             **route_kind)
 
-            async def nothing_held(_):
-                pass
-
             try:
-                await _while_connected(queue_reader, fast_one(), nothing_held)
+                await _while_connected(queue_reader, fast_one(), _nothing_held)
             except _CallerGone as e:
                 raise HTTPException(status_code=499,
                                     detail="the caller went away while waiting for a fast unit") from e
@@ -2940,21 +2965,13 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             retry_until = asked_from + admit_wait
             explicit_wait = isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body
 
-            def _ask(wait_s):
-                return admit(unit if requirement is None else "",
-                             requires=requirement,
-                             owner_id=asserted or f"harmony-llm:{HOST_ID}",
-                             owner_asserted=bool(asserted),
-                             token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
-                             queue_wait_s=wait_s)
-
             async def _pause(seconds, deadline):
                 # A retry arriving exactly at the deadline cannot start a
                 # fresh wait. Never sleep past the caller's remaining time.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or seconds >= remaining:
                     return False
-                await asyncio.sleep(max(0, seconds))
+                await _while_connected(queue_reader, asyncio.sleep(max(0, seconds)), _nothing_held)
                 return time.monotonic() < deadline
 
             first_attempt = True
@@ -2964,7 +2981,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     try:
                         wait_s = admit_wait if first_attempt else max(0.0, retry_until - time.monotonic())
                         first_attempt = False
-                        res = await _off_loop(lambda: _ask(wait_s))
+                        res = await _admit_while_connected(
+                            queue_reader, unit if requirement is None else "",
+                            requires=requirement, owner_id=asserted or f"harmony-llm:{HOST_ID}",
+                            owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
+                            queue_wait_s=wait_s)
                     except OSError:
                         if await _pause(2.0, retry_until):
                             continue
@@ -3098,6 +3119,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 if ctx.get("drain_ms") is not None:
                     refused += (f"; waited {ctx['drain_ms'] / 1000:.0f} s for task "
                                 f"attempts to drain (HARMONY_LLM_DRAIN_WAIT_S)")
+        except _CallerGone as e:
+            ctx["queue_ms"] = ctx["broker_wait_ms"]
+            raise HTTPException(status_code=499, detail="the caller went away during placement") from e
         except HTTPException:
             raise                             # a refusal we raised ourselves, not a fault
         except Exception as e:                # unreachable: arbitration is not the model
@@ -3215,9 +3239,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                                       max(0.0, _wait_budget(parsed_body) - ctx.get("queue_ms", 0.0) / 1000)}
                 room_from = time.monotonic()
                 try:
-                    await _await_room(unit, remaining_body, str(e))
+                    await _await_room(unit, remaining_body, str(e), queue_reader)
                 finally:
                     ctx["queue_ms"] = ctx.get("queue_ms", 0.0) + (time.monotonic() - room_from) * 1000
+            except _CallerGone as e2:
+                raise HTTPException(status_code=499, detail="the caller went away seeking room") from e2
             except Exception as e2:
                 _release_slot(ctx)
                 raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e2}")
