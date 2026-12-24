@@ -281,3 +281,50 @@ def test_a_revision_pinned_in_the_worker_env_is_lifted_into_the_unit():
     assert rows[1]["attributes"]["revision"] == "1" * 40
     assert rows[2]["attributes"]["revision"] == "keep"
     assert "revision" not in rows[3]["attributes"]
+
+
+@pytest.mark.anyio
+async def test_node_admit_wait_s_applies_to_ws_style_begin(monkeypatch):
+    """A speech session (`begin` without caller wait_s, as the WS handler calls it)
+    on a node configured with `admit_wait_s` must send that budget to the broker
+    and record it on the demand log — otherwise cold ASR is refused on pass one
+    behind a chat model's serve grace (`wait_budget_s: null`, tower-ubuntu 2026-12-24)."""
+    n = node(admit_wait_s=20)
+    sent = []
+    demands = []
+
+    class Resp:
+        def raise_for_status(self): pass
+        def json(self): return {"granted": False, "reason": "busy"}
+
+    async def post(url, json=None, headers=None, timeout=None):
+        sent.append((json, timeout))
+        return Resp()
+
+    monkeypatch.setattr(n.http, "post", post)
+    monkeypatch.setattr(n.demand, "record", lambda **kw: demands.append(kw))
+    with pytest.raises(Exception):
+        await n.begin("flux")
+    assert sent, "broker was never asked"
+    assert sent[0][0].get("wait_s") == 20
+    assert sent[0][1] >= 20
+    assert demands and demands[0].get("wait_budget_s") == 20
+
+
+@pytest.mark.anyio
+async def test_caller_wait_s_beats_node_admit_wait_s(monkeypatch):
+    n = node(admit_wait_s=20)
+    sent = []
+
+    class Resp:
+        def raise_for_status(self): pass
+        def json(self): return {"granted": False, "reason": "busy"}
+
+    async def post(url, json=None, headers=None, timeout=None):
+        sent.append(json)
+        return Resp()
+
+    monkeypatch.setattr(n.http, "post", post)
+    with pytest.raises(Exception):
+        await n.begin("flux", wait_s=3)
+    assert sent[0].get("wait_s") == 3

@@ -1258,8 +1258,11 @@ class ProcessNode:
         `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`).
         `purpose` is `real` or `probe`: a health probe is served like anyone, and is not a
         sign that anyone wants the unit."""
+        # WS sessions call `begin` without `wait_s`; resolve the node's `admit_wait_s`
+        # here too so the demand log, broker ask and local retry window share one budget.
+        wait_s = float(wait_s or self.config.get('admit_wait_s', 0) or 0)
         ask = {'ts': time.time(), 'began': time.monotonic(), 'unit': unit, 'purpose': purpose,
-               'budget_s': float(wait_s) if wait_s else None, 'cold': not self._alive()}
+               'budget_s': wait_s if wait_s > 0 else None, 'cold': not self._alive()}
         idle_since = self.last_used
         try:
             token = await self._admit_and_warm(unit, owner, wait_s, device_lease_ids)
