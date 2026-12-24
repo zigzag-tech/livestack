@@ -1813,6 +1813,8 @@ def build_app(broker: HostBroker):
         what it cannot reach can only report health, which is not what anyone
         opens it to find out.
         """
+        if not broker.ensure_first_inventory():
+            raise HTTPException(status_code=503, detail="fleet_inventory_pending")
         view = broker.fleet_view()
         # The elastic pools in force and the operations outstanding, beside the
         # machines that exist. A reader asking "why did nothing burst?" needs to

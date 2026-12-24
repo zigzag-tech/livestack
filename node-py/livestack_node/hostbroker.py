@@ -393,6 +393,7 @@ class HostBroker:
         self._plan_lock = threading.Lock()
         # Direct observations and planning share each peer's residence cache.
         self._fleet_read_lock = threading.Lock()
+        self._fleet_inventory_observed = False
         self._view_refresh_lock = threading.Lock()
         # (kind, device) of loads this broker is still committing or sending: their
         # node has not been asked yet, so its "not loading" is not news (`settled`).
@@ -1223,7 +1224,29 @@ class HostBroker:
         if self.dispatch:
             return self._snapshot(requests, last_evicted_at, device_lease_id)
         with self._fleet_read_lock:
-            return self._snapshot(requests, last_evicted_at, device_lease_id)
+            populated = bool(self.peers)
+            world = self._snapshot(requests, last_evicted_at, device_lease_id)
+            if populated:
+                self._fleet_inventory_observed = True
+            return world
+
+    def ensure_first_inventory(self) -> bool:
+        """Publish unit inventory only after one completed observer snapshot.
+
+        Capability alone does not identify a peer's model. Never wait on an
+        observation already in progress, as its peer can query the fleet.
+        """
+        if self.dispatch or self._fleet_inventory_observed or not self.peers:
+            return True
+        if not self._fleet_read_lock.acquire(blocking=False):
+            return self._fleet_inventory_observed
+        try:
+            if not self._fleet_inventory_observed:
+                self._snapshot(None, None, None)
+                self._fleet_inventory_observed = True
+            return True
+        finally:
+            self._fleet_read_lock.release()
 
     def _snapshot(self, requests, last_evicted_at, device_lease_id):
         # Keyed by (kind, peer) so two nodes serving one kind on one host are
