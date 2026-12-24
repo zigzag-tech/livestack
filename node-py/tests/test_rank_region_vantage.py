@@ -131,3 +131,42 @@ def test_a_relay_rank_end_to_end_over_http(monkeypatch):
               if t["target_id"] == "http://100.64.241.1:8100")
     assert cn["distance_band"] != "unknown"
     assert cn["distance_ms"] == 61.0
+
+
+def test_host_vantage_falls_back_to_its_own_region_median_when_link_row_missing():
+    from livestack_node.fleet_rank import distance_to
+    view = {
+        "hosts": {
+            "cn-asker": {"links": {"some-other-host": 10.0},
+                         "nodes": [_node("http://cn-asker:8100/livestack", "cn-asker", region="cn")]},
+            "cn-b": {"links": {"node-eu": 100.0},
+                     "nodes": [_node("http://cn-b:8100/livestack", "cn-b", region="cn")]},
+            "cn-c": {"links": {"node-eu": 120.0},
+                     "nodes": [_node("http://cn-c:8100/livestack", "cn-c", region="cn")]},
+            "node-eu": {"links": {},
+                        "nodes": [_node("http://node-eu:8100/livestack", "node-eu", region="eu")]},
+        },
+    }
+    far_row = view["hosts"]["node-eu"]["nodes"][0]
+    # Missing direct cn-asker -> node-eu row: borrows cn median (100, 120) = 110, NOT eu or direct broker ping.
+    assert distance_to(view, "node-eu", far_row, "host:cn-asker") == 110.0
+    # Present direct link row wins over median.
+    assert distance_to(view, "node-eu", far_row, "host:cn-b") == 100.0
+    # Unknown host with no region label and no link row: still None, never a cross-region guess.
+    assert distance_to(view, "node-eu", far_row, "host:ghost-host") is None
+
+
+def test_host_vantage_never_filters_out_other_regions():
+    from livestack_node.fleet_rank import distance_to
+    # A cn host whose links table only measured cn peers must not make eu nodes ineligible in rank.
+    view = {
+        "generated_at": 1000.0,
+        "hosts": {
+            "cn-asker": {"links": {}, "nodes": [_node("http://cn-asker:8100/livestack", "cn-asker", region="cn")]},
+            "eu-node": {"links": {}, "nodes": [_node("http://eu-node:8188/livestack", "eu-node", region="eu")]},
+        },
+    }
+    assert distance_to(view, "eu-node", view["hosts"]["eu-node"]["nodes"][0], "host:cn-asker") is None
+    r = rank(view, "llm", vantage="host:cn-asker", now=1000.0)
+    assert any(t["target_id"] == "http://eu-node:8188" for t in r["targets"]), \
+        f"cross-region node must stay eligible with host vantage: {r['targets']}"

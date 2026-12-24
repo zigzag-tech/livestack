@@ -431,9 +431,14 @@ def busy_advice(status: int, headers, raw: bytes) -> "tuple[bool, str, float | N
 
 
 def node_vantage() -> str:
-    """The caller's position as the ranker names it: `region:<LIVESTACK_NODE_REGION>`
-    on a regional node or router, else the broker's own ("direct"). The ranking
-    answers "closest to the ASKER", not to the fleet broker that was consulted."""
+    """The caller's position as the ranker names it: `host:<LIVESTACK_HOST_ID>`
+    when this machine's host id is declared, else `region:<LIVESTACK_NODE_REGION>`,
+    else the broker's own ("direct"). Vantage is measurement origin, never a region
+    eligibility filter."""
+    host_id = (os.environ.get("LIVESTACK_HOST_ID") or os.environ.get("HARMONY_HOST_ID")
+               or os.environ.get("LIVESTACK_MACHINE_ID") or "").strip()
+    if host_id:
+        return f"host:{host_id}"
     region = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
     return f"region:{region}" if region else "direct"
 
