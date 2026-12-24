@@ -2653,7 +2653,16 @@ Residence `units[].queue`, per-unit fleet inventory, and `/harmony/route`'s
 counts, sample count, estimate source, and `approximate: true`. The dry run also
 shows `request_service_s`, the caller's budget and whether the offer fits it.
 When measured decode speed exists, output-token bounds and measured first-token
-latency predict each incoming request's service time. The queue simulates the
+latency give the initial service forecast. For single, non-streaming chat
+requests with an explicit limit of 1 through 256 tokens, an estimate more
+than twice the recent 90th percentile is charged at that percentile once
+there are 12 complete, local HTTP 200 replies for that unit and exact limit.
+The serving process keeps 64 groups of 96 timings for up to one hour and
+starts empty. The local queue offer and node demand record show
+`service_price` with the limit, sample count, original decode estimate,
+seconds charged and source (`decode_bound`, `short_duration`, or
+`queue_default` when there is no decode estimate). Missing seconds
+defer to the queue's advertised estimate. The queue simulates the
 batch slots using active expected finish times and earlier FIFO claims. When a
 busy slot overruns its forecast, the queue and the router's recent-send
 correction estimate remaining service as half the elapsed time, bounded
