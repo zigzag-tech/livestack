@@ -12,6 +12,7 @@ asked for and no more. `--plan` prints the ranking and runs nothing.
 
 The program is a transient systemd user unit; interrupting this command, or losing the
 connection, stops it. Code and data are the caller's to have in place, named by `--path`.
+`--reach-back PORT` lends the job one service of the caller's own machine for as long as it runs.
 """
 import argparse
 import base64
@@ -87,14 +88,17 @@ def remote_script(choice, unit, attempt, marker, *, owner, need, workdir, max_se
             f'--setenv=PYTHONPATH={shlex.quote(runner["pythonpath"])} --setenv=PATH="$PATH" ' + shlex.join(inner))
 
 
-def attempt(choice, base, **job):
+def attempt(choice, base, *, reach_back=(), **job):
     """(started, status) of one try on one host."""
     key = uuid.uuid4().hex
     # The name workload attempts use, so every reader measures this one's memory the same way (hostview.ATTEMPT_UNIT).
     unit = f"harmony-work-{hashlib.sha256(b'host-run').hexdigest()[:16]}-{key}"
     marker = 'harmony-host-started-' + key
     address = urllib.request.urlparse(base).hostname
-    return supervise(_argv(address, remote_script(choice, unit, key, marker, **job)), marker,
+    argv = _argv(address, remote_script(choice, unit, key, marker, **job))
+    if argv[0] == 'ssh':
+        argv[1:1] = [word for port in reach_back for word in ('-R', f'127.0.0.1:{port}:127.0.0.1:{port}')]
+    return supervise(argv, marker,
                      _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'), stdin=subprocess.PIPE)
 
 
@@ -127,6 +131,8 @@ def main():
     p.add_argument('--max-seconds', type=float, help='required to run')
     p.add_argument('--wait-seconds', type=float, default=7200)
     p.add_argument('--fleet', default=os.environ.get('LIVESTACK_FLEET_BROKERS_FILE', FLEET_FILE))
+    p.add_argument('--reach-back', type=int, action='append', default=[], metavar='PORT',
+                   help="a port on this machine's 127.0.0.1 the job reaches at the same address; repeatable")
     p.add_argument('--plan', action='store_true', help='print the ranking; run nothing')
     p.add_argument('command', nargs=argparse.REMAINDER)
     a = p.parse_args()
@@ -141,7 +147,7 @@ def main():
         if not command or not a.max_seconds or a.max_seconds <= 0:
             p.error('a command and --max-seconds are required')
         status = run(need, fleet, wait_seconds=a.wait_seconds, owner=a.owner, workdir=a.workdir,
-                     max_seconds=a.max_seconds, command=command)
+                     max_seconds=a.max_seconds, command=command, reach_back=a.reach_back)
     except (OSError, ValueError) as e:
         print(f'Harmony host run failed: {e}', file=sys.stderr)
         status = REFUSED
