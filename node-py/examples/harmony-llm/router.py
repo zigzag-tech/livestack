@@ -1242,6 +1242,9 @@ async def ws_transcribe(ws: WebSocket):
     max_ack = -1             # highest ackSeq forwarded to the client
     got_partial = False      # at least one partial reached the client
     got_final = False        # a final/done reached the client: the session was served
+    unproven_final = False   # v2 client will reject a non-empty final lacking coverage
+    client_control = 1
+    client_final_captured = None
     active_target = None
     outcome_recorded = False
     attempts: list = []
@@ -1289,6 +1292,10 @@ async def ws_transcribe(ws: WebSocket):
             return
         sent.append(first)
         session_id = _session_id_of(first)
+        try:
+            client_control = int((json.loads(first.get("text") or "{}") or {}).get("control") or 1)
+        except Exception:
+            client_control = 1
         regions, _src = _regions(ws, None)
         await _wait_for_initial_view()
         view = _view()
@@ -1360,8 +1367,12 @@ async def ws_transcribe(ws: WebSocket):
                             audio_frames_up += 1
                         elif m.get("text") is not None and stop_sent_at is None:
                             try:
-                                if json.loads(m["text"]).get("type") == "stop":
+                                dm = json.loads(m["text"])
+                                if dm.get("type") == "stop":
                                     stop_sent_at = time.time()
+                                    fcs = dm.get("finalCapturedSeq")
+                                    if isinstance(fcs, (int, float)):
+                                        client_final_captured = int(fcs)
                             except Exception:
                                 pass
                         await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
@@ -1459,6 +1470,17 @@ async def ws_transcribe(ws: WebSocket):
                             if not committed:
                                 committed = True        # a partial/final means the node admitted and is working
                                 sent.clear()
+                            if typ == "final" and client_control >= 2:
+                                try:
+                                    fd = json.loads(clean) or {}
+                                except Exception:
+                                    fd = {}
+                                rts = fd.get("recognizedThroughSeq")
+                                txt_f = fd.get("text") or ""
+                                if txt_f and (rts is None or (client_final_captured is not None
+                                                             and isinstance(rts, (int, float))
+                                                             and rts < client_final_captured)):
+                                    unproven_final = True
                             got_final = got_final or typ in ("final", "done")
                             if t_partial is None and typ == "partial":
                                 t_partial = round((time.time() - t0) * 1000, 1)
@@ -1531,14 +1553,18 @@ async def ws_transcribe(ws: WebSocket):
         # `ok` requires an actual final delivered to the client: a partial followed
         # by client abandonment or upstream failure is never a served session and
         # never feeds `success=True` into placement learning.
-        if got_final and not final_cause:
+        row_cause = final_cause or ("unproven_final" if unproven_final else None)
+        if got_final and not final_cause and not unproven_final:
             _outcome, _status = "ok", 101
         elif final_cause and not got_partial:
             _outcome, _status = "refused", 503
         else:
-            _outcome, _status = "abandoned", (503 if final_cause else 101)
-        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, _outcome, _status, cause=final_cause))
-        if (got_final and not final_cause and not outcome_recorded and pid
+            _outcome, _status = "abandoned", (503 if row_cause else 101)
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, _outcome, _status, cause=row_cause))
+        if unproven_final and pid and not outcome_recorded:
+            placement.record_outcome(pid, target=active_target, success=False, cause="unproven_final",
+                                     first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
+        if (got_final and not final_cause and not unproven_final and not outcome_recorded and pid
                 and not any(a["result"] == "ok" for a in attempts)):
             placement.record_outcome(pid, target=active_target, success=True,
                                      first_byte_ms=t_first, first_partial_ms=t_partial,
