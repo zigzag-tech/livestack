@@ -146,8 +146,17 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
     """POST a drain; when the answer does not come back in time, find the drain by the token
     in its reason (the broker may have opened it after the caller gave up) and return it,
     so it is never left fencing with nobody to close it. Raises when there is none."""
-    token = uuid.uuid4().hex[:8]
+    token = uuid.uuid4().hex
     body = {**body, "reason": f"{body.get('reason') or 'safe-restart'} [{token}]"}
+
+    def ours(rec):
+        # hostd can return another caller's open drain for the same target.
+        # Both delivery paths must identify this exact request before taking
+        # any action, including a cleanup DELETE or reporting success.
+        return (isinstance(rec, dict) and isinstance(rec.get("drain_id"), str)
+                and bool(rec["drain_id"]) and rec.get("reason") == body["reason"]
+                and rec.get("scope") == body["scope"] and rec.get("target") == body.get("target"))
+
     try:
         rec = _post(broker, "/harmony/drain", body, timeout)
     except urllib.error.HTTPError:
@@ -160,16 +169,14 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
             try:
                 for drain_id in _get(broker, "/harmony/admissions", timeout).get("drains") or []:
                     rec = _get(broker, f"/harmony/drain/{drain_id}", timeout)
-                    if f"[{token}]" in (rec.get("reason") or ""):
+                    if ours(rec) and rec["drain_id"] == drain_id:
                         return rec
             except (OSError, ValueError):
                 pass
             time.sleep(5.0)
         raise first
-    # hostd returns a matching existing drain instead of creating another.
-    # Never activate or cancel a broker fence that belongs to someone else.
-    if body.get("scope") == "broker" and rec.get("reason") != body["reason"]:
-        raise RuntimeError("broker drain already held by another caller")
+    if not ours(rec):
+        raise RuntimeError(f"{body['scope']} drain ownership not confirmed")
     return rec
 
 
@@ -366,7 +373,7 @@ def restart_by_broker(a) -> int:
         print(f"safe-restart: REFUSED by the broker: HTTP {e.code} {e.read()[:300].decode(errors='replace')}",
               file=sys.stderr)
         return 2
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print(f"safe-restart: REFUSED, could not open a drain: {e}", file=sys.stderr)
         return 2
     print(f"safe-restart: the broker drains {a.node_url} (drain {rec['drain_id']}, service "
