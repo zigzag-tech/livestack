@@ -167,7 +167,12 @@ async def _dictate(url, audio=b"\x00" * 64, wait=3.0, start=None):
     async with connect(url) as ws:
         await ws.send(start or START)
         out.append(json.loads(await asyncio.wait_for(ws.recv(), wait)))      # the client's ack
-        await ws.send(audio)
+        try:
+            await ws.send(audio)
+        except ConnectionClosed as closed:
+            # Refusal can beat the first chunk. Its public error must still
+            # be readable below, and the tests assert it and its request id.
+            assert closed.rcvd is not None and closed.rcvd.code == 1013
         try:
             while True:
                 out.append(json.loads(await asyncio.wait_for(ws.recv(), wait)))
@@ -484,6 +489,68 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
     assert any(r.get("outcome") == "abandoned" for r in rows), rows
     served = [r for r in rows if r.get("outcome") == "ok" and r.get("http_status") == 101]
     assert served and all(r["cause"] is None and r["cause_code"] is None for r in served)
+
+
+@pytest.mark.parametrize("mode", ["busy", "final_then_1013"])
+def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monkeypatch, mode):
+    """Force a real close between queued writes while upstream frames remain unread."""
+    rows, seen = [], []
+    recorded = threading.Event()
+    original = router._upstream_ws_connect
+
+    def record(**row):
+        rows.append(row)
+        recorded.set()
+
+    async def connect_and_pause(url, query):
+        up = await original(url, query)
+        send = up.send
+        closed = False
+
+        async def send_then_wait(message):
+            nonlocal closed
+            if closed:
+                seen.append("write_after_close")
+            await send(message)
+            if mode == "busy" or isinstance(message, bytes):
+                # The actual provider sent a start plus refusal, or final plus
+                # done. Leave those in the WebSocket's normal receive queue.
+                await asyncio.wait_for(up.wait_closed(), 3)
+                closed = True
+
+        up.send = send_then_wait
+        return up
+
+    monkeypatch.setattr(router, "_upstream_ws_connect", connect_and_pause)
+    monkeypatch.setattr(router.ROUTES, "record", record)
+    url, (node,) = world((mode, {"in_flight": 0}))
+
+    async def dictate():
+        out = []
+        async with connect(url) as ws:
+            await ws.send(START)
+            await ws.send(b"one")
+            await ws.send(b"two")
+            try:
+                while True:
+                    out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
+            except ConnectionClosed as closed:
+                return out, closed.rcvd.code
+
+    frames, code = Loop().run(dictate())
+    assert recorded.wait(3) and len(rows) == 1
+    assert seen == ["write_after_close"] and node.starts == 1
+    assert frames[0]["type"] == "started"
+    if mode == "busy":
+        err = frames[-1]
+        assert code == 1013 and err["type"] == "error" and err["error"] == "unavailable"
+        assert "grant" not in json.dumps(frames) and "held by image" not in json.dumps(frames)
+        assert rows[0]["request_id"] == err["requestId"]
+        assert rows[0]["cause_code"] == "device_busy" and "grant" in rows[0]["cause"]
+    else:
+        assert code == 1000
+        assert [f["type"] for f in frames] == ["started", "final", "done"]
+        assert rows[0]["outcome"] == "ok" and rows[0]["cause"] is None
 
 
 def test_a_close_after_the_final_is_a_served_session_not_a_refusal(world, router, monkeypatch):

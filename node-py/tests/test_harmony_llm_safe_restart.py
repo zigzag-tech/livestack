@@ -111,7 +111,11 @@ def test_legacy_llm_guard_checks_the_listener_before_dispatch(node, tmp_path):
     with socket.create_connection((url.hostname, url.port), timeout=3) as client:
         client.sendall(b"POST /v1/classifier HTTP/1.1\r\n")
         assert _run(node, tmp_path) == (3, False)
-    assert _run(node, tmp_path) == (0, True)
+        # Finish the partial request and allow the server thread to close
+        # its half of the socket. The guard still requires a quiet listener.
+        client.sendall(b"Host: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        assert client.recv(128).startswith(b"HTTP/")
+    assert _run(node, tmp_path, "--wait-s", "5") == (0, True)
 
 
 def test_idle_restarts(node, tmp_path):

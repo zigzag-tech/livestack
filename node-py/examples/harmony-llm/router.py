@@ -1125,6 +1125,22 @@ def _upstream_ws_connect(url: str, query: str):
     return websockets.connect(url + (f"?{query}" if query else ""), **kwargs)
 
 
+async def _write_speech_frame(up, frame) -> bool:
+    """Whether to take another client frame for this provider.
+
+    A closed WebSocket can still have a refusal, partial or final waiting
+    to be read. Stop writing and let the normal receive loop process those
+    frames and the close in order. Do not start a competing reader.
+    """
+    from websockets.exceptions import ConnectionClosed
+
+    try:
+        await up.send(frame["bytes"] if frame.get("bytes") is not None else frame["text"])
+    except ConnectionClosed:
+        return False
+    return True
+
+
 def _has_stop_frame(messages) -> bool:
     for m in messages:
         if m.get("text") is not None:
@@ -1337,8 +1353,11 @@ async def ws_transcribe(ws: WebSocket):
             try:
                 up = await asyncio.wait_for(_upstream_ws_connect(url, q), 5)
                 for m in sent:
-                    await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
-                t_client = asyncio.create_task(inbox.get())
+                    if not await _write_speech_frame(up, m):
+                        t_client = None
+                        break
+                else:
+                    t_client = asyncio.create_task(inbox.get())
                 t_up = asyncio.create_task(up.recv())
                 attempt_t0 = time.time()
                 last_signal_at = time.time()
@@ -1348,7 +1367,8 @@ async def ws_transcribe(ws: WebSocket):
                 audio_frames_up = sum(1 for m in sent if m.get("bytes") is not None)
                 stop_sent_at = time.time() if _has_stop_frame(sent) else None
                 while refused is None:
-                    done, _ = await asyncio.wait({t_client, t_up}, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
+                    waiting = {t_up} if t_client is None else {t_client, t_up}
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
                     if t_client in done:
                         m = t_client.result()
                         if m is None:
@@ -1375,8 +1395,8 @@ async def ws_transcribe(ws: WebSocket):
                                         client_final_captured = int(fcs)
                             except Exception:
                                 pass
-                        await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
-                        t_client = asyncio.create_task(inbox.get())
+                        writing = await _write_speech_frame(up, m)
+                        t_client = asyncio.create_task(inbox.get()) if writing else None
                     if t_up in done:
                         try:
                             msg = t_up.result()
@@ -1390,7 +1410,8 @@ async def ws_transcribe(ws: WebSocket):
                                     await ws.close(code=1000)
                                 except Exception:
                                     pass
-                                t_client.cancel()
+                                if t_client is not None:
+                                    t_client.cancel()
                                 return
                             if committed:
                                 report_target_failure(target, session_id)
@@ -1408,7 +1429,8 @@ async def ws_transcribe(ws: WebSocket):
                                 placement.record_outcome(pid, target=target, success=False, cause="upstream_closed_after_commit",
                                                          first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
                                 outcome_recorded = True
-                                t_client.cancel()
+                                if t_client is not None:
+                                    t_client.cancel()
                                 return
                             refused = f"closed {e.rcvd.code if e.rcvd else '?'}: {(e.rcvd.reason if e.rcvd else '') or 'before admission'}"
                             break
@@ -1500,7 +1522,8 @@ async def ws_transcribe(ws: WebSocket):
                             placement.record_outcome(pid, target=target, success=False, cause=final_cause,
                                                      first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
                             outcome_recorded = True
-                            t_client.cancel()
+                            if t_client is not None:
+                                t_client.cancel()
                             t_up.cancel()
                             try:
                                 await ws.close(code=1011, reason="unavailable")
@@ -1521,7 +1544,8 @@ async def ws_transcribe(ws: WebSocket):
                                 report_target_failure(target, session_id)
                                 refused = stall_cause
                                 break
-                t_client.cancel()
+                if t_client is not None:
+                    t_client.cancel()
                 t_up.cancel()
             except WebSocketDisconnect:
                 return
