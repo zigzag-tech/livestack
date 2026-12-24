@@ -36,28 +36,40 @@ class ServiceHistory:
                 return None
         return observed
 
-    def quote(self, unit, body, decode_s):
+    def quote(self, unit, body, decode_s, *, classifier=False):
         limit = _limit(body)
+        single_label = classifier and limit == 1
         observed = []
         if limit is not None:
             with self._lock:
-                rows = self._recent((unit, limit), self._clock())
+                rows = self._recent((unit, limit, single_label), self._clock())
                 if rows:
                     observed = [duration for _, duration in rows]
         seconds = decode_s
         source = "decode_bound" if decode_s is not None else "queue_default"
-        if decode_s is not None and len(observed) >= 12:
-            tail = sorted(observed)[math.ceil(0.9 * len(observed)) - 1]
+        if (len(observed) >= 12 and decode_s is not None
+                and math.isfinite(decode_s) and decode_s > 0):
+            observed.sort()
+            tail = observed[math.ceil(0.9 * len(observed)) - 1]
             if decode_s > 2 * tail:
                 seconds, source = tail, "short_duration"
-        return {"source": source, "samples": len(observed), "limit": limit,
-                "decode_s": decode_s, "seconds": seconds}
+            elif single_label:
+                # Prompt processing can dominate one-token classification.
+                # Bound the impact of head-of-line stalls on the next quote.
+                median = min(5.0, observed[(len(observed) - 1) // 2])
+                if median > 2 * decode_s:
+                    seconds, source = median, "classifier_duration"
+        price = {"source": source, "samples": len(observed), "limit": limit,
+                 "decode_s": decode_s, "seconds": seconds}
+        if single_label:
+            price["classifier"] = True
+        return price
 
     def observe(self, unit, price, duration):
         limit = price.get("limit")
         if limit is None or not math.isfinite(duration) or duration <= 0:
             return
-        key = (unit, limit)
+        key = (unit, limit, price.get("classifier") is True and limit == 1)
         with self._lock:
             now = self._clock()
             samples = self._recent(key, now)

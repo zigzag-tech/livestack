@@ -35,3 +35,23 @@ At 200 tokens, errors above the ten-second boundary fell from 90 to 83 and error
 ## Verification before deployment
 
 The local proxy initially priced 12 short replies at the full 50 seconds. The integration check now shows the corrected duration on both the local offer and the explanation carried by the next demand record. It verifies the upstream still receives the original 200-token bound, an immediate-only caller is refused while busy, and refused work contributes no observation. The lifetime tests cover a reader disconnect and the timing tests hold a real queue slot past its forecast. On the isolated Linux test host, 446 queue, serving-node, router, ledger and fleet-rank tests passed with no skips. All 22 capability specs and the proposed delta validated.
+
+## One-token classifier occupancy
+
+A one-token classifier still processes a prompt. In a busy window the token estimate was under 0.12 seconds while the request could occupy a slot for many seconds. This lets a queue fill with work that will outlive its budget. Keep a separate group for a single non-streaming one-token chat from the classifier, recognized by the same origin the proxy records. Only this group can raise a charge. A caller marking a normal chat with that origin can influence this estimate, so cap the increase and keep capacity, authentication, priority, dispatch and deadlines independent of that marker.
+
+Use the lower median (nearest-rank p50) after twelve successful observations and cap the candidate at five seconds. Apply it only above twice a finite positive decode estimate. The existing p90 reduction takes precedence. With no measured speed, the queue keeps its usual estimate. A separate group uses the same 64-group budget. A restart discards all observations. Compare the explanation with a live local enqueue under the same origin header. The only additional observation key is a boolean.
+
+### Independent timing check
+
+At 13:35:31 UTC on 24 December 2026 we froze the above lower bound, cap and evaluation criteria ahead of the 13:36–14:36 UTC hour. Require at least 12 comparable one-token prices, observed full occupancy, lower mean absolute errors for both service and next slot, and no increase in false overestimates at 10 or 30 seconds. Use only completions already visible when the charge was made, starting at the last serving restart. All one-token requests in this trace carried the classifier marker. We had one contributing node. A second node served no comparable work.
+
+There were 524 arrivals, with 282 refusals, 12 client disconnects and one cut off at the end. Five successful one-token arrivals lacked an exact prior sample-count match and were left out. Exclude intervals where successful overlaps exceed the three physical slots (16) or occupancy is uncertain (41). Rows measure different questions and are not additive.
+
+| Timing prediction | Comparable observations | Original MAE (s) | Proposed MAE (s) | False overestimates at 10 and 30 s, both methods |
+| --- | ---: | ---: | ---: | ---: |
+| Classifier duration | 102 | 16.934 | 13.101 | 0 and 0 |
+| Remaining time at arrival | 187 | 26.898 | 26.326 | 10 and 9 |
+| Next free slot with all three occupied | 94 | 10.308 | 9.602 | 3 and 4 |
+
+These are observational predictions. The sample omits the counterfactual service time of refused calls. It does not establish a reduction in actual refusals or better user outcomes. Check those outcomes after guarded activation and inspect cold starts and independent nodes separately.

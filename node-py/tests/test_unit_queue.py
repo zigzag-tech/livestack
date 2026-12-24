@@ -533,6 +533,43 @@ def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatc
             held.release()
 
 
+def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    from service_history import ServiceHistory
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_SERVICE_HISTORY", ServiceHistory())
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
+    srv.SPEED.observe(name, 1000, 0)
+    monkeypatch.setattr(_Sleepy, "delay", 0.015)
+    body = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 1}
+    headers = {"x-harmony-origin": "classifier"}
+
+    with TestClient(srv.app) as client:
+        def offer(origin):
+            result = client.post("/harmony/route", json=body, headers=origin)
+            assert result.status_code == 200, result.text
+            return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
+
+        for _ in range(12):
+            result = client.post("/v1/chat/completions", json=body, headers=headers)
+            assert result.status_code == 200, result.text
+        price = offer(headers)["service_price"]
+        assert price["source"] == "classifier_duration" and price["samples"] == 12
+        assert price["decode_s"] == 0.001 and 0.015 <= price["seconds"] <= 5
+        assert offer(headers)["request_service_s"] == price["seconds"]
+        assert offer({})["service_price"]["samples"] == 0
+        assert offer({})["request_service_s"] == 0.001
+        result = client.post("/v1/chat/completions", json=body, headers=headers)
+        assert result.status_code == 200, result.text
+        assert len(_Sleepy.seen) == 13
+        assert all(x["max_tokens"] == 1 and "service_price" not in x for x in _Sleepy.seen)
+        srv.DEMAND.flush()
+        row = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+        assert row["service_price"] == price
+        assert offer(headers)["service_price"]["samples"] == 13
+
+
 def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
     from fastapi.testclient import TestClient
     results, told = {}, []

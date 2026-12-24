@@ -1192,8 +1192,9 @@ async def _queue_admit(name, body, ctx, request=None):
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
             budget = max(0.0, budget - broker_ms / 1000)
         queued_at = time.monotonic()
-        price = _SERVICE_HISTORY.quote(name, body if ctx.get("path") == "chat/completions" else None,
-                                       _service_estimate(name, body))
+        price = _SERVICE_HISTORY.quote(
+            name, body if ctx.get("path") == "chat/completions" else None,
+            _service_estimate(name, body), classifier=ctx.get("route") == "classifier")
         ctx["service_price"] = price
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
                                             service_s=price["seconds"], urgency=urgency)
@@ -1318,7 +1319,9 @@ async def route_explain(request: Request):
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
         offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency)
-        price = _SERVICE_HISTORY.quote(n, body, _service_estimate(n, body))
+        price = _SERVICE_HISTORY.quote(
+            n, body, _service_estimate(n, body),
+            classifier=request.headers.get("x-harmony-origin") == "classifier")
         local.append({"unit": n,
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
