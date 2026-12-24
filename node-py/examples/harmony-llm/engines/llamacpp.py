@@ -123,7 +123,8 @@ def _longest_run(value, limit: int) -> int:
                         if best > limit:
                             return best
         elif isinstance(v, dict):
-            if v.get("type") in _MEDIA_PARTS:
+            kind = v.get("type")               # a dict or list inside a JSON schema
+            if isinstance(kind, str) and kind in _MEDIA_PARTS:
                 continue                       # a media part: not tokenized as text
             stack.extend(v.values())
         elif isinstance(v, list):

@@ -61,6 +61,18 @@ def test_a_long_unbroken_run_is_a_400_and_never_queued(srv, monkeypatch):
     assert queued == []
 
 
+def test_a_schema_property_named_type_is_walked_not_crashed_on(srv):
+    # zz-whitby 2026-12-24: a json_schema whose `properties` has a field called
+    # "type" makes `v.get("type")` a dict, and the media-part lookup raised
+    # `TypeError: unhashable type: 'dict'` -- a 500 on every retry.
+    from engines.llamacpp import _longest_run
+    body = {"response_format": {"type": "json_schema", "json_schema": {"schema": {
+        "type": "object", "properties": {
+            "type": {"type": "string", "description": "y" * 40}}}}}}
+    assert _longest_run(body, 1000) == 40
+    assert _longest_run({"type": ["string", "null"], "description": "z" * 30}, 1000) == 30
+
+
 def test_a_class_the_request_contradicts_is_refused_not_overwritten(srv, monkeypatch):
     # zz-whitby 2026-12-02: `require:class=nosuchthing` on /chat/completions was
     # answered 200 -- the path-derived class=llm overwrote the caller's clause.
