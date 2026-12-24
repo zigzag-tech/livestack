@@ -64,6 +64,9 @@ _BAND_ORDER = {"<50": 0, "<200": 1, "<600": 2, ">=600": 3, "unknown": 4}
 # Kinds whose model loads in seconds, so a near load beats a warm copy an ocean away
 # (see "SPEECH DOES NOT CROSS AN OCEAN" in `rank`).
 _SPEECH_KINDS = {"asr", "polyasr"}
+# Text-to-speech engines serve one request at a time, so their `in_flight` IS a queue.
+_TTS_KINDS = {"polytts", "qwen", "voxcpm", "cosyvoice", "dots"}
+TTS_DEEP_QUEUE = 4
 _NEAR_BANDS, _FAR_BANDS = {"<50", "<200"}, {"<600", ">=600"}
 
 
@@ -788,6 +791,19 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     if not eligible and cold:
         eligible = cold
         cold = []
+    # A BACKED-UP VOICE NAMES ITS COLD COPIES TOO. When every warm copy of a TTS engine
+    # has a deep queue, the cold ones are listed BEHIND the warm ones: the choice does
+    # not change, but a caller with many lines, or one that was refused, has somewhere
+    # to go. 2026-12-23: 2,704 lines queued 8 deep on one 8 GB card while four other
+    # hosts with the same engine were filtered as "not ready". Whether a cold host has
+    # room stays its own broker's call; a proven shortfall was filtered above.
+    spill: set = set()
+    if (kind in _TTS_KINDS and eligible and cold
+            and all(isinstance((t.load or {}).get("in_flight"), (int, float))
+                    and t.load["in_flight"] >= TTS_DEEP_QUEUE for t in eligible)):
+        spill = {c.target_id for c in cold}
+        eligible += cold
+        cold = []
     def _held_back(c: RankedTarget) -> str:
         est = finish.get(c.target_id)
         if best_warm is None:
@@ -832,6 +848,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         # refuses it (2026-12-20: a dictation went first to a card an LLM kept full).
         # Like a preference it never pays an ocean.
         return ((0, est["finish_s"]) if est else (1, 0.0) if by_finish else (),
+                t.target_id in spill,
                 _BAND_ORDER.get(t.distance_band, 4),
                 t.target_id in cold_ids and t.target_id in evicting,
                 _load_tier(t.load),
@@ -872,6 +889,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                    f"{est['decode_tok_s']} tok/s); {why}"
                    if est and warm_count else
                    f"cold, and every warm {kind} is far; {why}" if t.target_id in near_cold
+                   else f"cold, and every warm {kind} is queued; {why}" if t.target_id in spill
                    else f"cold, and the only {kind}; {why}")
         elif by_finish and est:
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"

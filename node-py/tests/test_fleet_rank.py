@@ -625,6 +625,34 @@ def test_a_near_warm_copy_still_beats_a_nearer_cold_one_for_speech():
     assert _order(r) == ["http://warm-near", "http://warm-far"]
 
 
+def _voice(peer, in_flight, resident, probe_ms, kind="voxcpm"):
+    n = _node(peer, probe_ms=probe_ms, kinds=(kind,), load={"in_flight": in_flight, "in_flight_source": "server"})
+    n["units"] = [{"kind": kind, "resident": resident}]
+    return n
+
+
+def _voices(in_flight, kind="voxcpm"):
+    return _view({"warm": {"nodes": [_voice("http://warm/livestack", in_flight, True, 100.0, kind)]},
+                  "near": {"nodes": [_voice("http://near-cold/livestack", 0, False, 5.0, kind)]},
+                  "far": {"nodes": [_voice("http://far-cold/livestack", 0, False, 900.0, kind)]}})
+
+
+def test_a_deeply_queued_voice_lists_its_cold_copies_behind_the_warm_one():
+    """2026-12-23: 2,704 lines went to one 8 GB card while four cold hosts were hidden."""
+    r = rank(_voices(8), "voxcpm")
+    assert _order(r) == ["http://warm", "http://near-cold", "http://far-cold"]
+    assert r["chosen"] == "http://warm", "the choice itself does not change"
+    assert r["targets"][1]["reason"].startswith("cold, and every warm voxcpm is queued")
+
+
+def test_a_voice_without_a_deep_queue_still_hides_its_cold_copies():
+    assert _order(rank(_voices(3), "voxcpm")) == ["http://warm"]
+
+
+def test_a_queue_does_not_list_cold_copies_for_other_kinds():
+    assert _order(rank(_voices(8, "asr"), "asr")) == ["http://warm"]
+
+
 def test_other_kinds_still_cross_the_ocean_to_a_warm_copy():
     near = _speech("http://near/livestack", 30e9, probe_ms=22.0, kinds=("llm",))
     near["units"] = [{"kind": "llm", "priority": 50, "footprint": {"vram_bytes": 5e9}}]
