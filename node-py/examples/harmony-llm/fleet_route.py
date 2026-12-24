@@ -40,6 +40,7 @@ from typing import Callable, NamedTuple, Optional
 import httpx
 
 from livestack_node import placement
+from livestack_node.fleet_rank import fast_but_unavailable, slow_answer_s
 from livestack_node.placement_default import problem_from_fleet
 
 class CallerGone(Exception):
@@ -146,10 +147,10 @@ def new_request_id() -> str:
 
 
 def wants_fleet_route(prefer, headers, *, no_warm_local: bool = False,
-                      saturated: bool = False) -> "str | None":
+                      saturated: bool = False, slow: bool = False) -> "str | None":
     """Why this request should be ranked over the fleet, or None to serve as
     before: a speed clause in `prefer` ("speed"), a local unit that is resident
-    but full ("saturated"), or no resident, unsaturated, in-policy local unit can
+    but full ("saturated"), one whose measured speed collapsed ("slow"), or no resident, unsaturated, in-policy local unit can
     serve it ("no_warm_local"). Never for a request that was already routed --
     two nodes with different views could bounce it."""
     if headers.get(ROUTED_HEADER):
@@ -159,6 +160,8 @@ def wants_fleet_route(prefer, headers, *, no_warm_local: bool = False,
         return "speed"
     if saturated:
         return "saturated"
+    if slow:
+        return "slow"
     return "no_warm_local" if no_warm_local else None
 
 
@@ -493,6 +496,13 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
                       "fallback": decision["fallback"], "shadow": decision["shadow"],
                       "attempt_policy": decision["attempt_policy"]},
     }
+    # The best there is right now has collapsed: say so, and name what is fast but
+    # cannot take the request at this moment, so the caller can decide to wait.
+    at = time.time() if now is None else now
+    slow_s = slow_answer_s(top.get("inventory"), tokens, at) if kind == "llm" else None
+    if slow_s:
+        record["slow_answer_s"] = slow_s
+        record["fast_but_unavailable"] = fast_but_unavailable(result, at)
     if not chosen or _same(chosen, self_base):
         return None, record
     return chosen, record

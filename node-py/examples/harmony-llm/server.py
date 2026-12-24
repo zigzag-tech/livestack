@@ -72,7 +72,10 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          send_routed as _send_routed, served_by as _served_by, view_age_s as _view_age_s,
                          wants_fleet_route as _wants_fleet_route,
                          with_recent as _with_recent, absent_since as _absent_since,
+                         DEFAULT_EXPECTED_TOKENS as _DEFAULT_EXPECTED_TOKENS,
                          OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
+from livestack_node.fleet_rank import (SLOW_DECODE_TOK_S as _SLOW_DECODE_TOK_S,  # noqa: E402
+                                       slow_answer_s as _slow_answer_s)
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -1321,7 +1324,8 @@ async def route_explain(request: Request):
             prefer, request.headers,
             no_warm_local=(named is None
                            and not _local_ready(requirement, prefer, unit, regions, urgency)),
-            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency))
+            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency),
+            slow=named is None and _local_slow(requirement, prefer, unit, regions, _expected_tokens(body)))
     if trigger:
         view = _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency)
         if view is None:
@@ -1491,6 +1495,10 @@ MULTI_NODE = os.environ.get("HARMONY_LLM_ADMIT", "").strip().lower() in {"1", "t
 NO_ROOM_POLL_S = float(os.environ.get("HARMONY_LLM_NO_ROOM_POLL_S", "5"))
 # How often a request waiting for a remembered fleet node re-reads the view.
 FLEET_REMEMBERED_POLL_S = float(os.environ.get("HARMONY_LLM_FLEET_REMEMBERED_POLL_S", "2"))
+# How long BACKGROUND work waits for a fast unit when the only one free has collapsed
+# (fleet_rank.SLOW_DECODE_TOK_S). 2026-12-23: the fast host's card was lent to dictation for
+# 2.5 minutes and its model came back in 6 s, while requests settled into 25-minute answers here.
+SLOW_WAIT_S = float(os.environ.get("HARMONY_LLM_SLOW_WAIT_S", "180"))
 # Long: admission BLOCKS while the broker evicts victims and warms the grant,
 # and warming a 15 GB model is minutes, not seconds.
 ADMIT_TIMEOUT = float(os.environ.get("HARMONY_LLM_ADMIT_TIMEOUT", "600"))
@@ -1823,6 +1831,8 @@ def health():
             # What a router rollout pins to: the revision this node runs and the
             # routed-request contract it speaks (fleet_route.SUPPORTED_CONTRACT).
             "revision": _REVISION, "contract": _SUPPORTED_CONTRACT,
+            # Resident but collapsed: up, and not healthy ({unit: tok/s}, empty when none).
+            "slow_units": _slow_units(),
             "region": NODE_REGION or None}
 
 
@@ -2286,6 +2296,37 @@ def _local_saturated(requirement, prefer, unit, regions, urgency="normal") -> bo
     return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency) for n in resident)
 
 
+def _local_slow(requirement, prefer, unit, regions, tokens) -> bool:
+    """Every resident unit here that could serve this has a MEASURED decode rate that
+    collapsed, and the answer is long enough to matter. A free slot on such a unit is
+    not readiness: the request is ranked by finish time, and stays if nothing is sooner."""
+    resident = _local_resident(requirement, prefer, unit, regions)
+    tokens = tokens or _DEFAULT_EXPECTED_TOKENS
+    return bool(resident) and all(_slow_answer_s(_inventory_for(n), tokens, time.time()) for n in resident)
+
+
+_SLOW_SAID: "dict[str, float]" = {}
+
+
+def _slow_units() -> dict:
+    """Resident units whose measured decode rate has collapsed: {unit: tok/s}."""
+    out = {}
+    for n in list(getattr(manager, "resident", ()) or ()):
+        rate = SPEED.summary(n).get("decode_tok_s") if n in SPECS else None
+        if rate and rate < _SLOW_DECODE_TOK_S:
+            out[n] = rate
+    return out
+
+
+def _say_slow() -> None:
+    """One fault line per collapsed unit every 10 minutes, whoever is asking."""
+    for n, rate in _slow_units().items():
+        if time.time() - _SLOW_SAID.get(n, 0.0) >= 600:
+            _SLOW_SAID[n] = time.time()
+            print(f"[harmony-llm] FAULT slow_unit: {n} decodes {rate} tok/s (healthy is over "
+                  f"{_SLOW_DECODE_TOK_S:.0f}); long answers are routed past it", flush=True)
+
+
 def _stale_response(ctx: dict, reason: str, detail: str = ""):
     """A warm-routed request this node cannot serve warm: 409 BEFORE any body
     byte. Nothing is admitted, loaded or forwarded -- the router's view was
@@ -2629,7 +2670,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         trigger = _wants_fleet_route(
             prefer, request.headers,
             no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions, urgency),
-            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency))
+            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency),
+            slow=routable and _local_slow(requirement, prefer, unit, regions, _expected_tokens(parsed_body)))
+    if trigger:
+        _say_slow()
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
     if trigger:
@@ -2641,6 +2685,45 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             fleet_target, ctx["fleet_route"] = _fleet_choose(
                 view, route_require, prefer, SELF_BASE,
                 expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+        # ONLY A COLLAPSED UNIT IS FREE, AND A FAST ONE IS COMING BACK: background work
+        # waits for it, at most half its own budget, and then takes what there is.
+        rec = ctx["fleet_route"]
+        if urgency == "background" and rec.get("fast_but_unavailable"):
+            try:
+                patience = min(SLOW_WAIT_S, _wait_budget(parsed_body) / 2, rec["slow_answer_s"] / 2)
+            except ValueError:
+                patience = 0.0
+            waited_from = time.time()
+
+            async def fast_one():
+                nonlocal view, fleet_target
+                while (ctx["fleet_route"].get("fast_but_unavailable")
+                       and time.time() - waited_from + FLEET_REMEMBERED_POLL_S <= patience):
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(
+                        lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency))
+                    if polled is not None:
+                        view = polled
+                        fleet_target, ctx["fleet_route"] = _fleet_choose(
+                            view, route_require, prefer, SELF_BASE,
+                            expected_tokens=_expected_tokens(parsed_body), regions=regions,
+                            **route_kind)
+
+            async def nothing_held(_):
+                pass
+
+            try:
+                await _while_connected(queue_reader, fast_one(), nothing_held)
+            except _CallerGone as e:
+                raise HTTPException(status_code=499,
+                                    detail="the caller went away while waiting for a fast unit") from e
+            waited = time.time() - waited_from
+            if "harmony_max_wait_s" in parsed_body:
+                # The wait came out of the caller's own allowance, here and wherever it goes.
+                parsed_body = {**parsed_body, "harmony_max_wait_s":
+                               max(0.0, _wait_budget(parsed_body) - waited)}
+                body = json.dumps(parsed_body).encode()
+            ctx["fleet_route"]["waited_for_fast_s"] = round(waited, 1)
         # NOT ADVERTISED IS NOT UNDECLARED. A need no unit here meets, with no
         # target in the live view (or no view at all: the fleet broker answered
         # slowly), may still be met by a unit the view showed minutes ago and has

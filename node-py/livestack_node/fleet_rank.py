@@ -469,6 +469,13 @@ def _requirement_gap(node: dict, kind: str, require: Dict[str, Any]) -> Optional
 # Preferences that make a request a question about TIME TO AN ANSWER, the only
 # ones that can justify paying a model load to get a faster unit.
 _SPEED_METRICS = frozenset({"llm.decode_tok_s", "llm.first_token_ms"})
+# Below this measured decode rate a warm unit has collapsed: a healthy one here does 40 to
+# 130 tok/s. 2026-12-23, xc-tower-ubuntu: a 35B model partly in host RAM fell to 1.6 tok/s
+# beside agent builds and, being near with a free slot, kept its requests for 25 minutes
+# each while the same model did 67 tok/s on another host.
+SLOW_DECODE_TOK_S = 10.0
+# An answer finished sooner than this is not worth moving, however slow the unit.
+SLOW_ANSWER_S = 5.0
 
 
 def _measured(inventory: Optional[Dict[str, Any]], metric: str,
@@ -511,6 +518,28 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
     return {"finish_s": round(total, 1), "load_s": round(load, 1),
             "estimated_wait_s": round(wait, 1), "estimated_service_s": round(service, 1),
             "decode_tok_s": decode}
+
+
+def slow_answer_s(inventory: Optional[Dict[str, Any]], tokens: Optional[int],
+                  now: float) -> Optional[float]:
+    """Seconds a `tokens`-long answer takes on a unit MEASURED to have collapsed
+    (under SLOW_DECODE_TOK_S), or None: healthy, never measured, or an answer so
+    short that the slowness does not show."""
+    decode = _measured(inventory, "llm.decode_tok_s", now)
+    if not decode or decode >= SLOW_DECODE_TOK_S or not tokens:
+        return None
+    seconds = tokens / decode
+    return round(seconds, 1) if seconds > SLOW_ANSWER_S else None
+
+
+def fast_but_unavailable(result: dict, now: float) -> List[str]:
+    """Targets that meet the request and were measured fast, but cannot take it at
+    this moment (no room on the card, a lease, cold). Region, requirement and
+    unreachable rows are not among them: waiting does not change those."""
+    passing = ("filtered: device cannot fit", "filtered: device busy", "filtered: not ready")
+    return [c.target_id for c in result.get("candidates") or []
+            if c.outcome == "filtered" and c.reason.startswith(passing)
+            and (_measured(c.inventory, "llm.decode_tok_s", now) or 0) >= SLOW_DECODE_TOK_S]
 
 
 def _queue_offer(target: RankedTarget) -> dict:
@@ -722,8 +751,11 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # ordered by finish time, waits included, so a request goes where it
     # finishes first. Unpriced still means the old rule.
     saturated = [t.target_id for t in eligible if _saturated(t.inventory)]
+    # A COLLAPSED WARM TARGET IS PRICED TOO (2026-12-23), free slot or not: near and
+    # idle says nothing about an answer that takes 25 minutes.
+    slow = kind == "llm" and any(slow_answer_s(t.inventory, expected_tokens, now) for t in eligible)
     speed = bool(expected_tokens and expected_tokens > 0
-                 and (saturated
+                 and (saturated or slow
                       or any(isinstance(c, dict) and c.get("metric") in _SPEED_METRICS
                              for c in (prefer or []))))
     finish: Dict[str, Optional[Dict[str, float]]] = {}
@@ -782,7 +814,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Once a cold target is in the running, the order IS the finish time: the
     # preference key compares decode rates and would ignore the load it pays.
     # Unpriced targets sort after priced ones.
-    by_finish = bool(speed and (cold_ids or saturated))
+    by_finish = bool(speed and (cold_ids or saturated or slow))
 
     def key(t: RankedTarget):
         v = lv[t.target_id]

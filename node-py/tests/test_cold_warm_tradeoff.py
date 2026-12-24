@@ -249,3 +249,20 @@ def test_two_warm_copies_order_by_finish_when_one_is_full():
                  _with_queue(_node(LEAKY, True, decode=55, probe_ms=250.0), 0, 0, 0.0))
     _, first = _indifferent(view)
     assert first == LEAKY
+
+
+# -- a warm unit whose measured speed collapsed (2026-12-23) ---------------------
+
+def test_a_long_answer_leaves_a_near_collapsed_unit_with_a_free_slot():
+    # No speed preference, nothing full: 2500 tok at 1.6 tok/s is 26 min, at 67 tok/s 37 s.
+    view = _view(_node(TOWER, True, decode=1.6, probe_ms=3), _node(NODE_G, True, decode=67, probe_ms=868))
+    r, first = _first(view, 2500, prefer=None)
+    assert first == NODE_G
+    assert "finish≈37.3s" in r["targets"][0]["reason"]
+
+
+def test_a_merely_slower_or_short_answer_stays_near():
+    far = _node(NODE_G, True, decode=67, probe_ms=868)
+    assert _first(_view(_node(TOWER, True, decode=20, probe_ms=3), far), 2500, prefer=None)[1] == TOWER
+    assert _first(_view(_node(TOWER, True, decode=1.6, probe_ms=3), far), 4, prefer=None)[1] == TOWER
+    assert _first(_view(_node(TOWER, True, probe_ms=3), far), 2500, prefer=None)[1] == TOWER   # never measured

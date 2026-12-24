@@ -1796,6 +1796,19 @@ when nothing resident and unsaturated here can serve it — see "Regional
 routing" below. Fleet broker: `HARMONY_LLM_FLEET_URL`, else the last of two
 `LIVESTACK_BROKER_URL` entries.
 
+**A collapsed unit is not a ready one (2026-12-23).** A resident unit with a free slot
+used to keep every ordinary request, whatever its speed. On xc-tower-ubuntu a 35B model that
+is partly in host RAM fell to 1.6 tok/s beside agent builds and held 25-minute answers while
+zz-leaky did 67 tok/s. Now, when the MEASURED decode rate is under 10 tok/s
+(`fleet_rank.SLOW_DECODE_TOK_S`) and the answer would take over 5 s, the request is ranked by
+finish time (trigger `slow`) and stays only if nothing finishes sooner. A unit never measured
+is not slow. If the collapsed unit is all there is and a unit measured fast is only
+momentarily unavailable (`fast_but_unavailable` in the route record: no room, leased, cold),
+`harmony_urgency: background` work waits for it, at most half its own wait allowance and
+`HARMONY_LLM_SLOW_WAIT_S` (180), and the wait is charged to that allowance; other work is
+served at once. The collapse is a named fault: `slow_units` in `GET /health`, and a
+`FAULT slow_unit` journal line at most every 10 minutes per unit.
+
 **Cold against warm, priced by finish time.** Warm-first alone sent a speed
 request to a slow host that kept its model over a fast host that had unloaded
 it, however long the answer. For a speed preference `fleet_rank.rank` now
