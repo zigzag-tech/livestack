@@ -9,6 +9,8 @@ Deployment on September 30, 2026:
 | node-a | RTX 3090, GPU 1 | Qwen/Qwen-Image-2512 | 25468b98e3276ca6700de15c6628e51b7de54a26 |
 | node-f | RTX 2070, GPU 0 | Tongyi-MAI/Z-Image-Turbo | f332072aa78be7aecdf3ee76d5c247082da564a6 |
 
+For resolution-aware generation or inpainting, include `"max_dimension>=": 1280` in `harmony_requires` alongside the requested `width` and `height`. Set the threshold to the longer side. Managed workers advertise their configured `max_dimension` (default 1024). When a process-node facade registers a worker on its behalf, declare the same limit in the facade unit attributes.
+
 Worker configuration is `/home/ubuntu/harmony-image/worker.json`; start it with `python -m livestack_node.imagegen.worker` and `HARMONY_IMAGE_CONFIG` pointing to that file. `CUDA_VISIBLE_DEVICES` selects the physical GPU and the configured Harmony `device_id` must match it. The worker uses the normal Harmony managed-unit lifecycle, so idle weights may be evicted to make room for other work. Qwen uses INT8 weights (NF4 introduced visible artifacts in qualification); Z uses NF4. Generator weights use configurable NF4 or INT8; CPU text encoding preserves GPU memory. The Z worker uses BF16 arithmetic and FP32 VAE decoding; FP16 generation produced blank output on the tested Turing GPU.
 
 Pinned dependencies are in `livestack_node/imagegen/requirements.txt`. Workers additionally require the existing Harmony `shared_py` extension. Snapshots must be downloaded before setting `HF_HUB_OFFLINE=1`. Host-specific configuration and systemd units are tracked in xc-setup under `config/machines/{node-a,node-f}`. Credentials are separate mode-0600 files and are never checked in.

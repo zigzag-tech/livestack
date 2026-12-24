@@ -181,6 +181,9 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
     if config.get("revision") is not None:
         attrs["revision"] = config["revision"]
     upscale = config["model"] in UPSCALE_MODELS
+    max_dimension = config.get("max_dimension", 1024)
+    if not upscale:
+        attrs["max_dimension"] = max_dimension
     if upscale:
         # A fidelity upscaler answers only upscale demand: `upscale=true` is a specialist attribute in
         # planner._SPECIALIST_ONLY_ATTRS, so ordinary `class=imagegen` generation never lands on it.
@@ -324,7 +327,6 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
             raise HTTPException(400, str(e)) from e
         if not satisfies(attrs, request["harmony_requires"]):
             raise HTTPException(422, "worker does not satisfy the model requirements")
-        max_dimension = config.get("max_dimension", 1024)
         if not upscale and max(request["width"], request["height"]) > max_dimension:
             raise HTTPException(422, f"this worker is qualified for dimensions up to {max_dimension}px")
         # No lock on the GPU executor while admission may dispatch a warm to us.
