@@ -1074,6 +1074,7 @@ class ProcessNode:
         self.devices = devices
         self.shares = {d: dict(b) for d, b in (shares or {}).items()} if len(devices) > 1 else {}
         self.warming = unit
+        warm_t0 = time.monotonic()
         try:
             await self._start(budgets or ({devices[0]: budget} if budget else None))
             result = await self._request('POST', '/livestack/model/warm',
@@ -1081,6 +1082,11 @@ class ProcessNode:
                 headers=self.control_headers, timeout=self.config.get('warm_timeout',600))
             if unit not in result.get('resident', []):
                 raise RuntimeError('worker_did_not_acknowledge_residency')
+            # A load reaching here was NOT resident at entry (`unit in self.resident`
+            # returned early above): record it as a real cold start for this unit
+            # even when the broker pre-warmed before `begin` (`ask['cold']` False).
+            self.cold_waits.setdefault(unit, collections.deque(maxlen=COLD_SAMPLES)).append(
+                round(time.monotonic() - warm_t0, 3))
             self.resident = set(result['resident'])
             self.last_used = time.monotonic()
             return result

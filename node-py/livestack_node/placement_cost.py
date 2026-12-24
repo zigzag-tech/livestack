@@ -74,7 +74,12 @@ def price(problem: dict, candidate: dict) -> Dict[str, Any]:
     facts = candidate.get("facts") or {}
     node = facts.get("fleet.node") or {}
     kind, req = problem.get("kind", ""), problem.get("request") or {}
+    # Link-matrix ms preferred; when that host pair was never measured use the
+    # broker's measured probe_ms to the node rather than leaving a reachable node
+    # unpriced (both are real measurements, never a guessed 0).
     distance = _number(facts.get("distance_ms"))
+    if distance is None:
+        distance = _number(node.get("probe_ms"))
     if distance is None:
         return {"unpriced": "distance never measured"}
     unit = _serving_unit(node, kind)
@@ -89,7 +94,8 @@ def price(problem: dict, candidate: dict) -> Dict[str, Any]:
     weight = URGENCY.get(req.get("urgency"), URGENCY["interactive"])
     harm, out = 0.0, []
     if not warm:
-        need, free = _number(unit.get("footprint")), _number((node.get("device_mem") or {}).get("free"))
+        mem = node.get("device_mem") or (node.get("load") or {}).get("device") or {}
+        need, free = _number(unit.get("footprint")), _number((mem or {}).get("free"))
         if need is None or free is None:
             return {"unpriced": "free memory never measured", "warm": warm}
         if free < need:

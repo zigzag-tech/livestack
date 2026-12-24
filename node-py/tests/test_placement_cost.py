@@ -99,3 +99,35 @@ def test_a_node_publishes_its_cold_starts_and_keeps_them_over_a_restart(tmp_path
     fake = types.SimpleNamespace(cold_waits={**waits, "never": collections.deque()})
     assert process_node.ProcessNode.cold_start_s(fake) == {"u": {"value": 2.0, "sample_count": 3}}
     assert process_node.cold_waits_from(types.SimpleNamespace(writer=None, path=path)) == {}
+
+
+def test_price_falls_back_to_probe_ms_when_link_distance_missing():
+    problem = {"kind": "polyasr", "request": {}}
+    candidate = {"facts": {
+        "distance_ms": None,
+        "fleet.node": {
+            "probe_ms": 40.0,
+            "units": [{"kind": "asr", "resident": True, "priority": 10}],
+            "load": {"cold_start_s": {"asr": {"value": 5.0, "sample_count": 3}}},
+        },
+    }}
+    p = placement_cost.price(problem, candidate)
+    assert "cost_s" in p, p
+    assert abs(p["travel_s"] - 0.12) < 0.01
+
+
+def test_price_reads_free_memory_from_load_device_when_device_mem_absent():
+    problem = {"kind": "polyasr", "request": {}}
+    candidate = {"facts": {
+        "distance_ms": 20.0,
+        "fleet.node": {
+            "units": [{"kind": "asr", "resident": False, "priority": 10,
+                       "footprint": {"vram_bytes": 100}}],
+            "load": {
+                "cold_start_s": {"asr": {"value": 5.0, "sample_count": 2}},
+                "device": {"capacity": {"vram_bytes": 1000}, "free": {"vram_bytes": 500}},
+            },
+        },
+    }}
+    p = placement_cost.price(problem, candidate)
+    assert "cost_s" in p, p
