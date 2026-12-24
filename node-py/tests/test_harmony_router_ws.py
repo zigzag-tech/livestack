@@ -57,7 +57,14 @@ class FakeNode:
         async def serve_one(ws):
             async for m in ws:
                 self.got.append(m)
-                if isinstance(m, str) and json.loads(m).get("type") == "start":
+                if isinstance(m, str) and json.loads(m).get("type") == "stop" and self.mode == "full":
+                    d = json.loads(m)
+                    await ws.send(json.dumps({"type": "final", "sessionId": d.get("sessionId") or "s",
+                                              "stopId": d.get("stopId") or "st", "text": "served-final",
+                                              "recognizedThroughSeq": d.get("finalCapturedSeq") or 1}))
+                    await ws.send(json.dumps({"type": "done", "sessionId": d.get("sessionId") or "s",
+                                              "stopId": d.get("stopId") or "st"}))
+                elif isinstance(m, str) and json.loads(m).get("type") == "start":
                     self.starts += 1
                     await ws.send(json.dumps({"type": "started", "protocol": 1, "sessionId": "s", "ackSeq": -1}))
                     if self.mode == "loading":
@@ -101,7 +108,7 @@ class FakeNode:
                                               "recognizedThroughSeq": 3, "model": "MODEL-SECRET-large", "gpu": "GPU-SECRET-0"}))
                     await ws.send(json.dumps({"error": "weights at /models/MODEL-SECRET-large missing"}))
                     await ws.send(json.dumps({"type": "done", "sessionId": "s", "stopId": "x", "device": "GPU-SECRET-0"}))
-                elif isinstance(m, bytes) and self.mode == "ok":
+                elif isinstance(m, bytes) and self.mode in ("ok", "full"):
                     await ws.send(json.dumps({"type": "partial", "text": "SECRET-TRANSCRIPT", "from": self.port}))
 
         self.srv = lp.run(self._start(handler))
@@ -271,14 +278,22 @@ def test_a_node_error_frame_and_close_after_admission_are_scrubbed(world):
     assert closed.rcvd.code == 1011 and closed.rcvd.reason == "unavailable"
 
 
-def test_native_streaming_is_a_preference_not_a_requirement(world):
-    # equal distance and load: native wins the tie ...
+def test_native_streaming_is_not_preferred_by_speech_router(world, router, monkeypatch):
+    # Proximity/load ordering alone: speech WS never passes an asr.streaming=native bias.
+    assert router.WS_DEFAULT_PREFER == []
+    seen_prefer = []
+    real_choose = fleet_route.choose
+
+    def spy_choose(view, require, prefer, *a, **kw):
+        seen_prefer.append(prefer)
+        return real_choose(view, require, prefer, *a, **kw)
+
+    monkeypatch.setattr(router.fr, "choose", spy_choose)
     url, (syn, nat) = world(("ok", {"streaming": "synthetic"}), ("ok", {"streaming": "native"}))
     frames = Loop().run(_dictate(url))
-    # the client frame carries no node identity (whitelist): see which node received the audio
-    assert any(isinstance(m, bytes) for m in nat.got) and not any(isinstance(m, bytes) for m in syn.got)
     assert any(f["type"] == "partial" for f in frames)
-    # ... and a synthetic-only fleet still serves
+    assert seen_prefer and all(p == [] for p in seen_prefer), seen_prefer
+    # Synthetic-only fleet still serves.
     url, (only,) = world(("ok", {"streaming": "synthetic"}))
     assert any(f["type"] == "partial" for f in Loop().run(_dictate(url))) and any(isinstance(m, bytes) for m in only.got)
 
@@ -441,12 +456,32 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
     url2, _ = world(("ok", {"in_flight": 0}))
     ok_frames = Loop().run(_dictate(url2))
     assert any(f["type"] == "partial" for f in ok_frames)
+    time.sleep(0.2)
+    url3, _ = world(("full", {"in_flight": 0}))
+
+    async def dictate_full():
+        out = []
+        async with connect(url3) as ws:
+            await ws.send(START)
+            out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
+            await ws.send(b"\x00" * 64)
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s", "stopId": "st-full", "finalCapturedSeq": 1}))
+            for _ in range(10):
+                out.append(json.loads(await asyncio.wait_for(ws.recv(), 3)))
+                if out[-1].get("type") == "done":
+                    break
+        return out
+
+    full_frames = Loop().run(dictate_full())
+    assert any(f["type"] == "final" for f in full_frames), full_frames
     routes.flush()
     rows = [json.loads(l) for p in tmp_path.glob("routes.jsonl*") for l in p.read_text().splitlines()]
     rows = [r.get("record", r) for r in rows]
     refused = [r for r in rows if r.get("request_id") == err["requestId"]]
     assert len(refused) == 1 and refused[0]["outcome"] == "refused"
     assert refused[0]["cause_code"] == "device_busy" and "grant" in refused[0]["cause"]
+    # Partial-only then client disconnect is abandoned, not a served `ok` row.
+    assert any(r.get("outcome") == "abandoned" for r in rows), rows
     served = [r for r in rows if r.get("outcome") == "ok" and r.get("http_status") == 101]
     assert served and all(r["cause"] is None and r["cause_code"] is None for r in served)
 

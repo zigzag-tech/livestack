@@ -771,11 +771,133 @@ class ProcessNode:
         os.replace(tmp, path)
         return {spec['env']: str(path)}
 
+    @staticmethod
+    def _listener_pids(port: int) -> list[int]:
+        port = int(port)
+        found: set[int] = set()
+        if sys.platform == 'linux':
+            inodes = set()
+            for name in ('tcp', 'tcp6'):
+                try:
+                    rows = Path('/proc/net/' + name).read_text().splitlines()[1:]
+                except OSError:
+                    continue
+                for row in rows:
+                    fields = row.split()
+                    if len(fields) > 9 and fields[3] == '0A' and int(fields[1].rsplit(':', 1)[1], 16) == port:
+                        inodes.add(fields[9])
+            if not inodes:
+                return []
+            wanted = {'socket:[' + i + ']' for i in inodes}
+            for entry in Path('/proc').iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid == os.getpid():
+                    continue
+                try:
+                    for fd in (entry / 'fd').iterdir():
+                        try:
+                            if os.readlink(fd) in wanted:
+                                found.add(pid)
+                                break
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+        elif sys.platform == 'darwin':
+            p = subprocess.run(['/usr/sbin/lsof', '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-t'],
+                               capture_output=True, text=True, timeout=5)
+            for line in p.stdout.splitlines():
+                line = line.strip()
+                if line.isdigit() and int(line) != os.getpid():
+                    found.add(int(line))
+        return sorted(found)
+
+    @staticmethod
+    def _process_cmdline(pid: int) -> str:
+        if sys.platform == 'linux':
+            try:
+                raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+                return ' '.join(part.decode(errors='replace') for part in raw.split(b'\0') if part)
+            except OSError:
+                return ''
+        p = subprocess.run(['ps', '-p', str(pid), '-o', 'command='],
+                           capture_output=True, text=True, timeout=5)
+        return p.stdout.strip()
+
+    async def _reap_orphan_worker(self) -> list[int]:
+        """Clear a leftover worker from an earlier facade life still bound to
+        `worker_port` before spawning a replacement.
+
+        Workers run in their own session (`start_new_session=True`), so an
+        abrupt facade death (launchd SIGKILL, power loss, overlap during
+        restart) leaves the worker holding the internal port; every new worker
+        then dies on bind and the facade looks cold/broken. Reap ONLY a process
+        whose command line runs this node's configured worker script, and never
+        its own process group. A foreign listener raises instead of being
+        killed."""
+        port = int(self.config['worker_port'])
+        argv = list(self.config.get('argv') or [])
+        script = Path(argv[1]).name if len(argv) > 1 and not str(argv[1]).startswith('-') else Path(argv[0] or '').name
+        reaped: list[int] = []
+        deadline = time.monotonic() + 25
+        while True:
+            pids = await asyncio.to_thread(self._listener_pids, port)
+            own_pid = self.process.pid if self.process is not None and self._alive() else None
+            pids = [p for p in pids if p != own_pid]
+            if not pids:
+                return reaped
+            if time.monotonic() >= deadline:
+                raise RuntimeError('process_node_worker_port_still_occupied')
+            for pid in pids:
+                cmd = await asyncio.to_thread(self._process_cmdline, pid)
+                if not script or script not in cmd:
+                    raise RuntimeError(f'process_node_worker_port_occupied_by_foreign_pid:{pid}')
+                try:
+                    pgid = os.getpgid(pid)
+                except ProcessLookupError:
+                    continue
+                if pgid == os.getpgrp():
+                    raise RuntimeError('process_node_refuses_to_signal_own_process_group')
+                log.warning('reaping orphaned worker pid=%s pgid=%s holding worker_port=%s',
+                            pid, pgid, port)
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            await asyncio.sleep(0.1)
+            grace_until = time.monotonic() + min(8.0, float(self.config.get('stop_timeout', 15)))
+            while time.monotonic() < grace_until:
+                left = await asyncio.to_thread(self._listener_pids, port)
+                if not any(p in left for p in pids):
+                    break
+                await asyncio.sleep(0.1)
+            left = await asyncio.to_thread(self._listener_pids, port)
+            for pid in pids:
+                if pid in left:
+                    try:
+                        pgid = os.getpgid(pid)
+                        if pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            free_until = time.monotonic() + 5
+            while time.monotonic() < free_until:
+                left = await asyncio.to_thread(self._listener_pids, port)
+                if not left:
+                    reaped.extend(pids)
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise RuntimeError('process_node_worker_port_still_occupied')
+
     async def _start(self, budgets=None):
         if self._alive():
             return
         if self.process is not None:
             await self._stop()
+        await self._reap_orphan_worker()
         env = {**os.environ, **self.config.get('env', {}),
                **self.card_env(self.devices, budgets), **self.assigned_worker_config(),
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
@@ -1237,8 +1359,8 @@ class ProcessNode:
         headers = self._broker_headers()
         # How long the broker may hold the request for room instead of refusing on the
         # first pass: the caller's own `harmony_wait_s` (`patience`), else the node's
-        # `admit_wait_s` (a residency floor lapses in seconds).
-        wait_s = float(wait_s or self.config.get('admit_wait_s', 0) or 0)
+        # `admit_wait_s` (a residency floor lapses in seconds). Explicit 0 means ask now.
+        wait_s = float(self.config.get('admit_wait_s', 0) or 0) if wait_s is None else float(wait_s)
         payload = {'kind':unit,'owner':'inference:'+self.config['node_id'],
                    'id':_ADMIT_ID.get() or uuid.uuid4().hex, **({'wait_s':wait_s} if wait_s > 0 else {})}
         if device_lease_ids:
@@ -1250,17 +1372,18 @@ class ProcessNode:
         response.raise_for_status()
         return {'request_id': payload['id'], **response.json()}
 
-    async def begin(self, unit, owner=None, wait_s=0, device_lease_ids=None, purpose='real'):
+    async def begin(self, unit, owner=None, wait_s=None, device_lease_ids=None, purpose='real'):
         """Admit one request; returns the hold token to hand to `finish`.
 
         `owner` is the task whose end ends the request (default: the caller's). `wait_s`
-        is how long the caller can wait for the device (`harmony_wait_s`), and
+        is how long the caller can wait for the device (`harmony_wait_s`); `None` (omitted)
+        uses the node's `admit_wait_s` config while explicit `0` asks immediately.
         `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`).
         `purpose` is `real` or `probe`: a health probe is served like anyone, and is not a
         sign that anyone wants the unit."""
         # WS sessions call `begin` without `wait_s`; resolve the node's `admit_wait_s`
         # here too so the demand log, broker ask and local retry window share one budget.
-        wait_s = float(wait_s or self.config.get('admit_wait_s', 0) or 0)
+        wait_s = float(self.config.get('admit_wait_s', 0) or 0) if wait_s is None else float(wait_s)
         ask = {'ts': time.time(), 'began': time.monotonic(), 'unit': unit, 'purpose': purpose,
                'budget_s': wait_s if wait_s > 0 else None, 'cold': not self._alive()}
         idle_since = self.last_used
@@ -1782,23 +1905,31 @@ def create_app(node):
         said=(headers or {}).get('x-harmony-purpose') or (start or {}).get('purpose')
         return 'probe' if said=='probe' else 'real'
 
+    def header_patience(headers):
+        raw=(headers or {}).get('x-harmony-wait-s')
+        if raw is None:
+            return None
+        # A typo is the caller's to fix, not a silent "wait 0" and an unexplained refusal
+        # (the pre-main drama3 facade, d446ef9c, answered 400 here).
+        try:value=float(raw)
+        except (ValueError,TypeError):raise HTTPException(400,'malformed X-Harmony-Wait-S header') from None
+        return max(0.0,min(value,3600))
+
     def patience(body,content_type,headers=None):
         # `harmony_wait_s` in a JSON request body, or the `X-Harmony-Wait-S` header (any
         # method: a GET carries no body): how long the caller can wait for the device
-        # (0..3600 s). Dropped, a FLUX painting asked with 3600 s was refused at once
-        # whenever the cards were briefly busy; and a drama3 capabilities GET sent with the
-        # header was refused at once behind flash_next's serve grace (xc-tower 2026-12-04).
-        value=0.0
-        raw=(headers or {}).get('x-harmony-wait-s')
-        if raw is not None:
-            # A typo is the caller's to fix, not a silent "wait 0" and an unexplained refusal
-            # (the pre-main drama3 facade, d446ef9c, answered 400 here).
-            try:value=float(raw)
-            except (ValueError,TypeError):raise HTTPException(400,'malformed X-Harmony-Wait-S header') from None
+        # (0..3600 s). `None` when the caller specified neither, so `begin` applies the
+        # node's `admit_wait_s`; explicit `0` is kept as `0` (ask immediately).
+        value=header_patience(headers)
         if 'json' in content_type:
-            try:value=max(value,float(json.loads(body).get('harmony_wait_s') or 0))
-            except (ValueError,TypeError,AttributeError):pass
-        return max(0,min(value,3600))
+            try:raw=json.loads(body).get('harmony_wait_s')
+            except (ValueError,TypeError,AttributeError):raw=None
+            if raw is not None:
+                try:v=float(raw)
+                except (ValueError,TypeError):v=None
+                if v is not None:
+                    value=max(value or 0.0,v)
+        return None if value is None else max(0.0,min(value,3600))
 
     caller_token_file=node.config.get('caller_token_file')
 
@@ -1908,7 +2039,11 @@ def create_app(node):
             it is expected to take. A failure closes the socket with its reason."""
             nonlocal hold
             began=time.monotonic()
-            task=asyncio.create_task(node.begin(unit,owner,purpose=purpose(
+            try:ws_wait=header_patience(ws.headers)
+            except HTTPException as exc:
+                await refuse(str(exc.detail))
+                return
+            task=asyncio.create_task(node.begin(unit,owner,wait_s=ws_wait,purpose=purpose(
                 ws.headers,(session or {}).get('start'))))
             grace=node.config.get('warm_notice_after_s',.25)
             expected=node.config.get('warm_expected_s',node.last_warm_s)

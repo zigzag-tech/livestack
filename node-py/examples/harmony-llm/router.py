@@ -949,7 +949,184 @@ WS_PATH = "/ws/transcribe"
 WS_REPLAY_MAX_BYTES = int(os.environ.get("HARMONY_ROUTER_WS_REPLAY_MAX_BYTES", str(4 * 1024 * 1024)))
 # Native streaming is a PREFERENCE (owner decision 2026-11-04): a synthetic-stream
 # engine (the Mac) stays eligible and wins on distance when it is the only/nearest.
-WS_DEFAULT_PREFER = [{"attribute": "asr.streaming", "value": "native"}]
+# Interactive speech placement orders by Harmony proximity/load ranker only: no
+# unconditional asr.streaming=native preference (a slower native implementation
+# must not beat a closer/faster synthetic one within a distance band).
+WS_DEFAULT_PREFER: list = []
+
+# Stall budgets for connected-but-unproductive speech upstreams. A single engine
+# that stops acknowledging progress or stops before final must not hold a user's
+# utterance indefinitely; Harmony re-places or fails it over while alternatives exist.
+SPEECH_ATTEMPT_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_ATTEMPT_TIMEOUT_S", "12"))
+SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
+SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "5"))
+# Per-placement broker admission budget forwarded to the process-node facade.
+SPEECH_ADMIT_WAIT_S = os.environ.get("HARMONY_SPEECH_ADMIT_WAIT_S", "6").strip()
+# Cross-socket failed-target memory (local router + explicit peer speech routers).
+TARGET_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_TARGET_COOLDOWN_S", "45"))
+SESSION_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_SESSION_COOLDOWN_S", "90"))
+PEER_COOLDOWN_URLS = [u.strip().rstrip("/") for u in
+                      os.environ.get("HARMONY_SPEECH_PEER_COOLDOWNS", "").split(",") if u.strip()]
+PEER_COOLDOWN_TOKEN = os.environ.get("HARMONY_SPEECH_COOLDOWN_TOKEN", "").strip()
+
+_TARGET_COOLDOWNS: dict = {}          # target base url -> wall-clock expiry
+_SESSION_FAILURES: dict = {}          # logical sessionId -> {target: expiry}
+_COOLDOWN_MAX_ENTRIES = 512
+_cooldown_tasks: set = set()
+_cooldown_client = None
+
+
+def _prune_cooldowns(now: "float | None" = None) -> None:
+    now = time.time() if now is None else now
+    for t in [t for t, exp in list(_TARGET_COOLDOWNS.items()) if exp <= now]:
+        _TARGET_COOLDOWNS.pop(t, None)
+    if len(_TARGET_COOLDOWNS) > _COOLDOWN_MAX_ENTRIES:
+        for t in sorted(_TARGET_COOLDOWNS, key=_TARGET_COOLDOWNS.get)[:len(_TARGET_COOLDOWNS) - _COOLDOWN_MAX_ENTRIES]:
+            _TARGET_COOLDOWNS.pop(t, None)
+    for sid in list(_SESSION_FAILURES.keys()):
+        d = _SESSION_FAILURES[sid]
+        for t in [t for t, exp in list(d.items()) if exp <= now]:
+            d.pop(t, None)
+        if not d:
+            _SESSION_FAILURES.pop(sid, None)
+    if len(_SESSION_FAILURES) > _COOLDOWN_MAX_ENTRIES:
+        ordered = sorted(_SESSION_FAILURES, key=lambda s: max(_SESSION_FAILURES[s].values()))
+        for s in ordered[:len(_SESSION_FAILURES) - _COOLDOWN_MAX_ENTRIES]:
+            _SESSION_FAILURES.pop(s, None)
+
+
+def _note_local_failure(target: str, session_id, ttl_s: float, session_ttl_s: float) -> None:
+    target = str(target).rstrip("/")
+    ttl_s = max(1.0, min(float(ttl_s), 120.0))
+    session_ttl_s = max(1.0, min(float(session_ttl_s), 300.0))
+    now = time.time()
+    _TARGET_COOLDOWNS[target] = now + ttl_s
+    if session_id:
+        _SESSION_FAILURES.setdefault(str(session_id)[:128], {})[target] = now + session_ttl_s
+    _prune_cooldowns(now)
+
+
+async def _post_cooldown_peer(url: str, payload: dict) -> None:
+    global _cooldown_client
+    try:
+        if _cooldown_client is None:
+            _cooldown_client = httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0))
+        headers = ({"Authorization": f"Bearer {PEER_COOLDOWN_TOKEN}"} if PEER_COOLDOWN_TOKEN else {})
+        await _cooldown_client.post(url, json=payload, headers=headers)
+    except Exception:
+        pass
+
+
+def report_target_failure(target: str, session_id=None, ttl_s=None, session_ttl_s=None) -> None:
+    """Record a stalled/failed engine target locally (cross-socket and by logical
+    session) and fan out to configured peer Harmony speech routers so a failover
+    through another region's router does not immediately re-pick it."""
+    ttl = TARGET_COOLDOWN_TTL_S if ttl_s is None else float(ttl_s)
+    sttl = SESSION_COOLDOWN_TTL_S if session_ttl_s is None else float(session_ttl_s)
+    _note_local_failure(target, session_id, ttl, sttl)
+    try:
+        fr.mark_busy(ACTIVE_FLEET_URL, target)
+    except Exception:
+        pass
+    if not PEER_COOLDOWN_URLS or len(_cooldown_tasks) >= 64:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    payload = {"target": str(target).rstrip("/"),
+               "session_id": str(session_id)[:128] if session_id else None,
+               "ttl_s": max(1.0, min(float(ttl), 120.0)),
+               "session_ttl_s": max(1.0, min(float(sttl), 300.0))}
+    for base in PEER_COOLDOWN_URLS:
+        task = asyncio.create_task(_post_cooldown_peer(f"{base}/harmony/speech-cooldown", payload))
+        _cooldown_tasks.add(task)
+        task.add_done_callback(_cooldown_tasks.discard)
+
+
+@app.post("/harmony/speech-cooldown")
+async def speech_cooldown(request: Request):
+    if PEER_COOLDOWN_TOKEN and request.headers.get("authorization", "") != f"Bearer {PEER_COOLDOWN_TOKEN}":
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid json") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="expected json object")
+    target = body.get("target")
+    if not isinstance(target, str) or len(target) > 128 or not target.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="invalid target")
+    sid = body.get("session_id")
+    if sid is not None and (not isinstance(sid, str) or len(sid) > 128):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    try:
+        ttl = max(1.0, min(float(body.get("ttl_s") or TARGET_COOLDOWN_TTL_S), 120.0))
+        sttl = max(1.0, min(float(body.get("session_ttl_s") or SESSION_COOLDOWN_TTL_S), 300.0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="invalid ttl") from None
+    # Local merge only: never re-gossip an inbound report (prevents peer loops).
+    _note_local_failure(target, sid, ttl, sttl)
+    return {"status": "ok"}
+
+
+def _choose_speech_target(view: dict, regions, session_id, tried: list):
+    """Place speech excluding current-socket `tried`, session-failed targets and
+    cooled targets. Cooldowns relax (session-failed first, global last, and global
+    before current-socket tries) so memory can never brick a single-engine fleet."""
+    _prune_cooldowns()
+    now = time.time()
+    session_blocked = sorted(t for t, exp in (_SESSION_FAILURES.get(session_id or "") or {}).items() if exp > now)
+    base = list(dict.fromkeys(list(tried) + session_blocked))
+    global_extra = sorted(set(_TARGET_COOLDOWNS.keys()) - set(base))
+    candidates = [base + [t for t in global_extra if t not in base], base]
+    if not tried and session_blocked:
+        candidates.append(list(tried))
+    for ex in candidates:
+        target, rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
+                                regions=regions, exclude=ex)
+        if target:
+            return target, rec
+    return None, rec
+
+
+def _upstream_headers_kwarg():
+    import inspect
+    import websockets
+    params = inspect.signature(websockets.connect).parameters
+    if "additional_headers" in params:
+        return "additional_headers"
+    if "extra_headers" in params:
+        return "extra_headers"
+    return None
+
+
+def _upstream_ws_connect(url: str, query: str):
+    import websockets
+    headers = {}
+    if SPEECH_ADMIT_WAIT_S:
+        try:
+            val = max(0.0, min(float(SPEECH_ADMIT_WAIT_S), 3600.0))
+            headers["X-Harmony-Wait-S"] = str(int(val) if val == int(val) else val)
+        except ValueError:
+            pass
+    kwargs = {"max_size": None}
+    if headers:
+        param = _upstream_headers_kwarg()
+        if param:
+            kwargs[param] = headers
+    return websockets.connect(url + (f"?{query}" if query else ""), **kwargs)
+
+
+def _has_stop_frame(messages) -> bool:
+    for m in messages:
+        if m.get("text") is not None:
+            try:
+                if json.loads(m["text"]).get("type") == "stop":
+                    return True
+            except Exception:
+                pass
+    return False
 _CONTROL = ("started", "resumed", "warming")
 
 
@@ -1056,7 +1233,10 @@ async def ws_transcribe(ws: WebSocket):
     sent_bytes = 0
     committed = acked = False
     max_ack = -1             # highest ackSeq forwarded to the client
+    got_partial = False      # at least one partial reached the client
     got_final = False        # a final/done reached the client: the session was served
+    active_target = None
+    outcome_recorded = False
     attempts: list = []
     tried: list = []
     t_first = t_partial = None
@@ -1101,14 +1281,14 @@ async def ws_transcribe(ws: WebSocket):
         if first is None:
             return
         sent.append(first)
+        session_id = _session_id_of(first)
         regions, _src = _regions(ws, None)
         await _wait_for_initial_view()
         view = _view()
         max_attempts = SPEECH_ATTEMPTS if SPEECH_ATTEMPTS > 0 else None
         n = 0
         while True:
-            target, rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
-                                    regions=regions, exclude=tried)
+            target, rec = _choose_speech_target(view, regions, session_id, tried)
             if pid is None:
                 pid = rec["placement"]["problem_id"]
                 max_attempts = max_attempts or rec["placement"]["attempt_policy"]["max_attempts"]
@@ -1139,14 +1319,21 @@ async def ws_transcribe(ws: WebSocket):
             url = target.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + WS_PATH
             q = ws.url.query
             refused = None
+            active_target = target
             try:
-                up = await asyncio.wait_for(websockets.connect(url + (f"?{q}" if q else ""), max_size=None), 5)
+                up = await asyncio.wait_for(_upstream_ws_connect(url, q), 5)
                 for m in sent:
                     await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
                 t_client = asyncio.create_task(inbox.get())
                 t_up = asyncio.create_task(up.recv())
+                attempt_t0 = time.time()
+                last_warming_at = 0.0
+                last_progress_at = time.time()
+                max_decoded = -1
+                audio_frames_up = sum(1 for m in sent if m.get("bytes") is not None)
+                stop_sent_at = time.time() if _has_stop_frame(sent) else None
                 while refused is None:
-                    done, _ = await asyncio.wait({t_client, t_up}, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait({t_client, t_up}, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
                     if t_client in done:
                         m = t_client.result()
                         if m is None:
@@ -1161,6 +1348,14 @@ async def ws_transcribe(ws: WebSocket):
                                 sent.clear()
                             else:
                                 sent.append(m)
+                        if m.get("bytes") is not None:
+                            audio_frames_up += 1
+                        elif m.get("text") is not None and stop_sent_at is None:
+                            try:
+                                if json.loads(m["text"]).get("type") == "stop":
+                                    stop_sent_at = time.time()
+                            except Exception:
+                                pass
                         await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
                         t_client = asyncio.create_task(inbox.get())
                     if t_up in done:
@@ -1179,6 +1374,7 @@ async def ws_transcribe(ws: WebSocket):
                                 t_client.cancel()
                                 return
                             if committed:
+                                report_target_failure(target, session_id)
                                 up_code = e.rcvd.code if e.rcvd else 1011
                                 if up_code not in (1000, 1001):
                                     _log_public_error(ctx["request_id"], "ws", 503, "unavailable",
@@ -1192,6 +1388,7 @@ async def ws_transcribe(ws: WebSocket):
                                 final_cause = "upstream_closed_after_commit"
                                 placement.record_outcome(pid, target=target, success=False, cause="upstream_closed_after_commit",
                                                          first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
+                                outcome_recorded = True
                                 t_client.cancel()
                                 return
                             refused = f"closed {e.rcvd.code if e.rcvd else '?'}: {(e.rcvd.reason if e.rcvd else '') or 'before admission'}"
@@ -1199,6 +1396,10 @@ async def ws_transcribe(ws: WebSocket):
                         if t_first is None:
                             t_first = round((time.time() - t0) * 1000, 1)
                         typ, clean = _client_frame(msg)
+                        now_u = time.time()
+                        if typ == "partial":
+                            got_partial = True
+                            last_progress_at = now_u
                         if not committed and typ == "error":
                             try:
                                 refused = json.loads(msg).get("error") or "error"
@@ -1215,6 +1416,8 @@ async def ws_transcribe(ws: WebSocket):
                             _log_public_error(ctx["request_id"], "ws", 503, "unavailable",
                                               f"dropped node frame type={typ!r}")
                         elif not committed and typ in _CONTROL:
+                            if typ == "warming":
+                                last_warming_at = now_u
                             if typ == "warming" or not acked:
                                 await ws.send_text(clean)
                             acked = acked or typ in ("started", "resumed")
@@ -1230,9 +1433,14 @@ async def ws_transcribe(ws: WebSocket):
                             # window must move) but only ever forward a higher one, so acks
                             # stay monotonic when a re-placed node acks the replay again.
                             try:
-                                seq = int(json.loads(clean).get("ackSeq"))
+                                d_ack = json.loads(clean)
+                                seq = int(d_ack.get("ackSeq"))
                             except Exception:
-                                seq = None
+                                seq, d_ack = None, {}
+                            ds = d_ack.get("decodedSeq") if isinstance(d_ack, dict) else None
+                            if isinstance(ds, (int, float)) and ds > max_decoded:
+                                max_decoded = int(ds)
+                                last_progress_at = now_u
                             if seq is not None and seq > max_ack:
                                 max_ack = seq
                                 await ws.send_text(clean)
@@ -1241,10 +1449,39 @@ async def ws_transcribe(ws: WebSocket):
                                 committed = True        # a partial/final means the node admitted and is working
                                 sent.clear()
                             got_final = got_final or typ in ("final", "done")
-                            if t_partial is None and typ in ("partial", "final"):
+                            if t_partial is None and typ == "partial":
                                 t_partial = round((time.time() - t0) * 1000, 1)
                             await ws.send_text(clean)
                         t_up = asyncio.create_task(up.recv())
+                    if refused is None and not got_final:
+                        now_u = time.time()
+                        if stop_sent_at is not None and now_u - stop_sent_at > SPEECH_STOP_FINAL_TIMEOUT_S:
+                            report_target_failure(target, session_id)
+                            if not committed and replayable and (max_attempts is None or n < max_attempts):
+                                refused = "upstream_final_timeout"
+                                break
+                            final_cause = "upstream_final_timeout"
+                            _log_public_error(ctx["request_id"], "ws", 503, "unavailable", "upstream_final_timeout")
+                            placement.record_outcome(pid, target=target, success=False, cause=final_cause,
+                                                     first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
+                            outcome_recorded = True
+                            t_client.cancel()
+                            t_up.cancel()
+                            try:
+                                await ws.close(code=1011, reason="unavailable")
+                            except Exception:
+                                pass
+                            return
+                        if not got_partial:
+                            warming_active = bool(last_warming_at and now_u - last_warming_at < 3.0)
+                            hard_timeout = now_u - attempt_t0 > SPEECH_ATTEMPT_TIMEOUT_S
+                            idle_stall = (audio_frames_up > 0 and not warming_active
+                                          and now_u - last_progress_at > SPEECH_PRE_PARTIAL_TIMEOUT_S)
+                            if hard_timeout or idle_stall:
+                                stall_cause = ("upstream_admission_timeout" if hard_timeout else "upstream_partial_stall")
+                                report_target_failure(target, session_id)
+                                refused = stall_cause
+                                break
                 t_client.cancel()
                 t_up.cancel()
             except WebSocketDisconnect:
@@ -1273,20 +1510,28 @@ async def ws_transcribe(ws: WebSocket):
         final_cause = str(e.detail)
         await refuse(str(e.detail), e.status_code)
     finally:
-        # One ROUTE row per session, keyed by the request id the client was handed,
-        # so the real cause of a refusal is joinable server-side (never sent to a client).
-        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused" if final_cause else "ok" if committed else "abandoned",
-                                     503 if final_cause else 101, cause=final_cause))
+        # One ROUTE row per session, keyed by the request id the client was handed.
+        # `ok` requires an actual final delivered to the client: a partial followed
+        # by client abandonment or upstream failure is never a served session and
+        # never feeds `success=True` into placement learning.
+        if got_final and not final_cause:
+            _outcome, _status = "ok", 101
+        elif final_cause and not got_partial:
+            _outcome, _status = "refused", 503
+        else:
+            _outcome, _status = "abandoned", (503 if final_cause else 101)
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, _outcome, _status, cause=final_cause))
+        if (got_final and not final_cause and not outcome_recorded and pid
+                and not any(a["result"] == "ok" for a in attempts)):
+            placement.record_outcome(pid, target=active_target, success=True,
+                                     first_byte_ms=t_first, first_partial_ms=t_partial,
+                                     final_ms=round((time.time() - t0) * 1000, 1), attempts=attempts)
         reader.cancel()
         if up is not None:
             try:
-                await up.close()
+                await asyncio.wait_for(up.close(), timeout=2.0)
             except Exception:
                 pass
-        if committed and pid and attempts is not None and not any(a["result"] == "ok" for a in attempts):
-            placement.record_outcome(pid, target=tried[-1] if tried else None, success=True,
-                                     first_byte_ms=t_first, first_partial_ms=t_partial,
-                                     final_ms=round((time.time() - t0) * 1000, 1), attempts=attempts)
 
 
 def bind_hosts(value: str) -> list[str]:
