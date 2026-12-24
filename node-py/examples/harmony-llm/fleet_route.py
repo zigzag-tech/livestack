@@ -443,6 +443,24 @@ def node_vantage() -> str:
     return f"region:{region}" if region else "direct"
 
 
+def effective_vantage(view: dict, vantage: "str | None" = None) -> str:
+    """Resolve `host:<id>` vantage against fleet view: a pure router host absent from
+    `hosts` (or with neither links nor region rows) cannot measure its own links, so
+    fall back to `region:<LIVESTACK_NODE_REGION>` median rather than `unknown` bands.
+    Measurement origin only — never sets region policy."""
+    v = vantage or node_vantage()
+    if not v.startswith("host:"):
+        return v
+    hid = v.split(":", 1)[1]
+    row = (view.get("hosts") or {}).get(hid)
+    has_links = bool(row and row.get("links"))
+    has_region = bool(row and any((n or {}).get("region") for n in (row.get("nodes") or [])))
+    if has_links or has_region:
+        return v
+    region = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
+    return f"region:{region}" if region else v
+
+
 def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
            now: "float | None" = None,
            expected_tokens: "int | None" = None,
@@ -459,7 +477,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
     the ranking (the receiver then serves resident-only) or cold (it may load).
     `exclude` drops targets a first attempt already failed against."""
     tokens = expected_tokens or DEFAULT_EXPECTED_TOKENS
-    vantage = vantage or node_vantage()
+    vantage = effective_vantage(view, vantage)
     # `class` is an LLM/embed unit attribute. A speech node's units (`asr`,
     # `align`) declare none, so defaulting the clause there would filter every
     # speech node as "no unit satisfies class=polyasr".
