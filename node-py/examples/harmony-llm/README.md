@@ -173,6 +173,24 @@ that describe the four behaviours instead of drafting them were not measured.
 processes quotes and strips the JSON's property-name quotes, which fails as
 `Expecting property name enclosed in double quotes: line 1 column 3`.
 
+A unit may opt into `short_slots` at the top level. With `max_concurrent`
+of five in the engine attributes and two short slots, the queue can admit
+at most five jobs and at most three ordinary jobs. Short jobs may borrow
+idle ordinary slots. A background call still leaves the last slot for
+higher urgency until it ages. This does not create slots or change the
+engine's context pool. Check the real engine launch and test the proposed
+concurrency on an isolated trial before enabling it.
+
+The worker checks the chat body itself. Only non-streaming single text
+answers with an explicit limit of 1–256 tokens, up to 32 messages and
+8 KiB of text can use protected slots. Tools, media, extra generation
+options and unknown fields use ordinary capacity. The exact accepted fields
+are in `bounded_text.py`. There is no caller override. Queue snapshots
+retain total occupancy and report the ordinary ceiling and both wait
+estimates. The router quotes capacity for the actual request. The worker
+makes the final admission decision, including the original wait budget.
+Omitting the setting or using zero keeps the shared queue.
+
 Unset, the node serves exactly one unit named `llm` from the single-model
 variables, byte-for-byte as before units existed.
 
