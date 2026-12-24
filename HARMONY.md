@@ -765,6 +765,31 @@ running build made since it started (`--since` = its uptime) with the running bu
 show 0 mismatches. Then replay the same decisions with the new build. Any difference there
 is a behaviour change, and must be the intended one.
 
+## Publishing the initial fleet inventory
+
+An observer can receive registrations in stages. A seed can answer before
+any of the models used by the router have announced themselves. On a
+controlled handover, first check the service classes actually ready together
+on `GET /fleet`. An observer serving language and vector traffic can set
+`LIVESTACK_FLEET_STARTUP_CLASSES=llm,embed`. Leave it unset for an observer
+without a required set. Supply at most eight comma-separated names from
+`units[].attributes.class`. The setting applies only to observe mode.
+
+For the first 30 seconds `GET /fleet` reports HTTP 503 with
+`fleet_registration_pending` and the missing classes until they all appear
+in the same view on fresh, ready nodes. A first inventory already being
+measured can separately return `fleet_inventory_pending`. Use `GET /peers`
+to distinguish registration from measurement. Announcements still work and
+the discovery check issues no extra probes. If a service stays missing after
+the window, the ordinary inventory reports `fleet_registration_incomplete`
+and `missing_startup_classes` until coverage is reached. Once covered, later
+changes in availability are immediately visible under the ordinary rules.
+
+The setting does not change admission or authorize any target. Check the
+exact model attributes after activation, replay placement decisions before
+every switch and retain the previous pin for rollback. A missing service
+after the window requires investigation.
+
 ## Restarting the host broker: drain it first (2026-12-02)
 
     node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600

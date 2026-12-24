@@ -15,7 +15,7 @@ from livestack_node.membership import MembershipPolicy
 @pytest.fixture
 def facades():
     data = SimpleNamespace(
-        embedding=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
+        embedding=set(), language=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
         fast=threading.Event(), pending=threading.Event(), arrived=threading.Event(), release=threading.Event(),
         lock=threading.Lock(),
     )
@@ -50,7 +50,8 @@ def facades():
                     ready=n not in data.unready, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
                     units=[dict(kind='model-' + node, residency=2, busy=False, resident=True,
                                 attributes=({'class': 'embed', 'model': 'test-vectors'}
-                                            if n in data.embedding else {}),
+                                            if n in data.embedding else
+                                            {'class': 'llm'} if n in data.language else {}),
                                 footprint={'vram_bytes': 1024})],
                 )).encode()
                 self.send_response(200)
@@ -535,3 +536,106 @@ def test_host_read_does_not_initiate_inventory(facades, monkeypatch):
     with fleet_client(monkeypatch, broker) as client:
         assert readiness(client.get('/fleet').json())[peer.base]['ready']
     assert facades.reads == {0: 1}
+
+
+def test_initial_view_waits_for_real_classes_together(facades, monkeypatch):
+    monkeypatch.setenv('LIVESTACK_FLEET_STARTUP_CLASSES', 'llm, embed')
+    model, vector = facades.peers[:2]
+    facades.language.add(0)
+    facades.embedding.add(1)
+    broker = HostBroker(peers=[vector], dispatch=False)
+    broker.capability_ttl_s = 0  # change the real descriptor between observations
+    with fleet_client(monkeypatch, broker) as client:
+        early = client.get('/fleet')
+        assert early.status_code == 503
+        assert early.json()['detail'] == {
+            'reason': 'fleet_registration_pending', 'missing_classes': ['llm']}
+        assert early.headers['retry-after'] == '1'
+        assert 'hosts' not in early.json()
+        broker.register_url(model.base, RestPeer)
+        # An announcement and a ready descriptor do not supply a measured unit.
+        assert client.get('/fleet').status_code == 503
+        broker.snapshot()
+        facades.unready.add(1)
+        assert client.get('/fleet').json()['detail']['missing_classes'] == ['embed']
+        facades.unready.clear()
+        answer = client.get('/fleet')
+        assert answer.status_code == 200
+        assert all(row.get('units') and row['ready'] for row in readiness(answer.json()).values())
+        facades.unready.add(0)
+        after = client.get('/fleet')
+        assert after.status_code == 200
+        assert not readiness(after.json())[model.base]['ready']
+
+
+def test_registration_window_does_not_reprobe_or_accept_kind_only(facades, monkeypatch):
+    monkeypatch.setenv('LIVESTACK_FLEET_STARTUP_CLASSES', 'llm')
+    peer = facades.peers[0]  # ready and kind=llm but no unit attributes
+    broker = HostBroker(peers=[peer], dispatch=False)
+    with fleet_client(monkeypatch, broker) as client:
+        for _ in range(3):
+            assert client.get('/fleet').status_code == 503
+    assert facades.reads == {0: 2}
+
+
+def test_registration_timeout_reports_actual_absence(facades, monkeypatch):
+    from livestack_node import observer_startup
+    at = [10.]
+    monkeypatch.setattr(observer_startup, 'monotonic', lambda: at[0])
+    monkeypatch.setenv('LIVESTACK_FLEET_STARTUP_CLASSES', 'llm,embed')
+    peer = facades.peers[0]
+    facades.embedding.add(0)
+    broker = HostBroker(peers=[peer], dispatch=False)
+    with fleet_client(monkeypatch, broker) as client:
+        at[0] += 29.99
+        assert client.get('/fleet').status_code == 503
+        at[0] = 40.
+        response = client.get('/fleet')
+        assert response.status_code == 200
+        view = response.json()
+        assert 'fleet_registration_incomplete' in view['degraded']
+        assert view['missing_startup_classes'] == ['llm']
+        assert list(readiness(view)) == [peer.base]
+    assert facades.reads == {0: 2}
+
+
+def test_registration_requires_fresh_membership_and_protects_older_readers(facades, monkeypatch):
+    monkeypatch.setenv('LIVESTACK_FLEET_STARTUP_CLASSES', 'llm')
+    peer = facades.peers[0]
+    facades.language.add(0)
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.snapshot()
+    broker.roster.mark_degraded(peer.base, probe_every_s=0)
+    original = broker.fleet_view
+    pending = threading.Event()
+    release = threading.Event()
+
+    def delayed_view():
+        view = original()
+        if not pending.is_set():
+            # Delay just this read after taking a real snapshot. This temporal
+            # interleaving is not controllable by delaying the HTTP peer.
+            assert readiness(view)[peer.base]['state'] == 'suspect'
+            pending.set()
+            assert release.wait(5)
+        return view
+
+    monkeypatch.setattr(broker, 'fleet_view', delayed_view)
+    with fleet_client(monkeypatch, broker) as client, ThreadPoolExecutor(1) as pool:
+        first = pool.submit(client.get, '/fleet')
+        try:
+            assert pending.wait(4)
+            broker.snapshot()
+            assert client.get('/fleet').status_code == 200
+        finally:
+            release.set()
+        assert first.result(timeout=4).status_code == 503
+
+
+@pytest.mark.parametrize('setting', ['llm,', 'x' * 65, 'a,b,c,d,e,f,g,h,i', 'a / b'])
+def test_registration_declaration_is_bounded_and_observer_only(facades, monkeypatch, setting):
+    monkeypatch.setenv('LIVESTACK_FLEET_STARTUP_CLASSES', setting)
+    with pytest.raises(ValueError, match='LIVESTACK_FLEET_STARTUP_CLASSES'):
+        fleet_client(monkeypatch, HostBroker(peers=[], dispatch=False))
+    with fleet_client(monkeypatch, HostBroker(peers=[], dispatch=True)) as client:
+        assert client.get('/fleet').status_code == 200
