@@ -929,7 +929,10 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     # caller's, never replaced or supplemented by anything of ours.
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
-    timeout_s = budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300"))
+    if speech and SPEECH_ADMIT_WAIT_S and "x-harmony-wait-s" not in headers:
+        headers["x-harmony-wait-s"] = SPEECH_ADMIT_WAIT_S
+    timeout_s = (float(os.environ.get("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "300")) if speech
+                 else budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     timeout = httpx.Timeout(timeout_s)
     own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single)
     try:

@@ -856,9 +856,10 @@ def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
 # (openspec change harmony-speech-routing, task 3.2).
 
 class _TtsNode:
-    def __init__(self, voices=(), busy=False, retry_after="20"):
+    def __init__(self, voices=(), busy=False, retry_after="20", delay_s=0):
         self.voices = list(voices)
         self.busy = busy
+        self.delay_s = delay_s
         self.got, outer = [], self
 
         class H(BaseHTTPRequestHandler):
@@ -872,6 +873,8 @@ class _TtsNode:
                 raw = self.rfile.read(n)
                 outer.got.append({"path": self.path, "body": json.loads(raw or b"{}"),
                                   "h": {k.lower(): v for k, v in self.headers.items()}})
+                if outer.delay_s:
+                    time.sleep(outer.delay_s)
                 if outer.busy:
                     out = b'{"detail":"Harmony did not grant this device: device resource contention"}'
                     self.send_response(503)
@@ -984,3 +987,24 @@ def test_tts_mount_without_voice_id_places_polytts_but_unknown_voice_never_guess
     r2 = client.post("/tts", json={"voice_id": "v-missing", "text": "hi"})
     assert r2.status_code == 503
     assert sum(len(n.got) for n in nodes) == 1
+
+
+def test_tts_sends_admission_patience_and_times_out_a_stalled_node(tts, router, monkeypatch):
+    client, nodes, routes = tts(
+        ({"voices": ["v1"], "delay_s": 2.0}, {"in_flight": 0}),
+        ({"voices": ["v1"]}, {"in_flight": 1}),
+    )
+    monkeypatch.setattr(router, "SPEECH_ADMIT_WAIT_S", "4")
+    monkeypatch.setenv("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "0.5")
+    r = client.post("/tts", json={"voice_id": "v1", "text": "hi"})
+    assert r.status_code == 200 and r.json() == {"audio": "ok"}
+    assert len(nodes[0].got) == 1 and len(nodes[1].got) == 1
+    assert nodes[1].got[0]["h"]["x-harmony-wait-s"] == "4"
+
+
+def test_tts_preserves_caller_explicit_wait_header(tts, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_ADMIT_WAIT_S", "4")
+    client, nodes, _ = tts(({"voices": ["v1"]}, {"in_flight": 0}))
+    r = client.post("/tts", json={"voice_id": "v1", "text": "hi"},
+                    headers={"x-harmony-wait-s": "11"})
+    assert r.status_code == 200 and nodes[0].got[0]["h"]["x-harmony-wait-s"] == "11"
