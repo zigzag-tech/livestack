@@ -1,0 +1,9 @@
+## Design
+
+For a direct local LLM restart, read the existing residence endpoint. A resident model reports a host RAM claim and may also report the portion of that memory its live process holds. The broker has already deducted outstanding claims from the host's free RAM. Check the sum of positive shortfalls between each resident unit's own claim and its measured held bytes against that balance. Credit at most the corresponding claim. Never apply one model's surplus to another or assume that a missing measurement is reclaimable. A zero balance may represent an overcommitted pool and cannot prove capacity.
+
+Use the same broker the caller will fence or the standard local host broker on a direct local restart. Require the same host and exactly one matching device record, the corresponding resident kinds, an unleased device and a local monotonic sample less than 30 seconds old. That interval matches the host ledger's short-lived load entries. A response with stale, nonfinite, negative, ambiguous or missing evidence cannot authorize the command. Use constant reads per check. Do not keep a new cache.
+
+Check before fencing so a known refusal does not disturb other traffic. Read again after the quiet wait before starting or reporting an idle check. Loss of capacity cancels an acquired fence. This is a prerequisite, not a reservation. Another admission or a new request can still arrive after the final check. The broker still owns admission. Confirm recovery independently by reading real completions.
+
+The check applies to the local harmony-llm service and its .service spelling. Keep existing semantics for broker maintenance, broker-executed process restarts, non-model facades, cold units and units without a declared host RAM footprint. Reversal restores the previous guard. It cannot undo an interrupted request.

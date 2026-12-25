@@ -942,6 +942,17 @@ being installed. It reads `requests_open` in the capability load and in
 a classifier opens. Only a zero count is idle. A node drain also defers new
 cold admissions and records its ID on the refused demand.
 
+A worker can be idle while another workload owns the memory the model
+would need to load again. A direct local harmony-llm guard reads the
+broker's `/harmony/capacity` before fencing and just before dispatch.
+The broker must report the matching host, device and residents on its local
+monotonic clock within 30 seconds. Its host RAM balance already accounts for
+job reservations. A resident model needs only the positive difference between
+its declared RAM and measured holdings. A shortfall or lease returns 3.
+Unreadable evidence returns 2. On either, keep the running model and let
+the jobs finish. An idle check is advisory. Verify actual completions after
+a restart because this check makes no reservation.
+
 For a legacy LLM the guard verifies that the Linux listener has no open clients.
 Run it on the service host in the listener's network namespace, with the default
 loopback base. A persistent connection can delay an upgrade. Never disconnect a
