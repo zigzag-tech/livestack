@@ -850,3 +850,137 @@ def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
         text = (HERE / "systemd" / unit).read_text()
         stop = float(re.search(r"^TimeoutStopSec=(\d+)", text, re.M).group(1))
         assert router.GRACEFUL_S < stop <= router.GRACEFUL_S + 15, unit
+
+
+# --- TTS mount: /tts and /tts/{path} to kind polytts, voice_id -> inventory ----
+# (openspec change harmony-speech-routing, task 3.2).
+
+class _TtsNode:
+    def __init__(self, voices=(), busy=False, retry_after="20"):
+        self.voices = list(voices)
+        self.busy = busy
+        self.got, outer = [], self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("content-length") or 0)
+                raw = self.rfile.read(n)
+                outer.got.append({"path": self.path, "body": json.loads(raw or b"{}"),
+                                  "h": {k.lower(): v for k, v in self.headers.items()}})
+                if outer.busy:
+                    out = b'{"detail":"Harmony did not grant this device: device resource contention"}'
+                    self.send_response(503)
+                    self.send_header("retry-after", retry_after)
+                else:
+                    out = b'{"audio":"ok"}'
+                    self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def row(self, region="na", in_flight=0):
+        return {"peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
+                "kinds": ["polytts"], "region": region, "detail": "Harmony process-managed provider",
+                "inventory": {"voice": list(self.voices)},
+                "load": {"in_flight": in_flight},
+                "units": [{"kind": "voxcpm", "resident": True}]}
+
+    def close(self):
+        self.srv.shutdown()
+
+
+@pytest.fixture
+def tts(router, monkeypatch):
+    nodes = []
+
+    def build(*specs):
+        # specs: (node kwargs, row kwargs); earlier = lower load = ranked first
+        view = {"generated_at": time.time(), "hosts": {}}
+        for i, (nk, rk) in enumerate(specs):
+            n = _TtsNode(**nk)
+            nodes.append(n)
+            view["hosts"][f"h{i}"] = {"nodes": [n.row(**rk)]}
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+        monkeypatch.setattr(fleet_route, "mark_busy", lambda *a: None)
+        routes = _Rows()
+        monkeypatch.setattr(router, "ROUTES", routes)
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        from fastapi.testclient import TestClient
+        return TestClient(router.app), nodes, routes
+
+    yield build
+    for n in nodes:
+        n.close()
+
+
+def test_tts_mount_places_on_polytts_and_narrows_to_the_one_node_with_the_voice(tts):
+    client, (other, only), _ = tts(
+        ({"voices": ["v-other"]}, {"in_flight": 0}),
+        ({"voices": ["v-special"]}, {"in_flight": 2}),
+    )
+    r = client.post("/tts", json={"voice_id": "v-special", "text": "hello"},
+                    headers={"authorization": "Bearer caller-token"})
+    assert r.status_code == 200 and r.json() == {"audio": "ok"}
+    assert other.got == []
+    assert only.got[0]["path"] == "/tts" and only.got[0]["body"]["text"] == "hello"
+    assert only.got[0]["h"]["authorization"] == "Bearer caller-token"
+
+    r2 = client.post("/tts/stream", json={"voice_id": "v-special", "text": "stream"})
+    assert r2.status_code == 200
+    assert only.got[-1]["path"] == "/tts/stream" and other.got == []
+
+
+def test_tts_mount_voice_on_exactly_one_node_excludes_warmer_holders_of_other_voices(tts):
+    client, nodes, _ = tts(
+        ({"voices": ["v1"]}, {"in_flight": 0}),
+        ({"voices": ["v2"]}, {"in_flight": 5}),
+    )
+    r = client.post("/tts", json={"voice_id": "v2", "text": "hi"})
+    assert r.status_code == 200
+    assert len(nodes[0].got) == 0 and len(nodes[1].got) == 1
+
+
+def test_tts_mount_busy_voice_node_fails_over_only_to_nodes_with_that_voice(tts):
+    client, (busy, ok, other_voice), _ = tts(
+        ({"voices": ["v1"], "busy": True}, {"in_flight": 0}),
+        ({"voices": ["v1"]}, {"in_flight": 1}),
+        ({"voices": ["v2"]}, {"in_flight": 0}),
+    )
+    r = client.post("/tts", json={"voice_id": "v1", "text": "hi"})
+    assert r.status_code == 200
+    assert len(busy.got) == 1 and len(ok.got) == 1 and other_voice.got == []
+
+
+def test_tts_mount_exhaustion_is_503_route_failed_with_retry_after(tts):
+    client, (b1, b2, other), _ = tts(
+        ({"voices": ["v1"], "busy": True, "retry_after": "25"}, {"in_flight": 0}),
+        ({"voices": ["v1"], "busy": True, "retry_after": "15"}, {"in_flight": 1}),
+        ({"voices": ["v2"]}, {"in_flight": 0}),
+    )
+    r = client.post("/tts", json={"voice_id": "v1", "text": "hi"})
+    assert r.status_code == 503 and r.headers.get("retry-after") == "15"
+    assert r.json()["detail"]["error"] == "route_failed"
+    assert other.got == []
+
+
+def test_tts_mount_without_voice_id_places_polytts_but_unknown_voice_never_guesses(tts):
+    client, nodes, _ = tts(
+        ({"voices": ["v1"]}, {"in_flight": 0}),
+        ({"voices": ["v2"]}, {"in_flight": 1}),
+    )
+    r = client.post("/tts", json={"text": "no voice id"})
+    assert r.status_code == 200 and len(nodes[0].got) == 1
+    r2 = client.post("/tts", json={"voice_id": "v-missing", "text": "hi"})
+    assert r2.status_code == 503
+    assert sum(len(n.got) for n in nodes) == 1

@@ -57,6 +57,7 @@ from livestack_node import request_log as _request_log  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
 from livestack_node.fleet_auth import (AuthError, bearer_token, effective_regions,  # noqa: E402
                                        principal_for, principals_from_env)
+from livestack_node.client import satisfies as inventory_satisfies  # noqa: E402
 from livestack_node.preferences import (PreferenceError, parse_preference_list)  # noqa: E402
 
 ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
@@ -707,13 +708,52 @@ async def proxy(path: str, request: Request):
 # be a coin toss, so it is refused and named. `/v1/classifier` is routable because
 # its `model` names the ADAPTER it scores with (`jemm`), which is a requirement
 # (`adapter.jemm`) the ranking can match against each node's units.
-# Speech endpoints the router places across hosts: path -> the fleet node KIND
-# that serves it. Batch ASR only for now; streaming ASR (`/ws/transcribe`) and
-# TTS are not under /v1 and need a websocket / non-/v1 mount (design: openspec
-# change harmony-speech-routing). `align` is polyasr's forced alignment (each word of
+# Speech endpoints the router places across hosts under /v1: path -> the fleet
+# node KIND that serves it. Streaming ASR is `/ws/transcribe` and TTS is `/tts`
+# (below); none is under /v1 (design: openspec change harmony-speech-routing). `align` is polyasr's forced alignment (each word of
 # the audio with its start and end, POST /v1/align, served by every polyasr backend):
 # a caller that needs word timings states it by the endpoint, as transcription does.
 SPEECH_PATHS = {"audio/transcriptions": "polyasr", "align": "polyasr"}
+# TTS is mounted at `/tts` and `/tts/{path}` (not under `/v1`) on polytts nodes.
+# `voice_id` is matched against each node's `inventory["voice"]` list (not unit
+# attributes) before ranking, so a node that cannot say it has the voice is
+# never a candidate (openspec change harmony-speech-routing, task 3.2).
+TTS_MOUNT = "/tts"
+TTS_KIND = "polytts"
+
+
+def _tts_view(view: dict, voice_id: str) -> dict:
+    """A shallow copy of `view` holding only nodes advertising `voice_id`."""
+    if not voice_id:
+        return view
+    return {
+        **view,
+        "hosts": {
+            hid: {**h, "nodes": [n for n in (h.get("nodes") or [])
+                                 if inventory_satisfies(n.get("inventory"), "voice", voice_id)]}
+            for hid, h in (view.get("hosts") or {}).items()
+        },
+    }
+
+
+@app.post(TTS_MOUNT)
+@app.post(TTS_MOUNT + "/{path:path}")
+async def tts_proxy(request: Request, path: str = ""):
+    ctx = {"t0": time.time(), "request_id": _request_id(request.headers.get("x-request-id")),
+           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner"))}
+    request.state.request_id = ctx["request_id"]
+    try:
+        ctx["principal"] = _request_log.principal_label(
+            request.headers.get("authorization"), _PRINCIPALS)
+    except Exception:
+        ctx["principal"] = None
+    raw = await request.body()
+    try:
+        return await _route(path, request, raw, ctx, mount=TTS_MOUNT)
+    except HTTPException as e:
+        outcome = "abandoned" if e.status_code == 499 else "refused"
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, outcome, e.status_code, cause=_refusal_text(e.detail)))
+        raise
 # The one node kind that serves dictation (/ws/transcribe and audio/transcriptions).
 # `polyasr_first_speaker` writes only the person who speaks first: right for one person
 # dictating, wrong for a meeting, so it is an own node kind nothing else can match, and
@@ -830,8 +870,9 @@ def header_wait_s(raw) -> float:
     return value
 
 
-async def _route(path: str, request: Request, raw: bytes, ctx: dict):
-    if path not in ROUTABLE:
+async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str = "/v1"):
+    is_tts = mount == TTS_MOUNT
+    if not is_tts and path not in ROUTABLE:
         raise HTTPException(
             status_code=404,
             detail=f"harmony-router routes {', '.join(sorted(ROUTABLE))}; /v1/{path} is served "
@@ -846,13 +887,16 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         budget = max(wait_budget(body), header_wait_s(request.headers.get("x-harmony-wait-s")))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    requirement, prefer, kind = _plan(path, body)
+    requirement, prefer, kind = (None, [], TTS_KIND) if is_tts else _plan(path, body)
     ctx["requirement_hash"] = requirement_hash(requirement)
     await _wait_for_initial_view()
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
     view = _request_view(kind, body, path)
+    if is_tts:
+        voice_id = str(body.get("voice_id") or "").strip() if isinstance(body, dict) else ""
+        view = _tts_view(view, voice_id)
     tokens = _expected_tokens(body, path)
     single = (path == "classifier" and isinstance(body, dict) and
               isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
@@ -875,7 +919,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
                                    + f": {rec.get('reason')}")
     attempts: list = []
     rec["attempts"] = attempts
-    speech = path in SPEECH_PATHS
+    speech = is_tts or path in SPEECH_PATHS
 
     def rechoose(tried):
         tgt, r = choose(tried)
@@ -898,7 +942,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             on_busy=lambda t: fr.mark_busy(ACTIVE_FLEET_URL, t),
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
-            retry_unavailable=speech, client=_upstream())
+            retry_unavailable=speech, client=_upstream(), url_prefix=mount)
         if speech:
             resp, _ = await send
         else:
@@ -936,7 +980,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             ROUTES.record(**fr.route_row(
                 ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused", resp.status_code))
 
-    if _is_public("/v1/" + path):
+    if _is_public(f"{mount}/{path}" if path else mount):
         if resp.status_code >= 400:
             # An engine's own refusal (its body can name devices, models, hosts) is
             # logged and answered from the fixed vocabulary.

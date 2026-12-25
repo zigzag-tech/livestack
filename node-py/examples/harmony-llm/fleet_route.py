@@ -549,7 +549,8 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                       on_stale: "Callable[[str], None] | None" = None,
                       max_attempts: int = 2, retry_unavailable: bool = False,
                       on_busy: "Callable[[str], None] | None" = None,
-                      client: "httpx.AsyncClient | None" = None):
+                      client: "httpx.AsyncClient | None" = None,
+                      url_prefix: str = "/v1"):
     """Forward to `first = (target base, expect)`. A stale route or a connection
     failure before the response can ask `rechoose(excluded targets)` once.
     A queue refusal (429) is final and consumes no further attempts.
@@ -576,6 +577,8 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
     pass. Without one, each attempt gets its own client, closed on refusal and
     handed back with the answer for the caller to close."""
     owned = client is None
+    base_path = url_prefix.rstrip("/")
+    rel_path = f"{base_path}/{path}" if path else base_path
     tried: list = []
     retry_after_s: "float | None" = None
     target, expect = first
@@ -587,7 +590,7 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
             client = httpx.AsyncClient(timeout=timeout)
         refused, status = None, 502
         try:
-            req = client.build_request(method, f"{target}/v1/{path}", content=body,
+            req = client.build_request(method, f"{target}{rel_path}", content=body,
                                        headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             # Queue admission refusal is final: do not turn a caller deadline
@@ -657,7 +660,7 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         if owned:
             client = httpx.AsyncClient(timeout=timeout)
         try:
-            req = client.build_request(method, f"{first_target}/v1/{path}", content=body,
+            req = client.build_request(method, f"{first_target}{rel_path}", content=body,
                                        headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             attempts.append({"target": first_target, "expect": "cold",
