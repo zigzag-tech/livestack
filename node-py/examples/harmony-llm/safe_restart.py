@@ -13,6 +13,8 @@ peer never appears in a local queue at all. The node itself knows; this asks it:
 * `GET /health` -> each unit's `loading` (a load someone is waiting on).
 * `load.requests_open` and health `requests_open` count HTTP work before
   engine admission. Older local LLMs require an idle Linux TCP listener too.
+* A resident model's host RAM shortfall must fit the host broker's unpromised
+  balance before opening a fence and again before dispatch.
 
 Busy is refused. Unreadable is refused too (never "probably idle"). Idle must hold for
 `--quiet-s` of consecutive checks before the restart, which narrows (does not close) the
@@ -133,6 +135,88 @@ def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[
         if u.get("loading"):
             busy.append(f"{name}: loading")
     return busy
+
+
+def _amount(value, name):
+    if type(value) not in (int, float) or not 0 <= value < 2**63:
+        raise RuntimeError(f"invalid {name}")
+    return value
+
+
+def reload_pressure(base, broker=None):
+    """Whether the host could admit a replacement for what is running.
+
+    The local broker already accounts for outstanding task and model claims.
+    Linux MemAvailable alone can include tens of GiB promised to other work.
+    Use the broker's own monotonic snapshot on this host, never one from a
+    remote machine's clock. No state is changed and no resource is reserved.
+    """
+    residence = _get(base, "/livestack/residence", 5.0)
+    units = residence["units"]
+    if not isinstance(units, list) or not units:
+        raise RuntimeError("no residence records")
+    claims = {}
+    for unit in units:
+        if "queue" not in unit or unit.get("resident") is False:
+            continue
+        footprint = unit.get("footprint", {})
+        if not isinstance(footprint, dict):
+            raise RuntimeError("invalid model footprint")
+        amount = _amount(footprint.get("ram_bytes", 0), "model RAM")
+        if not amount:
+            continue
+        kind = unit.get("kind")
+        if (unit.get("resident") is not True or not isinstance(kind, str)
+                or not kind or kind in claims):
+            raise RuntimeError("unknown or duplicate resident model")
+        held = _amount(unit.get("host_held_bytes", 0), "resident RAM")
+        claims[kind] = max(0, amount - held)
+    if not claims:
+        return None
+
+    broker = broker or "http://127.0.0.1:8799"
+    if urllib.parse.urlsplit(broker).hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise RuntimeError("check reload capacity through the local broker")
+    advert = _get(broker, "/harmony/capacity", 5.0)
+    if not 0 <= time.monotonic() - _amount(advert.get("as_of"), "capacity timestamp") < 30:
+        raise RuntimeError("stale or future broker capacity")
+    host, device = residence["host_id"], residence["device_id"]
+    if (not isinstance(host, str) or not host or host != advert.get("host")
+            or not isinstance(device, str) or not device):
+        raise RuntimeError("reload host mismatch")
+    cards = [c for c in advert["cards"] if c["device"] == device]
+    if len(cards) != 1 or cards[0].get("host") != host:
+        raise RuntimeError("missing or ambiguous reload device")
+    card = cards[0]
+    if card["leased"] is not None:
+        return "model reload blocked by a device lease"
+    if not isinstance(card["residents"], list) or not set(claims) <= set(card["residents"]):
+        raise RuntimeError("broker has not confirmed the resident models")
+    free = _amount(advert["hosts"][host]["ram_bytes"], "free host RAM")
+    need = sum(claims.values())
+    if not free or need > free:
+        return (f"model reload needs {need / 2**30:.2f} GiB, "
+                f"broker has {free / 2**30:.2f} GiB free")
+    return None
+
+
+def _reload_gate(a, *, final=False):
+    if a.unit not in ("harmony-llm", "harmony-llm.service"):
+        return 0
+    try:
+        pressure = reload_pressure(a.base, a.fence)
+        if pressure:
+            print(f"safe-restart: REFUSED, {pressure}", flush=True)
+            return 3
+        # Capacity reads may have taken time. Check the live counters once
+        # more before handing the process to the restart command.
+        if final and (busy := activity(a.base)):
+            print("safe-restart: REFUSED, busy: " + "; ".join(busy), flush=True)
+            return 3
+    except Exception as exc:
+        print(f"safe-restart: REFUSED, cannot verify model reload: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _post(base: str, path: str, body: dict, timeout: float) -> dict:
@@ -266,19 +350,18 @@ def main(argv=None) -> int:
                     help="have the node's host broker drain, restart and verify it (a drain with "
                          "action restart); needs --node-url. The broker reports done/failed.")
     a = ap.parse_args(argv)
+    if not all(0 <= v <= MAX_WAIT_S for v in (a.wait_s, a.quiet_s, a.poll_s, a.ready_timeout_s)):
+        print(f"safe-restart: invalid time bounds (0 to {MAX_WAIT_S:g} seconds)", file=sys.stderr)
+        return 2
     if a.broker:
-        if not all(0 <= v <= MAX_WAIT_S for v in (a.wait_s, a.quiet_s, a.poll_s, a.ready_timeout_s)):
-            print("safe-restart: invalid broker time bounds", file=sys.stderr)
-            return 2
         return restart_broker(a)
     if a.broker_acts:
         return restart_by_broker(a)
-    if not 0 <= a.wait_s <= MAX_WAIT_S:
-        print(f"safe-restart: --wait-s must be between 0 and {MAX_WAIT_S:g}", file=sys.stderr)
-        return 2
     if a.fence and not a.node_url:
         print("safe-restart: --fence needs --node-url", file=sys.stderr)
         return 2
+    if refusal := _reload_gate(a):
+        return refusal
     drain = None
     if a.fence:
         # Without a fence a busy node may never go idle: new work keeps arriving while the
@@ -334,6 +417,8 @@ def _restart_node(a) -> int:
                 break
         time.sleep(a.poll_s)
 
+    if refusal := _reload_gate(a, final=True):
+        return refusal
     if a.check:
         print(f"safe-restart: idle for {a.quiet_s:g}s (check only, not restarted)")
         return 0
