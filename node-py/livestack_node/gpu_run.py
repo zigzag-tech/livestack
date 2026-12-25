@@ -11,8 +11,13 @@ drain and warm fence), and if that card is taken first the fleet is asked again 
 
 The job is a transient systemd user unit on the chosen host, so a dropped connection does
 not leave a program running outside its lease; interrupting this command stops the unit,
-which stops the program and then releases the card. Code and data are the caller's to have
-in place: state them with `--path`, and only hosts that have them are considered.
+which stops the program and then releases the card. Code and data are the caller's: `--path`
+limits the choice to hosts that have them, `--before`/`--after` move what changes once the
+host is known. `--before` runs before the lease is asked for, so copying, installing and
+downloading hold no card.
+
+Any broker can answer for the whole fleet: this machine's own is asked first, then those in
+the fleet list, so a machine without a broker needs no address either.
 """
 import argparse
 import json
@@ -32,7 +37,19 @@ CARD_WAIT_S = 120.0   # how long one chosen card may take to drain before the fl
 REPLAN_S = 30.0
 
 
-def plan(broker, owner, need):
+def plan(brokers, owner, need):
+    """The first answer among `brokers`, with the one that gave it as `asked`."""
+    silent = []
+    for broker in brokers:
+        try:
+            return {**_plan(broker, owner, need), 'asked': broker}
+        except OSError as error:      # down, or (404) a build from before this endpoint
+            silent.append(f'{broker}: {error}')
+    raise ValueError('no broker answered; name one with --broker, or install the fleet list '
+                     '(xc-setup scripts/harmony-fleet-brokers-sync.sh). ' + '; '.join(silent))
+
+
+def _plan(broker, owner, need):
     request = urllib.request.Request(broker.rstrip('/') + '/harmony/gpu/plan',
         data=json.dumps({'owner': owner, 'need': need}).encode(),
         headers={'content-type': 'application/json'}, method='POST')
@@ -42,6 +59,8 @@ def plan(broker, owner, need):
         with opener.open(request, timeout=90) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise
         raise ValueError(f'the broker refused the plan ({error.code}): {error.read(2048).decode(errors="replace")}') from error
 
 
@@ -114,12 +133,19 @@ def supervise(argv, marker, stop_argv, stdin=None):
     return started, status
 
 
-def run(broker, owner, need, *, wait_seconds, planner=plan, attempter=attempt, sleep=time.sleep,
-        clock=time.monotonic, **job):
+def here(command, host, address):
+    """A caller's own command, on this machine, told which host was chosen."""
+    return subprocess.run(['/bin/sh', '-c', command],
+                          env={**os.environ, 'HARMONY_HOST': host, 'HARMONY_ADDRESS': address}).returncode
+
+
+def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=here, planner=plan, attempter=attempt,
+        sleep=time.sleep, clock=time.monotonic, **job):
     deadline = clock() + wait_seconds
     tried = set()
     while True:
-        answer = planner(broker, owner, need)
+        answer = planner(brokers, owner, need)
+        broker = answer.get('asked')
         fitting = [r for r in answer['ranked'] if r['fits']]
         if not fitting and not any(r.get('waits') for r in answer['ranked']):
             raise ValueError('no card in the fleet can ever take this: ' + '; '.join(
@@ -128,11 +154,18 @@ def run(broker, owner, need, *, wait_seconds, planner=plan, attempter=attempt, s
         if choice is not None:
             print(f"Harmony chose {choice['device']}" + (f", evicting {', '.join(choice['evicts'])}"
                   if choice['evicts'] else ''), file=sys.stderr, flush=True)
-            started, status = attempter(choice, broker, owner=owner, vram_gib=need['vram_gib'], **job)
-            if started:
-                return status
             tried.add(choice['device'])
-            print(f"{choice['device']} was not granted (exit {status}); asking again", file=sys.stderr, flush=True)
+            at = (choice.get('host'), _address(choice, broker)) if before or after else ()
+            if before and here(before, *at):
+                print(f"the --before command failed for {choice['device']}; asking again", file=sys.stderr, flush=True)
+            else:
+                started, status = attempter(choice, broker, owner=owner, vram_gib=need['vram_gib'], **job)
+                if started:
+                    if after and here(after, *at):
+                        print(f'the --after command failed; the program itself ended {status}', file=sys.stderr)
+                        return status or 1
+                    return status
+                print(f"{choice['device']} was not granted (exit {status}); asking again", file=sys.stderr, flush=True)
             if clock() < deadline:
                 continue
         if clock() >= deadline:
@@ -141,6 +174,17 @@ def run(broker, owner, need, *, wait_seconds, planner=plan, attempter=attempt, s
             return REFUSED
         tried.clear()
         sleep(min(REPLAN_S, max(0.0, deadline - clock())))
+
+
+def default_brokers():
+    from .host_run import FLEET_FILE, brokers
+    if os.environ.get('HARMONY_GPU_BROKER'):
+        return [os.environ['HARMONY_GPU_BROKER']]
+    try:
+        listed = list(brokers(os.environ.get('LIVESTACK_FLEET_BROKERS_FILE', FLEET_FILE)).values())
+    except FileNotFoundError:
+        listed = []
+    return ['http://127.0.0.1:8799', *listed]
 
 
 def main():
@@ -156,22 +200,26 @@ def main():
     parser.add_argument('--workdir', default='~/')
     parser.add_argument('--max-seconds', type=float, help='the GPU time asked for; required to run')
     parser.add_argument('--wait-seconds', type=float, default=7200)
-    parser.add_argument('--broker', default=os.environ.get('HARMONY_GPU_BROKER', 'http://127.0.0.1:8799'))
+    parser.add_argument('--broker', help="ask this one only; default: this machine's, then the fleet list")
+    parser.add_argument('--before', metavar='CMD', help='run here once a card is chosen and before it is leased '
+                        '(HARMONY_HOST, HARMONY_ADDRESS): copy code, build its environment')
+    parser.add_argument('--after', metavar='CMD', help='run here when the program has ended, passed or not: fetch its results')
     parser.add_argument('--plan', action='store_true', help='print the ranking; run nothing')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     need = {k: v for k, v in dict(vram_gib=args.vram_gib, ram_gib=args.ram_gib, disk_gib=args.disk_gib,
             cpus=args.cpus, os=args.os, arch=args.arch, paths=args.path).items() if v is not None}
-    if args.workdir != '~/':
+    brokers = [args.broker] if args.broker else default_brokers()
+    if args.workdir != '~/' and not args.before:      # --before may be what creates it
         need['paths'] = need['paths'] + [args.workdir]
     try:
         if args.plan:
-            print(json.dumps(plan(args.broker, args.owner, need), indent=2))
+            print(json.dumps(plan(brokers, args.owner, need), indent=2))
             return
         if not command or not args.max_seconds or args.max_seconds <= 0:
             parser.error('a command and --max-seconds are required')
-        status = run(args.broker, args.owner, need, wait_seconds=args.wait_seconds,
+        status = run(brokers, args.owner, need, wait_seconds=args.wait_seconds, before=args.before, after=args.after,
                      workdir=args.workdir, max_seconds=args.max_seconds, command=command)
     except (OSError, ValueError) as exc:
         print(f'Harmony GPU run failed: {exc}', file=sys.stderr)

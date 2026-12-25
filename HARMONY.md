@@ -3045,9 +3045,12 @@ name; an old broker build therefore drops out of every plan until it is upgraded
 
 The job starts on the chosen host as a transient user unit under `fenced_exclusive_run`,
 so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
-between the plan and the lease sends the job to the next one. Code and data are not moved:
-`--path` limits the choice to hosts that already have them, so a job whose data is on one
-host has one candidate. One card per job, and the
+between the plan and the lease sends the job to the next one. Code and data are the caller's:
+`--path` limits the choice to hosts that already have them; `--before CMD` runs on your machine once
+a card is chosen and before it is leased (`HARMONY_HOST`, `HARMONY_ADDRESS`), to copy code and build its
+environment without holding a card; `--after CMD` fetches results. It may run again for another host,
+so make it repeatable. `--broker` is not needed: this machine's broker is asked first, then those in
+`/etc/livestack/fleet-brokers`. One card per job, and the
 program sees only that card (`CUDA_VISIBLE_DEVICES` is its UUID), as device 0.
 
 Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 10 hours,

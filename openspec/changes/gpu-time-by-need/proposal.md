@@ -17,6 +17,6 @@ catalogued models.
 
 ## Not in this change
 
-- Moving code or data to the chosen host; `paths` restricts the choice instead.
+- Moving code or data by itself: the caller does it, with `--before` and `--after`.
 - Jobs spanning several cards, preempting a running job, or learned displacement costs.
 - Removing `--device-id`; it stays as the mechanism underneath.

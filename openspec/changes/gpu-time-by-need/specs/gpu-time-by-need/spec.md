@@ -23,3 +23,19 @@ SHALL NOT start it again once it has started.
 #### Scenario: The card is lost before the lease
 - **WHEN** another request takes the chosen card first
 - **THEN** the runner asks the fleet again and the command has not started
+
+### Requirement: The caller prepares the chosen host without holding a card
+The runner SHALL run the caller's `--before` command after a card is chosen and before its lease
+is requested, and SHALL pass over a card whose `--before` failed.
+
+#### Scenario: Preparation fails on one host
+- **WHEN** `--before` fails for the first card and succeeds for the second
+- **THEN** the program runs on the second, and no lease was requested on the first
+
+### Requirement: Any reachable broker answers
+The runner SHALL ask this machine's broker and then those in the fleet list, SHALL pass over one
+that is down or predates the endpoint, and SHALL treat a refused need as final.
+
+#### Scenario: The caller's machine has no broker
+- **WHEN** nothing listens on the local broker port and the fleet list names a current broker
+- **THEN** that broker's plan is used

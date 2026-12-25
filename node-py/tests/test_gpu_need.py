@@ -166,3 +166,57 @@ def test_the_plan_endpoint_asks_each_host_and_names_the_ones_it_cannot_see(monke
     assert doc["unreachable"][0]["host"] == "c"
     assert next(r for r in doc["ranked"] if r["host"] == "c")["why_not"] == "host does not report its os"
     assert client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"device_id": "b/0"}}).status_code == 400
+
+
+def test_the_caller_moves_its_code_before_the_lease_and_fetches_after():
+    did = []
+    rows = [row("a/0", host="a", broker="http://10.0.0.1:8799"), row("b/0", host="b", broker=None)]
+    status = gpu_run.run(["http://unused"], "me", {"vram_gib": 20}, wait_seconds=100, before="push", after="fetch",
+                         here=lambda c, h, address: did.append((c, h, address)) or (c == "push" and h == "a"),
+                         planner=lambda *_: {"ranked": rows, "asked": "http://10.0.0.2:8799"}, clock=lambda: 0.0,
+                         attempter=lambda choice, broker, **_: did.append(("run", choice["host"], broker)) or (True, 3))
+    assert status == 3 and did == [("push", "a", "10.0.0.1"), ("push", "b", "10.0.0.2"),
+                                   ("run", "b", "http://10.0.0.2:8799"), ("fetch", "b", "10.0.0.2")]
+
+
+@pytest.fixture
+def broker():
+    """Real HTTP brokers: `broker(status, body)` -> its base URL."""
+    import http.server
+    import threading
+    servers = []
+
+    def start(status, body):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+        servers.append(http.server.HTTPServer(("127.0.0.1", 0), Handler))
+        threading.Thread(target=servers[-1].serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{servers[-1].server_port}"
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_missing_or_old_broker_is_passed_over_and_a_refusal_is_final(broker):
+    down, old, good = "http://127.0.0.1:1", broker(404, b"{}"), broker(200, b'{"ranked": []}')
+    assert gpu_run.plan([down, old, good], "me", {}) == {"ranked": [], "asked": good}
+    with pytest.raises(ValueError, match="the broker refused the plan .400.: bad need"):
+        gpu_run.plan([broker(400, b"bad need"), good], "me", {})
+    with pytest.raises(ValueError, match="no broker answered.*fleet-brokers-sync"):
+        gpu_run.plan([down, old], "me", {})
+
+
+def test_a_machine_without_a_broker_asks_the_fleet_list(tmp_path, monkeypatch):
+    monkeypatch.delenv("HARMONY_GPU_BROKER", raising=False)
+    monkeypatch.setenv("LIVESTACK_FLEET_BROKERS_FILE", str(tmp_path / "fleet"))
+    assert gpu_run.default_brokers() == ["http://127.0.0.1:8799"]
+    (tmp_path / "fleet").write_text("# fleet\na=http://a:8799\nb=http://b:8799\n")
+    assert gpu_run.default_brokers() == ["http://127.0.0.1:8799", "http://a:8799", "http://b:8799"]

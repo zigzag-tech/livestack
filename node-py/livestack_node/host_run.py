@@ -29,7 +29,7 @@ import uuid
 from pathlib import Path
 
 from .gpu_need import _host_refusal, validate
-from .gpu_run import REFUSED, REPLAN_S, _argv, _home, supervise
+from .gpu_run import REFUSED, REPLAN_S, _argv, _home, here, supervise
 
 FLEET_FILE = '/etc/livestack/fleet-brokers'
 
@@ -104,9 +104,7 @@ def attempt(choice, base, *, reach_back=(), **job):
 
 
 def _here(command, host, base):
-    """A caller's own command, on this machine, told which host was chosen."""
-    address = urllib.request.urlparse(base).hostname
-    return subprocess.run(['/bin/sh', '-c', command], env={**os.environ, 'HARMONY_HOST': host, 'HARMONY_ADDRESS': address}).returncode
+    return here(command, host, urllib.request.urlparse(base).hostname)
 
 
 def run(need, fleet, *, before=None, after=None, here=_here, wait_seconds, planner=plan, attempter=attempt, sleep=time.sleep, clock=time.monotonic, **job):
