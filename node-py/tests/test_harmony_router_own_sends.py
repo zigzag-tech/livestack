@@ -304,7 +304,7 @@ def _classifier_evidence(row, at, seconds, **extra):
     llm = row["inventory"]["units"]["u"]["llm"]
     llm["decode_tok_s"].update(model_revision="measured:fixture", measured_at=at)
     llm["classifier_service_s"] = {"value": seconds, "sample_count": 12, "ttl_s": 900,
-                                   "measured_at": at, "cohort": "single_classifier",
+                                   "measured_at": at, "cohort": "routed_single_classifier",
                                    "model_revision": "measured:fixture", **extra}
     return row
 
@@ -350,6 +350,14 @@ def test_single_question_uses_prior_service_and_replays_the_same_placement(route
                 assert rec["chosen"] == available.base
                 assert all("classifier_samples" not in t for t in rec["targets"])
             assert view == saved
+
+            # In a rolling upgrade the otherwise slow peer still publishes
+            # pooled one-token observations from direct and routed traffic.
+            _classifier_evidence(b, start, 5.0, cohort="single_classifier")
+            mixed = post("classifier", body)
+            assert mixed["chosen"] == available.base
+            assert "classifier_samples" not in mixed["targets"][0]
+            assert mixed["targets"][1]["classifier_samples"] == 12
     finally:
         for node in (full, available):
             node.srv.shutdown()
@@ -368,6 +376,11 @@ def test_unobserved_classifier_sends_cost_their_measured_service_only():
     clock.now += 1
     assert _queue(own.correct(view)) == (2, 0, 2.0)
     assert _queue(view) == (0, 0, 0.0)
+    old = _view(_classifier_evidence(_row(), clock.now - 2, 3, cohort="single_classifier"))
+    # The same pending sends are already one second old. Without an
+    # eligible sample the ordinary overdue-slot charge still applies.
+    unmeasured = _view(_row(at=clock.now - 2))
+    assert _queue(own.correct(old)) == _queue(own.correct(unmeasured)) == (2, 0, 0.5)
     other = OwnSends(clock)
     other.begin(T, 1, 100)
     other.begin(T, 1, 100)
@@ -378,7 +391,8 @@ def test_unobserved_classifier_sends_cost_their_measured_service_only():
 @pytest.mark.parametrize("change", [{"sample_count": 11}, {"sample_count": "12"}, {"sample_count": 97},
                                      {"value": True}, {"value": 5.1}, {"value": float("inf")},
                                      {"measured_at": 1001}, {"measured_at": 100}, {"ttl_s": 901},
-                                     {"model_revision": "other"}, {"cohort": "stream"}])
+                                     {"model_revision": "other"}, {"cohort": "stream"},
+                                     {"cohort": "single_classifier"}, {"cohort": None}])
 def test_bad_duration_never_changes_a_classifier_price(change):
     from livestack_node.fleet_rank import finish_estimate
 
