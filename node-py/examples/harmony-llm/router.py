@@ -714,23 +714,18 @@ async def proxy(path: str, request: Request):
 # the audio with its start and end, POST /v1/align, served by every polyasr backend):
 # a caller that needs word timings states it by the endpoint, as transcription does.
 SPEECH_PATHS = {"audio/transcriptions": "polyasr", "align": "polyasr"}
-# Node kinds tried before the ordinary `polyasr` for dictation (/ws/transcribe and
-# audio/transcriptions), in order. `polyasr_first_speaker` writes only the person who
-# speaks first: right for one person dictating, wrong for a meeting, so it is an own node
-# kind nothing else can match, and only a router whose callers are all dictation (the
-# Benchday relay door) names it. Empty = off. An ordinary engine is always the fallback.
-DICTATION_KINDS_FIRST = [k.strip() for k in os.environ.get("HARMONY_ROUTER_DICTATION_KINDS_FIRST", "").split(",")
-                         if k.strip()]
+# The one node kind that serves dictation (/ws/transcribe and audio/transcriptions).
+# `polyasr_first_speaker` writes only the person who speaks first: right for one person
+# dictating, wrong for a meeting, so it is an own node kind nothing else can match, and
+# only a router whose callers are all dictation (the Benchday relay door) names it. There
+# is no fallback to another kind: an ordinary engine would write everybody it hears.
+DICTATION_KIND = os.environ.get("HARMONY_ROUTER_DICTATION_KIND", "").strip() or "polyasr"
 
 
 def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
-    """fr.choose for one dictation: the preferred node kinds, then `polyasr`."""
-    for kind in [*DICTATION_KINDS_FIRST, "polyasr"]:
-        target, rec = fr.choose(view, None, WS_DEFAULT_PREFER if prefer is None else prefer, SELF_BASE,
-                                kind=kind, exclude=exclude, **kw)
-        if target:
-            break
-    return target, rec
+    """fr.choose for one dictation: engines of DICTATION_KIND only."""
+    return fr.choose(view, None, WS_DEFAULT_PREFER if prefer is None else prefer, SELF_BASE,
+                     kind=DICTATION_KIND, exclude=exclude, **kw)
 
 
 # Optional operator override of the placement attempt policy for speech (the
@@ -1349,7 +1344,7 @@ async def ws_transcribe(ws: WebSocket):
                 ctx["fleet_route"] = rec
                 rec["attempts"] = attempts
             if not target:
-                reason = (attempts[-1]["result"] if attempts else f"no polyasr target: {rec.get('reason')}")
+                reason = (attempts[-1]["result"] if attempts else f"no {DICTATION_KIND} target: {rec.get('reason')}")
                 break
             n += 1
             tried.append(target)

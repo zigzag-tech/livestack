@@ -611,28 +611,33 @@ def test_a_first_speaker_engine_is_never_offered_unless_the_router_names_it(worl
     assert Loop().run(_dictate(url))[0]["type"] == "error"
 
 
-def test_the_dictation_door_prefers_the_first_speaker_engine(world, router, monkeypatch):
-    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
+def test_the_dictation_door_takes_the_first_speaker_engine(world, router, monkeypatch):
+    monkeypatch.setattr(router, "DICTATION_KIND", "polyasr_first_speaker")
     url, (plain, special) = world(("ok", {}), ("ok", {"in_flight": 1, **FIRST_SPEAKER}))
     assert Loop().run(_dictate(url))[1]["type"] == "partial"
     assert (plain.starts, special.starts) == (0, 1)
 
 
-def test_the_dictation_door_falls_back_to_an_ordinary_engine(world, router, monkeypatch):
-    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
-    # refused: the audio is replayed on the ordinary engine
+def test_the_dictation_door_never_uses_an_ordinary_engine(world, router, monkeypatch):
+    monkeypatch.setattr(router, "DICTATION_KIND", "polyasr_first_speaker")
+    # refused by the only first-speaker engine: an error, not everybody's words
     url, (special, plain) = world(("busy", FIRST_SPEAKER), ("ok", {}))
+    assert "error" in [m["type"] for m in Loop().run(_dictate(url))]
+    assert special.starts >= 1 and plain.starts == 0
+    # another first-speaker engine still takes over
+    url, (busy, free, plain) = world(("busy", FIRST_SPEAKER), ("ok", FIRST_SPEAKER), ("ok", {}))
     assert "partial" in [m["type"] for m in Loop().run(_dictate(url))]
-    assert (special.starts, plain.starts) == (1, 1)
+    assert (free.starts, plain.starts) == (1, 0)
     # none in the fleet at all
     url, (plain,) = world(("ok", {}))
-    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+    assert Loop().run(_dictate(url))[0]["type"] == "error"
+    assert plain.starts == 0
 
 
 @pytest.mark.parametrize("path,first", [("audio/transcriptions", "special"), ("align", "plain")])
 def test_batch_dictation_takes_the_same_door_and_alignment_does_not(world, router, monkeypatch, path, first):
     import httpx
-    monkeypatch.setattr(router, "DICTATION_KINDS_FIRST", ["polyasr_first_speaker"])
+    monkeypatch.setattr(router, "DICTATION_KIND", "polyasr_first_speaker")
     url, (special, plain) = world(("ok", FIRST_SPEAKER), ("ok", {}))
     sent = []
 
