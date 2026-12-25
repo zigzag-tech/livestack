@@ -13,7 +13,9 @@ import time
 from typing import Callable, Mapping, Optional
 
 from .announce import node_region as _node_region
+from .grant import GrantTooSmall
 from .lease import Capability
+from .coordinator import ActiveConsumerLeaseError, ActiveUnitRequestError
 
 
 def _machine_name(fallback: str) -> str:
@@ -106,7 +108,9 @@ def resolve_device_id(host_id: str, explicit: Optional[str] = None,
         return f"{machine}/mlx0"
     except Exception:
         pass
-    return f"{host_id}/gpu0"
+    # The machine, like the branches above: 096328b4 moved them off `host_id` and missed this
+    # one, so nodes on a host without CUDA or MLX visible still split one device by name.
+    return f"{machine}/gpu0"
 
 
 def resolve_device_candidates(host_id: str, explicit: Optional[str] = None) -> list:
@@ -283,7 +287,8 @@ def build_router(manager, coordinator, capability: Capability,
                  identity_node_id: Optional[str] = None,
                  benchday_host_id: Optional[str] = None,
                  node_principals=None,
-                 subsystems: Optional[Mapping[str, Callable[[], Mapping]]] = None):
+                 subsystems: Optional[Mapping[str, Callable[[], Mapping]]] = None,
+                 launch=None):
     # Resolved ONCE, here, so /capability and /residence can never disagree
     # about which device this node is on — a disagreement the broker would read
     # as two devices.
@@ -523,7 +528,11 @@ def build_router(manager, coordinator, capability: Capability,
                 detail=f"device '{device}' is not one this node can load on "
                        f"({', '.join(device_candidates)})")
         budget = payload.get("budget") or None
-        gpu_call(lambda: manager.ensure(unit, device=device, budget=budget))
+        try:
+            gpu_call(lambda: manager.ensure(unit, device=device, budget=budget))
+        except GrantTooSmall as e:
+            # 507: the grant, not the request, was too small; `needs` is what to plan for.
+            raise HTTPException(status_code=507, detail={"error": str(e), "needs": e.needs})
         return {"resident": sorted(manager.resident), "device": device or device_id}
 
     @router.post("/model/evict")
@@ -534,7 +543,10 @@ def build_router(manager, coordinator, capability: Capability,
             raise HTTPException(status_code=400, detail="'unit' is required")
         if coordinator._pinned(unit):
             raise HTTPException(status_code=409, detail=f"unit '{unit}' is pinned")
-        gpu_call(lambda: manager.request_evict(unit))
+        try:
+            gpu_call(lambda: manager.request_evict(unit))
+        except (ActiveConsumerLeaseError, ActiveUnitRequestError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         return {"resident": sorted(manager.resident)}
 
     @router.post("/model/reclaim")
@@ -568,7 +580,7 @@ def build_router(manager, coordinator, capability: Capability,
     @router.get("/residence")
     def residence() -> dict:
         """Planner-facing view: every unit's footprint, residency tier, and whether
-        it is resident / busy (an explicit, non-usage lease in flight). Lets a
+        it is resident / busy (occupying an engine slot or explicitly leased). Lets a
         HostBroker build a planner WorldState from any node uniformly."""
         st = coordinator.status()
         busy = {l["kind"] for l in st.get("active_leases", [])
@@ -624,6 +636,13 @@ def build_router(manager, coordinator, capability: Capability,
                     entry.update(extra() or {})
                 except Exception as exc:          # a report must never cost the residence view
                     entry["extra_report_error"] = f"{type(exc).__name__}: {exc}"
+            # Use the same observation as the queue on the wire. A waiter
+            # alone is not an engine owner. Preserve explicit lease protection
+            # even if extra fields report an idle unit.
+            queue = entry.get("queue")
+            running = (queue.get("in_flight") if isinstance(queue, dict) else None)
+            serving = running > 0 if isinstance(running, int) else getattr(unit, "busy", False)
+            entry["busy"] = bool(kind in busy or entry["busy"] or serving)
             grp = getattr(manager.units.get(kind), "spread_group", "")
             if grp:
                 entry["spread_group"] = grp
@@ -698,6 +717,13 @@ def build_router(manager, coordinator, capability: Capability,
                 out["host_mem"] = hm
         except Exception:
             pass
+        # How this node runs its units (a mapping or a zero-arg callable), for the unit
+        # catalog: a host's unit files can be generated from it (catalog_node.py).
+        if launch is not None:
+            try:
+                out["launch"] = launch() if callable(launch) else dict(launch)
+            except Exception as e:
+                out["launch_error"] = str(e)[:200]
         return out
 
     return router

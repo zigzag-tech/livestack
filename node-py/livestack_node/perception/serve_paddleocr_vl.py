@@ -1,4 +1,4 @@
-"""Managed Harmony worker for PaddleOCR-VL-1.6 text recognition."""
+"""Managed Harmony worker for PaddleOCR-VL text recognition (checkpoint set by PADDLEOCR_VL_MODEL)."""
 from __future__ import annotations
 
 import os
@@ -8,7 +8,7 @@ from livestack_node import attach, counting
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .admission import PADDLEOCR_VL_UNIT, broker_admission_payload
+from .admission import deadline_wait_s, PADDLEOCR_VL_UNIT, broker_admission_payload
 from .contract import PerceptionContractError
 from .paddleocr_vl import PaddleOcrVlAdapter, PaddleOcrVlRuntime
 from .serve import _post_json
@@ -23,7 +23,7 @@ def create_app():
     snapshot = os.environ.get("PADDLEOCR_VL_SNAPSHOT")
     if not snapshot:
         raise RuntimeError("PADDLEOCR_VL_SNAPSHOT is required")
-    model_id = os.environ.get("PADDLEOCR_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.6")
+    model_id = os.environ.get("PADDLEOCR_VL_MODEL", "PaddlePaddle/PaddleOCR-VL-1.8")
     revision = os.environ.get("PADDLEOCR_VL_REVISION", "unknown")
     footprint = int(os.environ.get("PADDLEOCR_VL_RESIDENT_BYTES", str(6 * 1024**3)))
     busy = counting()
@@ -61,12 +61,12 @@ def create_app():
         if required.get("model") not in (None, model_id, PADDLEOCR_VL_UNIT):
             raise PerceptionContractError("unsupported", "requested model is not served", 422)
         if required.get("backend") not in (None, "cuda"):
-            raise PerceptionContractError("unsupported", "PaddleOCR-VL-1.6 requires CUDA", 422)
+            raise PerceptionContractError("unsupported", f"{model_id} requires CUDA", 422)
         if request["task"]["type"] not in ("text_detection", "text_recognition"):
             raise PerceptionContractError("unsupported", "worker serves text_detection and text_recognition", 422)
         result = _post_json(
             f"{broker}/admit",
-            broker_admission_payload(request["requestId"], owner, PADDLEOCR_VL_UNIT),
+            broker_admission_payload(request["requestId"], owner, PADDLEOCR_VL_UNIT, wait_s=deadline_wait_s(request)),
             broker_token)
         if not result.get("granted"):
             raise PerceptionContractError(
@@ -97,7 +97,7 @@ def create_app():
 
 def main():
     import uvicorn
-    uvicorn.run(create_app(), host="0.0.0.0",
+    uvicorn.run(create_app(), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"),
                 port=int(os.environ.get("HARMONY_PERCEPTION_PORT", "8204")), workers=1)
 
 

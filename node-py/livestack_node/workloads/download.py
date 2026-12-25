@@ -11,7 +11,7 @@ import urllib.error
 from livestack_node import transport
 
 from .model import WorkloadError
-from .block_codec import HEADER, DurationExceeded, read_gzip_block
+from .block_codec import BLOCK_BYTES, HEADER, DurationExceeded, read_gzip_block
 from .liveness import BlockSizer, Liveness, StallError
 
 CHUNK = 4*1024*1024
@@ -204,7 +204,10 @@ def download_into(client, digest, headers, out, max_bytes, *, max_failures=8, ma
                     if not match:
                         raise WorkloadError('invalid download content range', 502)
                     start, end, size = map(int, match.groups())
-                    if start != count or end < start or end > requested_end or end >= size or (codec is None and length != end-start+1):
+                    # An unranged request set no bound: the authority answers it with its negotiated
+                    # first block, whatever size a failed attempt has shrunk our block to.
+                    bound = requested_end if ranged else max(requested_end, BLOCK_BYTES-1)
+                    if start != count or end < start or end > bound or end >= size or (codec is None and length != end-start+1):
                         raise WorkloadError('download range does not match requested offset', 409)
                 elif response.status == 200 and count == 0:
                     # Older authorities ignore Range. A complete first reply

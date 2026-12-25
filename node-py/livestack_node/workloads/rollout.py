@@ -239,6 +239,24 @@ def set_drift(peers):
     return found
 
 
+FENCE_STATES = ('clear', 'fenced', 'no_broker', 'unknown')
+
+
+def fence_refusal(fence):
+    """None when a host's exclusive device fences are KNOWN and none is active; else the named refusal.
+
+    `fence` is the host helper's `device_fences()` answer (host_release.py) or a worker's reported
+    `device_fences`, as the roster carries it. Absent or unreadable is `host_fence_unknown`, never "no fence":
+    a training run under `fenced_exclusive_run` must not have its host's services restarted under it."""
+    if not isinstance(fence, dict) or fence.get('state') not in FENCE_STATES or fence['state'] == 'unknown':
+        reason = fence.get('reason') if isinstance(fence, dict) else None
+        return 'host_fence_unknown' + (f':{reason}' if reason else '')
+    if fence['state'] == 'fenced':
+        lease = next(iter(fence.get('leases') or ()), None) or {}
+        return f"host_fenced:{lease.get('device_id', '?')}:{lease.get('owner', '?')}"
+    return None
+
+
 def _min_claiming(rule, size):
     if type(rule) is float:
         return max(1, -(-int(rule * 1000) * size // 1000))   # ceil without float error
@@ -288,7 +306,7 @@ def plan(spec, entries, unit_manifests, *, hour_utc=0, memory=None):
                                                 want)
             skipped = ('hold' if pin.get('hold') else 'stale' if not peer.get('connected')
                        else 'needs_operator' if memory.get('attempts', {}).get((peer['id'], want_id), 0) >= ATTEMPT_CAP
-                       else None)
+                       else fence_refusal(peer.get('device_fences')))
             result['states'][peer['id']] = dict(unit_state=state, differing=differing, desired=want_id, skipped=skipped)
             out['workers'][peer['id']] = dict(set=set_name, unit_state=state, desired=want_id, skipped=skipped)
         if manifest is None or not unit_id or spec['mode'] == 'off':
@@ -316,7 +334,7 @@ def plan(spec, entries, unit_manifests, *, hour_utc=0, memory=None):
         elif not _in_window(body.get('window'), hour_utc):
             result['waiting'] = 'outside_window'
         else:
-            canary = _canary(body, peers, todo)
+            canary = _canary(body, peers, todo, result['states'])
             if canary.get('refusal'):
                 result['waiting'] = canary['refusal']
             else:
@@ -332,13 +350,16 @@ def plan(spec, entries, unit_manifests, *, hour_utc=0, memory=None):
     return out
 
 
-def _canary(body, peers, todo):
+def _canary(body, peers, todo, states):
     declared = body.get('canary', 'auto')
     eligible = [p for p in todo if p.get('connected')]
     if declared != 'auto':
         chosen = next((p for p in peers if p['id'] == declared), None)
         if chosen is None or not chosen.get('connected'):
             return dict(refusal=f'canary_unavailable:{declared}')
+        skipped = (states.get(declared) or {}).get('skipped') or ''
+        if skipped.startswith('host_fence'):
+            return dict(refusal=skipped)   # the set waits: its canary's host is fenced (or not known to be free)
         return dict(worker=declared)
     idle = sorted((p for p in eligible if p.get('state') == 'idle'), key=lambda p: p['id'])
     pool = idle or sorted(eligible, key=lambda p: p['id'])

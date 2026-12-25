@@ -41,6 +41,9 @@ class Hosts:
         self.hosts = {'node-f': ['ubuntu@host']}
         self.state = {w: dict(release=OLD, content_hash=H_OLD, busy=False) for w in workers}
         self.calls, self.fail, self.present, self.pushed = [], {}, set(), []
+        self.fence = dict(state='clear', leases=[])   # what host_release.device_fences() reads on the host
+        self.fence_from_status = 1                    # the status call (1-based) from which `fence` holds
+        self.status_calls = 0
 
     def helper(self, host, op, args, timeout=300):
         self.calls.append((op, args.get('worker')))
@@ -48,7 +51,11 @@ class Hosts:
             return self.fail[op]
         w = self.state.get(args.get('worker'))
         if op == 'status':
+            self.status_calls += 1
+            fence = self.fence if self.status_calls >= self.fence_from_status else dict(state='clear', leases=[])
             here = dict(ok=True, release=w['release'], content_hash=w['content_hash'], active='active', busy=w['busy'])
+            if fence is not None:
+                here['fence'] = fence
             if args.get('release'):
                 here.update(target_present=args['release'] in self.present, target_content_hash=H_NEW if args['release'] in self.present else None)
             return here
@@ -56,6 +63,9 @@ class Hosts:
             self.present.add(args['release'])
             return dict(ok=True)
         if op == 'switch':
+            if self.fence is None or self.fence['state'] not in ('clear', 'no_broker'):
+                return dict(ok=False, failure='host_fenced' if self.fence and self.fence['state'] == 'fenced'
+                            else 'host_fence_unknown', fence=self.fence)
             w['previous'] = dict(w)
             w.update(release=NEW, content_hash=H_NEW)
             return dict(ok=True)
@@ -231,6 +241,48 @@ def test_pre_switch_host_refusals_change_nothing_and_are_not_a_release_failure(w
     assert 'aborted' in w.kinds(events) and 'rejected' not in w.kinds(events), 'a job that slipped in after the idle check: the host lock refused'
     assert ('rollback', 'node-f-e2e-3') not in w.hosts.calls
     assert not w.draining('node-f-e2e-3') and w.state()['failures'] == {} and w.state()['rejected'] == {}
+
+
+TRAINING = dict(state='fenced', leases=[dict(device_id='zz-tower0/047c916a', owner='histo-reader', state='exclusive')])
+
+
+def test_a_fenced_host_is_never_selected_staged_or_drained(world):
+    w = world
+    w.hosts.fence = TRAINING
+    assert w.tick() == []
+    assert w.executor.waiting == {'canary/node-f-e2e-3': 'host_fenced:zz-tower0/047c916a:histo-reader'}
+    assert [c[0] for c in w.hosts.calls] == ['status'] and w.hosts.pushed == []
+    assert not w.draining('node-f-e2e-3') and w.state().get('active') is None and w.state()['attempts'] == {}
+    w.hosts.fence = None                                   # the helper could not say: unknown is not "no fence"
+    assert w.tick() == [] and w.executor.waiting == {'canary/node-f-e2e-3': 'host_fence_unknown'}
+    w.hosts.fence = dict(state='unknown', leases=[], reason='broker_refused_connection')
+    w.tick()
+    assert w.executor.waiting == {'canary/node-f-e2e-3': 'host_fence_unknown:broker_refused_connection'}
+    w.hosts.fence = dict(state='clear', leases=[])         # the training run ended
+    assert w.kinds(w.tick()) == ['start', 'staged', 'drained', 'switched', 'smoke_passed', 'enabled']
+
+
+def test_a_fence_that_starts_after_selection_aborts_before_drain_or_switch_and_costs_no_attempt(world):
+    w = world
+    w.hosts.fence, w.hosts.fence_from_status = TRAINING, 3      # select (1) and stage (2) see it clear, drain (3) does not
+    events = w.tick()
+    assert w.kinds(events) == ['start', 'staged', 'aborted']
+    assert events[-1]['reason'] == 'host_fenced:zz-tower0/047c916a:histo-reader'
+    assert not w.draining('node-f-e2e-3') and not [c for c in w.hosts.calls if c[0] == 'switch']
+    assert w.state()['attempts'] == {f'node-f-e2e-3|{NEW}': 0} and w.state()['rejected'] == {}
+    # during wait_idle: the host helper's own switch refuses (the second lock); the drain is given back
+    w.hosts.fence, w.hosts.fence_from_status, w.hosts.status_calls = dict(state='clear', leases=[]), 1, 0
+    w.clock.now += 1000
+    w.running['node-f-e2e-3'] = [dict(job_id='j' * 32, handler='test.v1')]
+    kinds = w.kinds(w.tick())                                # already staged: start, drain, then wait for the job
+    assert kinds[:2] == ['start', 'drained'] and w.state()['active']['step'] == 'wait_idle'
+    w.hosts.fence = TRAINING
+    w.running.clear()
+    events = w.tick()
+    assert w.kinds(events) == ['aborted'] and events[0]['reason'] == 'host_fenced:zz-tower0/047c916a:histo-reader'
+    assert ('switch', 'node-f-e2e-3') in w.hosts.calls and ('rollback', 'node-f-e2e-3') not in w.hosts.calls
+    assert w.hosts.state['node-f-e2e-3']['release'] == OLD and not w.draining('node-f-e2e-3')
+    assert w.state()['failures'] == {} and w.state()['rejected'] == {} and w.state()['attempts'] == {f'node-f-e2e-3|{NEW}': 0}
 
 
 def test_somebody_elses_drain_is_never_released_by_the_executor(world):

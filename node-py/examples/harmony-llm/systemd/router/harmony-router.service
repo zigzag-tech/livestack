@@ -17,6 +17,9 @@ WorkingDirectory=%h/.local/share/harmony-router/src/node-py/examples/harmony-llm
 ExecStart=%h/.local/share/harmony-router/venv/bin/python router.py
 Restart=always
 RestartSec=5
+# A stop closes open connections after HARMONY_ROUTER_GRACEFUL_S (15 s, router.py); this bounds it.
+KillMode=mixed
+TimeoutStopSec=25
 
 [Install]
 WantedBy=default.target

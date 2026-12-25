@@ -66,11 +66,13 @@ def _reload_sequence(broker, now):
     broker.plan_and_apply([Request(id="r1", kind="llm",
                                    owner="attune:acct_a")], {})
     now[0] += 30                      # past the 15 s residency floor
+    # r2 says how long it can wait; llm, loaded for r1 and not seen serving, is
+    # protected (planner `_protected`) longer than that, so r2 may evict it.
     broker.plan_and_apply([Request(id="r2", kind="big2",
-                                   owner="benchday:acct_b")], {})
+                                   owner="benchday:acct_b", wait_budget_s=5.0)], {})
     now[0] += 30
     broker.plan_and_apply([Request(id="r3", kind="llm", owner="attune:acct_a",
-                                   priority=10)], {})
+                                   priority=10, wait_budget_s=5.0)], {})
 
 
 def test_one_evict_and_one_load_read_back_with_both_owners_named(tmp_path):
@@ -105,6 +107,18 @@ def test_the_request_id_field_is_named_request_id_not_owner(tmp_path):
     assert req["request_id"] != req["owner"], \
         "the old key stored the id under `owner`; the two must not collide"
     assert req["owner_asserted"] is True
+
+
+def test_a_grant_records_what_its_caller_could_still_wait(tmp_path):
+    """Without it the ledger cannot say whether a refusal cost anyone anything
+    (openspec `harmony-learns-who-is-waiting`). No stated wait is no field, not 0."""
+    import json
+    broker, led, now, *_ = _broker(tmp_path)
+    _reload_sequence(broker, now)
+    rows = [json.loads(line) for line in open(led.path)]
+    waits = {r["request"]["request_id"]: r["request"].get("wait_budget_s")
+             for r in rows if r["decision"] == "grant"}
+    assert waits["r1"] is None and waits["r2"] == 5.0
 
 
 def test_explain_reload_attributes_the_reload_from_the_ledger_alone(tmp_path):

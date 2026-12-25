@@ -34,7 +34,7 @@ os.environ.setdefault("LIVESTACK_HOST_HEALTH_FILE", os.path.join(
 # And for hostd's ledger dir (decision ledgers and the exclusive-device lease
 # store, device-exclusivity.sqlite3): seven test files build the hostd app
 # without setting it, so on a production host they opened the LIVE lease store.
-# With the boot-id store (96d0943e) that open releases every active lease as
+# With the boot-id store (007ad651) that open releases every active lease as
 # `previous_boot`, and a test broker's reconcile can drive the live rows too.
 # Observed 2026-11-04 on node-a: an agent's `pytest tests` killed the
 # history-scroll chain's FLUX leases at 10:27 and 10:31. Tests that need a
@@ -50,3 +50,11 @@ _ENGINES_ROOT = os.path.join(
     "examples", "harmony-llm")
 if _ENGINES_ROOT not in sys.path:
     sys.path.insert(0, _ENGINES_ROOT)
+
+
+# And for the fleet broker list (hostbroker.link_peers): it defaults to
+# /etc/livestack/fleet-brokers, which on a fleet host is the real fleet.
+os.environ.setdefault("LIVESTACK_FLEET_BROKERS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-brokers-for-tests"))
+os.environ.setdefault("LIVESTACK_FLEET_RESERVATIONS_FILE", os.path.join(_tempfile.gettempdir(), "no-fleet-reservations-for-tests"))
+# Tests never mark real weight directories kept (hostd keep-served-weights loop).
+os.environ.setdefault("LIVESTACK_KEEP_WEIGHTS_EVERY_S", "0")

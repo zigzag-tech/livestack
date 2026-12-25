@@ -8,7 +8,7 @@ from livestack_node import attach, counting
 from livestack_node.fleet_auth import principals_from_env
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .admission import GLM_OCR_UNIT, broker_admission_payload
+from .admission import deadline_wait_s, GLM_OCR_UNIT, broker_admission_payload
 from .contract import PerceptionContractError
 from .glm_ocr import GlmOcrAdapter, GlmOcrRuntime
 from .serve import _post_json
@@ -66,7 +66,7 @@ def create_app():
             raise PerceptionContractError("unsupported", "worker serves text_recognition", 422)
         result = _post_json(
             f"{broker}/admit",
-            broker_admission_payload(request["requestId"], owner, GLM_OCR_UNIT),
+            broker_admission_payload(request["requestId"], owner, GLM_OCR_UNIT, wait_s=deadline_wait_s(request)),
             broker_token)
         if not result.get("granted"):
             raise PerceptionContractError(
@@ -97,7 +97,7 @@ def create_app():
 
 def main():
     import uvicorn
-    uvicorn.run(create_app(), host="0.0.0.0",
+    uvicorn.run(create_app(), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"),
                 port=int(os.environ.get("HARMONY_PERCEPTION_PORT", "8203")), workers=1)
 
 

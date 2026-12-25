@@ -25,7 +25,9 @@ names the vantage; HARMONY_ROUTER_HOST/PORT default 127.0.0.1:8188).
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
 import re
 import socket
@@ -34,7 +36,8 @@ import sys
 import time
 
 import httpx
-from unit_queue import wait_budget
+from bounded_text import bounded_text
+from unit_queue import urgency_of, view_for_urgency, wait_budget
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -46,7 +49,9 @@ if _HERE not in sys.path:
 
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
-from fleet_embed import AmbiguousEmbedder, embed_nodes, pick as pick_embed  # noqa: E402
+from livestack_node.decisions.simple_jev import MAX_QUESTIONS  # noqa: E402
+from own_sends import OwnSends  # noqa: E402
+from fleet_embed import AmbiguousEmbedder, NetDistance, embed_nodes, pick_all as pick_embed_all  # noqa: E402
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
@@ -56,11 +61,44 @@ from livestack_node.preferences import (PreferenceError, parse_preference_list) 
 
 ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
 FLEET_URL = os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
+# A comma list names fallbacks, in order: the first source with a usable view serves.
+# One source was a single point of failure: 2026-12-04 the cn speech router's only
+# fleet broker hit EMFILE and every dictation was refused for two hours.
+def _fleet_urls():
+    return [u.strip() for u in FLEET_URL.split(",") if u.strip()]
+
+
+ACTIVE_FLEET_URL = (_fleet_urls() or [""])[0]
+_fleet_state = {"active": None, "lost": ()}
+
+
+def _active_view():
+    """(url, view) from the first fleet source with a usable view, or (None, None).
+    A change of source, or a source lost or regained, is logged once as a named
+    `router_fleet_source` event, never silently."""
+    global ACTIVE_FLEET_URL
+    chosen, view, lost = None, None, []
+    for url in _fleet_urls():
+        v = fr.fleet_view(url)
+        if v is not None and chosen is None:
+            chosen, view = url, v
+        elif v is None:
+            lost.append(url)
+    state = (chosen, tuple(lost))
+    if state != (_fleet_state["active"], _fleet_state["lost"]):
+        _fleet_state.update(active=chosen, lost=tuple(lost))
+        print(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
+                          "state": ("ok" if not lost else "degraded" if chosen else "no_fleet_view"),
+                          "active": chosen, "lost": lost}), flush=True)
+    if chosen:
+        ACTIVE_FLEET_URL = chosen
+    return chosen, view
 REGION = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
 BIND_HOST = os.environ.get("HARMONY_ROUTER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
 # No node of this process is ever a target: a base URL no ranked row can equal.
 SELF_BASE = f"router://{ROUTER_ID}"
+OWN = OwnSends()        # what this router has running where (own_sends.py)
 ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=lambda m: print(m, flush=True))
 
 app = FastAPI(title="harmony-router", version="1.0.0")
@@ -145,7 +183,8 @@ def _public_response(request_id: str, status: int, detail, headers=None, surface
     out_status = PUBLIC_VOCAB[code]
     _log_public_error(request_id, surface, status, code, detail)
     out_headers = {"x-request-id": request_id}
-    if code == "unavailable":
+    if code == "unavailable" or (code == "rate_limited" and any(
+            k.lower() == "retry-after" for k in (headers or {}))):
         out_headers["Retry-After"] = str(_retry_after_s(headers))
     return JSONResponse({"error": code, "request_id": request_id},
                         status_code=out_status, headers=out_headers)
@@ -179,11 +218,85 @@ async def _unhandled_error(request: Request, exc: Exception):
     return JSONResponse({"detail": "Internal Server Error"}, status_code=500)
 
 
+# ONE pooled client to the serving nodes per router process (per event loop, so a
+# test client's own loop gets its own). A new connection per request cost a TCP
+# handshake plus slow start before the body arrived, on relayed links measured at
+# 100-1,600 ms round trips. The pool idles a connection out BEFORE a serving
+# node's uvicorn does (timeout_keep_alive 5 s, counted from its side, which is a
+# one-way delay ahead of ours): reusing one the node has just closed fails the
+# request instead of saving a handshake.
+UPSTREAM_KEEPALIVE_S = float(os.environ.get("HARMONY_ROUTER_KEEPALIVE_S", "3"))
+_upstream_client: "tuple | None" = None   # (loop, httpx.AsyncClient)
+# Hop-by-hop headers describe one connection (RFC 9110 7.6.1); a node's
+# `connection: close` relayed to the caller would end ITS keep-alive too.
+HOP_HEADERS = {"connection", "keep-alive", "content-length", "transfer-encoding"}
+
+
+def _upstream() -> httpx.AsyncClient:
+    global _upstream_client
+    import asyncio
+    loop = asyncio.get_running_loop()
+    if _upstream_client is None or _upstream_client[0] is not loop or _upstream_client[1].is_closed:
+        _upstream_client = (loop, httpx.AsyncClient(limits=httpx.Limits(
+            max_connections=64, max_keepalive_connections=16, keepalive_expiry=UPSTREAM_KEEPALIVE_S)))
+    return _upstream_client[1]
+
+
+_initial_view = None
+_refreshers = []
+
+
+async def _wait_for_initial_view():
+    # Every operation has the same deadline, including those arriving after a
+    # failed first fetch. Cancellation affects only this call's event waiter.
+    if _initial_view is None:
+        return
+    available, deadline = _initial_view
+    remaining = deadline - time.monotonic()
+    if available.is_set() or remaining <= 0:
+        return
+    try:
+        await asyncio.wait_for(available.wait(), remaining)
+    except asyncio.TimeoutError:
+        # Continue to the normal cache read, which records no_fleet_view on failure.
+        return
+
+
+@app.on_event("shutdown")
+async def _close_upstream():
+    global _upstream_client, _initial_view
+    _initial_view = None
+    for stop in _refreshers:
+        stop.set()
+    _refreshers.clear()
+    if _upstream_client is not None:
+        client, _upstream_client = _upstream_client[1], None
+        await client.aclose()
+
+
 @app.on_event("startup")
 async def _start_view_refresher():
-    if VIEW_REFRESH_S > 0 and FLEET_URL:
-        fr.start_refresher(FLEET_URL, VIEW_REFRESH_S,
-                           float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S))))
+    global _initial_view
+    urls = _fleet_urls()
+    if VIEW_REFRESH_S <= 0 or not urls:
+        return
+    timeout = float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S)))
+    loop, available = asyncio.get_running_loop(), asyncio.Event()
+    _initial_view = available, time.monotonic() + min(timeout, 3.0)
+
+    def signal_view():
+        try:
+            loop.call_soon_threadsafe(available.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+
+    for url in urls:
+        _refreshers.append(fr.start_refresher(url, VIEW_REFRESH_S, timeout, on_first_view=signal_view))
+    # Fetchers have registered their URLs, so this can only read the cache.
+    # An overlapping lifetime can already have a valid, unexpired view.
+    if any(fr.fleet_view(url) is not None for url in urls):
+        available.set()
 
 
 def _revision() -> str:
@@ -220,11 +333,14 @@ def health():
         # What a probe behind a public edge may read: up or not. The router id,
         # region and fleet URL name the fleet; the revision stays for rollout readback.
         body = {"status": "ok", "revision": REVISION}
-    if not HEALTH_KIND:
+    if not HEALTH_KIND and _initial_view is None:
         return body
-    if not PUBLIC_ALL:
+    if HEALTH_KIND and not PUBLIC_ALL:
         body["health_kind"] = HEALTH_KIND
-    view = fr.fleet_view(FLEET_URL) if FLEET_URL else None
+    _src, view = _active_view()
+    if not PUBLIC_ALL:
+        body["fleet_source"] = _fleet_state["active"]
+        body["fleet_sources_lost"] = list(_fleet_state["lost"])
     if view is None:
         if PUBLIC_ALL:
             _log_public_error("health", "health", 503, "unavailable", "no fleet view (unreachable or stale)")
@@ -232,6 +348,8 @@ def health():
                                 headers={"Retry-After": str(PUBLIC_RETRY_DEFAULT_S)})
         return JSONResponse({**body, "status": "no_fleet_view",
                              "detail": "no fleet view (unreachable or stale)"}, status_code=503)
+    if not HEALTH_KIND:
+        return body
     target, rec = fr.choose(view, None, [], SELF_BASE, kind=HEALTH_KIND)
     if not target:
         if PUBLIC_ALL:
@@ -291,11 +409,11 @@ def _regions(request: Request, body):
 def _view():
     if not FLEET_URL:
         raise HTTPException(status_code=503, detail="harmony-router: HARMONY_LLM_FLEET_URL is not set")
-    view = fr.fleet_view(FLEET_URL)
+    _src, view = _active_view()
     if view is None:
         raise HTTPException(
             status_code=503,
-            detail=f"harmony-router: no fleet view from {FLEET_URL} (unreachable, and the last "
+            detail=f"harmony-router: no fleet view from {', '.join(_fleet_urls())} (unreachable, and the last "
                    f"good view is older than {fr.STALE_MAX_S:.0f}s)")
     return view
 
@@ -307,12 +425,40 @@ def _record(ctx: dict, view_url: str, rec: dict, trigger: str, regions_source: s
     ctx["fleet_route"] = rec
 
 
-def _expected_tokens(body):
+def _expected_tokens(body, path="chat/completions"):
+    # Simple Jev and Jemm each emit one token per question. Charge that
+    # same bound to placement and to this router's outstanding sends.
+    # Full request validation remains with the serving node.
+    if path == "classifier" and isinstance(body, dict):
+        questions = body.get("questions")
+        if isinstance(questions, dict) and 0 < len(questions) <= MAX_QUESTIONS:
+            return len(questions)
     for key in ("max_completion_tokens", "max_tokens"):
         v = body.get(key) if isinstance(body, dict) else None
         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
             return v
     return None
+
+
+def _explicit_wait(kind, body):
+    if kind == "llm" and isinstance(body, dict) and "harmony_max_wait_s" in body:
+        try:
+            return wait_budget(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    return None
+
+
+def _request_view(kind, body, path="chat/completions"):
+    if kind != "llm":
+        return _view()
+    try:
+        urgency = urgency_of(body if isinstance(body, dict) else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # Price sends newer than the sample against the slots this caller can use.
+    short = path == "chat/completions" and bounded_text(body)
+    return OWN.correct(view_for_urgency(_view(), urgency, short))
 
 
 @app.post("/harmony/route")
@@ -326,10 +472,12 @@ async def route_explain(request: Request):
         raise HTTPException(status_code=400, detail="harmony: body must be JSON")
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
-    _tgt, rec = fr.choose(_view(), requirement, prefer, SELF_BASE, kind=kind,
-                          expected_tokens=_expected_tokens(body), regions=regions)
+    await _wait_for_initial_view()
+    _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
+                          expected_tokens=_expected_tokens(body), regions=regions,
+                          max_wait_s=_explicit_wait(kind, body))
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
-    _record(ctx, FLEET_URL, rec, "router", source)
+    _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     return JSONResponse({"router": ROUTER_ID, "revision": REVISION, "requirement": requirement,
                          "prefer": prefer, "fleet": rec})
 
@@ -410,7 +558,7 @@ async def _prewarm_one(rid: str, target: str, query: str) -> None:
             elif typ == "error":
                 outcome = "refused"
                 _prewarm_last.pop(target, None)         # a refusal is not a reason to wait 30 s
-                fr.mark_busy(FLEET_URL, target)
+                fr.mark_busy(ACTIVE_FLEET_URL, target)
                 _log_public_error(rid, "prewarm", 503, "unavailable", {"target": target, "frame": str(msg)[:300]})
                 break
     except Exception as e:  # noqa: BLE001 - a hint never raises; the cause goes to the journal
@@ -442,11 +590,11 @@ async def audio_warm(request: Request):
     elif not (request.headers.get("authorization") or request.url.query):
         raise HTTPException(status_code=401, detail="harmony: warm hint needs a credential")
     regions, _src = _regions(request, None)
+    await _wait_for_initial_view()
     view = _view()
     chosen: list = []
     for _ in range(PREWARM_TARGETS):
-        target, _rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
-                                 regions=regions, exclude=chosen)
+        target, _rec = _choose_dictation(view, regions=regions, exclude=chosen)
         if not target:
             break
         chosen.append(target)
@@ -462,6 +610,72 @@ async def audio_warm(request: Request):
         started.append(target)
     return JSONResponse({"status": "accepted", "request_id": rid}, status_code=202,
                         headers={"x-request-id": rid})
+
+
+# The classes this router routes by `require:` (chat, completions, classifier, embeddings).
+MODEL_CLASSES = {"llm", "embed"}
+
+
+def _derived_architecture(attrs: dict) -> dict:
+    """What a unit takes and gives, from its declared attributes, for a unit whose node did
+    not list it in its own /v1/models."""
+    if attrs.get("class") == "embed":
+        return {"input_modalities": ["text"], "output_modalities": ["embedding"]}
+    return {"input_modalities": ["text", "image"] if attrs.get("vision") else ["text"],
+            "output_modalities": ["text"]}
+
+
+def _model_units(view: dict) -> "dict[str, list]":
+    """unit kind -> [(node base, attributes)] for every fresh node in the view serving an
+    llm or embed unit."""
+    out: "dict[str, list]" = {}
+    for host in (view.get("hosts") or {}).values():
+        for node in (host or {}).get("nodes") or []:
+            if node.get("state") != "fresh":
+                continue
+            base = str(node.get("peer") or node.get("base") or "").removesuffix("/livestack")
+            if not base.startswith("http"):
+                continue
+            for u in node.get("units") or []:
+                attrs = (u or {}).get("attributes") or {}
+                if isinstance(u, dict) and u.get("kind") and attrs.get("class") in MODEL_CLASSES:
+                    out.setdefault(u["kind"], []).append((base, attrs))
+    return out
+
+
+@app.get("/v1/models")
+async def models(request: Request):
+    """The units this router can route to, merged across the fleet: each node's own
+    /v1/models entry (its `architecture`, e.g. input_modalities) where the node lists the
+    unit, else one derived from the unit's attributes. Callers list models before choosing
+    one (histo checks `architecture.input_modalities` for image), so a router that 404'd
+    here could not stand in for a node."""
+    import asyncio
+    await _wait_for_initial_view()
+    units = _model_units(_view())
+    bases = sorted({b for rows in units.values() for b, _ in rows})
+    headers = {k: v for k, v in request.headers.items()
+               if k.lower() in {"authorization", "x-harmony-owner", "x-request-id"}}
+
+    async def listed(base):
+        try:
+            r = await _upstream().get(f"{base}/v1/models", headers=headers, timeout=5.0)
+            return (r.json().get("data") or []) if r.status_code == 200 else []
+        except Exception:
+            return []
+    published: "dict[str, dict]" = {}
+    for rows in await asyncio.gather(*(listed(b) for b in bases)):
+        for m in rows:
+            if isinstance(m, dict) and m.get("id") in units and m["id"] not in published:
+                published[m["id"]] = m
+    data = []
+    for kind in sorted(units):
+        attrs = units[kind][0][1]
+        entry = dict(published.get(kind) or {"id": kind, "object": "model", "owned_by": "harmony",
+                                              "architecture": _derived_architecture(attrs)})
+        entry["harmony"] = {"attributes": attrs}
+        data.append(entry)
+    return {"object": "list", "data": data}
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
@@ -483,7 +697,8 @@ async def proxy(path: str, request: Request):
     try:
         return await _route(path, request, raw, ctx)
     except HTTPException as e:
-        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", e.status_code, cause=_refusal_text(e.detail)))
+        outcome = "abandoned" if e.status_code == 499 else "refused"
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, outcome, e.status_code, cause=_refusal_text(e.detail)))
         raise
 
 
@@ -499,46 +714,125 @@ async def proxy(path: str, request: Request):
 # the audio with its start and end, POST /v1/align, served by every polyasr backend):
 # a caller that needs word timings states it by the endpoint, as transcription does.
 SPEECH_PATHS = {"audio/transcriptions": "polyasr", "align": "polyasr"}
+# Node kinds tried before the ordinary `polyasr` for dictation (/ws/transcribe and
+# audio/transcriptions), in order. `polyasr_first_speaker` writes only the person who
+# speaks first: right for one person dictating, wrong for a meeting, so it is an own node
+# kind nothing else can match, and only a router whose callers are all dictation (the
+# Benchday relay door) names it. Empty = off. An ordinary engine is always the fallback.
+DICTATION_KINDS_FIRST = [k.strip() for k in os.environ.get("HARMONY_ROUTER_DICTATION_KINDS_FIRST", "").split(",")
+                         if k.strip()]
+
+
+def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
+    """fr.choose for one dictation: the preferred node kinds, then `polyasr`."""
+    for kind in [*DICTATION_KINDS_FIRST, "polyasr"]:
+        target, rec = fr.choose(view, None, WS_DEFAULT_PREFER if prefer is None else prefer, SELF_BASE,
+                                kind=kind, exclude=exclude, **kw)
+        if target:
+            break
+    return target, rec
+
+
 # Optional operator override of the placement attempt policy for speech (the
 # policy itself comes from the ranker, clamped: placement.clamp_attempt_policy).
 SPEECH_ATTEMPTS = int(os.environ.get("HARMONY_ROUTER_SPEECH_ATTEMPTS", "0"))
 ROUTABLE = {"chat/completions", "completions", "embeddings", "classifier", *SPEECH_PATHS}
 
 
+# This router's own distance to each embed node; the broker's probe_ms is the broker's.
+EMBED_DISTANCE = NetDistance()
+_EMBED_PINGS: "set[str]" = set()   # bases being pinged now; bounded by the view's embed nodes
+
+
+async def _ping_embed_node(base: str) -> None:
+    started = time.monotonic()
+    try:
+        resp = await _upstream().get(f"{base}/health", timeout=5.0)
+        if resp.status_code < 400:
+            EMBED_DISTANCE.record(base, (time.monotonic() - started) * 1000, None)
+    except Exception:
+        pass   # a node that does not answer stays unmeasured, so it stays last
+    finally:
+        _EMBED_PINGS.discard(base)
+
+
+def _measure_embed_nodes(nodes: "list[dict]") -> None:
+    import asyncio
+    for base in EMBED_DISTANCE.unmeasured(nodes):
+        if base not in _EMBED_PINGS:
+            _EMBED_PINGS.add(base)
+            asyncio.get_running_loop().create_task(_ping_embed_node(base))
+
+
 async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx: dict):
     """An embeddings need goes to the fleet embed node that meets it -- by the
-    facade's own rule (fleet_embed.pick): an embedding space is a data contract,
+    facade's own rule (fleet_embed.pick_all): an embedding space is a data contract,
     so a need met by embedders of DIFFERENT models is a 400, never a choice by
-    distance. The body is restated in the node's own terms (its model id)."""
+    distance. The body is restated in the node's own terms (its model id).
+
+    Nodes serving the same model are interchangeable, so a node that does not answer,
+    or answers 5xx, passes the request to the next nearest one. Before this the router
+    tried only the nearest, and callers (the Benchday hub) kept their own node picker
+    to step around a dead one instead of stating the need here. The order is this
+    router's own measured distance (fleet_embed.NetDistance), not the broker's."""
     view = _view()
     try:
-        node = pick_embed(requirement or {"class": "embed"}, embed_nodes([view]))
+        nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view])))
+        _measure_embed_nodes(nodes)
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
-    if not node:
+    if not nodes:
         raise HTTPException(status_code=503,
                             detail=f"harmony-router: no embed node meets {requirement}")
-    ctx["fleet_route"] = {"decision": "forward", "chosen": node["base"], "kind": "embed",
-                          "model": node["model"], "request_id": ctx["request_id"],
-                          "trigger": "router", "contract_version": fr.ROUTE_CONTRACT}
-    out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
-    out.pop("harmony_requires", None)
-    out.pop("harmony_regions", None)
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     headers["x-request-id"] = ctx["request_id"]
     timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    failures = []
+    for node in nodes:
+        ctx["fleet_route"] = {"decision": "forward", "chosen": node["base"], "kind": "embed",
+                              "model": node["model"], "request_id": ctx["request_id"],
+                              "trigger": "router", "contract_version": fr.ROUTE_CONTRACT}
+        out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
+        out.pop("harmony_requires", None)
+        out.pop("harmony_regions", None)
+        started = time.monotonic()
+        try:
+            resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
+                                          timeout=timeout)
+        except Exception as e:
+            failures.append(f"{node['base']}: {type(e).__name__}: {e or '(no message)'}")
+            ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "failed", 502))
+            continue
+        if resp.status_code >= 500 and node is not nodes[-1]:
+            failures.append(f"{node['base']}: HTTP {resp.status_code}")
+            ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", resp.status_code))
+            continue
+        if resp.status_code < 400:
+            EMBED_DISTANCE.record(node["base"], (time.monotonic() - started) * 1000,
+                                  resp.headers.get("x-compute-ms"))
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused",
+                                     resp.status_code))
+        from fastapi.responses import Response
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "application/json"))
+    raise HTTPException(status_code=502, detail="every embed node failed: " + "; ".join(failures))
+
+
+def header_wait_s(raw) -> float:
+    """The caller's `X-Harmony-Wait-S`, forwarded to the node it lands on, which queues within
+    it: the router waits for it too. A multipart upload (transcription, alignment) has no JSON
+    body to carry `harmony_max_wait_s`, so before this the router cut a speech request at its
+    default 300 s budget plus margin while the node was still honouring the caller's wait."""
+    if raw is None or raw == "":
+        return 0.0
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(f"{node['base']}/v1/embeddings", json=out, headers=headers)
-    except Exception as e:
-        raise HTTPException(status_code=502,
-                            detail=f"embed node {node['base']} failed: {type(e).__name__}: {e or '(no message)'}")
-    ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused",
-                                 resp.status_code))
-    from fastapi.responses import Response
-    return Response(content=resp.content, status_code=resp.status_code,
-                    media_type=resp.headers.get("content-type", "application/json"))
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("X-Harmony-Wait-S must be a number of seconds") from None
+    if not math.isfinite(value) or not 0 <= value <= 3600:
+        raise ValueError("X-Harmony-Wait-S must be from 0 to 3600")
+    return value
 
 
 async def _route(path: str, request: Request, raw: bytes, ctx: dict):
@@ -554,19 +848,28 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         except Exception:
             body = None
     try:
-        budget = wait_budget(body)
+        budget = max(wait_budget(body), header_wait_s(request.headers.get("x-harmony-wait-s")))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     requirement, prefer, kind = _plan(path, body)
     ctx["requirement_hash"] = requirement_hash(requirement)
+    await _wait_for_initial_view()
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    view = _view()
-    tokens = _expected_tokens(body)
-    target, rec = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                            expected_tokens=tokens, regions=regions)
-    _record(ctx, FLEET_URL, rec, "router", source)
+    view = _request_view(kind, body, path)
+    tokens = _expected_tokens(body, path)
+    queue_limit = _explicit_wait(kind, body)
+
+    def choose(exclude=()):
+        if path == "audio/transcriptions":
+            return _choose_dictation(view, exclude, prefer, expected_tokens=tokens, regions=regions,
+                                     max_wait_s=queue_limit)
+        return fr.choose(view, requirement, prefer, SELF_BASE, kind=kind, expected_tokens=tokens,
+                         regions=regions, exclude=exclude, max_wait_s=queue_limit)
+
+    target, rec = choose()
+    _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     if not target:
         raise HTTPException(status_code=503,
                             detail=f"harmony-router: no {kind} target"
@@ -577,27 +880,37 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     speech = path in SPEECH_PATHS
 
     def rechoose(tried):
-        tgt, r = fr.choose(view, requirement, prefer, SELF_BASE, kind=kind,
-                           expected_tokens=tokens, regions=regions, exclude=tried)
+        tgt, r = choose(tried)
         return tgt, (r.get("expect") or "cold")
 
     # Caller headers travel as they came: credentials and owner assertions are the
     # caller's, never replaced or supplemented by anything of ours.
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
-    timeout = httpx.Timeout(budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    timeout_s = budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300"))
+    timeout = httpx.Timeout(timeout_s)
+    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s)
     try:
-        resp, client = await fr.send_routed(
+        send = fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,
             router_id=ROUTER_ID, request_id=ctx["request_id"], method=request.method,
             path=path, body=raw, headers=headers, params=dict(request.query_params),
             timeout=timeout, attempts=attempts,
-            on_stale=lambda t: fr.mark_cold(FLEET_URL, t),
-            on_busy=lambda t: fr.mark_busy(FLEET_URL, t),
+            on_stale=lambda t: fr.mark_cold(ACTIVE_FLEET_URL, t),
+            on_busy=lambda t: fr.mark_busy(ACTIVE_FLEET_URL, t),
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
-            retry_unavailable=speech)
-    except fr.RouteFailed as e:
+            retry_unavailable=speech, client=_upstream())
+        if speech:
+            resp, _ = await send
+        else:
+            resp, _ = await fr.while_connected(request, send, fr.discard_routed)
+    except BaseException as e:
+        OWN.end(own)
+        if isinstance(e, fr.CallerGone):
+            raise HTTPException(status_code=499, detail="the caller went away") from e
+        if not isinstance(e, fr.RouteFailed):
+            raise
         placement.record_outcome(rec["placement"]["problem_id"], target=None, success=False,
                                  cause=(e.attempts[-1]["result"] if e.attempts else "no attempt")[:200],
                                  attempts=e.attempts,
@@ -608,6 +921,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             status_code=e.status, detail={"error": "route_failed", "attempts": e.attempts},
             headers={"Retry-After": str(int(e.retry_after_s))} if e.retry_after_s else None)
 
+    if attempts:
+        OWN.moved(own, attempts[-1]["target"])
     placement.record_outcome(
         rec["placement"]["problem_id"], target=(attempts[-1]["target"] if attempts else None),
         success=resp.status_code < 400, cause=None if resp.status_code < 400 else str(resp.status_code),
@@ -618,8 +933,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             async for chunk in resp.aiter_raw():
                 yield chunk
         finally:
-            await resp.aclose()
-            await client.aclose()
+            OWN.end(own)
+            await resp.aclose()   # the pooled client stays open: never closed per request
             ROUTES.record(**fr.route_row(
                 ctx, ROUTER_ID, "ok" if resp.status_code < 400 else "refused", resp.status_code))
 
@@ -627,9 +942,9 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
         if resp.status_code >= 400:
             # An engine's own refusal (its body can name devices, models, hosts) is
             # logged and answered from the fixed vocabulary.
+            OWN.end(own)
             detail = (await resp.aread())[:500].decode("utf-8", "replace")
             await resp.aclose()
-            await client.aclose()
             # The cause is a bounded token (status only), never the engine's text.
             ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused", resp.status_code,
                                          cause=f"engine_refused_{int(resp.status_code):03d}"))
@@ -640,8 +955,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
 
     return StreamingResponse(
         relay(), status_code=resp.status_code,
-        headers={k: v for k, v in resp.headers.items()
-                 if k.lower() not in {"content-length", "transfer-encoding"}})
+        headers={k: v for k, v in resp.headers.items() if k.lower() not in HOP_HEADERS})
 
 
 # --- streaming ASR: /ws/transcribe ---------------------------------------------
@@ -660,7 +974,206 @@ WS_PATH = "/ws/transcribe"
 WS_REPLAY_MAX_BYTES = int(os.environ.get("HARMONY_ROUTER_WS_REPLAY_MAX_BYTES", str(4 * 1024 * 1024)))
 # Native streaming is a PREFERENCE (owner decision 2026-11-04): a synthetic-stream
 # engine (the Mac) stays eligible and wins on distance when it is the only/nearest.
-WS_DEFAULT_PREFER = [{"attribute": "asr.streaming", "value": "native"}]
+# Interactive speech placement orders by Harmony proximity/load ranker only: no
+# unconditional asr.streaming=native preference (a slower native implementation
+# must not beat a closer/faster synthetic one within a distance band).
+WS_DEFAULT_PREFER: list = []
+
+# Stall budgets for connected-but-unproductive speech upstreams. Active `warming`
+# heartbeats and `started`/`resumed`/decode progress all reset `last_signal_at`, so
+# a healthy cold model load is not cut off by the silence budget; the cold ceiling
+# only bounds an endless warming stream.
+SPEECH_COLD_ADMISSION_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_COLD_ADMISSION_TIMEOUT_S", "45"))
+SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
+# With partials already shown the client's own coverage deadline is 20s: allow slow
+# seals up to 12s. With NO partial seen the client gives up at 5s, so bail at 4s first.
+SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "12"))
+SPEECH_NO_PARTIAL_STOP_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", "4"))
+# Upper bound on non-warming time after attach with audio sent and still no partial,
+# even if ack/decodedSeq advances (prevents silent decode backlog from stalling forever).
+SPEECH_NO_PARTIAL_MAX_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_MAX_S", "15"))
+# Per-placement broker admission budget forwarded to the process-node facade.
+SPEECH_ADMIT_WAIT_S = os.environ.get("HARMONY_SPEECH_ADMIT_WAIT_S", "6").strip()
+# Cross-socket failed-target memory (local router + explicit peer speech routers).
+TARGET_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_TARGET_COOLDOWN_S", "45"))
+SESSION_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_SESSION_COOLDOWN_S", "90"))
+PEER_COOLDOWN_URLS = [u.strip().rstrip("/") for u in
+                      os.environ.get("HARMONY_SPEECH_PEER_COOLDOWNS", "").split(",") if u.strip()]
+PEER_COOLDOWN_TOKEN = os.environ.get("HARMONY_SPEECH_COOLDOWN_TOKEN", "").strip()
+
+_TARGET_COOLDOWNS: dict = {}          # target base url -> wall-clock expiry
+_SESSION_FAILURES: dict = {}          # logical sessionId -> {target: expiry}
+_COOLDOWN_MAX_ENTRIES = 512
+_cooldown_tasks: set = set()
+_cooldown_client = None
+
+
+def _prune_cooldowns(now: "float | None" = None) -> None:
+    now = time.time() if now is None else now
+    for t in [t for t, exp in list(_TARGET_COOLDOWNS.items()) if exp <= now]:
+        _TARGET_COOLDOWNS.pop(t, None)
+    if len(_TARGET_COOLDOWNS) > _COOLDOWN_MAX_ENTRIES:
+        for t in sorted(_TARGET_COOLDOWNS, key=_TARGET_COOLDOWNS.get)[:len(_TARGET_COOLDOWNS) - _COOLDOWN_MAX_ENTRIES]:
+            _TARGET_COOLDOWNS.pop(t, None)
+    for sid in list(_SESSION_FAILURES.keys()):
+        d = _SESSION_FAILURES[sid]
+        for t in [t for t, exp in list(d.items()) if exp <= now]:
+            d.pop(t, None)
+        if not d:
+            _SESSION_FAILURES.pop(sid, None)
+    if len(_SESSION_FAILURES) > _COOLDOWN_MAX_ENTRIES:
+        ordered = sorted(_SESSION_FAILURES, key=lambda s: max(_SESSION_FAILURES[s].values()))
+        for s in ordered[:len(_SESSION_FAILURES) - _COOLDOWN_MAX_ENTRIES]:
+            _SESSION_FAILURES.pop(s, None)
+
+
+def _note_local_failure(target: str, session_id, ttl_s: float, session_ttl_s: float) -> None:
+    target = str(target).rstrip("/")
+    ttl_s = max(1.0, min(float(ttl_s), 120.0))
+    session_ttl_s = max(1.0, min(float(session_ttl_s), 300.0))
+    now = time.time()
+    _TARGET_COOLDOWNS[target] = now + ttl_s
+    if session_id:
+        _SESSION_FAILURES.setdefault(str(session_id)[:128], {})[target] = now + session_ttl_s
+    _prune_cooldowns(now)
+
+
+async def _post_cooldown_peer(url: str, payload: dict) -> None:
+    global _cooldown_client
+    try:
+        if _cooldown_client is None:
+            _cooldown_client = httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0))
+        headers = ({"Authorization": f"Bearer {PEER_COOLDOWN_TOKEN}"} if PEER_COOLDOWN_TOKEN else {})
+        await _cooldown_client.post(url, json=payload, headers=headers)
+    except Exception:
+        pass
+
+
+def report_target_failure(target: str, session_id=None, ttl_s=None, session_ttl_s=None) -> None:
+    """Record a stalled/failed engine target locally (cross-socket and by logical
+    session) and fan out to configured peer Harmony speech routers so a failover
+    through another region's router does not immediately re-pick it."""
+    ttl = TARGET_COOLDOWN_TTL_S if ttl_s is None else float(ttl_s)
+    sttl = SESSION_COOLDOWN_TTL_S if session_ttl_s is None else float(session_ttl_s)
+    _note_local_failure(target, session_id, ttl, sttl)
+    try:
+        fr.mark_busy(ACTIVE_FLEET_URL, target)
+    except Exception:
+        pass
+    if not PEER_COOLDOWN_URLS or len(_cooldown_tasks) >= 64:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    payload = {"target": str(target).rstrip("/"),
+               "session_id": str(session_id)[:128] if session_id else None,
+               "ttl_s": max(1.0, min(float(ttl), 120.0)),
+               "session_ttl_s": max(1.0, min(float(sttl), 300.0))}
+    for base in PEER_COOLDOWN_URLS:
+        task = asyncio.create_task(_post_cooldown_peer(f"{base}/harmony/speech-cooldown", payload))
+        _cooldown_tasks.add(task)
+        task.add_done_callback(_cooldown_tasks.discard)
+
+
+@app.post("/harmony/speech-cooldown")
+async def speech_cooldown(request: Request):
+    if PEER_COOLDOWN_TOKEN and request.headers.get("authorization", "") != f"Bearer {PEER_COOLDOWN_TOKEN}":
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid json") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="expected json object")
+    target = body.get("target")
+    if not isinstance(target, str) or len(target) > 128 or not target.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="invalid target")
+    sid = body.get("session_id")
+    if sid is not None and (not isinstance(sid, str) or len(sid) > 128):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    try:
+        ttl = max(1.0, min(float(body.get("ttl_s") or TARGET_COOLDOWN_TTL_S), 120.0))
+        sttl = max(1.0, min(float(body.get("session_ttl_s") or SESSION_COOLDOWN_TTL_S), 300.0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="invalid ttl") from None
+    # Local merge only: never re-gossip an inbound report (prevents peer loops).
+    _note_local_failure(target, sid, ttl, sttl)
+    return {"status": "ok"}
+
+
+def _choose_speech_target(view: dict, regions, session_id, tried: list):
+    """Place speech excluding current-socket `tried`, session-failed targets and
+    cooled targets. Cooldowns relax (session-failed first, global last, and global
+    before current-socket tries) so memory can never brick a single-engine fleet."""
+    _prune_cooldowns()
+    now = time.time()
+    session_blocked = sorted(t for t, exp in (_SESSION_FAILURES.get(session_id or "") or {}).items() if exp > now)
+    base = list(dict.fromkeys(list(tried) + session_blocked))
+    global_extra = sorted(set(_TARGET_COOLDOWNS.keys()) - set(base))
+    candidates = [base + [t for t in global_extra if t not in base], base]
+    if not tried and session_blocked:
+        candidates.append(list(tried))
+    for ex in candidates:
+        target, rec = _choose_dictation(view, regions=regions, exclude=ex)
+        if target:
+            return target, rec
+    return None, rec
+
+
+def _upstream_headers_kwarg():
+    import inspect
+    import websockets
+    params = inspect.signature(websockets.connect).parameters
+    if "additional_headers" in params:
+        return "additional_headers"
+    if "extra_headers" in params:
+        return "extra_headers"
+    return None
+
+
+def _upstream_ws_connect(url: str, query: str):
+    import websockets
+    headers = {}
+    if SPEECH_ADMIT_WAIT_S:
+        try:
+            val = max(0.0, min(float(SPEECH_ADMIT_WAIT_S), 3600.0))
+            headers["X-Harmony-Wait-S"] = str(int(val) if val == int(val) else val)
+        except ValueError:
+            pass
+    kwargs = {"max_size": None}
+    if headers:
+        param = _upstream_headers_kwarg()
+        if param:
+            kwargs[param] = headers
+    return websockets.connect(url + (f"?{query}" if query else ""), **kwargs)
+
+
+async def _write_speech_frame(up, frame) -> bool:
+    """Whether to take another client frame for this provider.
+
+    A closed WebSocket can still have a refusal, partial or final waiting
+    to be read. Stop writing and let the normal receive loop process those
+    frames and the close in order. Do not start a competing reader.
+    """
+    from websockets.exceptions import ConnectionClosed
+
+    try:
+        await up.send(frame["bytes"] if frame.get("bytes") is not None else frame["text"])
+    except ConnectionClosed:
+        return False
+    return True
+
+
+def _has_stop_frame(messages) -> bool:
+    for m in messages:
+        if m.get("text") is not None:
+            try:
+                if json.loads(m["text"]).get("type") == "stop":
+                    return True
+            except Exception:
+                pass
+    return False
 _CONTROL = ("started", "resumed", "warming")
 
 
@@ -712,7 +1225,7 @@ def _target_cold(view: dict, target: str) -> bool:
             peer = str(node.get("peer") or "")
             if (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/") != target.rstrip("/"):
                 continue
-            asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") == "asr"]
+            asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")]
             return bool(asr) and not any(u.get("resident") for u in asr)
     return False
 
@@ -766,6 +1279,14 @@ async def ws_transcribe(ws: WebSocket):
     replayable = True
     sent_bytes = 0
     committed = acked = False
+    max_ack = -1             # highest ackSeq forwarded to the client
+    got_partial = False      # at least one partial reached the client
+    got_final = False        # a final/done reached the client: the session was served
+    unproven_final = False   # v2 client will reject a non-empty final lacking coverage
+    client_control = 1
+    client_final_captured = None
+    active_target = None
+    outcome_recorded = False
     attempts: list = []
     tried: list = []
     t_first = t_partial = None
@@ -810,13 +1331,18 @@ async def ws_transcribe(ws: WebSocket):
         if first is None:
             return
         sent.append(first)
+        session_id = _session_id_of(first)
+        try:
+            client_control = int((json.loads(first.get("text") or "{}") or {}).get("control") or 1)
+        except Exception:
+            client_control = 1
         regions, _src = _regions(ws, None)
+        await _wait_for_initial_view()
         view = _view()
         max_attempts = SPEECH_ATTEMPTS if SPEECH_ATTEMPTS > 0 else None
         n = 0
         while True:
-            target, rec = fr.choose(view, None, WS_DEFAULT_PREFER, SELF_BASE, kind="polyasr",
-                                    regions=regions, exclude=tried)
+            target, rec = _choose_speech_target(view, regions, session_id, tried)
             if pid is None:
                 pid = rec["placement"]["problem_id"]
                 max_attempts = max_attempts or rec["placement"]["attempt_policy"]["max_attempts"]
@@ -847,14 +1373,26 @@ async def ws_transcribe(ws: WebSocket):
             url = target.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + WS_PATH
             q = ws.url.query
             refused = None
+            active_target = target
             try:
-                up = await asyncio.wait_for(websockets.connect(url + (f"?{q}" if q else ""), max_size=None), 5)
+                up = await asyncio.wait_for(_upstream_ws_connect(url, q), 5)
                 for m in sent:
-                    await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
-                t_client = asyncio.create_task(inbox.get())
+                    if not await _write_speech_frame(up, m):
+                        t_client = None
+                        break
+                else:
+                    t_client = asyncio.create_task(inbox.get())
                 t_up = asyncio.create_task(up.recv())
+                attempt_t0 = time.time()
+                last_signal_at = time.time()
+                last_warming_at = 0.0
+                last_started_at = 0.0
+                max_decoded = -1
+                audio_frames_up = sum(1 for m in sent if m.get("bytes") is not None)
+                stop_sent_at = time.time() if _has_stop_frame(sent) else None
                 while refused is None:
-                    done, _ = await asyncio.wait({t_client, t_up}, return_when=asyncio.FIRST_COMPLETED)
+                    waiting = {t_up} if t_client is None else {t_client, t_up}
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED, timeout=0.1)
                     if t_client in done:
                         m = t_client.result()
                         if m is None:
@@ -869,13 +1407,38 @@ async def ws_transcribe(ws: WebSocket):
                                 sent.clear()
                             else:
                                 sent.append(m)
-                        await (up.send(m["bytes"]) if m.get("bytes") is not None else up.send(m["text"]))
-                        t_client = asyncio.create_task(inbox.get())
+                        if m.get("bytes") is not None:
+                            audio_frames_up += 1
+                        elif m.get("text") is not None and stop_sent_at is None:
+                            try:
+                                dm = json.loads(m["text"])
+                                if dm.get("type") == "stop":
+                                    stop_sent_at = time.time()
+                                    fcs = dm.get("finalCapturedSeq")
+                                    if isinstance(fcs, (int, float)):
+                                        client_final_captured = int(fcs)
+                            except Exception:
+                                pass
+                        writing = await _write_speech_frame(up, m)
+                        t_client = asyncio.create_task(inbox.get()) if writing else None
                     if t_up in done:
                         try:
                             msg = t_up.result()
                         except websockets.ConnectionClosed as e:
+                            if committed and got_final:
+                                # The session already delivered its final: whatever close
+                                # follows (a facade's 1013 when its worker hangs up after
+                                # `done`) ends a served session, not a refused one. Logged as
+                                # refused before 2026-12-04, which hid successes in the ledger.
+                                try:
+                                    await ws.close(code=1000)
+                                except Exception:
+                                    pass
+                                if t_client is not None:
+                                    t_client.cancel()
+                                return
                             if committed:
+                                report_target_failure(target, session_id)
                                 up_code = e.rcvd.code if e.rcvd else 1011
                                 if up_code not in (1000, 1001):
                                     _log_public_error(ctx["request_id"], "ws", 503, "unavailable",
@@ -889,13 +1452,23 @@ async def ws_transcribe(ws: WebSocket):
                                 final_cause = "upstream_closed_after_commit"
                                 placement.record_outcome(pid, target=target, success=False, cause="upstream_closed_after_commit",
                                                          first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
-                                t_client.cancel()
+                                outcome_recorded = True
+                                if t_client is not None:
+                                    t_client.cancel()
                                 return
                             refused = f"closed {e.rcvd.code if e.rcvd else '?'}: {(e.rcvd.reason if e.rcvd else '') or 'before admission'}"
                             break
                         if t_first is None:
                             t_first = round((time.time() - t0) * 1000, 1)
                         typ, clean = _client_frame(msg)
+                        now_u = time.time()
+                        if typ == "partial":
+                            got_partial = True
+                            last_signal_at = now_u
+                        elif typ == "warming":
+                            last_warming_at = now_u
+                        elif typ in ("started", "resumed"):
+                            last_started_at = now_u
                         if not committed and typ == "error":
                             try:
                                 refused = json.loads(msg).get("error") or "error"
@@ -912,20 +1485,91 @@ async def ws_transcribe(ws: WebSocket):
                             _log_public_error(ctx["request_id"], "ws", 503, "unavailable",
                                               f"dropped node frame type={typ!r}")
                         elif not committed and typ in _CONTROL:
+                            last_signal_at = now_u
                             if typ == "warming" or not acked:
                                 await ws.send_text(clean)
                             acked = acked or typ in ("started", "resumed")
                             if owe_warming and acked:
                                 await send_warming(owe_warming)
+                        elif typ == "ack":
+                            # An ack is NOT admission: a process-node facade acks audio into
+                            # its resume cache while it is still asking for a device, and may
+                            # then refuse (1013). Committing here ended such sessions as
+                            # `upstream_closed_after_commit` instead of re-placing them (cn,
+                            # 2026-12-03: the phone saw "no engine reachable"). The replay
+                            # buffer still holds the audio, so forward the ack (the client's
+                            # window must move) but only ever forward a higher one, so acks
+                            # stay monotonic when a re-placed node acks the replay again.
+                            try:
+                                d_ack = json.loads(msg)
+                                seq = int(d_ack.get("ackSeq"))
+                            except Exception:
+                                seq, d_ack = None, {}
+                            ds = d_ack.get("decodedSeq") if isinstance(d_ack, dict) else None
+                            if isinstance(ds, (int, float)) and ds > max_decoded:
+                                max_decoded = int(ds)
+                                last_signal_at = now_u
+                            if seq is not None and seq > max_ack:
+                                max_ack = seq
+                                await ws.send_text(clean)
                         else:
                             if not committed:
-                                committed = True        # an ack / partial means the node admitted and is working
+                                committed = True        # a partial/final means the node admitted and is working
                                 sent.clear()
-                            if t_partial is None and typ in ("partial", "final"):
+                            if typ == "final" and client_control >= 2:
+                                try:
+                                    fd = json.loads(clean) or {}
+                                except Exception:
+                                    fd = {}
+                                rts = fd.get("recognizedThroughSeq")
+                                txt_f = fd.get("text") or ""
+                                if txt_f and (rts is None or (client_final_captured is not None
+                                                             and isinstance(rts, (int, float))
+                                                             and rts < client_final_captured)):
+                                    unproven_final = True
+                            got_final = got_final or typ in ("final", "done")
+                            if t_partial is None and typ == "partial":
                                 t_partial = round((time.time() - t0) * 1000, 1)
                             await ws.send_text(clean)
                         t_up = asyncio.create_task(up.recv())
-                t_client.cancel()
+                    if refused is None and not got_final:
+                        now_u = time.time()
+                        stop_budget = (SPEECH_STOP_FINAL_TIMEOUT_S if got_partial
+                                       else min(SPEECH_STOP_FINAL_TIMEOUT_S, SPEECH_NO_PARTIAL_STOP_TIMEOUT_S))
+                        if stop_sent_at is not None and now_u - stop_sent_at > stop_budget:
+                            report_target_failure(target, session_id)
+                            if not committed and replayable and (max_attempts is None or n < max_attempts):
+                                refused = "upstream_final_timeout"
+                                break
+                            final_cause = "upstream_final_timeout"
+                            _log_public_error(ctx["request_id"], "ws", 503, "unavailable", "upstream_final_timeout")
+                            placement.record_outcome(pid, target=target, success=False, cause=final_cause,
+                                                     first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
+                            outcome_recorded = True
+                            if t_client is not None:
+                                t_client.cancel()
+                            t_up.cancel()
+                            try:
+                                await ws.close(code=1011, reason="unavailable")
+                            except Exception:
+                                pass
+                            return
+                        if not got_partial:
+                            warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
+                            cold_ceiling = now_u - attempt_t0 > SPEECH_COLD_ADMISSION_TIMEOUT_S
+                            idle_stall = (audio_frames_up > 0
+                                          and now_u - last_signal_at > SPEECH_PRE_PARTIAL_TIMEOUT_S)
+                            no_partial_cap = (audio_frames_up > 0 and not warming_active
+                                              and now_u - (last_started_at or attempt_t0) > SPEECH_NO_PARTIAL_MAX_S)
+                            if cold_ceiling or idle_stall or no_partial_cap:
+                                stall_cause = ("upstream_cold_admission_timeout" if cold_ceiling
+                                               else "upstream_no_partial_cap" if no_partial_cap
+                                               else "upstream_partial_stall")
+                                report_target_failure(target, session_id)
+                                refused = stall_cause
+                                break
+                if t_client is not None:
+                    t_client.cancel()
                 t_up.cancel()
             except WebSocketDisconnect:
                 return
@@ -940,7 +1584,7 @@ async def ws_transcribe(ws: WebSocket):
             attempts.append({"target": target, "expect": "cold", "result": f"refused: {str(refused)[:160]}"})
             reason = str(refused)
             if any(w in reason.lower() for w in ("did not grant", "busy", "held")):
-                fr.mark_busy(FLEET_URL, target)
+                fr.mark_busy(ACTIVE_FLEET_URL, target)
             if committed and not replayable:
                 break
             if n >= max_attempts:
@@ -953,20 +1597,32 @@ async def ws_transcribe(ws: WebSocket):
         final_cause = str(e.detail)
         await refuse(str(e.detail), e.status_code)
     finally:
-        # One ROUTE row per session, keyed by the request id the client was handed,
-        # so the real cause of a refusal is joinable server-side (never sent to a client).
-        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "refused" if final_cause else "ok" if committed else "abandoned",
-                                     503 if final_cause else 101, cause=final_cause))
+        # One ROUTE row per session, keyed by the request id the client was handed.
+        # `ok` requires an actual final delivered to the client: a partial followed
+        # by client abandonment or upstream failure is never a served session and
+        # never feeds `success=True` into placement learning.
+        row_cause = final_cause or ("unproven_final" if unproven_final else None)
+        if got_final and not final_cause and not unproven_final:
+            _outcome, _status = "ok", 101
+        elif final_cause and not got_partial:
+            _outcome, _status = "refused", 503
+        else:
+            _outcome, _status = "abandoned", (503 if row_cause else 101)
+        ROUTES.record(**fr.route_row(ctx, ROUTER_ID, _outcome, _status, cause=row_cause))
+        if unproven_final and pid and not outcome_recorded:
+            placement.record_outcome(pid, target=active_target, success=False, cause="unproven_final",
+                                     first_byte_ms=t_first, first_partial_ms=t_partial, attempts=attempts)
+        if (got_final and not final_cause and not unproven_final and not outcome_recorded and pid
+                and not any(a["result"] == "ok" for a in attempts)):
+            placement.record_outcome(pid, target=active_target, success=True,
+                                     first_byte_ms=t_first, first_partial_ms=t_partial,
+                                     final_ms=round((time.time() - t0) * 1000, 1), attempts=attempts)
         reader.cancel()
         if up is not None:
             try:
-                await up.close()
+                await asyncio.wait_for(up.close(), timeout=2.0)
             except Exception:
                 pass
-        if committed and pid and attempts is not None and not any(a["result"] == "ok" for a in attempts):
-            placement.record_outcome(pid, target=tried[-1] if tried else None, success=True,
-                                     first_byte_ms=t_first, first_partial_ms=t_partial,
-                                     final_ms=round((time.time() - t0) * 1000, 1), attempts=attempts)
 
 
 def bind_hosts(value: str) -> list[str]:
@@ -994,12 +1650,25 @@ def bind_sockets(hosts: list[str], port: int) -> list[socket.socket]:
     return socks
 
 
+# How long a stopping router waits for open connections before it closes them. Unbounded,
+# uvicorn waits for every keep-alive client to hang up: zz-tower2's router sat in
+# "Waiting for connections to close" refusing new work for minutes after a restart on
+# 2026-12-04 (17:00 CST) and cut histo's v28 run. The unit's TimeoutStopSec sits just above.
+GRACEFUL_S = float(os.environ.get("HARMONY_ROUTER_GRACEFUL_S", "15"))
+
+
+def server_config(host=None):
+    import uvicorn
+    return uvicorn.Config(app, host=host or "127.0.0.1", port=PORT, server_header=False,
+                          timeout_graceful_shutdown=GRACEFUL_S)
+
+
 if __name__ == "__main__":
     import uvicorn
     print(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
           f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}", flush=True)
     _hosts = bind_hosts(BIND_HOST)
     if len(_hosts) == 1:
-        uvicorn.run(app, host=_hosts[0], port=PORT, server_header=False)
+        uvicorn.Server(server_config(_hosts[0])).run()
     else:
-        uvicorn.Server(uvicorn.Config(app, server_header=False)).run(sockets=bind_sockets(_hosts, PORT))
+        uvicorn.Server(server_config()).run(sockets=bind_sockets(_hosts, PORT))

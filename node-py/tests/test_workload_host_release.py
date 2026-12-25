@@ -88,6 +88,37 @@ def test_refusals_change_nothing(scratch):
     assert op('status', dict(worker='no-such-worker'))[1]['failure'] == 'unit_not_found'
 
 
+def test_switch_refuses_while_the_host_is_fenced_or_its_fence_is_unknown(scratch, tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from test_workload_host_fence import LEASE, refused_url
+
+    class Broker(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(device_leases=[LEASE])).encode())
+
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(('127.0.0.1', 0), Broker)
+    Thread(target=server.serve_forever, daemon=True).start()
+    s = scratch
+    try:
+        url = f'http://127.0.0.1:{server.server_port}/harmony/device-leases'
+        rc, r = op('switch', dict(worker=s['worker'], release='rel-b', content_hash=s['hash_b'], releases_dir=s['releases'],
+                                  fence_url=url))
+        assert (rc, r['failure'], r['fence']['leases'][0]['owner']) == (1, 'host_fenced', 'histo-reader')
+        assert op('status', dict(worker=s['worker'], fence_url=url))[1]['fence']['state'] == 'fenced'
+    finally:
+        server.shutdown(); server.server_close()
+    if not any(os.path.exists(p) for p in host_release.HOSTD_UNIT_FILES):
+        pytest.skip('no hostd unit here: a refused broker reads as no_broker, not unknown')
+    rc, r = op('switch', dict(worker=s['worker'], release='rel-b', content_hash=s['hash_b'], releases_dir=s['releases'],
+                              fence_url=refused_url()))
+    assert (rc, r['failure']) == (1, 'host_fence_unknown')
+
+
 def test_rollback_will_not_undo_a_different_roll(scratch):
     s = scratch
     assert op('switch', dict(worker=s['worker'], release='rel-b', content_hash=s['hash_b'], releases_dir=s['releases']))[0] == 0

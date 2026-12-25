@@ -64,11 +64,53 @@ def test_a_cn_entry_ranks_a_cn_target_first_even_when_the_broker_sits_in_na():
     assert rec["chosen"] == "http://na-gpu:8188"
 
 
+@pytest.mark.parametrize("other_warm", [False, True])
+def test_regional_trial_route_prices_the_model_requested_and_records_its_refusal(other_warm):
+    # The route record on a fixed fleet view lets us force exactly one byte
+    # of shortfall without consuming a device or displacing speech.
+    n = _node("trial-gpu", "na", other_warm)
+    n.update(device_mem={"free": 12_700_000_000}, device_id="card", units=[
+        {"kind": "other", "resident": other_warm, "priority": 150,
+         "attributes": {"class": "llm", "trial": True, "family": "other"},
+         "footprint": {"vram_bytes": 22_500_000_000}},
+        {"kind": "requested", "resident": False, "priority": 150,
+         "attributes": {"class": "llm", "trial": True, "family": "bench"},
+         "footprint": {"vram_bytes": 9_100_000_000}},
+    ])
+    need = {"class": "llm", "trial": True, "family": "bench"}
+
+    def choose():
+        return fleet_route.choose(_view(n), need, [], "http://na-router:8188", vantage="region:na")
+
+    target, route = choose()
+    assert target == route["chosen"] == "http://trial-gpu:8188"
+    assert route["expect"] == "cold" and route["filtered"] == []
+    n["device_mem"]["free"] = 9_099_999_999
+    target, route = choose()
+    assert target is route["chosen"] is None
+    rejected, = route["filtered"]
+    assert "9.1 GB for requested" in rejected["reason"]
+    n["device_mem"]["free"] += 1
+    assert choose()[1]["expect"] == "cold"
+    n["ready"] = n["units"][1]["resident"] = True
+    assert choose()[1]["expect"] == "warm"
+
+
 def test_expect_says_whether_the_chosen_target_was_warm_in_the_ranking():
     warm = _view(_node("g", "na", True))
     cold = _view(_node("g", "na", False))
     assert fleet_route.choose(warm, {"class": "llm"}, [], "http://x:1")[1]["expect"] == "warm"
     assert fleet_route.choose(cold, {"class": "llm"}, [], "http://x:1")[1]["expect"] == "cold"
+
+
+def test_a_preference_does_not_turn_a_cold_target_warm():
+    # The ranker prefixes "preference=…; " to a reason when the caller sent a
+    # prefer clause; a cold target routed warm is refused route_stale everywhere.
+    speed = [{"metric": "llm.decode_tok_s", "direction": "max"}]
+    cold = _view(_node("g", "na", False))
+    assert fleet_route.choose(cold, {"class": "llm"}, speed, "http://x:1")[1]["expect"] == "cold"
+    warm = _view(_node("g", "na", True))
+    assert fleet_route.choose(warm, {"class": "llm"}, speed, "http://x:1")[1]["expect"] == "warm"
 
 
 def test_the_record_names_regions_and_filters_a_forbidden_warm_node():
@@ -112,6 +154,8 @@ def test_wants_fleet_route_names_its_trigger():
     assert fleet_route.wants_fleet_route(speed, {}) == "speed"
     assert fleet_route.wants_fleet_route([], {}) is None
     assert fleet_route.wants_fleet_route([], {}, no_warm_local=True) == "no_warm_local"
+    assert fleet_route.wants_fleet_route([], {}, no_warm_local=True, saturated=True) == "saturated"
+    assert fleet_route.wants_fleet_route([], {fleet_route.ROUTED_HEADER: "x"}, saturated=True) is None
     assert fleet_route.wants_fleet_route(speed, {fleet_route.ROUTED_HEADER: "x"}) is None
 
 
@@ -144,7 +188,7 @@ class _Target:
     """A stand-in serving node: answers with `script` per request, records what
     it was sent."""
 
-    def __init__(self, script, on_request=None):
+    def __init__(self, script, on_request=None, headers=None):
         self.script, self.got = list(script), []
         outer = self
 
@@ -168,6 +212,8 @@ class _Target:
                 out = json.dumps(payload).encode()
                 self.send_response(int(code))
                 self.send_header("content-type", "application/json")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
                 self.send_header("content-length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
@@ -221,6 +267,49 @@ def test_a_stale_route_is_retried_once_on_the_next_target():
         a.close(), b.close()
 
 
+def test_a_stale_warm_route_with_no_other_target_is_sent_cold_to_the_same_target():
+    # zz-whitby 2026-12-02: the view still showed flash_next warm on a node that had
+    # just restarted; it answered route_stale/not_resident, nothing else could serve,
+    # and the caller got route_failed in 3 s. The node is up: let it load.
+    a = _Target([STALE, ("200", {"ok": 1})])
+    try:
+        async def go():
+            attempts = []
+            resp, client = await _send((a.base, "warm"), lambda tried: (None, "cold"), attempts)
+            body = await resp.aread()
+            await resp.aclose()
+            await client.aclose()
+            return resp.status_code, json.loads(body), attempts
+        status, body, attempts = _run(go())
+        assert status == 200 and body == {"ok": 1}
+        assert [(x["expect"], x["result"]) for x in attempts] == [
+            ("warm", "route_stale/not_resident"), ("cold", "ok")]
+        assert [g["routed"] for g in a.got] == ["r1;expect=warm;v=1", "r1;expect=cold;v=1"]
+    finally:
+        a.close()
+
+
+def test_a_passed_pooled_client_carries_the_retry_and_is_left_open():
+    import httpx
+    a, b = _Target([STALE]), _Target([("200", {"ok": 1})])
+    try:
+        async def go():
+            async with httpx.AsyncClient() as pooled:
+                attempts = []
+                resp, client = await _send((a.base, "warm"), lambda tried: (b.base, "warm"),
+                                           attempts, client=pooled)
+                body = await resp.aread()
+                await resp.aclose()
+                assert client is pooled and not pooled.is_closed
+                return json.loads(body), attempts
+        body, attempts = _run(go())
+        assert body == {"ok": 1}
+        assert [x["result"] for x in attempts] == ["route_stale/not_resident", "ok"]
+        assert b.got[0]["routed"] == "r1;expect=warm;v=1"
+    finally:
+        a.close(), b.close()
+
+
 def test_queue_refusal_is_final_without_cold_retry():
     a, b = _Target([("429", {"detail": {"error": "wait_budget_exceeded"}})]), _Target([("200", {"ok": 1})])
     try:
@@ -228,8 +317,9 @@ def test_queue_refusal_is_final_without_cold_retry():
             attempts = []
             resp, client = await _send((a.base, "warm"), lambda tried: (b.base, "cold"), attempts)
             assert resp.status_code == 429
-            await resp.aclose(); await client.aclose()
-            assert len(attempts) == 1
+            await resp.aclose()
+            await client.aclose()
+            assert attempts == [{"target": a.base, "expect": "warm", "result": "429"}]
         _run(go())
         assert len(a.got) == 1 and b.got == []
     finally:
@@ -286,14 +376,16 @@ def test_a_non_saturation_refusal_is_not_retried_cold():
 
 
 def test_nothing_to_retry_onto_is_a_failure_not_a_replay():
-    a = _Target([STALE])
+    a = _Target([STALE, STALE])
     try:
         async def go():
             with pytest.raises(fleet_route.RouteFailed) as e:
                 await _send((a.base, "warm"), lambda tried: (None, "cold"), [])
             return e.value
         assert _run(go()).status == 503
-        assert len(a.got) == 1
+        # The stale warm target is offered the request once more, cold (it is up and
+        # may load), and refuses again: still a failure, never a replay.
+        assert [g["routed"] for g in a.got] == ["r1;expect=warm;v=1", "r1;expect=cold;v=1"]
     finally:
         a.close()
 
@@ -540,6 +632,49 @@ def test_an_indifferent_request_with_nothing_warm_here_goes_to_a_warm_peer(srv, 
         t.close()
 
 
+SERVED_BY = "x-harmony-served-by"
+
+
+def test_an_answer_from_this_nodes_engine_names_this_host(srv, node, monkeypatch):
+    # The engine's own word is not taken: only this node knows which host it is.
+    t = _Target([("200", {"ok": 1})], headers={SERVED_BY: "somewhere-else"})
+    try:
+        monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_title"}))
+        monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+        monkeypatch.setattr(srv, "_base_of", lambda name: t.base)
+        with _client(srv) as c:
+            r = _chat(c, WARM)
+        assert r.status_code == 200 and r.headers.get_list(SERVED_BY) == [srv.HOST_ID]
+    finally:
+        t.close()
+
+
+@pytest.mark.parametrize("said,expected", [({SERVED_BY: "really-served"}, "really-served"), ({}, "far")])
+def test_a_relayed_answer_names_the_host_that_served_it(srv, node, monkeypatch, said, expected):
+    # What the serving node said; else, routed warm to an older node, the view's name for it.
+    t = _Target([("200", {"ok": 1})], headers=said)
+    try:
+        monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(srv, "_fleet_view", lambda url: _fleet_with(t))
+        with _client(srv) as c:
+            r = _chat(c)
+        assert r.status_code == 200 and r.headers.get_list(SERVED_BY) == [expected]
+    finally:
+        t.close()
+
+
+def test_no_host_is_claimed_when_an_older_node_may_itself_have_relayed():
+    view = {"hosts": {"far": {"nodes": [{"peer": "http://t:1/livestack"}]}}}
+    cold = [{"target": "http://t:1", "expect": "cold", "result": "ok"}]
+    warm = [{"target": "http://t:1", "expect": "warm", "result": "ok"}]
+    assert fleet_route.served_by("me", True, None, cold, view) is None
+    assert fleet_route.served_by("me", True, None, [], view) is None            # a same-host peer
+    assert fleet_route.served_by("me", True, None, warm, {"hosts": {}}) is None  # not in the view
+    assert fleet_route.served_by("me", True, None, cold + warm, view) == "far"   # the last attempt answered
+    assert fleet_route.served_by("me", True, "x", cold, view) == "x"
+    assert fleet_route.served_by("me", False, "x", [], None) == "me"
+
+
 def _unit_node(target, kind, attributes, resident=True):
     """A fleet row for `target` hosting one unit named `kind`."""
     n = target.node("na", resident)
@@ -776,3 +911,206 @@ def test_health_reports_the_revision_even_when_the_script_is_a_symlink(srv, tmp_
     from fastapi.testclient import TestClient
     h = TestClient(srv.app).get("/health").json()
     assert h["revision"] == srv._REVISION and h["contract"] == 1 and "region" in h
+
+
+# ── a need only a node missing from the live view meets ───────────────────
+
+def test_a_need_met_only_by_a_restarting_node_waits_for_it(srv, node, monkeypatch):
+    """zz-whitby 2026-12-02: family!=inkling got "nothing satisfies" twice while
+    flash_next's node restarted and dropped out of the fleet view. A node the view
+    showed minutes ago still DECLARES its units: wait for it, re-reading the view."""
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())           # seen before its restart
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            return full if calls["n"] > 3 else {"generated_at": time.time(), "hosts": {}}
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen")
+        assert r.status_code == 200, r.text
+        assert t.got and calls["n"] > 3
+        assert node["routes"][-1]["fleet_route"]["waited_for_remembered_s"] >= 0
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_need_nothing_ever_declared_meets_is_refused_at_once(srv, node, monkeypatch):
+    """...and a need no node ever showed is refused at once, as before (histo's
+    live test: require:class=llm,params_b=[100000,] within 30 s)."""
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())
+        monkeypatch.setattr(srv, "_fleet_view", lambda u: full)
+        started = time.time()
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,params_b=[100000,]", harmony_max_wait_s=300)
+        assert r.status_code == 503 and time.time() - started < 5
+        assert t.got == []
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_need_met_only_by_a_node_gone_past_the_memory_is_an_outage_not_unsatisfied(srv, node, monkeypatch):
+    """xc-tower-ubuntu 2026-12-03: tailscaled stopped for 20 minutes, flash_next fell out of
+    the 900 s memory, and a valid requirement got "nothing satisfies". It now names the unit,
+    its host and since when, so the caller can tell an outage from a bad requirement."""
+    t = _Target([("200", {"ok": 1})])
+    url = "http://fleet.invalid:8801"
+    try:
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, {"generated_at": 0, "hosts": {"xc-tower-ubuntu": {"nodes": [flash]}}},
+                               time.time() - 1200)
+        monkeypatch.setattr(srv, "_fleet_view", lambda u: {"generated_at": time.time(), "hosts": {}})
+        started = time.time()
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=300)
+        assert r.status_code == 503 and time.time() - started < 5, r.text
+        detail = r.json()["detail"]
+        assert detail.startswith("unreachable:") and "flash_next" in detail and "xc-tower-ubuntu" in detail
+        assert "nothing satisfies" not in detail and r.headers.get("retry-after") == "30"
+        assert srv._outcome_for(503, detail) == "unreachable"
+        assert t.got == []
+    finally:
+        fleet_route._seen.pop(url, None)
+        t.close()
+
+
+def test_with_recent_adds_only_missing_nodes_seen_within_the_window():
+    url = "http://fleet.test:1"
+    a = _node("a", "na", True)
+    b = _node("b", "na", True)
+    fleet_route._seen.pop(url, None)
+    fleet_route._note_seen(url, _view(a, b), 1000.0)
+    live = _view(a)
+    out = fleet_route.with_recent(live, url, max_age_s=900, now=1500.0)
+    peers = [n["peer"] for h in out["hosts"].values() for n in h["nodes"]]
+    assert sorted(peers) == sorted([a["peer"], b["peer"]])
+    added = next(n for h in out["hosts"].values() for n in h["nodes"] if n["peer"] == b["peer"])
+    assert added["ready"] is False and added["remembered"] and not added["units"][0]["resident"]
+    stale = fleet_route.with_recent(live, url, max_age_s=900, now=2000.0)
+    assert [n["peer"] for h in stale["hosts"].values() for n in h["nodes"]] == [a["peer"]]
+    fleet_route._seen.pop(url, None)
+
+
+def test_a_restarting_node_still_in_the_view_keeps_its_remembered_units():
+    """zz-whitby 2026-12-02, 06:16: xc-tower-ubuntu restarting stayed in the view
+    with no units; the row overwrote the memory and the node counted as present,
+    so flash_next was forgotten and the critic got 'nothing satisfies' 12 times."""
+    url = "http://fleet.test:2"
+    t = _Target([])
+    try:
+        n = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen"}, resident=True)
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, {"hosts": {"far": {"nodes": [n]}}}, 1000.0)
+        restarting = {**n, "ready": False, "units": []}
+        fleet_route._note_seen(url, {"hosts": {"far": {"nodes": [restarting]}}}, 1010.0)
+        out = fleet_route.with_recent({"hosts": {"far": {"nodes": [restarting]}}}, url, now=1020.0)
+        units = [u for h in out["hosts"].values() for x in h["nodes"] for u in x["units"]]
+        assert [(u["kind"], u["resident"]) for u in units] == [("flash_next", False)]
+        none = fleet_route.with_recent(None, url, now=1020.0)          # no view at all
+        assert [u["kind"] for h in none["hosts"].values() for x in h["nodes"] for u in x["units"]] == ["flash_next"]
+    finally:
+        fleet_route._seen.pop(url, None)
+        t.close()
+
+
+def test_a_need_met_by_a_unit_its_node_stopped_listing_waits_for_it(srv, node, monkeypatch):
+    t = _Target([("200", {"ok": 1})])
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        flash = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen", "params_b": 125})
+        full = {"generated_at": time.time(), "hosts": {"far": {"nodes": [flash]}}}
+        restarting = {"generated_at": time.time(),
+                      "hosts": {"far": {"nodes": [{**flash, "ready": False, "units": []}]}}}
+        fleet_route._seen.pop(url, None)
+        fleet_route._note_seen(url, full, time.time())
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return restarting
+            return None if calls["n"] <= 3 else full                 # then no view, then back
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen")
+        assert r.status_code == 200, r.text
+        assert t.got and calls["n"] > 3
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_target_refusing_connections_while_it_restarts_is_retried_within_the_budget(srv, node, monkeypatch):
+    """zz-whitby 2026-12-02 06:44: the view still called flash_next's node warm while
+    it restarted; the forward was refused, nothing else met family!=inkling, and the
+    caller got route_failed 502 in 3.5 s. Route again from a fresh view instead."""
+    import socket
+    t = _Target([("200", {"ok": 1})])
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]              # nothing listens here
+    try:
+        url = "http://fleet.invalid:8801"
+        monkeypatch.setattr(srv, "FLEET_URL", url)
+        monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.05)
+        dead = _node("127.0.0.1", "na", True, dead_port)
+        dead["units"] = [{"kind": "flash_next", "resident": True,
+                          "attributes": {"class": "llm", "family": "qwen"}}]
+        back = _unit_node(t, "flash_next", {"class": "llm", "family": "qwen"}, resident=False)
+        calls = {"n": 0}
+
+        def view(u):
+            calls["n"] += 1
+            nodes = [dead] if calls["n"] <= 2 else [back]
+            return {"generated_at": time.time(), "hosts": {"far": {"nodes": nodes}}}
+
+        monkeypatch.setattr(srv, "_fleet_view", view)
+        with _client(srv) as c:
+            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=30)
+        assert r.status_code == 200, r.text
+        assert t.got and t.got[0]["routed"].endswith(";expect=cold;v=1")
+    finally:
+        fleet_route._seen.pop("http://fleet.invalid:8801", None)
+        t.close()
+
+
+def test_a_need_this_node_meets_still_fails_over_at_once(srv, node, monkeypatch):
+    """The in-budget re-route is only for a need nowhere else can meet: a need a
+    local unit meets keeps today's single retry and answer."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+    url = "http://fleet.invalid:8801"
+    monkeypatch.setattr(srv, "FLEET_URL", url)
+    dead = _node("127.0.0.1", "na", True, dead_port)
+    monkeypatch.setattr(srv, "_fleet_view", lambda u: {"generated_at": time.time(),
+                                                       "hosts": {"far": {"nodes": [dead]}}})
+    started = time.time()
+    with _client(srv) as c:
+        r = _chat(c, harmony_max_wait_s=30)              # params_b>=20: a local unit meets it
+    assert time.time() - started < 10
+    assert r.status_code in (502, 503)

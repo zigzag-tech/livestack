@@ -61,8 +61,10 @@ def _load_schema(name: str) -> Dict[str, Any]:
 def _validator():
     try:
         import jsonschema
-    except ImportError as e:  # pragma: no cover — dev extra
-        raise ContractError("invalid_input", "jsonschema is required to validate decisions") from e
+    except ImportError as e:  # pragma: no cover — a broken install, not a bad request
+        # The node's fault, so 503 (as perception.contract does), never a 400
+        # that tells every caller its request was malformed.
+        raise ContractError("profile_unavailable", "jsonschema is not installed on this node", 503) from e
     return jsonschema.Draft7Validator
 
 

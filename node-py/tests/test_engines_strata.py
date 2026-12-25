@@ -400,3 +400,26 @@ def test_vision_is_what_the_run_config_set_up_not_what_the_units_file_says(tmp_p
     assert StrataEngine().launch_attributes(spec)["vision"] is False   # files missing
     exe.write_text(""); mmproj.write_text("")
     assert StrataEngine().launch_attributes(spec)["vision"] is True
+
+
+def test_a_card_without_room_refuses_to_start(tmp_path, monkeypatch):
+    # xc-tower-ubuntu 2026-12-02: started into 2.4 GiB free for a 22 GiB unit, failed
+    # after 70 s at "cannot create the refill stream", and its claim evicted a TTS unit.
+    from engines import NoRoom
+    monkeypatch.setattr(StrataEngine, "_free_vram_bytes", staticmethod(lambda index: int(2.4 * (1 << 30))))
+    with pytest.raises(NoRoom):
+        StrataEngine().argv(_spec(8191, tmp_path, footprint_gb=22), None)
+    monkeypatch.setattr(StrataEngine, "_free_vram_bytes", staticmethod(lambda index: int(23.3 * (1 << 30))))
+    StrataEngine().argv(_spec(8191, tmp_path, footprint_gb=22), None)      # room: starts
+
+
+def test_a_host_without_the_ram_refuses_to_start(tmp_path, monkeypatch):
+    # xc-tower-ubuntu 2026-12-02 07:11: FLUX held 24 GB of the 62 GB host; Strata
+    # (45 GB declared, 37 GB pinned) started anyway and died, the host in swap.
+    from engines import NoRoom
+    monkeypatch.setattr(StrataEngine, "_free_vram_bytes", staticmethod(lambda index: int(23.3 * (1 << 30))))
+    monkeypatch.setattr(StrataEngine, "_host_available_bytes", staticmethod(lambda: int(15 * (1 << 30))))
+    with pytest.raises(NoRoom):
+        StrataEngine().argv(_spec(8191, tmp_path, footprint_gb=22, ram_gb=45), None)
+    monkeypatch.setattr(StrataEngine, "_host_available_bytes", staticmethod(lambda: int(50 * (1 << 30))))
+    StrataEngine().argv(_spec(8191, tmp_path, footprint_gb=22, ram_gb=45), None)

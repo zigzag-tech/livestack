@@ -24,7 +24,8 @@ class InputTransfer:
     for a stateless edge forwarder (edge_forward.py) in front of the SAME authority,
     tried first (priority 0, metered) and skipped, with the reason logged, when its
     status reports the budget exhausted or it is unreachable; the authority (priority
-    1, free) is always the last route. Pass `routes` (a RouteSet) to use any other
+    1, free) is always the last route. A `meshlink://` client turns that last route into the
+    first: kind `meshlink`, priority 0, with the doors behind it. Pass `routes` (a RouteSet) to use any other
     set of routes; the classic arguments are then ignored.
 
     Both directions fail over mid-transfer: a download continues at the byte offset
@@ -58,16 +59,23 @@ class InputTransfer:
             # outage skips that route alone and the transfer resumes on the next door.
             if relay is not None:
                 doors = [dict(name='relay', client=relay, key=relay_key, parallel=relay_parallel)]
+            # A meshlink authority (meshlink:// client) goes first: meshlinkd already chooses
+            # between a direct endpoint and its relay doors. The edge relay doors stay behind it
+            # as the fallback, and a transfer they carry is attributed to that fall-through.
+            mesh = client.url.startswith('meshlink://')
             for door in doors or ():
                 built.append(route_kinds.HttpRoute(
-                    RouteDescriptor(door['name'], 'edge_relay', door['client'].url, cost='metered', priority=0),
+                    RouteDescriptor(door['name'], 'edge_relay', door['client'].url, cost='metered',
+                                    priority=1 if mesh else 0,
+                                    options={'degraded_path': 'edge_relay_fallthrough'} if mesh else None),
                     door['client'], edge_key=door['key'], parallel=door['parallel']))
             has_door = bool(built)
             # Behind a relay, the direct authority path is the fall-through a slow transfer is
             # attributed to (an operator-declared RouteSet may name it `mesh_derp` instead).
             built.append(route_kinds.HttpRoute(
-                RouteDescriptor('authority', 'http', client.url, cost='free', priority=1,
-                                options={'degraded_path': 'authority_fallthrough'} if has_door else None),
+                RouteDescriptor('meshlink' if mesh else 'authority', 'meshlink' if mesh else 'http', client.url,
+                                cost='free', priority=0 if mesh else 1,
+                                options={'degraded_path': 'authority_fallthrough'} if has_door and not mesh else None),
                 client, parallel=authority_parallel))
             routes = RouteSet(built)
         self.routes = routes
@@ -79,12 +87,15 @@ class InputTransfer:
     def health(self):
         """Operator view of object delivery. A cross-region worker (told so, or inferred from
         having any route besides the direct authority path) needs two independent doors;
-        with fewer it is `single_route`, so one host's outage is a stop, not a slowdown."""
+        with fewer it is `single_route`, so one host's outage is a stop, not a slowdown. A
+        `meshlink` route is not one host: meshlinkd fails over among the target's direct
+        endpoints and every permitted relay door, so it alone is not `single_route`."""
         doors = [r.name for r in self.routes.routes
                  if r.descriptor.kind != 'http' and r.descriptor.permits('get', None, self.region) is None]
         cross = self.cross_region if self.cross_region is not None else any(
             r.descriptor.kind != 'http' for r in self.routes.routes)
-        return dict(cross_region=cross, doors=doors, single_route=bool(cross and len(doors) < 2))
+        multipath = any(r.descriptor.kind == 'meshlink' and r.name in doors for r in self.routes.routes)
+        return dict(cross_region=cross, doors=doors, single_route=bool(cross and len(doors) < 2 and not multipath))
 
     def _warn_single_route(self):
         health = self.health()

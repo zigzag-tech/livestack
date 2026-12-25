@@ -136,7 +136,8 @@ def test_every_terminal_path_stores_a_cause(harness):
 
 def test_worker_lost_after_the_last_attempt(tmp_path):
     now = [1000.0]
-    store = WorkloadStore(tmp_path/'a.db', handlers={'test.v1'}, clock=lambda: now[0], limits=Limits(attempts=1))
+    store = WorkloadStore(tmp_path/'a.db', handlers={'test.v1'}, clock=lambda: now[0],
+                          limits=Limits(attempts=1, worker_losses=0))
     register(store)
     job = store.submit('o', req('l')); store.claim('w1', 'b1'); now[0] += 1000
     done = store.get('o', job['id'])

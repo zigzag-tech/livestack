@@ -30,10 +30,13 @@ class InstalledInputMirror:
         os.close(fd)
         temporary = Path(temporary)
         try:
-            result = subprocess.run([*self.argv, digest, str(temporary)], stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=self.max_seconds, check=False)
-            if result.returncode:
-                raise WorkloadError('input mirror unavailable', 503)
+            with tempfile.TemporaryFile() as errors:
+                result = subprocess.run([*self.argv, digest, str(temporary)], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=errors, timeout=self.max_seconds, check=False)
+                if result.returncode:
+                    errors.seek(max(0, errors.seek(0, os.SEEK_END)-300))
+                    detail = ' '.join(errors.read().decode(errors='replace').split())
+                    raise WorkloadError('input mirror unavailable: exit %d: %s' % (result.returncode, detail), 503)
             if temporary.is_symlink() or not temporary.is_file() or temporary.stat().st_size > max_bytes:
                 raise WorkloadError('input mirror returned invalid object', 503)
             hasher = hashlib.sha256()

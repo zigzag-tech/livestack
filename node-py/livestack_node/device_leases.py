@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS device_leases (
     blockers_json TEXT NOT NULL DEFAULT '[]',
     boot_id TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS device_request_cancellations (
+    request_id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at REAL NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS device_leases_one_active
     ON device_leases(device_id)
     WHERE state IN ('draining', 'exclusive', 'expired_draining');
@@ -193,6 +196,32 @@ class DeviceLeaseStore:
         with self._lock:
             return [_record(row) for row in self._db.execute(sql, params).fetchall()]
 
+    def cancel_request(self, request_id: str, owner: str, now: float) -> bool:
+        """Cancel an exclusive request by its id, durably: one still draining is released,
+        and one not begun yet is refused when it arrives (a runner cancelled while its admit
+        raced the broker's begin). An exclusive lease is not cancelled here: release it.
+        Wire-compatible with the zz-tower0 runner (`exclusive_run`)."""
+        request_id = _identifier(request_id, "request_id")
+        owner = _identifier(owner, "owner")
+        now = _now(now)
+        with self._transaction():
+            record = self._get(request_id)
+            if record is not None:
+                if record["owner"] != owner:
+                    raise ValueError("request belongs to another owner")
+                if record["state"] in ("exclusive", "expired_draining"):
+                    return False
+            previous = self._db.execute(
+                "SELECT owner FROM device_request_cancellations WHERE request_id=?",
+                (request_id,)).fetchone()
+            if previous is not None and previous["owner"] != owner:
+                raise ValueError("cancellation belongs to another owner")
+            self._db.execute("INSERT OR IGNORE INTO device_request_cancellations VALUES(?,?,?)",
+                             (request_id, owner, now))
+            self._db.execute("UPDATE device_leases SET state='released', reason='cancelled', "
+                             "updated_at=? WHERE request_id=? AND state='draining'", (now, request_id))
+            return True
+
     def begin(
         self,
         request_id: str,
@@ -224,6 +253,9 @@ class DeviceLeaseStore:
                 if any(existing[key] != value for key, value in expected.items()):
                     raise ValueError("request parameters do not match the existing request")
                 return existing
+            if self._db.execute("SELECT 1 FROM device_request_cancellations WHERE request_id=?",
+                                (request_id,)).fetchone():
+                raise ValueError("exclusive request was cancelled")
             row = self._db.execute(
                 f"SELECT request_id FROM device_leases "
                 f"WHERE device_id = ? AND state IN ({','.join('?' for _ in ACTIVE_STATES)})",

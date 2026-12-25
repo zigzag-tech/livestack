@@ -104,6 +104,7 @@ def test_the_gateway_forwards_an_embeddings_need_to_the_fleet_node(srv, monkeypa
         r = c.post("/v1/embeddings", json={"model": "require:class=embed,dim=512,multilingual=true",
                                            "input": ["你好"]})
         assert r.status_code == 200, r.text
+        assert r.headers["x-harmony-served-by"] == "h"          # the leaf node says nothing itself
         path, body = _Node.seen[-1]
         assert path == "/v1/embeddings"
         assert body["model"] == "google/embeddinggemma-2"      # the node's name, not our require: string
@@ -234,3 +235,103 @@ def test_a_bare_embedder_model_name_is_a_model_requirement():
 def test_the_fleet_fetch_allows_a_slow_federated_broker():
     import fleet_route
     assert fe.FLEET_FETCH_TIMEOUT_S >= 15 and fleet_route.FLEET_FETCH_TIMEOUT_S >= 15
+
+
+def test_net_distance_ranks_by_this_routers_measurement_not_the_brokers():
+    t = [0.0]
+    d = fe.NetDistance(ttl=120.0, clock=lambda: t[0])
+    near_broker = {"base": "http://whitby", "probe_ms": 16.5}
+    near_me = {"base": "http://mac", "probe_ms": 556.0}
+    nodes = [near_broker, near_me]
+    # Nothing measured: the broker's order, and both are named for a ping.
+    assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
+    assert d.unmeasured(nodes) == ["http://whitby", "http://mac"]
+    d.record("http://whitby", 190.0, "5")
+    # A measured node serves before an unmeasured one, which is pinged, not tried.
+    assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
+    assert d.unmeasured(nodes) == ["http://mac"]
+    d.record("http://mac", 45.0, "5")
+    assert [n["base"] for n in d.order(nodes)] == ["http://mac", "http://whitby"]
+    # Samples age out, so a node that lost once is measured again.
+    t[0] = 121.0
+    d.record("http://whitby", 190.0, None)
+    assert [n["base"] for n in d.order(nodes)] == ["http://whitby", "http://mac"]
+    assert set(d.samples) == {"http://whitby"} and d.unmeasured(nodes) == ["http://mac"]
+
+
+def test_net_distance_tries_resident_nodes_before_cold_ones():
+    d = fe.NetDistance()
+    cold = {"base": "http://leaky", "resident": False}
+    warm = {"base": "http://mac", "resident": True}
+    assert [n["base"] for n in d.order([cold, warm])] == ["http://mac", "http://leaky"]
+    d.record("http://leaky", 10.0, None)
+    assert [n["base"] for n in d.order([cold, warm])] == ["http://mac", "http://leaky"]
+    assert d.unmeasured([cold, warm]) == ["http://mac"]
+    assert fe.embed_nodes([_fleet(1)])[0]["resident"] is True
+
+
+class _Refuses(_Node):
+    """The process-node facade's answer when the planner has no room: a 503 with no error type."""
+    calls = 0
+
+    def do_POST(self):
+        type(self).calls += 1
+        self.rfile.read(int(self.headers["content-length"]))
+        out = json.dumps({"detail": "Harmony did not grant this device: insufficient host memory"}).encode()
+        self.send_response(503)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def _serve(handler):
+    httpd = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def _embed(srv, monkeypatch, *fleets):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_fetch_fleets", lambda *_a: list(fleets))
+    return TestClient(srv.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": ["x"]})
+
+
+def test_a_node_that_refuses_the_load_falls_through_to_another(srv, monkeypatch):
+    # xc-tower-ubuntu 2026-12-22: the tower's own cold node had no room and its 503 went to the
+    # caller while zz-joe held the same model resident.
+    near, far = _serve(_Refuses), _serve(_Node)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(near.server_address[1], probe=1.0),
+                   _fleet(far.server_address[1], probe=9.0))
+        assert r.status_code == 200, r.text
+    finally:
+        near.shutdown(); far.shutdown()
+
+
+def test_when_every_node_refuses_the_caller_gets_the_nodes_own_reason(srv, monkeypatch):
+    a, b = _serve(_Refuses), _serve(_Refuses)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(a.server_address[1]), _fleet(b.server_address[1]))
+        assert r.status_code == 503 and "insufficient host memory" in r.text
+    finally:
+        a.shutdown(); b.shutdown()
+
+
+def test_a_node_that_refused_is_not_asked_again_while_another_is_busy(srv, monkeypatch):
+    _Refuses.calls = 0
+    near, busy = _serve(_Refuses), _busy_node(shed=3)
+    try:
+        r = _embed(srv, monkeypatch, _fleet(near.server_address[1], probe=1.0),
+                   _fleet(busy.server_address[1], probe=9.0))
+        assert r.status_code == 200, r.text
+        assert _Refuses.calls == 1
+    finally:
+        near.shutdown(); busy.shutdown()
+
+
+def test_a_resident_node_is_asked_before_a_nearer_cold_one():
+    cold, warm = _fleet(1, probe=1.0), _fleet(2, probe=9.0)
+    cold["hosts"]["h"]["nodes"][0]["units"][0]["resident"] = False
+    warm["hosts"]["h"]["nodes"][0]["units"][0]["resident"] = True
+    assert fe.pick({"class": "embed"}, fe.embed_nodes([cold, warm]))["base"].endswith(":2")

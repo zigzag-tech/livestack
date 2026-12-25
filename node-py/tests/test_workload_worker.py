@@ -867,7 +867,7 @@ def test_worker_prefers_verified_input_mirror_and_falls_back_to_authority(fleet,
     fetcher = tmp_path/'fetch-mirror.py'
     fetcher.write_text('''import pathlib,shutil,sys
 source=pathlib.Path(sys.argv[1],sys.argv[2])
-if not source.is_file(): raise SystemExit(75)
+if not source.is_file(): raise SystemExit('object is not mirrored here')
 shutil.copyfile(source,sys.argv[3])
 ''')
     config.update(input_cache_bytes=128*1024**2,
@@ -883,7 +883,8 @@ shutil.copyfile(source,sys.argv[3])
         second = caller.submit(dict(first['spec'], key='mirror-fallback', input_digest=fallback))
         assert worker.step() and caller.get(second['id'])['state'] == 'succeeded'
         assert any('input mirror miss' in record.getMessage() and fallback[:12] in record.getMessage()
-                   for record in caplog.records), 'a mirror miss must name its fallback'
+                   and 'exit 1: object is not mirrored here' in record.getMessage()
+                   for record in caplog.records), 'a mirror miss must name its fallback and the fetcher\'s own error'
         entries = json.loads((worker.input_cache.root/'index.json').read_text())
         assert len(entries) == 1 and next(iter(entries.values()))['digest'] == fallback
     finally:

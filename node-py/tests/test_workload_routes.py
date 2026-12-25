@@ -90,7 +90,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             response = upstream.getresponse()
             payload = response.read()
             request['sent'] = len(body)
-            if fault and fault[0] == 'ack_lost':
+            request['upstream_status'] = response.status
+            if fault and fault[0] == 'ack_lost' and 200 <= response.status < 300:
                 self.send_response(502); self.send_header('Content-Length', '0'); self.end_headers()
                 return
             self.send_response(response.status)
@@ -112,7 +113,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
-    do_GET = do_PUT = do_HEAD = handle_any
+    do_GET = do_PUT = do_POST = do_HEAD = handle_any
 
 
 @pytest.fixture

@@ -3,7 +3,8 @@ authority behind a metered, budgeted forwarder).
 
 Both speak the authority's object API, so a transfer that fails on one route
 resumes on another at the offset the authority already holds (uploads) or the
-offset already on disk (downloads). New kinds (mesh tunnel, object-store bus,
+offset already on disk (downloads). `meshlink` is the same object API with a
+`meshlink://` client (transport.py dials it through meshlinkd). New kinds (mesh tunnel, object-store bus,
 LAN peer) register through routes.register_kind; see node-py/docs/transport-routes.md.
 """
 from __future__ import annotations
@@ -179,3 +180,6 @@ class HttpRoute(Route):
 
 register_kind('http', lambda descriptor, **context: HttpRoute(descriptor, **context))
 register_kind('edge_relay', lambda descriptor, **context: HttpRoute(descriptor, **context))
+# The authority's object API over a meshlink stream (`meshlink://` client URL): meshlinkd picks
+# the path (direct endpoint or relay door), so this route reports one outcome for all of them.
+register_kind('meshlink', lambda descriptor, **context: HttpRoute(descriptor, **context))

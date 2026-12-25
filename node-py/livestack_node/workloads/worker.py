@@ -22,8 +22,10 @@ from urllib.error import HTTPError
 
 from ..host_ledger import HostLedger
 from ..hostview import HostView, cgroup_nonreclaimable
+from .region_mirrors import region_environment
 from .archive import relative_path, unpack
 from . import docker_cache
+from . import probed_labels
 from . import causes
 from . import log_excerpt
 from . import dependency_cache
@@ -116,6 +118,7 @@ class WorkloadWorker:
 
     def __init__(self, config):
         self.config = config
+        self.probed_labels = probed_labels.ProbedLabels(config.get('label_tools'))
         self.watchdog = None  # set by worker_service.main; tests and one-shot callers run without
         self.client = WorkloadClient(config['authority'], config['token'], edge_key=config.get('edge_key'))
         self.local_artifacts = None
@@ -183,8 +186,11 @@ class WorkloadWorker:
             raise WorkloadError('transfer timeout must be between control timeout and one hour')
         # Bulk object PUT/GET may cross regions or wait for a configured mirror.
         # Keep that budget separate so control requests still fail fast.
-        transfer_client = WorkloadClient(config['authority'], config['token'], timeout=transfer_timeout,
-                                         edge_key=config.get('edge_key'))
+        # `object_authority` (optional) is the same authority by another URL for object bulk:
+        # with meshlink, a service exposed with --isolate, so bulk rides its own attachment and
+        # cannot starve control traffic or the tunnel heartbeat (docs/transport-routes.md).
+        transfer_client = WorkloadClient(config.get('object_authority') or config['authority'], config['token'],
+                                         timeout=transfer_timeout, edge_key=config.get('edge_key'))
         doors = parse_object_relay(config.get('object_relay'))
         transfer_options = {} if not doors else dict(doors=[
             dict(name=d.name, client=WorkloadClient(d.url, config['token'], timeout=transfer_timeout,
@@ -283,10 +289,14 @@ class WorkloadWorker:
                              self.docker_cache['canary_every'])
 
         # Persistent dependency cache (openspec/changes/dependency-cache): disabled unless
-        # worker.json `dependency_cache` is valid and enabled on a Linux worker.
+        # worker.json `dependency_cache` is valid and enabled on a Linux or macOS worker.
         self.dependency_cache, why = dependency_cache.settings(config.get('dependency_cache'))
-        if self.dependency_cache is not None and (self.darwin or self.windows):
+        if self.dependency_cache is not None and self.windows:
             self.dependency_cache, why = None, 'unsupported-platform'
+        if self.dependency_cache is not None and self.darwin:
+            # launchd attempts have no sandbox that could hide the store (see _store_isolation).
+            logging.warning('dependency_cache on macOS: the store is not hidden from attempts; only the digest '
+                            'and audit_every guard against a same-uid writer')
         if why.startswith('invalid') or why == 'unsupported-platform':
             logging.warning('dependency_cache disabled: %s', why)
         if self.dependency_cache is not None:
@@ -364,8 +374,9 @@ class WorkloadWorker:
         """Executor options that hide the dependency store from the attempt's sandbox.
 
         Not for the rootless-docker backends: an inaccessible path moves their unit to the system manager
-        (sudo systemd-run), a different execution class than the one those handlers are admitted under."""
-        if dependency_attempt is None or backend in ('rootless-docker', 'rootless-docker-native'):
+        (sudo systemd-run), a different execution class than the one those handlers are admitted under.
+        Not on macOS either: a launchd attempt has no mount namespace to hide a path in."""
+        if dependency_attempt is None or self.darwin or backend in ('rootless-docker', 'rootless-docker-native'):
             return {}
         return {'inaccessible_paths': [self.dependency_cache['path']]}
 
@@ -673,7 +684,8 @@ class WorkloadWorker:
             available['disk_bytes'] = max(0, min(available['disk_bytes'], headroom))
         available['cpu'] = self._available_cpu(capacity)
         unavailable = self._disk_unavailable(capacity, filesystem_free)
-        report = dict(capacity=capacity, available=available, labels=self.config.get('labels', {}),
+        report = dict(capacity=capacity, available=available,
+                      labels=probed_labels.merged(self.config.get('labels', {}), self.probed_labels.labels()),
                       handlers=list(self.handlers), ready=not self.config.get('observe_only', False))
         if getattr(self, 'local_artifacts', None) is not None:
             self.local_artifacts.sweep()
@@ -699,6 +711,12 @@ class WorkloadWorker:
             unit_part = worker_unit_report(self.config.get('unit_verifier_dir'), self.handler_inventory)
             if unit_part is not None:
                 report['unit'] = unit_part
+        if self.config.get('report_device_fences', False):
+            # Default off, like report_unit: an authority from before the rollout fence check refuses the key.
+            # The host broker's exclusive device leases (a fenced_exclusive_run training job), so the rollout
+            # planner sees the fence. Linux only: elsewhere no hostd unit is looked for and refusal is `unknown`.
+            from .host_release import FENCE_URL, device_fences
+            report['device_fences'] = device_fences(self.config.get('device_fences_url') or FENCE_URL, timeout=1)
         if self.task_environments is not None:
             profiles, replicas = self.task_environments.report()
             report['environment_profiles'] = profiles
@@ -1227,7 +1245,9 @@ class WorkloadWorker:
         """The handler's environment. Ownership metadata travels with the job:
         HARMONY_OWNER is the end user's owner string (labels.owner) when the
         submitter named one, else the submitting principal itself."""
-        env = dict(self.config.get('environment', {}))
+        # Region package sources first (region_mirrors.py), the worker's own environment overrides them.
+        env = region_environment(self.config)
+        env.update(self.config.get('environment', {}))
         if self.store_guard is not None:
             env.update(self.store_guard.job_env())
         spec = assignment['spec']

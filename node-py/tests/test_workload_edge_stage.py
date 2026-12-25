@@ -70,6 +70,28 @@ class LossyHandler(BaseHTTPRequestHandler):
             sent += len(piece)
 
 
+def _forward_put(self):
+    # Uploads cross the stub unchanged (the property under test is what the relay keeps of them).
+    server = self.server
+    body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+    server.seen.append((self.path.rsplit('/', 1)[-1][:12], 'PUT'))
+    headers = {k: v for k, v in self.headers.items() if k.lower() != 'host'}
+    connection = http.client.HTTPConnection('127.0.0.1', server.authority_port, timeout=30)
+    connection.request('PUT', self.path, body=body, headers=headers)
+    response = connection.getresponse()
+    data = response.read()
+    self.send_response(response.status)
+    self.send_header('Content-Type', response.getheader('Content-Type', 'application/json'))
+    self.send_header('Content-Length', str(len(data)))
+    self.send_header('Connection', 'close')
+    self.end_headers()
+    self.close_connection = True
+    self.wfile.write(data)
+
+
+LossyHandler.do_PUT = _forward_put
+
+
 @pytest.fixture
 def rig(tmp_path):
     store = WorkloadStore(tmp_path/'authority/jobs.db', handlers={'test.v1'})
@@ -151,14 +173,46 @@ def test_concurrent_requests_for_one_object_pull_it_once(rig):
 def test_a_staged_copy_never_widens_authorization(rig):
     digest = rig.upload(3*MIB)
     server, url = rig.relay()
-    ranged(url, digest, OWNER, 0, 99).read()           # stages it
-    assert (server.stager.dir/digest).exists()
-    with pytest.raises(urllib.error.HTTPError) as error:   # another caller does not own it
+    ranged(url, digest, OWNER, 0, 99).read()           # starts staging it
+    assert (server.stager.dir/(digest+'.part')).exists()
+    with pytest.raises(urllib.error.HTTPError) as error:   # not from the copy still being pulled...
+        ranged(url, digest, OTHER, 0, 99)
+    assert error.value.code in (403, 404)
+    deadline = time.monotonic()+20
+    while not (server.stager.dir/digest).exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    with pytest.raises(urllib.error.HTTPError) as error:   # ...nor from the finished one
         ranged(url, digest, OTHER, 0, 99)
     assert error.value.code in (403, 404)
     with pytest.raises(urllib.error.HTTPError) as error:
         ranged(url, digest, 'z'*32, 0, 99)
     assert error.value.code == 401
+
+
+def test_a_caller_is_served_while_the_pull_runs_and_never_waits_silently_for_the_whole_object(rig):
+    """The stall bug: ranges were held until the object was complete, past the worker's no-byte window."""
+    digest = rig.upload(9*MIB)
+    server, url = rig.relay(patience_seconds=0.5)
+    started = time.monotonic()
+    with ranged(url, digest, OWNER, 0, MIB-1) as response:
+        assert len(response.read()) == MIB
+        head = time.monotonic()-started
+        assert (server.stager.dir/(digest+'.part')).exists() and not (server.stager.dir/digest).exists()
+    assert head < 1.2                                      # 1 MiB at 1.5 MiB/s, not the whole pull (1.4 s or more)
+    with ranged(url, digest, OWNER, 8*MIB, 9*MIB-1) as response:   # beyond patience or already there: bytes either way
+        assert len(response.read()) == MIB
+    _seconds, got = rig.fetch(url, digest, 'progressive')
+    assert got == digest
+
+
+def test_pulls_in_flight_are_bounded(tmp_path):
+    stager = Stager(tmp_path/'s', max_inflight=1)
+    _state, stage = stager.acquire('a'*64, 10)
+    assert stager.acquire('a'*64, 10) == ('wait', stage)
+    assert stager.acquire('b'*64, 10) == ('refuse', 'too_many_pulls')
+    stager.finish('a'*64, stage, 10, False)
+    assert stager.acquire('b'*64, 10)[0] == 'lead'
 
 
 def test_oversize_objects_pass_through_and_are_not_stored(rig):
@@ -220,3 +274,59 @@ def test_leftovers_from_a_crash_are_removed_at_start(tmp_path):
     (tmp_path/'s'/'x.part').write_bytes(b'junk')
     Stager(tmp_path/'s')
     assert list((tmp_path/'s').iterdir()) == []
+
+
+def put_through(url, data, token, digest=None):
+    digest = digest or hashlib.sha256(data).hexdigest()
+    request = urllib.request.Request(f'{url}/v1/workloads/objects/{digest}', data=data, method='PUT', headers={
+        'Authorization': 'Bearer '+token, 'X-Edge-Key': KEY, 'Content-Type': 'application/octet-stream'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.status, digest
+
+
+def test_an_upload_through_the_relay_is_kept_and_never_pulled_back(rig, caplog):
+    # 2026-12-22: a 137 MB archive uploaded from China through the relay was pulled back across the lossy leg
+    # by the China-side worker 15 minutes later (656 s). The bytes the relay forwarded must serve that download.
+    caplog.set_level(logging.INFO)
+    server, url = rig.relay()
+    data = os.urandom(5*MIB)
+    status, digest = put_through(url, data, OWNER)
+    assert 200 <= status < 300
+    assert (server.stager.dir/digest).read_bytes() == data
+    assert 'ok from upload' in caplog.text
+    rig.lossy.seen.clear()
+    _seconds, fetched = rig.fetch(url, digest, 'after-upload')
+    assert fetched == digest
+    assert not [s for s in rig.lossy.seen if s[1] is None], 'the object was pulled back across the slow leg'
+    assert all(s[1] == 'bytes=0-0' for s in rig.lossy.seen), 'only the authority authorization probes cross'
+    assert not list(server.stager.dir.glob('*.up-*')), 'no partial upload copy is left behind'
+
+
+def test_a_kept_upload_never_widens_authorization(rig):
+    server, url = rig.relay()
+    _status, digest = put_through(url, os.urandom(MIB), OWNER)
+    assert (server.stager.dir/digest).exists()
+    with pytest.raises(urllib.error.HTTPError) as error:
+        ranged(url, digest, OTHER, 0, 99)
+    assert error.value.code in (403, 404)
+
+
+def test_an_upload_the_authority_refuses_or_whose_bytes_differ_is_not_kept(rig, caplog):
+    caplog.set_level(logging.INFO)
+    server, url = rig.relay()
+    with pytest.raises(urllib.error.HTTPError):
+        put_through(url, os.urandom(MIB), 'z'*32)                  # unknown caller: refused
+    wrong = hashlib.sha256(b'something else').hexdigest()
+    with pytest.raises(urllib.error.HTTPError):
+        put_through(url, os.urandom(MIB), OWNER, digest=wrong)     # bytes are not the named object
+    assert not [p for p in server.stager.dir.iterdir()], 'nothing refused or mismatched is kept'
+    assert 'edge upload copy dropped' in caplog.text
+
+
+def test_an_upload_copy_respects_the_stage_bounds(rig):
+    server, url = rig.relay(max_object_bytes=MIB, max_bytes=2*MIB)
+    _status, big = put_through(url, os.urandom(MIB+1), OWNER)
+    assert not (server.stager.dir/big).exists(), 'over the per-object bound: forwarded, not kept'
+    kept = [put_through(url, os.urandom(MIB//2+1), OWNER)[1] for _ in range(4)]
+    held = [d for d in kept if (server.stager.dir/d).exists()]
+    assert held and len(held) < 4 and sum((server.stager.dir/d).stat().st_size for d in held) <= 2*MIB

@@ -9,6 +9,7 @@ limit with an EMPTY queue.
 """
 import importlib.util
 import json
+import math
 import sys
 import threading
 import time
@@ -23,6 +24,33 @@ HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "serve
 
 
 # -- the queue itself --------------------------------------------------------
+
+def test_an_overdue_request_still_occupies_its_real_slot():
+    # Move the slot's clock origin instead of blocking a test engine for
+    # minutes. Admission, urgency, the estimates and the release are real.
+    q = UnitQueue("u", 2)
+    overdue = q.acquire(service_s=10)
+    overdue.started -= 180
+    overdue.expected_end -= 180
+    status = q.status()
+    assert status["estimated_interactive_wait_s"] == 0
+    assert status["estimated_background_wait_s"] == pytest.approx(60, abs=0.1)
+    other = q.acquire(service_s=10, urgency="interactive")
+    assert 9 <= q.status()["estimated_wait_s"] <= 10
+    other.started -= 80
+    other.expected_end -= 80
+    status = q.status()
+    assert status["estimated_interactive_wait_s"] == pytest.approx(40, abs=1)
+    assert status["estimated_wait_s"] == status["estimated_interactive_wait_s"]
+    with pytest.raises(QueueFull) as exc:
+        q.acquire(max_wait_s=0.1, urgency="interactive")
+    assert exc.value.detail["error"] == "wait_budget_exceeded"
+    assert exc.value.detail["estimated_wait_s"] == pytest.approx(40, abs=1)
+    other.release()
+    assert q.status()["estimated_interactive_wait_s"] == 0
+    overdue.release()
+    assert q.status()["estimated_background_wait_s"] == 0
+
 
 def test_immediate_slots_share_capacity_and_release_idempotently():
     q = Queues()
@@ -132,9 +160,262 @@ def test_a_unit_nobody_asked_for_has_capacity():
 
 # -- through the real proxy, with a stub engine that sleeps -------------------
 
+def _line_up(q, order, *urgencies):
+    """Queue one waiter per urgency, in this order; each records itself and leaves."""
+    threads = []
+    for u in urgencies:
+        before = q.status()["waiting"]
+        t = threading.Thread(target=lambda u=u: (lambda s: (order.append(u), s.release()))(q.acquire(urgency=u)))
+        t.start()
+        threads.append(t)
+        until = time.monotonic() + 2
+        while q.status()["waiting"] != before + 1 and time.monotonic() < until:
+            time.sleep(0.005)
+        assert q.status()["waiting"] == before + 1
+    return threads
+
+
+def test_the_most_urgent_waiter_goes_first_and_fifo_within_an_urgency():
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire()
+    threads = _line_up(q, order, "background", "normal", "interactive")
+    held.release()
+    for t in threads:
+        t.join(5)
+    assert order == ["interactive", "normal", "background"]
+
+
+def test_background_leaves_the_last_slot_of_a_batched_unit_free():
+    q, order = UnitQueue("llm", 3), []
+    held = [q.acquire(urgency="background") for _ in range(2)]
+    threads = _line_up(q, order, "background")          # a third waits beside a free slot
+    q.acquire(urgency="interactive").release()          # which a person gets at once
+    assert order == []
+    held[0].release()
+    threads[0].join(5)
+    assert order == ["background"]
+    held[1].release()
+    only = UnitQueue("serial", 1)
+    only.acquire(urgency="background").release()        # one slot: no spare to keep
+
+
+def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    held = srv._QUEUES.acquire("llm_serial", 1, service_s=12)
+    body = {"harmony_max_wait_s": 15, "harmony_urgency": "background"}
+    context = {"broker_wait_ms": 9000}
+    try:
+        with pytest.raises(HTTPException) as refused:
+            asyncio.run(srv._queue_admit("llm_serial", body, context))
+        assert refused.value.status_code == 429
+        assert refused.value.detail["max_wait_s"] == 6
+        # public-tokyo 2026-12-22: 429s without this were retried every 0.15 s for hours.
+        wait = refused.value.detail["estimated_wait_s"]
+        assert refused.value.headers == {"Retry-After": str(math.ceil(wait - 6))}
+    finally:
+        held.release()
+    slot = asyncio.run(srv._queue_admit("llm_serial", body, context))
+    try:
+        assert context["queue_ms"] == 9000 + slot.queue_ms
+    finally:
+        slot.release()
+
+
+@pytest.mark.parametrize("wait,budget,expected", [(0.0, 300.0, "1"), (72.2, 10.0, "63"), (9000, 0, "300")])
+def test_a_queue_refusal_names_when_to_come_back(srv, wait, budget, expected):
+    assert srv._retry_after({"estimated_wait_s": wait, "max_wait_s": budget}) == {"Retry-After": expected}
+
+
+def test_admission_and_deadline_are_independent_of_the_default_executor():
+    """A parked ticket must not make a chip wait outside its own deadline."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        q = UnitQueue("long", 1, max_waiting=2)
+        held = q.acquire(service_s=0.001)
+        normal = asyncio.create_task(q.acquire_async(max_wait_s=3))
+        while q.status()["waiting"] != 1:
+            await asyncio.sleep(.005)
+        # The normal request used to occupy the only executor thread.
+        # The new request remained invisible even beyond its deadline.
+        fast = asyncio.create_task(q.acquire_async(urgency="interactive", max_wait_s=.05))
+        try:
+            done, _ = await asyncio.wait([fast], timeout=.5)
+            assert fast in done, "expired request still waiting for executor admission"
+            with pytest.raises(QueueFull) as expired:
+                fast.result()
+            assert expired.value.detail["error"] == "queue_deadline_exceeded"
+            assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "broker"), .5) == "broker"
+            assert q.status()["waiting"] == 1
+        finally:
+            fast.cancel()
+            held.release()
+            (await normal).release()
+            await asyncio.gather(fast, return_exceptions=True)
+        assert q.status()["waiting"] == q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_async_waiters_share_priority_and_capacity_and_withdraw_on_cancellation():
+    import asyncio
+
+    async def exercise():
+        q = UnitQueue("chips", 1, max_waiting=2)
+        held = q.acquire(service_s=.01)
+        low = asyncio.create_task(q.acquire_async(urgency="normal", service_s=.01))
+        high = asyncio.create_task(q.acquire_async(urgency="interactive", service_s=.01))
+        while q.status()["waiting"] != 2:
+            await asyncio.sleep(.001)
+        with pytest.raises(QueueFull) as full:
+            await q.acquire_async(urgency="interactive", max_wait_s=1)
+        assert full.value.detail["error"] == "queue_full"
+        await asyncio.to_thread(held.release)
+        winner = await high
+        assert not low.done()
+        low.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await low
+        assert q.status()["waiting"] == 0
+        winner.release()
+        assert q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_async_background_waiter_is_promoted_even_without_a_release(monkeypatch):
+    import asyncio
+    import unit_queue
+    monkeypatch.setattr(unit_queue, "BACKGROUND_PATIENCE_S", .04)
+
+    async def exercise():
+        q = UnitQueue("reserve", 2)
+        held = q.acquire(service_s=3)
+        started = time.monotonic()
+        (await q.acquire_async(urgency="background", max_wait_s=1)).release()
+        assert time.monotonic() - started >= .04
+        held.release()
+        assert q.status()["in_flight"] == 0
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+
+
+def test_background_is_delayed_not_starved(monkeypatch):
+    import unit_queue
+    monkeypatch.setattr(unit_queue, "BACKGROUND_PATIENCE_S", 0.05)
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire()
+    threads = _line_up(q, order, "background")
+    time.sleep(0.1)
+    threads += _line_up(q, order, "normal")
+    held.release()
+    for t in threads:
+        t.join(5)
+    assert order == ["background", "normal"]
+
+
+def test_background_cannot_fill_the_queue_and_an_estimate_counts_only_who_is_ahead():
+    q, order = UnitQueue("llm", 1, max_waiting=2), []
+    held = q.acquire(service_s=10)
+    threads = _line_up(q, order, "background")
+    with pytest.raises(QueueFull):
+        q.acquire(urgency="background")
+    with pytest.raises(QueueFull) as e:
+        q.acquire(urgency="interactive", max_wait_s=1)
+    assert e.value.detail["estimated_wait_s"] <= 10     # not the background minute behind it
+    held.release()
+    threads[0].join(5)
+
+
+def test_a_unit_with_only_its_last_slot_free_is_full_to_background_work():
+    q = UnitQueue("llm", 3)
+    held = [q.acquire(service_s=45), q.acquire(service_s=85)]
+    assert q.has_capacity() and q.has_capacity("interactive")
+    assert not q.has_capacity("background")
+    with pytest.raises(QueueFull) as e:
+        q.acquire(urgency="background", max_wait_s=0)
+    assert 43 <= e.value.detail["estimated_wait_s"] <= 45
+    offered = q.status()
+    assert offered["estimated_wait_s"] == offered["estimated_interactive_wait_s"] == 0
+    assert 43 <= offered["estimated_background_wait_s"] <= 45
+    held[0].release()
+    assert q.has_capacity("background")
+    assert q.status()["estimated_background_wait_s"] == 0
+    held[1].release()
+
+
+def test_background_wait_accounts_for_promotion_and_queued_work():
+    q, order = UnitQueue("llm", 2), []
+    held = q.acquire(service_s=20)
+    threads = _line_up(q, order, "background")
+    try:
+        offered = q.status()
+        # The older waiter takes the second slot to free up at 20 s. A new
+        # background request can use the reserved slot when it ages to normal.
+        assert 59 <= offered["estimated_background_wait_s"] <= 60
+        assert offered["estimated_interactive_wait_s"] == offered["estimated_wait_s"] == 0
+        assert offered["waiting"] == 1
+    finally:
+        held.release()
+        threads[0].join(5)
+    assert order == ["background"]
+
+
+def test_node_route_prices_the_wait_for_the_callers_urgency(srv, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "_max_concurrent", lambda name: 2)
+    held = srv._QUEUES.acquire("llm_serial", 2, service_s=40)
+    try:
+        with TestClient(srv.app) as client:
+            for urgency in ["background", "interactive", "normal"]:
+                response = client.post("/harmony/route", json={
+                    "model": "local", "harmony_max_wait_s": 10, "harmony_urgency": urgency})
+                assert response.status_code == 200, response.text
+                offer = next(r["queue_offer"] for r in response.json()["local"] if r["unit"] == "llm_serial")
+                assert offer["within_wait_budget"] is (urgency != "background")
+                assert offer["estimated_wait_s"] == (pytest.approx(40, abs=2) if urgency == "background" else 0)
+    finally:
+        held.release()
+
+
+def test_interactive_wait_excludes_queued_normal_work(srv):
+    q, order = UnitQueue("llm", 1), []
+    held = q.acquire(service_s=15)
+    threads = _line_up(q, order, "normal")
+    try:
+        queue = q.status()
+        view = {"hosts": {"h": {"nodes": [{"inventory": {"queue": queue}}]}}}
+        priced = srv._as_seen_by(view, "interactive")
+        quote = priced["hosts"]["h"]["nodes"][0]["inventory"]["queue"]
+        assert 13 <= quote["estimated_wait_s"] <= 15
+        assert 73 <= queue["estimated_wait_s"] <= 75
+        assert queue["estimated_background_wait_s"] == queue["estimated_wait_s"]
+    finally:
+        held.release()
+        threads[0].join(5)
+    assert order == ["normal"]
+
+
+def test_background_routing_sees_a_full_unit_where_others_see_room(srv):
+    view = {"hosts": {"h": {"nodes": [{"peer": "p", "inventory": {"units": {"u": {
+        "queue": {"in_flight": 2, "waiting": 0, "max_concurrent": 3}}}}}]}}}
+    from livestack_node.fleet_rank import _saturated
+    unit = lambda v: v["hosts"]["h"]["nodes"][0]["inventory"]["units"]["u"]
+    assert not _saturated(unit(srv._as_seen_by(view, "normal")))
+    assert _saturated(unit(srv._as_seen_by(view, "background")))
+    assert unit(view)["queue"]["max_concurrent"] == 3, "the shared view is not changed"
+
+
 class _Sleepy(BaseHTTPRequestHandler):
     delay = 0.25
     seen = []
+    first_gate = None
 
     def log_message(self, *a):
         pass
@@ -147,6 +428,8 @@ class _Sleepy(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         _Sleepy.seen.append(body)
+        if _Sleepy.first_gate is not None and len(_Sleepy.seen) == 1:
+            assert _Sleepy.first_gate.wait(6), "the test did not release request one"
         time.sleep(_Sleepy.delay)            # an engine at work
         out = json.dumps({"model": body.get("model"),
                           "choices": [{"message": {"content": "4"}}],
@@ -188,6 +471,9 @@ def srv(tmp_path_factory):
 @pytest.fixture()
 def upstream(srv, monkeypatch):
     _Sleepy.seen = []
+    # The application fixture is module-scoped, the measured samples belong
+    # to the engine lifetime we start for each scenario.
+    monkeypatch.setattr(srv, "_SERVICE_HISTORY", srv.ServiceHistory())
     httpd = HTTPServer(("127.0.0.1", 0), _Sleepy)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -202,21 +488,170 @@ def upstream(srv, monkeypatch):
     httpd.shutdown()
 
 
-def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
+def test_real_launch_capacity_and_the_queue_declaration_agree(srv, monkeypatch):
+    raw = {"name": "shared", "model": "model", "engine": "llamacpp",
+           "llamacpp_bin": "/example/llama-server", "gguf": "/example/weights",
+           "max_model_len": 131072, "extra_args": "--kv-unified --jinja",
+           "attributes": {"class": "llm", "max_concurrent": 5}, "short_slots": 2}
+
+    def load(**overrides):
+        monkeypatch.setattr(srv, "_UNITS_ENV", json.dumps([{**raw, **overrides}]))
+        return srv._unit_specs()[0]
+
+    spec = load()
+    argv = srv._engine_for(spec).argv(spec)
+    assert argv[argv.index("-np") + 1] == "5" and argv[argv.index("-c") + 1] == "131072"
+    assert spec["short_slots"] == 2 and "short_slots" not in spec["attributes"]
+    for overrides in [{"short_slots": 5}, {"short_slots": True}, {"short_slots": -1},
+                      {"attributes": {"max_concurrent": "5"}},
+                      {"extra_args": "--parallel=2"}, {"extra_args": "--kv-unified -np 2"}]:
+        with pytest.raises(ValueError, match="short_slots"):
+            load(**overrides)
+
+
+def test_bounded_admission_matches_the_worker_offer_under_load(srv, upstream, monkeypatch):
     from fastapi.testclient import TestClient
-    results = {}
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 5)
+    monkeypatch.setattr(srv, "_QUEUES", Queues(reserves={name: 2}))
+    held = [srv._QUEUES.acquire(name, 5, service_s=30) for _ in range(3)]
+    body = {"model": "local", "messages": [{"role": "user", "content": "check this result"}],
+            "max_tokens": 200, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
+            "harmony_max_wait_s": 0, "harmony_urgency": "background"}
+    try:
+        with TestClient(srv.app) as client:
+            for changes, expected in [({"max_tokens": 257}, 429), ({"stream": True}, 429), ({}, 200)]:
+                ask = {**body, **changes}
+                dry = client.post("/harmony/route", json=ask)
+                assert dry.status_code == 200, dry.text
+                offer = dry.json()["local"][0]["queue_offer"]
+                assert offer["within_wait_budget"] == (expected == 200)
+                assert offer["bounded_text"] == (expected == 200)
+                response = client.post("/v1/chat/completions", json=ask)
+                assert response.status_code == expected, response.text
+                srv.DEMAND.flush()
+                receipt = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+                assert receipt["bounded_text"] is offer["bounded_text"]
+                assert receipt["service_price"] == offer["service_price"]
+        assert len(_Sleepy.seen) == 1 and _Sleepy.seen[0]["max_tokens"] == 200
+        assert srv._QUEUES.status(name, 5)["in_flight"] == 3
+    finally:
+        for slot in held:
+            slot.release()
+
+
+def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatch):
+    """Actual proxy, local explanation, engine requests and persisted records."""
+    from fastapi.testclient import TestClient
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
+    srv.SPEED.observe(name, 4, 0)
+    monkeypatch.setattr(_Sleepy, "delay", 0.01)
+    body = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 200}
+
+    with TestClient(srv.app) as client:
+        def offer(request):
+            result = client.post("/harmony/route", json=request)
+            assert result.status_code == 200, result.text
+            return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
+
+        for _ in range(12):
+            response = client.post("/v1/chat/completions", json=body)
+            assert response.status_code == 200, response.text
+        corrected = offer(body)
+        assert 0 < corrected["request_service_s"] < 5
+        assert corrected["service_price"]["source"] == "short_duration"
+        assert corrected["service_price"]["samples"] == 12
+        assert corrected["service_price"]["decode_s"] == 50
+        # Reading the offer must not count as another observation.
+        assert offer(body)["service_price"] == corrected["service_price"]
+        assert offer(dict(body, max_tokens=201))["request_service_s"] == 50.25
+        assert offer(dict(body, stream=True))["request_service_s"] == 50
+
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        assert len(_Sleepy.seen) == 13
+        assert all(x["max_tokens"] == 200 and "service_price" not in x for x in _Sleepy.seen)
+        srv.DEMAND.flush()
+        row = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+        assert row["service_price"] == corrected["service_price"]
+        assert row["service_price"]["seconds"] == corrected["request_service_s"]
+        assert row["queue_ms"] is not None
+        held = srv._QUEUES.acquire(name, 1, service_s=1)
+        try:
+            refused = client.post("/v1/chat/completions", json=dict(body, harmony_max_wait_s=0))
+            assert refused.status_code == 429
+            assert len(_Sleepy.seen) == 13
+            assert offer(body)["service_price"]["samples"] == 13
+        finally:
+            held.release()
+
+
+def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    from service_history import ServiceHistory
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_SERVICE_HISTORY", ServiceHistory())
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
+    srv.SPEED.observe(name, 1000, 0)
+    monkeypatch.setattr(_Sleepy, "delay", 0.015)
+    body = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 1}
+    headers = {"x-harmony-origin": "classifier"}
+
+    with TestClient(srv.app) as client:
+        def offer(origin):
+            result = client.post("/harmony/route", json=body, headers=origin)
+            assert result.status_code == 200, result.text
+            return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
+
+        for _ in range(12):
+            result = client.post("/v1/chat/completions", json=body, headers=headers)
+            assert result.status_code == 200, result.text
+        price = offer(headers)["service_price"]
+        assert price["source"] == "classifier_duration" and price["samples"] == 12
+        assert price["decode_s"] == 0.001 and 0.015 <= price["seconds"] <= 5
+        assert offer(headers)["request_service_s"] == price["seconds"]
+        assert offer({})["service_price"]["samples"] == 0
+        assert offer({})["request_service_s"] == 0.001
+        result = client.post("/v1/chat/completions", json=body, headers=headers)
+        assert result.status_code == 200, result.text
+        assert len(_Sleepy.seen) == 13
+        assert all(x["max_tokens"] == 1 and "service_price" not in x for x in _Sleepy.seen)
+        srv.DEMAND.flush()
+        row = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])
+        assert row["service_price"] == price
+        assert offer(headers)["service_price"]["samples"] == 13
+
+
+def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    results, told = {}, []
+    gate = threading.Event()
+    monkeypatch.setattr(_Sleepy, "first_gate", gate)
 
     def call(i):
         client = TestClient(srv.app)
         r = client.post("/v1/chat/completions",
                         json={"model": "local", "messages": [{"role": "user", "content": "x"}]})
         results[i] = r.status_code
+        told.append(int(r.headers["x-arbiter-queue-wait-ms"]))
 
     ts = [threading.Thread(target=call, args=(i,)) for i in range(2)]
     for t in ts:
         t.start()
-    for t in ts:
-        t.join(10)
+    # Client startup can consume the entire simulated service time under
+    # load. Start that time only once a real second request is waiting.
+    try:
+        deadline = time.monotonic() + 5
+        while srv._UNITS["llm_serial"].extra_report()["queue"]["waiting"] != 1:
+            assert time.monotonic() < deadline, "did not observe a queued request"
+            time.sleep(0.01)
+    finally:
+        gate.set()
+        for t in ts:
+            t.join(10)
     assert results == {0: 200, 1: 200}
     assert len(_Sleepy.seen) == 2
     srv.DEMAND.flush()
@@ -225,6 +660,7 @@ def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream):
     # ONE of them waited behind the other (engine `max_concurrent=1`), and the
     # record says HOW LONG — a saturated unit is visible in its own demand log.
     assert max(waits) > 100
+    assert min(told) < 100 < max(told)                # and so does the answer
 
 
 def test_queue_depth_is_on_the_residence_report(srv, upstream):
@@ -281,3 +717,321 @@ def test_warm_routed_request_queues_on_resident_batch_slot(srv, upstream, monkey
     assert "harmony_max_wait_s" not in _Sleepy.seen[0]
     assert srv._QUEUES.status("llm_serial", 1)["in_flight"] == 0
     assert "queue" in srv._fleet_inventory()["units"]["llm_serial"]
+
+
+def _fleet_node(base, resident, queue=None, load_s=None):
+    llm = {"decode_tok_s": {"value": 50.0, "sample_count": 5, "measured_at": time.time(),
+                            "ttl_s": 86400.0, "model_revision": "measured:test"}}
+    if load_s is not None:
+        llm["load_s"] = {**llm["decode_tok_s"], "value": load_s}
+    unit = {"llm": llm, **({"queue": queue} if queue else {})}
+    return {"peer": f"{base}/livestack", "state": "fresh", "ready": resident, "kinds": ["llm"],
+            "detail": "resident" if resident else "no unit resident", "probe_ms": 2.0,
+            "units": [{"kind": "llm_serial", "resident": resident,
+                       "attributes": {"class": "llm", "params_b": 1}}],
+            "inventory": {"units": {"llm_serial": unit}}}
+
+
+def _priced_self(srv, monkeypatch):
+    """A real serving unit has a measured decode rate; without one it is unpriced
+    and the old warm-first rule keeps it (by design)."""
+    orig = srv._inventory_for
+    obs = {"value": 50.0, "sample_count": 5, "measured_at": time.time(), "ttl_s": 86400.0,
+           "model_revision": "measured:test"}
+    monkeypatch.setattr(srv, "_inventory_for",
+                        lambda n: {**orig(n), "llm": {**(orig(n).get("llm") or {}), "decode_tok_s": obs}})
+
+
+def test_a_full_resident_unit_asks_the_fleet_and_an_idle_copy_wins(srv, upstream, monkeypatch):
+    """2026-11-25: a resident unit counted as ready however full it was, so the
+    busy node never asked the fleet and every request queued behind it. Full now
+    means `saturated`: the request is ranked, and a cold copy that finishes
+    sooner (measured load included) is chosen. With a free slot nothing changes."""
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.test")
+    idle = "http://100.64.0.99:8188"
+    view = {"generated_at": time.time(), "hosts": {
+        "self": {"nodes": [_fleet_node(srv.SELF_BASE, True,
+                                       queue={"in_flight": 1, "waiting": 4, "max_concurrent": 1,
+                                              "estimated_wait_s": 60.0})]},
+        "idle": {"nodes": [_fleet_node(idle, False, load_s=4.0)]}}}
+    monkeypatch.setattr(srv, "_fleet_view", lambda url, *a, **k: view)
+    _priced_self(srv, monkeypatch)
+    body = {"model": "require:class=llm", "max_tokens": 1,
+            "messages": [{"role": "user", "content": "x"}]}
+
+    free = TestClient(srv.app).post("/harmony/route", json=body).json()
+    assert free["fleet"]["decision"] == "not routed"
+
+    held = srv._QUEUES.acquire("llm_serial", 1, service_s=60.0)
+    try:
+        full = TestClient(srv.app).post("/harmony/route", json=body).json()
+    finally:
+        held.release()
+    assert full["fleet"]["trigger"] == "saturated"
+    assert full["fleet"]["chosen"] == idle
+    assert full["fleet"]["expect"] == "cold"
+
+
+def test_the_node_ranks_itself_on_its_live_state_not_the_snapshot(srv, upstream, monkeypatch):
+    """2026-11-25: right after a restart the broker's row for node-g still said
+    nothing was resident while its slots were full, so no finish time could be
+    compared and the overflow went by distance. The node overlays its own row."""
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.test")
+    near, far = "http://100.64.0.98:8188", "http://100.64.0.99:8188"
+    slow = _fleet_node(near, False, load_s=40.0)
+    fast = _fleet_node(far, False, load_s=4.0)
+    fast["probe_ms"] = 250.0
+    stale_self = _fleet_node(srv.SELF_BASE, False)          # the snapshot: not resident
+    view = {"generated_at": time.time(), "hosts": {
+        "self": {"nodes": [stale_self]}, "near": {"nodes": [slow]}, "far": {"nodes": [fast]}}}
+    monkeypatch.setattr(srv, "_fleet_view", lambda url, *a, **k: view)
+    _priced_self(srv, monkeypatch)
+    body = {"model": "require:class=llm", "max_tokens": 1,
+            "messages": [{"role": "user", "content": "x"}]}
+    held = srv._QUEUES.acquire("llm_serial", 1, service_s=60.0)
+    waiting = []
+    t = threading.Thread(target=lambda: waiting.append(srv._QUEUES.acquire("llm_serial", 1, service_s=60.0)))
+    t.start()
+    try:
+        deadline = time.monotonic() + 2
+        while not srv._QUEUES.status("llm_serial", 1)["waiting"] and time.monotonic() < deadline:
+            time.sleep(0.001)
+        out = TestClient(srv.app).post("/harmony/route", json=body).json()
+    finally:
+        held.release()
+        t.join(5)
+        for w in waiting:
+            w.release()
+    assert out["fleet"]["trigger"] == "saturated"
+    # Priced: the 4 s load wins over the nearer 40 s one; by distance it would not.
+    assert out["fleet"]["chosen"] == far
+
+
+def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    seen = []
+    real = srv._QUEUES.acquire_async
+
+    async def spy(*a, **k):
+        seen.append(k.get("urgency"))
+        return await real(*a, **k)
+    monkeypatch.setattr(srv._QUEUES, "acquire_async", spy)
+    client = TestClient(srv.app)
+    ask = {"model": "local", "messages": [{"role": "user", "content": "x"}]}
+    assert client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "background"}).status_code == 200
+    assert client.post("/v1/chat/completions", json=ask).status_code == 200
+    assert seen == ["background", "normal"]
+    assert all("harmony_urgency" not in b for b in _Sleepy.seen)
+    bad = client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "asap"})
+    assert bad.status_code == 400 and "interactive" in bad.text
+
+    sent, hosts = [], []
+
+    async def classify(payload, invoke_chat, heads):
+        assert "harmony_urgency" not in payload
+        assert "harmony_max_wait_s" not in payload
+        if payload.get("two"):
+            await invoke_chat({"model": "local"})
+        return await invoke_chat({"model": "local"})
+
+    class Client:
+        async def post(self, url, json, headers):
+            sent.append(json)
+            return type("R", (), {"status_code": 200, "json": lambda self: {},
+                                  "headers": {"x-arbiter-queue-wait-ms": "40", **({"x-harmony-served-by": hosts.pop(0)} if hosts else {})}})()
+
+    async def shared():
+        return Client()
+    monkeypatch.setattr(srv, "simple_jev_classify", classify)
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    r = client.post("/v1/classifier", json={"harmony_urgency": "interactive"})
+    assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "40"
+    assert sent == [{"model": "local", "harmony_urgency": "interactive"}]
+    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 2.5})
+    assert r.status_code == 200
+    assert sent[-1] == {"model": "local", "harmony_max_wait_s": 2.5}
+    for invalid in (True, -1, "10", 3601, None):
+        r = client.post("/v1/classifier", json={"harmony_max_wait_s": invalid})
+        assert r.status_code == 400 and "harmony_max_wait_s" in r.text
+    assert len(sent) == 2
+    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
+    assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "80"
+    assert [row["harmony_max_wait_s"] for row in sent[-2:]] == [1.0, 0.96]
+    assert "x-harmony-served-by" not in r.headers
+    for given, told in ((["b", "a"], "a, b"), (["a", "a"], "a"), (["a"], None)):   # one unknown: no claim
+        hosts[:] = given
+        r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
+        assert r.headers.get("x-harmony-served-by") == told
+    assert all(row["harmony_urgency"] == "background" for row in sent[-2:])
+
+
+def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monkeypatch):
+    """A busy real chat route must refuse before running an expired ranking."""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class LocalNode:
+        async def post(self, url, **kwargs):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app)) as client:
+                return await client.post(url, **kwargs)
+
+    async def shared():
+        return LocalNode()
+
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    held = srv._QUEUES.acquire("llm_serial", 1)
+    watchdog = threading.Timer(2, held.release)
+    watchdog.start()
+    try:
+        response = TestClient(srv.app).post("/v1/classifier", json={
+            "model": "local", "harmony_urgency": "background", "harmony_max_wait_s": 0,
+            "state": {"turn": "Build completed"},
+            "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
+                                     "criteria": {"a": "inspect build", "b": "inspect logs"}}},
+        })
+        assert response.status_code == 429, response.text
+        assert response.json()["detail"]["error"] == "wait_budget_exceeded"
+        assert response.json()["detail"]["max_wait_s"] == 0
+        assert response.json()["detail"]["urgency"] == "background"
+        assert not _Sleepy.seen
+        assert srv._QUEUES.status("llm_serial", 1)["waiting"] == 0
+    finally:
+        watchdog.cancel()
+        held.release()
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ('{"detail":{"error":"queue_full","extra":"private"}}', {"error": "queue_full"}),
+    ('{"detail":{"error":"queue_deadline_exceeded"}}', {"error": "queue_deadline_exceeded"}),
+    ('{"detail":{"error":"account_quota","note":"queue_full"}}', "upstream rate limit"),
+    ('{"detail":"wait_budget_exceeded"}', "upstream rate limit"),
+    ("queue_deadline_exceeded", "upstream rate limit"),
+])
+def test_classifier_preserves_only_structured_queue_diagnoses(srv, monkeypatch, body, expected):
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class LocalNode:
+        async def post(self, url, **kwargs):
+            return httpx.Response(429, text=body, headers={"Retry-After": "7"})
+
+    async def shared():
+        return LocalNode()
+
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    with TestClient(srv.app) as client:
+        response = client.post("/v1/classifier", json={
+            "model": "local", "state": {"turn": "Build completed"},
+            "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
+                                     "criteria": {"a": "inspect build", "b": "inspect logs"}}},
+        })
+        assert response.status_code == 429 and response.headers["retry-after"] == "7"
+        assert response.json() == {"detail": expected}
+
+
+def _collapsed_self(srv, monkeypatch, rate=1.6):
+    orig = srv._inventory_for
+    obs = {"value": rate, "sample_count": 5, "measured_at": time.time(), "ttl_s": 86400.0,
+           "model_revision": "measured:test"}
+    monkeypatch.setattr(srv, "_inventory_for",
+                        lambda n: {**orig(n), "llm": {**(orig(n).get("llm") or {}), "decode_tok_s": obs}})
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.test")
+    monkeypatch.setattr(srv, "FLEET_REMEMBERED_POLL_S", 0.02)
+
+
+FAST = "http://100.64.0.99:8188"
+
+
+def _with_fast(srv, ready=True, free=None):
+    """This node beside a fast one; `free` bytes on its card (its unit needs 20 GB)."""
+    fast = _fleet_node(FAST, ready)
+    fast["probe_ms"] = 868.0
+    if free is not None:
+        fast["device_mem"] = {"free": free}
+        fast["units"][0]["footprint"] = {"vram_bytes": 20e9}
+    return {"generated_at": time.time(), "hosts": {
+        "self": {"nodes": [_fleet_node(srv.SELF_BASE, True)]}, "fast": {"nodes": [fast]}}}
+
+
+LONG = {"model": "require:class=llm", "max_tokens": 2500, "harmony_urgency": "background",
+        "messages": [{"role": "user", "content": "x"}]}
+
+
+def test_a_collapsed_unit_with_a_free_slot_sends_a_long_answer_to_the_fast_node(srv, upstream, monkeypatch):
+    """2026-12-23: 1.6 tok/s with a free slot counted as ready, so a 25-minute answer
+    stayed here beside a node doing 67 tok/s."""
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    monkeypatch.setattr(srv, "_fleet_view", lambda url, *a, **k: _with_fast(srv))
+    ask = lambda b: TestClient(srv.app).post("/harmony/route", json=b).json()["fleet"]
+    assert (ask(LONG)["trigger"], ask(LONG)["chosen"]) == ("slow", FAST)
+    assert ask({**LONG, "max_tokens": 4})["decision"] == "not routed"
+    _collapsed_self(srv, monkeypatch, rate=50.0)
+    assert ask(LONG)["decision"] == "not routed"
+
+
+def _sent_to_fast(srv, monkeypatch):
+    import httpx
+    sent = []
+
+    async def send_routed(*, first, body, **k):
+        sent.append((first[0], json.loads(body)))
+        return httpx.Response(200, headers={"content-type": "application/json"},
+                              stream=httpx.ByteStream(b'{"choices": [{"message": {"content": "4"}}]}'),
+                              request=httpx.Request("POST", first[0])), first[0]
+    monkeypatch.setattr(srv, "_send_routed", send_routed)
+    return sent
+
+
+def test_background_work_waits_for_a_fast_node_that_is_coming_back(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    sent, looks = _sent_to_fast(srv, monkeypatch), []
+
+    def view(url, *a, **k):
+        looks.append(1)
+        return _with_fast(srv, ready=len(looks) > 3, free=1e9 if len(looks) <= 3 else None)
+    monkeypatch.setattr(srv, "_fleet_view", view)
+    r = TestClient(srv.app).post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 20})
+    assert r.status_code == 200
+    assert [t for t, _ in sent] == [FAST] and not _Sleepy.seen
+    # The time spent waiting came out of the caller's allowance.
+    assert 19 < sent[0][1]["harmony_max_wait_s"] < 20
+
+
+def test_the_wait_for_a_fast_node_is_bounded_and_only_for_background_work(srv, upstream, monkeypatch):
+    from fastapi.testclient import TestClient
+    _collapsed_self(srv, monkeypatch)
+    sent, looks = _sent_to_fast(srv, monkeypatch), []
+
+    def view(url, *a, **k):
+        looks.append(1)
+        return _with_fast(srv, ready=False, free=1e9)
+    monkeypatch.setattr(srv, "_fleet_view", view)
+    client = TestClient(srv.app)
+    assert client.post("/v1/chat/completions", json={**LONG, "harmony_urgency": "normal"}).status_code == 200
+    assert len(looks) == 1 and len(_Sleepy.seen) == 1          # someone may be waiting: served at once
+    t0 = time.monotonic()
+    assert client.post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 1}).status_code == 200
+    assert 0.3 < time.monotonic() - t0 < 3                      # half the allowance, then what there is
+    assert len(_Sleepy.seen) == 2 and not sent
+
+
+def test_a_collapsed_unit_is_named_in_health(srv, upstream, monkeypatch, capsys):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    monkeypatch.setattr(srv, "_SLOW_SAID", {})
+    monkeypatch.setattr(srv.SPEED, "summary", lambda n: {"decode_tok_s": 1.6})
+    assert TestClient(srv.app).get("/health").json()["slow_units"] == {"llm_serial": 1.6}
+    srv._say_slow(), srv._say_slow()
+    assert capsys.readouterr().out.count("FAULT slow_unit") == 1
+    monkeypatch.setattr(srv.SPEED, "summary", lambda n: {"decode_tok_s": 60.0})
+    assert TestClient(srv.app).get("/health").json()["slow_units"] == {}

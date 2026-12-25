@@ -30,8 +30,8 @@ def free_cuda() -> None:
     """
     try:
         import torch
-        if not torch.cuda.is_available():
-            return
+        if not torch.cuda.is_initialized():
+            return    # holds nothing; synchronize() would create a context to free nothing
         torch.cuda.synchronize()
         try:
             torch._C._cuda_clearCublasWorkspaces()

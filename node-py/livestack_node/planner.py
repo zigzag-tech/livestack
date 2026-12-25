@@ -37,6 +37,7 @@ let a strictly-higher-priority request interrupt busy lower-priority work.
 from __future__ import annotations
 
 import enum
+import itertools
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Tuple, Union
 
@@ -72,6 +73,8 @@ def _magnitude(r: Res) -> float:
 # and together swap the host. Routing is a fixed set: every dimension not named
 # here is device-scoped (harmony-engine-units design §3).
 HOST_DIMS = frozenset({"ram_bytes"})
+# Decimal GB, matching host configuration. A declared load needs activation room.
+DEFAULT_DEVICE_RESERVE_BYTES = 2_000_000_000
 
 
 def _device_dims(r: Res) -> Dict[str, float]:
@@ -110,9 +113,18 @@ class Unit:
     # the model was missing rather than like it had been sent to the wrong
     # server. Placement has to be to somewhere the unit can actually run.
     servable_on: frozenset = field(default_factory=frozenset)
+    # The devices whose serving node MEASURED this unit (its own source is in
+    # `MEASURED_SOURCES`). `aggregate_units` folds two peers of one kind into one
+    # Unit whose `footprint_source` is a mix ("declared+strata-startup") and so in no
+    # `MEASURED_SOURCES`; this keeps where the measurement holds, so the reserve is
+    # waived on that card and still charged where only a declaration stands.
+    measured_on: frozenset = field(default_factory=frozenset)
     reload_cost: float = 1.0                        # ~seconds to load; tie-break weight
     selector: Mapping[str, str] = field(default_factory=dict)   # device labels required
     min_residency_s: float = 15.0                  # anti-thrash: no preempt this soon after load
+    # ...and none within this long of its last served request, whatever the priority
+    # (see `_protected`). 0 = only `min_residency_s` (the node default fills it in).
+    serve_grace_s: float = 0.0
     restore_debounce_s: float = 20.0               # anti-thrash: wait after pressure before restore
     # Peak-activation VRAM kept FREE on the device while this unit is resident, so
     # its runtime activation never OOMs. `footprint` is resident weights; a unit's
@@ -176,6 +188,28 @@ class Unit:
     # pin: an exclusive-device drain spares a unit inside its window when other
     # idle tenants free enough room, and still evicts it when they cannot.
     keep_warm_s: float = 0.0
+    # SPLITTABLE across up to this many devices of ONE host. A unit whose
+    # weights exceed any single card (FLUX.2-dev INT8 is ~36 GB) can still be
+    # GPU-resident by spreading its layers over several cards; the planner
+    # chooses the cards and each one's share, and the node starts the worker on
+    # exactly those cards. 1 = never split, the behaviour of every unit before.
+    # Choosing cards here, and not in a config file, is the point: a config that
+    # names cards (CUDA_VISIBLE_DEVICES, a gateway's device list) decides
+    # placement outside the planner, so the second card was never charged and
+    # never evictable (HARMONY.md, the 2026-11 FLUX incidents).
+    max_devices: int = 1
+    # The smallest share worth putting on one card (its largest unsplittable
+    # block plus a CUDA context and workspace). A card with less is not used.
+    per_device_min: Res = field(default_factory=dict)
+    # MEASURED device footprint per card layout (number of cards it is split over):
+    # what the unit held on 1, 2, ... cards. A split pays a margin on every card, so
+    # the same unit needs more VRAM in all on two cards than on one; planning every
+    # layout with one figure under-grants the split or over-reserves the single card.
+    # Empty = `footprint` for every layout (`_admission_need`).
+    footprint_by_cards: Mapping[int, Res] = field(default_factory=dict)
+    # The unit's `ram_bytes` is a measured RESIDENT peak (no swap): the host broker may
+    # then gate a load's commit on the host's available RAM (`HostBroker._commit`).
+    host_ram_measured: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +261,28 @@ class Placement:
     # anything else. `loaded_at` is when the load was DISPATCHED, which is what
     # makes anti-thrash protect an in-flight load like any other fresh one.
     loading: bool = False
+    # Has it served a request since this load, and when was it last seen busy
+    # (`_protected`)? Defaults keep a placement the planner made itself, or one a
+    # node reports without them, protected by `min_residency_s` alone.
+    served: bool = True
+    last_busy_at: float = 0.0
+    # A unit SPLIT across devices is one placement row per device, each naming
+    # the whole span (primary first) and charged only its own `share`. Empty
+    # span = a whole unit on one device, charged its footprint, as always.
+    span: Tuple[str, ...] = ()
+    share: Res = field(default_factory=dict)
+    # What a split load still ARRIVING may take on this card: its card's entry in
+    # `Load.budgets`, the grant a split worker sizes itself to. The broker's
+    # reservation ledger holds it until the unit is resident, when the charge
+    # becomes what the unit occupies (its share). A single-card load reserves its
+    # footprint, as before.
+    # A worker sizes itself to its grant, so charging only the footprint while it
+    # loads left the difference looking free (FLUX depth: granted 15.77 GB on a
+    # card where its share was 14.23 GB).
+    reserved: Res = field(default_factory=dict)
+    # Requests waiting for this unit at its node (its queue, plus in flight). A
+    # unit with work queued serves it before the card switches (`_protected`).
+    queued: int = 0
 
 
 @dataclass(frozen=True)
@@ -239,6 +295,9 @@ class Request:
     priority: Optional[int] = None              # default: the unit's priority
     selector: Mapping[str, str] = field(default_factory=dict)
     locality_host: Optional[str] = None         # where the input lives (placement pref)
+    # How long this request may still wait for room. A protected load stands
+    # aside for it only when the protection would outlast this (`_protected`).
+    wait_budget_s: Optional[float] = None
     # True when `owner` was ASSERTED by a caller a fronting engine trusts (the
     # engine's inbound `X-Harmony-Owner` header), False when the engine admits
     # under its own identity because the caller named nobody. Travels with the
@@ -293,6 +352,16 @@ class WorldState:
     # device_id -> active broker-owned lease state. Draining and other owners'
     # exclusive leases make the device unavailable to ordinary placement.
     device_leases: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    # device_id -> memory the broker's reservation ledger holds on the card for
+    # something the plan does not place: an eviction dispatched but not yet seen
+    # released, and a foreign tenant remembered while the card is unmeasured.
+    # Never free; the measured reading reconciles it (`_World.foreign`).
+    held: Mapping[str, Res] = field(default_factory=dict)
+    # kind -> seconds its last loads took, measured by the broker (dispatch to
+    # resident). What an eviction would cost the request it is made for: a
+    # request that cannot be served within its budget even after the eviction
+    # gains nothing from it (`_protected`). Absent = unknown, treated as 0.
+    load_s: Mapping[str, float] = field(default_factory=dict)
 
 
 # --- actions ----------------------------------------------------------------
@@ -315,6 +384,13 @@ class Load:
     # other tenants: llm_general asked 0.96 of a card with 21.2 of 23.6 GiB free
     # and vLLM refused to start (2026-10-19).
     budget: Dict[str, float] = field(default_factory=dict)
+    # A split unit (`Unit.max_devices` > 1): every device it spans, primary
+    # (= `device_id`) first, what it is charged on each, and what it may use on
+    # each. The node starts its worker on exactly these devices. Empty for a
+    # unit on one device.
+    devices: Tuple[str, ...] = ()
+    shares: Mapping[str, Res] = field(default_factory=dict)
+    budgets: Mapping[str, Res] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -326,6 +402,9 @@ class Evict:
     # 27B reload thrash of 2026-09-19 was diagnosed from journal timestamps
     # because the ledger could not say who needed the room; this is the fix.
     caused_by: str = ""
+    # Every device a split unit's eviction frees (primary first); empty for a
+    # unit on one device.
+    devices: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -363,6 +442,11 @@ class Grant:
     # reserve already subtracted from that figure. Empty for units with no
     # host-scoped footprint, whose records are byte-for-byte what they were.
     host_pool: Mapping[str, object] = field(default_factory=dict)
+    # A split unit's devices (primary = `device_id` first) and what it may use
+    # on each. Empty for a unit on one device.
+    devices: Tuple[str, ...] = ()
+    budgets: Mapping[str, Res] = field(default_factory=dict)
+    shares: Mapping[str, Res] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -402,6 +486,9 @@ class PlannerPolicy:
     aging_step: int = 5                 # ...by this many points (lower = more important)
     max_aging_boost: int = 80           # cap so aging can't invert HARD/UNPINNED tiers entirely
     allow_busy_preemption: bool = False # interrupt busy lower-priority work for a higher req?
+    # A load that has not served yet is protected at most this long (its requester
+    # may have gone away); see `_protected`.
+    unserved_protect_s: float = 600.0
     locality_penalty: float = 2.0       # cost added when placing off the data's host
     # Scales the expected cost of future thrash between same-class units sharing
     # a device (see `_contention_cost`). The cost itself comes from the
@@ -409,6 +496,13 @@ class PlannerPolicy:
     # recently seen for it — so this is a weight on a measured quantity, not a
     # fixed penalty standing in for one.
     contention_weight: float = 1.0
+    # Added per EXTRA device when a unit is split, so one card wins whenever one
+    # card fits: a split pays cross-card transfers on every step.
+    span_penalty: float = 1.0
+    # A unit with requests queued for it serves them before the card switches,
+    # for at most this long after it loaded: one swap per batch, not one per
+    # request (`_protected`).
+    batch_window_s: float = 300.0
 
 
 # --- the planner ------------------------------------------------------------
@@ -417,6 +511,10 @@ class _World:
 
     def __init__(self, w: WorldState):
         self.w = w
+        # The wait budget of the request being placed right now (`_protected`).
+        self.req_budget: Optional[float] = None
+        # When the request being placed began waiting (`_protected`).
+        self.req_since: Optional[float] = None
         self.devices = {d.id: d for d in w.devices}
         # device_id -> {kind: Placement}
         self.resident: Dict[str, Dict[str, Placement]] = {d.id: {} for d in w.devices}
@@ -431,17 +529,35 @@ class _World:
         for p in w.placements:
             if p.device_id in self._used_at_snapshot:
                 self._used_at_snapshot[p.device_id] = _add(
-                    self._used_at_snapshot[p.device_id],
-                    _device_dims(self._charged(w.units[p.kind], p.device_id)))
+                    self._used_at_snapshot[p.device_id], _device_dims(self.charge(p)))
         # Host-scoped claims at snapshot time, for the same delta arithmetic one
         # level up (a host's free RAM is one pool behind several cards).
         self._host_used_at_snapshot: Dict[str, Dict[str, float]] = {}
         for p in w.placements:
             hid = self.devices[p.device_id].host_id if p.device_id in self.devices else None
-            if hid is not None:
+            if hid is not None and self._holds_host_share(p):
                 self._host_used_at_snapshot[hid] = _add(
                     self._host_used_at_snapshot.get(hid, {}),
                     {k: v for k, v in w.units[p.kind].footprint.items() if k in HOST_DIMS})
+
+    def charge(self, p: Placement) -> Res:
+        """What placement ``p`` occupies on its device: its own `share` when it
+        is one card of a split unit (never the whole footprint, or a 36 GB unit
+        split over two cards would read as 36 GB on each and fill both), and
+        otherwise what `_charged` says."""
+        base = dict(p.share) if p.span else self._charged(self.w.units[p.kind], p.device_id)
+        if p.reserved:
+            # Arriving (dispatched this plan or in flight): held at its reservation,
+            # the grant it may grow to, until it is resident.
+            for k, v in _device_dims(p.reserved).items():
+                base[k] = max(base.get(k, 0.0), float(v))
+        return base
+
+    @staticmethod
+    def _holds_host_share(p: Placement) -> bool:
+        """Host RAM is one pool per machine: a split unit's `ram_bytes` are
+        counted on its primary row only."""
+        return not p.span or p.device_id == p.span[0]
 
     def _charged(self, unit: Unit, device_id: str) -> Res:
         """What ``unit`` occupies on ``device_id``.
@@ -454,6 +570,15 @@ class _World:
         """
         fp = dict(unit.footprint)
         if not unit.exclusive_device:
+            # A one-card resident is charged what a node MEASURED it holding on one card
+            # when there is a figure, the same number `_admission_need` admitted it on.
+            # Charged its declaration instead, a 0.46 GB OCR unit read as 3.22 GB the
+            # moment it was resident: xc-tower-ubuntu 2026-12-05, admitted beside the
+            # critic (flash_next) on 1.03 GB measured free, then step 0 found the card
+            # 1.07 GB over budget and shed the critic five seconds later.
+            by = (unit.footprint_by_cards or {}).get(1)
+            if by:
+                fp = {**_host_dims(fp), **_device_dims(by)}
             return fp
         out = dict(fp)
         for k, v in self.devices[device_id].capacity.items():
@@ -469,7 +594,7 @@ class _World:
         one pool per host rather than one per card)."""
         u: Dict[str, float] = {}
         for p in self.resident[device_id].values():
-            u = _add(u, _device_dims(self._charged(self.w.units[p.kind], device_id)))
+            u = _add(u, _device_dims(self.charge(p)))
         return u
 
     def host_used(self, host_id: str) -> Dict[str, float]:
@@ -479,6 +604,8 @@ class _World:
             if self._host_of(did) != host_id:
                 continue
             for p in per_kind.values():
+                if not self._holds_host_share(p):
+                    continue
                 u = _add(u, {k: v for k, v in self.w.units[p.kind].footprint.items()
                              if k in HOST_DIMS})
         return u
@@ -526,16 +653,30 @@ class _World:
         would evict it outright.
 
         So the reserve is waived when every unit in play (the residents, plus
-        the one being placed) has a measured footprint. One declared unit
-        brings it back, whole: the reserve protects that unit's unmodelled
-        activation, and it is not divisible by unit."""
+        the one being placed) has a measured footprint: an engine's own report
+        (`MEASURED_SOURCES`) or a figure a node measured for a card layout
+        (`footprint_by_cards`, the peak of real loads). A declared unit brings
+        it back, but never more than the declared footprints in play: their
+        unmodelled activation is taken as at most their weights again. On
+        xc-tower-ubuntu (2026-12-04) the whole 2 GB reserve, brought back by a
+        0.6 GB Real-ESRGAN unit, evicted a measured 21.9 GiB flash_next from a
+        card that had 1.44 GB measured free; the upscaler then held 0.36 GB."""
         d = self.devices[device_id]
         units = [self.w.units[k] for k in self.resident[device_id]]
         if for_unit is not None and for_unit.kind not in self.resident[device_id]:
             units.append(for_unit)
-        if units and all(u.footprint_source in MEASURED_SOURCES for u in units):
+        # A resident is measured for the layout it occupies (its span), the newcomer
+        # for one card (a split is planned against per-card budgets elsewhere).
+        declared = [u for u in units
+                    if not _measured(u, len(self.span_of(u.kind, device_id)) or 1, device_id)]
+        if units and not declared:
             return {}
-        return dict(d.reserved)
+        if not units:
+            return dict(d.reserved)
+        cap: Dict[str, float] = {}
+        for u in declared:
+            cap = _add(cap, _device_dims(u.footprint))
+        return {k: min(v, cap.get(k, 0.0)) for k, v in d.reserved.items()}
 
     def free(self, device_id: str, for_unit: Optional[Unit] = None) -> Dict[str, float]:
         """Free capacity on the device AND on its host pool. Pass `for_unit` when
@@ -562,24 +703,16 @@ class _World:
             # space a resident unit needs when it next runs (prevents runtime OOM, not
             # just load-time). Zero when no unit declares headroom => unchanged.
             hdrm = self._resident_headroom(device_id)
-            budget = _sub(_sub(_sub(d.capacity, reserved), self.used(device_id)), hdrm)
-            meas = self.w.measured_free.get(device_id) if self.w.measured_free else None
-            if meas:
-                # Reconcile model vs reality: keep the configured `reserved` headroom on top
-                # of the *measured* free bytes, then take the tighter of (policy budget,
-                # measured reality) per dimension. So neither a too-optimistic static model
-                # (external process / drift) nor exceeding our self-imposed budget can grant
-                # an allocation that would OOM. NOTE: this can go NEGATIVE when reality is
-                # worse than the model assumed — step 0 of plan() sheds to relieve that.
-                # Adjust the snapshot reading by what we've loaded/evicted so far this cycle:
-                # delta = used_now - used_at_snapshot (positive => we loaded => less real free).
-                delta = _sub(self.used(device_id), self._used_at_snapshot.get(device_id, {}))
-                adjusted = _sub(meas, delta)
-                avail = _sub(_sub(adjusted, reserved), hdrm)
-                out = dict(budget)
-                for k, v in avail.items():
-                    out[k] = min(budget.get(k, v), v)
-                budget = out
+            # THE LEDGER: capacity less the reserve, what placed units hold (an
+            # arriving load at its reservation), their activation headroom, what
+            # the broker's ledger holds outside the plan (an eviction not yet
+            # released), and the foreign tenant the measured reading reveals.
+            # Measured free never ADDS room; it only finds memory the ledger does
+            # not explain. This can go NEGATIVE when reality is worse than the
+            # ledger — step 0 of plan() sheds to relieve that.
+            budget = _sub(_sub(_sub(_sub(_sub(
+                d.capacity, reserved), self.used(device_id)), hdrm),
+                self.held(device_id)), self.foreign(device_id))
         # Host-scoped dimensions are shared by every device on the host, so they
         # are fitted against the host pool here and evictions return them there
         # (the victim's footprint is added back in `_victims_to_free`).
@@ -615,7 +748,26 @@ class _World:
         """Copies that exist or are arriving — see `is_present`. Counting only
         the ones that can serve makes a pin floor re-load an in-flight replica
         on every planning cycle until it finishes."""
-        return sum(1 for r in self.resident.values() if kind in r)
+        return sum(1 for r in self.resident.values()
+                   if kind in r and self._holds_host_share(r[kind]))
+
+    def span_of(self, kind: str, device_id: str) -> Tuple[str, ...]:
+        """The devices of the split copy of ``kind`` on ``device_id``, or ()."""
+        p = self.resident.get(device_id, {}).get(kind)
+        return p.span if p is not None else ()
+
+    def load_span(self, kind: str, devices: Tuple[str, ...], shares: Mapping[str, Res],
+                  budgets: Mapping[str, Res], reason: str, caused_by: str = "") -> None:
+        """Load a split unit: one row per device, each charged its share."""
+        for d in devices:
+            self.resident[d][kind] = Placement(kind=kind, device_id=d, loaded_at=self.w.now,
+                                               span=tuple(devices), share=dict(shares[d]),
+                                               reserved=_device_dims(budgets[d]))
+        self.actions.append(Load(kind=kind, device_id=devices[0], reason=reason,
+                                 caused_by=caused_by, budget=dict(budgets[devices[0]]),
+                                 devices=tuple(devices),
+                                 shares={d: dict(shares[d]) for d in devices},
+                                 budgets={d: dict(budgets[d]) for d in devices}))
 
     def load(self, kind: str, device_id: str, reason: str,
              caused_by: str = "") -> None:
@@ -626,6 +778,25 @@ class _World:
                                                     loaded_at=self.w.now)
         self.actions.append(Load(kind=kind, device_id=device_id, reason=reason,
                                  caused_by=caused_by, budget=budget))
+
+    def held(self, device_id: str) -> Dict[str, float]:
+        """What the broker's reservation ledger holds on the card outside the plan
+        (`WorldState.held`)."""
+        return dict((self.w.held or {}).get(device_id) or {})
+
+    def foreign(self, device_id: str) -> Dict[str, float]:
+        """Device memory MEASURED as held by nothing the ledger explains: capacity
+        less the measured free reading less what the snapshot's placements hold
+        and what the ledger holds outside them (the reading and the snapshot
+        describe the same moment, so this cycle's own loads and evictions do not
+        change it). Empty when unmeasured."""
+        meas = self.w.measured_free.get(device_id) if self.w.measured_free else None
+        if not meas:
+            return {}
+        cap = self.devices[device_id].capacity
+        held = _add(self._used_at_snapshot.get(device_id, {}), self.held(device_id))
+        return {k: max(0.0, cap[k] - v - held.get(k, 0.0))
+                for k, v in meas.items() if k in cap}
 
     def _launch_budget(self, kind: str, device_id: str) -> Dict[str, float]:
         unit = self.w.units.get(kind)
@@ -638,12 +809,17 @@ class _World:
 
     def evict(self, kind: str, device_id: str, reason: str,
               caused_by: str = "") -> None:
-        self.resident[device_id].pop(kind, None)
-        self.actions.append(Evict(kind=kind, device_id=device_id, reason=reason,
-                                  caused_by=caused_by))
+        # A split unit leaves every card at once: it is one process.
+        span = self.span_of(kind, device_id)
+        for d in span or (device_id,):
+            self.resident.get(d, {}).pop(kind, None)
+        self.actions.append(Evict(kind=kind, device_id=span[0] if span else device_id,
+                                  reason=reason, caused_by=caused_by, devices=span))
 
     def grant(self, req: Request, device_id: str, reason: str = "",
-              budget: Optional[Res] = None) -> None:
+              budget: Optional[Res] = None, devices: Tuple[str, ...] = (),
+              budgets: Optional[Mapping[str, Res]] = None,
+              shares: Optional[Mapping[str, Res]] = None) -> None:
         unit = self.w.units.get(req.kind)
         if budget is None:
             budget = self.free(device_id)
@@ -658,7 +834,10 @@ class _World:
                                   budget=dict(budget or {}),
                                   host_pool=self._host_pool_record(device_id, unit),
                                   owner=req.owner,
-                                  owner_asserted=req.owner_asserted))
+                                  owner_asserted=req.owner_asserted,
+                                  devices=tuple(devices),
+                                  budgets={d: dict(b) for d, b in (budgets or {}).items()},
+                                  shares={d: dict(b) for d, b in (shares or {}).items()}))
 
     def _host_pool_record(self, device_id: str, unit: "Optional[Unit]") -> Dict[str, object]:
         """`{need, free, reserve}` of the host pool behind a placement, for the
@@ -700,17 +879,29 @@ def _unit_satisfies(u: Unit, requires: Mapping[str, object]) -> bool:
 # where a Qwen text-to-image was meant.
 # `inpaint`: an image unit that repaints a masked area of a supplied image; only demand that sends an image and a mask
 # (the contract derives `inpaint` from them) is inpainting work.
+# `upscale`: a fidelity upscaler (Real-ESRGAN) that enlarges a supplied image; only demand that sends an init image
+# and a scale (the contract derives `upscale` from them) is upscale work. Generic `class=imagegen` generation demand
+# would otherwise be able to land on a unit that cannot generate at all.
 # A unit may hold several specialist capabilities (FLUX.2 Fun Union does depth guidance and inpainting with one
 # controller): demand naming ANY of them may use it, demand naming none may not.
-_SPECIALIST_ONLY_ATTRS = ("ocr", "depth_guide", "inpaint")
+# `trial`: a unit under evaluation (a new model) answers only demand that names it,
+# so being resident never makes it the answer to production callers.
+_SPECIALIST_ONLY_ATTRS = ("ocr", "depth_guide", "inpaint", "upscale", "trial")
 
 
 def _specialist_only(u: Unit, requires: Mapping[str, object]) -> bool:
     """Unit declares specialist capabilities and the requirement names none of them."""
     def declared(val) -> bool:
         return val is True or (isinstance(val, str) and val.strip().lower() in ("true", "1", "yes"))
-    held = [attr for attr in _SPECIALIST_ONLY_ATTRS if declared((u.attributes or {}).get(attr))]
-    return bool(held) and not any(attr in requires for attr in held)
+    attrs = u.attributes or {}
+    held = [attr for attr in _SPECIALIST_ONLY_ATTRS if declared(attrs.get(attr))]
+    if not held or any(attr in requires for attr in held):
+        return False
+    # An image specialist that also paints from a prompt alone (`unguided`, e.g. FLUX.2 Fun Union) serves a
+    # request that pins its exact model: that is a choice of this model, not generic image demand matching it
+    # on `class` or `params_b`.
+    return not (declared(attrs.get("unguided")) and set(held) <= {"depth_guide", "inpaint"}
+                and "model" in requires and requires.get("model") == attrs.get("model"))
 
 
 def candidate_kinds(world: WorldState, req: Request) -> List[str]:
@@ -772,13 +963,28 @@ def _can_serve(unit: Unit, d: Device) -> bool:
 MEASURED_SOURCES = frozenset({"vllm-startup", "strata-startup", "allocator"})
 
 
-def _admission_need(unit: Unit) -> Res:
+def _measured(unit: Unit, cards: int = 1, device_id: Optional[str] = None) -> bool:
+    """Is the unit's figure for this layout measured, activation included? An engine's
+    own report, a node's measured figure for ``cards`` cards (`footprint_by_cards`), or,
+    on ``device_id``, the report of the node serving it there (`Unit.measured_on`)."""
+    return (unit.footprint_source in MEASURED_SOURCES
+            or bool((unit.footprint_by_cards or {}).get(cards))
+            or (device_id is not None and device_id in unit.measured_on))
+
+
+def _admission_need(unit: Unit, cards: Optional[int] = None) -> Res:
     """VRAM a device must have free to safely ADMIT/place a new load of ``unit``:
     resident weights (``footprint``) plus its transient peak-activation
     ``activation_headroom``. Only the admission/preemption fit checks use this;
     steady-state residence accounting (``_World.used``) still charges ``footprint``
     alone, so headroom prevents an OOM grant without permanently inflating the
-    resident memory model. Default (no headroom) => ``footprint`` unchanged."""
+    resident memory model. Default (no headroom) => ``footprint`` unchanged.
+
+    ``cards``: the layout being planned; a figure measured for it replaces the
+    footprint's device dimensions (`Unit.footprint_by_cards`)."""
+    by = (unit.footprint_by_cards or {}).get(cards) if cards else None
+    if by:
+        return {**_host_dims(unit.footprint), **_device_dims(by)}
     if unit.admission_footprint:
         return unit.admission_footprint         # measured: activation already inside
     if not unit.activation_headroom:
@@ -820,6 +1026,153 @@ def _yields_at_equal_priority(_world: _World, p: Placement, u: Unit,
     return True
 
 
+def _protection(world: "_World", p: Placement, u: Unit,
+                pol: "Optional[PlannerPolicy]" = None, requester_kind: str = "") -> Optional[str]:
+    """Why resident ``p`` is shielded from eviction right now, whatever the priority,
+    or None. The reason names what holds it (a deferral says it to the caller).
+
+    The cost of an eviction is the work it throws away plus the reload, weighed
+    against the deadline (wait budget) of the request it is made for. In seconds:
+
+    * Work in progress is never thrown away for an impatient request: a load still
+      ARRIVING (only `unserved_protect_s` ends it), and a unit with requests QUEUED
+      for it, which serves them before the card switches, for at most
+      `batch_window_s` after it loaded (one swap per batch, not one per request).
+    * Otherwise a load is protected for its `min_residency_s`; until it has SERVED
+      (at most `unserved_protect_s`); and for `serve_grace_s` after it was last busy.
+    * An idle unit stays at least as long as its measured reload takes
+      (`WorldState.load_s`) after it was last busy: evicting it sooner risks paying a
+      reload for a pause shorter than one.
+    * The request may still evict a unit that protection alone shields when it
+      cannot wait that out (`world.req_budget`), but only if the eviction gets it
+      served in time (its own load fits its budget) and costs no more than the
+      request is willing to wait (a unit still in demand costs its reload).
+
+    xc-tower-ubuntu 2026-12-02: flash_next evicted 2 s after a 57 s load, before
+    serving (05:16:05); FLUX depth loads evicted 4, 7 and 9.5 min in by flash_next
+    requests with under 60 s of budget left, each then waiting ~60 s for
+    flash_next's own load (08:11:23, 08:43:30, 09:10:04)."""
+    now = world.w.now
+    pol = pol or PlannerPolicy()
+    load_s = world.w.load_s or {}
+    reload_s = float(load_s.get(p.kind, 0.0))
+    age = now - p.loaded_at
+    floor_until = p.loaded_at + u.min_residency_s
+    until, held_by = floor_until, "floor"
+    if p.last_busy_at > 0:
+        # Kept idle at least as long as reloading it takes (ski rental: evicting
+        # sooner risks paying the reload for a pause shorter than it).
+        idle_until = p.last_busy_at + max(u.serve_grace_s, reload_s)
+        if idle_until > until:
+            until, held_by = idle_until, "idle"
+    # What a waiting request is weighed against: an unserved load is about to serve
+    # (its requester is waiting for it), and then has its grace; `unserved_protect_s`
+    # only caps how long that expectation is believed.
+    expected = until
+    if not p.served and now < p.loaded_at + pol.unserved_protect_s:
+        until, held_by = p.loaded_at + pol.unserved_protect_s, "unserved"
+        expected = max(expected, now + u.serve_grace_s)
+    queued = p.queued + sum(1 for r in world.w.requests if r.kind == p.kind)
+    batch = queued > 0 and now < p.loaded_at + pol.batch_window_s
+    if batch:
+        until = max(until, p.loaded_at + pol.batch_window_s)
+    arriving = p.loading and not p.served
+    # Renewable protection (serve grace, reload time, a queue that keeps refilling)
+    # ends one batch window after the request that wants the card began waiting: a
+    # unit served every 20 s otherwise kept a two-card painting waiting forever
+    # (flash_next critic calls vs FLUX depth, 2026-12-02 10:32). Its floor and an
+    # arriving load are not renewable and still hold.
+    #
+    # ...and sooner when reloading it is cheaper than that: once the request has waited
+    # as long as the unit takes to reload (or its serve grace, if longer), keeping it
+    # costs the waiter more than evicting costs the stream (ski rental, from the waiter's
+    # side). xc-tower-ubuntu 2026-12-04: drama3 was refused "flash_next served 1s ago and is
+    # kept 60s" by a router stream that never paused; flash_next reloads in ~50 s.
+    since = getattr(world, "req_since", None)
+    if since is not None and not arriving:
+        patience = min(pol.batch_window_s, max(reload_s, u.serve_grace_s)) if (
+            reload_s or u.serve_grace_s) else pol.batch_window_s
+        cap = max(since + patience, floor_until)
+        if now >= cap:
+            return None
+        if cap < until:
+            until = cap
+            if cap == floor_until:
+                held_by = "floor"
+        batch = batch and now < cap
+    if until - now <= 0:
+        return None
+    # Say what holds it: the caller's next move depends on it (wait for a load to
+    # finish, for a batch to drain, or for a floor of a few seconds).
+    if arriving:
+        return (f"{p.kind} is still loading ({age:.0f}s since it was dispatched); a load "
+                f"in progress is kept until it serves (at most {pol.unserved_protect_s:.0f}s)")
+    if batch:
+        return (f"{p.kind} has {queued} request(s) queued and serves that batch before the "
+                f"card switches ({until - now:.0f}s left of batch_window_s)")
+    why = {
+        "floor": (f"residency floor: {p.kind} loaded {age:.0f}s ago is protected for "
+                  f"{u.min_residency_s:.0f}s (min_residency_s)"),
+        "idle": (f"{p.kind} served {now - p.last_busy_at:.0f}s ago and is kept "
+                 f"{max(u.serve_grace_s, reload_s):.0f}s after its last use (serve grace, "
+                 f"or its measured {reload_s:.0f}s reload)"),
+        "unserved": (f"{p.kind} loaded {age:.0f}s ago and has not served yet; kept until it "
+                     f"serves (at most {pol.unserved_protect_s:.0f}s)"),
+    }[held_by]
+    budget = getattr(world, "req_budget", None)
+    # The wait is until it serves, but never past the end of its protection: at
+    # 08:11:23 a load 26 s from its unserved cap was weighed as a 60 s wait
+    # against a 59.7 s budget, and evicted.
+    if not budget or min(expected, until) - now <= budget:
+        return why
+    # The request cannot wait it out. Evict only if that serves it in time, and
+    # throws away no more than the request is worth waiting: a unit still in
+    # demand costs its next caller its reload.
+    own = float(load_s.get(requester_kind, 0.0))
+    if own > budget:
+        return (f"{why}; evicting it would not serve the request in time (its own load "
+                f"takes {own:.0f}s, its budget is {budget:.0f}s)")
+    in_demand = float((world.w.demand or {}).get(p.kind, 0.0)) >= 0.5
+    if in_demand and reload_s > budget:
+        return (f"{why}; {p.kind} is still in demand and its {reload_s:.0f}s reload costs "
+                f"more than the request's {budget:.0f}s budget")
+    return None
+
+
+def _protected(world: "_World", p: Placement, u: Unit,
+               pol: "Optional[PlannerPolicy]" = None, requester_kind: str = "") -> bool:
+    """Is resident ``p`` shielded from eviction right now (see `_protection`)?"""
+    return _protection(world, p, u, pol, requester_kind) is not None
+
+
+def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerPolicy,
+               requester_kind: str = "") -> List[Placement]:
+    """Residents of ``device_id`` a request at ``requester_prio`` may evict,
+    best victims first: idle, least important, biggest help, cheapest to reload."""
+    units = world.w.units
+    cands: List[Placement] = []
+    for p in world.resident[device_id].values():
+        u = units[p.kind]
+        if p.kind == requester_kind:
+            continue                            # never evict yourself to make room for yourself
+        if u.residency == Residency.HARD_PIN:
+            continue
+        if u.priority < requester_prio:         # more important: never a victim
+            continue
+        if u.priority == requester_prio and not _yields_at_equal_priority(
+                world, p, u, requester_kind):
+            continue                            # equal importance and still wanted
+        if _protected(world, p, u, pol, requester_kind):          # anti-thrash
+            continue
+        if p.busy and not pol.allow_busy_preemption:
+            continue
+        cands.append(p)
+    cands.sort(key=lambda p: (p.busy, -units[p.kind].priority,
+                              -_magnitude(units[p.kind].footprint),
+                              units[p.kind].reload_cost))
+    return cands
+
+
 def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: int,
                      pol: PlannerPolicy, requester_kind: str = "",
                      unit: Optional[Unit] = None) -> Optional[List[Placement]]:
@@ -829,33 +1182,46 @@ def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: i
     min-residency, and (by default) idle. Returns None if even evicting all
     evictables would not fit."""
     units = world.w.units
-    cands: List[Placement] = []
-    for p in world.resident[device_id].values():
-        u = units[p.kind]
-        if u.residency == Residency.HARD_PIN:
-            continue
-        if u.priority < requester_prio:         # more important: never a victim
-            continue
-        if u.priority == requester_prio and not _yields_at_equal_priority(
-                world, p, u, requester_kind):
-            continue                            # equal importance and still wanted
-        if (world.w.now - p.loaded_at) < u.min_residency_s:   # anti-thrash
-            continue
-        if p.busy and not pol.allow_busy_preemption:
-            continue
-        cands.append(p)
-    # Prefer: idle first, least-important (highest priority int) first, biggest help,
-    # cheapest to reload later.
-    cands.sort(key=lambda p: (p.busy, -units[p.kind].priority,
-                              -_magnitude(units[p.kind].footprint),
-                              units[p.kind].reload_cost))
+    cands = _evictable(world, device_id, requester_prio, pol, requester_kind)
     chosen: List[Placement] = []
     freed = dict(world.free(device_id, unit))
     if _fits(need, freed):
         return []
     for p in cands:
         chosen.append(p)
-        freed = _add(freed, world._charged(units[p.kind], device_id))
+        freed = _add(freed, world.charge(p))
+        if _fits(need, freed):
+            return chosen
+    return None
+
+
+def _victims_with_a_move(world: _World, device_id: str, need: Res, requester_prio: int,
+                         pol: PlannerPolicy, requester_kind: str = "",
+                         unit: Optional[Unit] = None) -> Optional[List[Placement]]:
+    """``_victims_to_free`` when only a unit MORE important than the request is in the
+    way, and that unit can step aside: idle, unprotected, and another card has free
+    room for it. Priority shields a unit from being dropped, not from being moved: it
+    keeps serving from the other card. (Dictation idle on the 24 GB card, the 8 GB
+    card empty, and a 20 GB model refused, 2026-12-20.)
+
+    One such unit at most, returned FIRST: `plan` relocates victims in this order, so
+    the card it was promised is still free when its turn comes."""
+    units = world.w.units
+    others = _evictable(world, device_id, requester_prio, pol, requester_kind)
+    movable = [p for p in world.resident[device_id].values()
+               if p.kind != requester_kind and p not in others
+               and units[p.kind].residency != Residency.HARD_PIN
+               and not p.busy and p.leases <= 0
+               and not p.span and units[p.kind].max_devices <= 1
+               and not _protected(world, p, units[p.kind], pol, requester_kind)
+               and _relocation_for(world, p, device_id, pol) is not None]
+    for mover in sorted(movable, key=lambda p: units[p.kind].reload_cost):
+        chosen, freed = [mover], _add(dict(world.free(device_id, unit)), world.charge(mover))
+        for p in others:
+            if _fits(need, freed):
+                break
+            chosen.append(p)
+            freed = _add(freed, world.charge(p))
         if _fits(need, freed):
             return chosen
     return None
@@ -864,8 +1230,8 @@ def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: i
 def _residency_floor_blocker(world: _World, device_id: str, need: Res,
                              requester_prio: int, pol: PlannerPolicy,
                              requester_kind: str = "",
-                             unit: Optional[Unit] = None) -> Optional[tuple]:
-    """`(kind, min_residency_s, age_s)` of a load whose residency floor is what
+                             unit: Optional[Unit] = None) -> Optional[str]:
+    """Why (`_protection`) a load whose protection is what
     stands between ``need`` and this device — or None when the floor is not the
     blocker.
 
@@ -892,23 +1258,49 @@ def _residency_floor_blocker(world: _World, device_id: str, need: Res,
             continue
         if p.busy and not pol.allow_busy_preemption:
             continue
-        (young if (world.w.now - p.loaded_at) < u.min_residency_s
-         else evictable).append(p)
+        (young if _protected(world, p, u, pol, requester_kind) else evictable).append(p)
     freed = dict(world.free(device_id, unit))
     if _fits(need, freed):
         return None                             # it fits as-is; no blocker
     for p in evictable:
-        freed = _add(freed, world._charged(units[p.kind], device_id))
+        freed = _add(freed, world.charge(p))
     if _fits(need, freed):
         return None                             # the room exists without the young
     for p in young:
-        freed = _add(freed, world._charged(units[p.kind], device_id))
+        freed = _add(freed, world.charge(p))
     if not _fits(need, freed):
         return None                             # even everything would not fit
-    # Only the floor stands between: name the largest protected load.
+    # Only protection stands between: say what holds the largest protected load.
     p = max(young, key=lambda p: _magnitude(units[p.kind].footprint))
-    return (p.kind, units[p.kind].min_residency_s,
-            world.w.now - p.loaded_at)
+    return _protection(world, p, units[p.kind], pol, requester_kind)
+
+
+ARRIVAL_WINDOW_S = 300.0
+
+
+def _pressure_active(world: _World, arrival: Placement) -> bool:
+    """One split process leaves all its cards together. Require idle evidence on each."""
+    for device in arrival.span or (arrival.device_id,):
+        placement = world.resident.get(device, {}).get(arrival.kind)
+        if placement is None or placement.busy or placement.leases > 0 or placement.loading:
+            return True
+    return False
+
+
+def _recent_arrival(world: _World, device_id: str, now: float, pol: PlannerPolicy) -> Optional[Placement]:
+    """The resident unit that arrived last on ``device_id``, if it arrived within
+    ARRIVAL_WINDOW_S and other units were there before it: the load that pushed the card
+    over budget. None when the card holds one unit or nothing arrived lately."""
+    here = [p for p in world.resident[device_id].values()
+            if world.w.units[p.kind].residency != Residency.HARD_PIN]
+    if len(world.resident[device_id]) < 2 or not here:
+        return None
+    last = max(here, key=lambda p: p.loaded_at)
+    others = [p for p in world.resident[device_id].values() if p.kind != last.kind]
+    if now - last.loaded_at > ARRIVAL_WINDOW_S or not others or \
+            all(o.loaded_at >= last.loaded_at for o in others):
+        return None
+    return last
 
 
 def _shed_victim(world: _World, device_id: str, pol: PlannerPolicy,
@@ -932,7 +1324,7 @@ def _shed_victim(world: _World, device_id: str, pol: PlannerPolicy,
             continue
         if wanted and p.kind in wanted:
             continue
-        if (world.w.now - p.loaded_at) < u.min_residency_s:
+        if _protected(world, p, u, pol):
             continue
         if p.busy and not pol.allow_busy_preemption:
             continue
@@ -970,7 +1362,7 @@ def _exclusive_victims(world: _World, device_id: str, unit: Unit,
             pinned.append(p)
         elif p.busy and not pol.allow_busy_preemption:
             busy.append(p)
-        elif (world.w.now - p.loaded_at) < u.min_residency_s:
+        elif _protected(world, p, u, pol, unit.kind):
             young.append(p)
         else:
             victims.append(p)
@@ -984,9 +1376,8 @@ def _exclusive_victims(world: _World, device_id: str, unit: Unit,
                       f"{p.kind} is busy there (idle-only preemption); the admission waits")
     if young:
         p = max(young, key=lambda p: _magnitude(units[p.kind].footprint))
-        return None, (f"residency floor: {p.kind} loaded {world.w.now - p.loaded_at:.0f}s ago "
-                      f"is protected for {units[p.kind].min_residency_s:.0f}s "
-                      f"(min_residency_s); the room exists behind the floor")
+        return None, (f"{_protection(world, p, units[p.kind], pol, unit.kind)}; "
+                      f"the room exists behind it")
     return victims, ""
 
 
@@ -1053,7 +1444,7 @@ def _device_fit_reason(world: "_World", unit: Unit, pol: PlannerPolicy,
         if victims is None:
             for p in world.resident[d.id].values():
                 if p.kind != kind:
-                    recoverable = _add(recoverable, world._charged(world.w.units[p.kind], d.id))
+                    recoverable = _add(recoverable, world.charge(p))
         short = {k: need[k] - (free.get(k, 0.0) + recoverable.get(k, 0.0))
                  for k in need if need[k] > free.get(k, 0.0) + recoverable.get(k, 0.0) + _EPS}
         meas = (world.w.measured_free or {}).get(d.id, {})
@@ -1080,6 +1471,11 @@ class _Option:
     # for something that needs a whole card. First-fit leaves exactly the
     # fragmentation this avoids — two half-used cards and nowhere to put a 27B.
     slack: float = 0.0
+    # A split placement (`_best_span_placement`): its devices, primary first,
+    # the share charged on each and the budget handed over for each.
+    devices: Tuple[str, ...] = ()
+    shares: Dict[str, Res] = field(default_factory=dict)
+    budgets: Dict[str, Res] = field(default_factory=dict)
 
 
 def _contention_cost(world: _World, device_id: str, unit: Unit,
@@ -1149,12 +1545,14 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             if best is None or opt.cost < best.cost:
                 best = opt
             continue
+        if world.span_of(req.kind, d.id):
+            continue    # one card of a split copy is not a copy; `_best_span_placement`
         loc_pen = 0.0 if (req.locality_host is None or req.locality_host == d.host_id) \
             else pol.locality_penalty
         # warm: a resident copy serves another lease for free
         if world.is_resident(req.kind, d.id):
             opt = _Option(d.id, 0.0 + loc_pen, [], needs_load=False,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         elif world.is_loading(req.kind, d.id):
             # A copy is already arriving here. Waiting for it needs no second
             # load and no second card, so it must cost LESS than loading again
@@ -1165,7 +1563,7 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             # above): half a reload is the expected wait, having arrived at a
             # uniformly random point during it.
             opt = _Option(d.id, unit.reload_cost / 2.0 + loc_pen, [], needs_load=False,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         elif unit.exclusive_device:
             # WHOLE-DEVICE CLAIM: every other tenant must be able to leave
             # (evictability is the admission question, not size), and the unit
@@ -1180,11 +1578,17 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             # capacity - reserve - headroom — the latter could never admit a
             # 22 GiB claim on a 24 GB card (measured 2026-10-02: "the planner
             # could not place it on any device", exactly this arithmetic).
-            freed = dict(d.capacity)
+            # Less what the device MEASURED as held by nothing the planner places
+            # (another process, a worker still loading after its in-flight record
+            # lapsed): evicting tenants cannot return those bytes. Without this,
+            # flash_next (22 GiB, exclusive) was started into 6.2 GiB free while
+            # FLUX held the rest, and Strata died at cublasCreate
+            # (xc-tower-ubuntu, 2026-12-02).
+            freed = _sub(_sub(dict(d.capacity), world.foreign(d.id)), world.held(d.id))
             freed.update(world.host_free(d.host_id))
             for v in victims:
                 freed = _add(freed, _host_dims(world.w.units[v.kind].footprint))
-            if not _fits(_admission_need(unit), freed):
+            if not _fits(_admission_need(unit, 1), freed):
                 continue
             preempt_cost = sum(world.w.units[v.kind].reload_cost *
                                (1.0 + max(0.0, float(world.w.demand.get(v.kind, 0.0))))
@@ -1193,14 +1597,17 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             opt = _Option(d.id, unit.reload_cost + loc_pen + preempt_cost + busy_pen
                           + _contention_cost(world, d.id, unit, pol),
                           victims, needs_load=True,
-                          slack=_magnitude(_sub(freed, _admission_need(unit))))
-        elif _fits(_admission_need(unit), world.free(d.id, unit)):
+                          slack=_magnitude(_sub(freed, _admission_need(unit, 1))))
+        elif _fits(_admission_need(unit, 1), world.free(d.id, unit)):
             opt = _Option(d.id, unit.reload_cost + loc_pen
                           + _contention_cost(world, d.id, unit, pol), [], needs_load=True,
-                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit))))
+                          slack=_magnitude(_sub(world.free(d.id, unit), _admission_need(unit, 1))))
         else:
-            victims = _victims_to_free(world, d.id, _admission_need(unit), eff_prio, pol,
+            victims = _victims_to_free(world, d.id, _admission_need(unit, 1), eff_prio, pol,
                                        req.kind, unit=unit)
+            if victims is None:
+                victims = _victims_with_a_move(world, d.id, _admission_need(unit, 1), eff_prio,
+                                               pol, req.kind, unit=unit)
             if victims is None:
                 continue
             preempt_cost = sum(world.w.units[v.kind].reload_cost *
@@ -1209,13 +1616,134 @@ def _best_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
             busy_pen = sum(50.0 for v in victims if v.busy)   # discourage interrupting work
             freed = world.free(d.id, unit)
             for v in victims:
-                freed = _add(freed, world._charged(world.w.units[v.kind], d.id))
+                freed = _add(freed, world.charge(v))
             opt = _Option(d.id, unit.reload_cost + loc_pen + preempt_cost + busy_pen
                           + _contention_cost(world, d.id, unit, pol),
                           victims, needs_load=True,
-                          slack=_magnitude(_sub(freed, _admission_need(unit))))
+                          slack=_magnitude(_sub(freed, _admission_need(unit, 1))))
         if best is None or (opt.cost, opt.slack) < (best.cost, best.slack):
             best = opt
+    return best
+
+
+def _split_shares(need: Res, avail: Mapping[str, Res], minimum: Res) -> Optional[Dict[str, Res]]:
+    """Each device's share of ``need``, or None when the devices cannot hold it.
+
+    Every device gets at least ``minimum`` (a card holding less is not worth
+    using) and the rest goes to the device with the most room first, so the
+    slack collects on as few cards as possible."""
+    order = sorted(avail, key=lambda d: -_magnitude(_device_dims(avail[d])))
+    shares: Dict[str, Dict[str, float]] = {d: {} for d in order}
+    for k, total in _device_dims(need).items():
+        floor = float(minimum.get(k, 0.0))
+        if any(avail[d].get(k, 0.0) + _EPS < floor for d in order):
+            return None
+        left = total - floor * len(order)
+        for d in order:
+            extra = max(0.0, min(avail[d].get(k, 0.0) - floor, left))
+            shares[d][k] = floor + extra
+            left -= extra
+        if left > _EPS:
+            return None
+    return shares
+
+
+def _best_span_placement(world: _World, req: Request, unit: Unit, pol: PlannerPolicy,
+                         eff_prio: int) -> Optional[_Option]:
+    """Cheapest set of 2..`max_devices` devices of ONE host that together hold
+    ``unit``. Same cost function as `_best_placement`: a split copy already
+    resident costs 0, one arriving half a reload, a new one a reload plus every
+    eviction it needs, plus `span_penalty` per extra card."""
+    if unit.max_devices < 2 or unit.exclusive_device:
+        return None
+    eligible: Dict[str, List[str]] = {}
+    for d in world.w.devices:
+        if (d.hosted or not _device_matches(d, {**unit.selector, **req.selector})
+                or not _can_serve(unit, d)
+                or world.w.device_leases.get(d.id, {}).get("state") in {
+                    "draining", "exclusive", "expired_draining"}):
+            continue
+        eligible.setdefault(d.host_id, []).append(d.id)
+    best: Optional[_Option] = None
+    for host_id, ids in eligible.items():
+        loc_pen = 0.0 if (req.locality_host is None or req.locality_host == host_id) \
+            else pol.locality_penalty
+        # A split copy that exists is reused on exactly its devices.
+        for did in ids:
+            span = world.span_of(req.kind, did)
+            if span and span[0] == did and all(x in ids for x in span):
+                p = world.resident[did][req.kind]
+                cost = (unit.reload_cost / 2.0 if p.loading else 0.0) + loc_pen
+                opt = _Option(did, cost, [], needs_load=False, devices=span,
+                              shares={x: dict(world.resident[x][req.kind].share) for x in span},
+                              budgets={x: _add(world.free(x, unit), world.resident[x][req.kind].share)
+                                       for x in span})
+                if best is None or opt.cost < best.cost:
+                    best = opt
+        for k in range(2, min(unit.max_devices, len(ids)) + 1):
+            need = _admission_need(unit, k)     # what this many cards need in all
+            for combo in itertools.combinations(sorted(ids), k):
+                if any(world.span_of(req.kind, x) for x in combo):
+                    continue
+                avail = {x: dict(world.free(x, unit)) for x in combo}
+                victims: List[Placement] = []
+                shares = _split_shares(need, avail, unit.per_device_min)
+                if shares is None:
+                    # Evict the best victims across the set, one at a time,
+                    # until the set holds the unit. A split victim gives back
+                    # its share on every card of this set it occupies.
+                    pool = sorted(
+                        {(p.kind, x): p for x in combo
+                         for p in _evictable(world, x, eff_prio, pol, req.kind)}.values(),
+                        key=lambda p: (p.busy, -world.w.units[p.kind].priority,
+                                       -_magnitude(world.w.units[p.kind].footprint),
+                                       world.w.units[p.kind].reload_cost))
+                    gone = set()
+                    for v in pool:
+                        if v.kind in gone and v.span:
+                            continue
+                        victims.append(v)
+                        rows = ([world.resident[x][v.kind] for x in v.span if x in combo]
+                                if v.span else [v])
+                        for r in rows:
+                            # Never more than the card holds less its reserve: an
+                            # exclusive victim is charged the WHOLE card, and adding
+                            # that back gave a split a 25.77 GB share of a 25.77 GB
+                            # card, over budget by the reserve the moment it was
+                            # resident, and shed (xc-tower-ubuntu 2026-12-02 10:30).
+                            room = _sub(world.devices[r.device_id].capacity,
+                                        world.reserve(r.device_id, unit))
+                            back = _add(avail[r.device_id], world.charge(r))
+                            avail[r.device_id] = {k: (min(v, room[k]) if k in room else v)
+                                                  for k, v in back.items()}
+                        gone.add(v.kind)
+                        shares = _split_shares(need, avail, unit.per_device_min)
+                        if shares is not None:
+                            break
+                if shares is None:
+                    continue
+                host_need = _host_dims(need)
+                if host_need:
+                    host_avail = dict(world.host_free(host_id))
+                    for v in victims:   # one entry per evicted copy
+                        host_avail = _add(host_avail, _host_dims(world.w.units[v.kind].footprint))
+                    if not _fits(host_need, host_avail):
+                        continue
+                primary = max(combo, key=lambda x: _magnitude(_device_dims(shares[x])))
+                devices = (primary,) + tuple(x for x in combo if x != primary)
+                preempt_cost = sum(world.w.units[v.kind].reload_cost *
+                                   (1.0 + max(0.0, float(world.w.demand.get(v.kind, 0.0))))
+                                   for v in victims)
+                busy_pen = sum(50.0 for v in victims if v.busy)
+                cost = (unit.reload_cost + loc_pen + preempt_cost + busy_pen
+                        + pol.span_penalty * (k - 1)
+                        + sum(_contention_cost(world, x, unit, pol) for x in combo))
+                slack = sum(_magnitude(_sub(_device_dims(avail[x]), shares[x])) for x in combo)
+                opt = _Option(primary, cost, victims, needs_load=True, slack=slack,
+                              devices=devices, shares=shares,
+                              budgets={x: dict(avail[x]) for x in combo})
+                if best is None or (opt.cost, opt.slack) < (best.cost, best.slack):
+                    best = opt
     return best
 
 
@@ -1242,7 +1770,10 @@ def _relocation_for(world: _World, victim: Placement, from_device: str,
     for d in world.w.devices:
         if d.id == from_device or d.hosted:
             continue
-        if not _device_matches(d, unit.selector):
+        if not _device_matches(d, unit.selector) or not _can_serve(unit, d):
+            continue
+        if world.w.device_leases.get(d.id, {}).get("state") in {
+                "draining", "exclusive", "expired_draining"}:
             continue
         if not _fits(need, world.free(d.id, unit)):
             continue
@@ -1283,8 +1814,32 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         if d.hosted:
             continue    # no bytes to reclaim, and its units are not evictable
         guard = 0
+        # THE LOAD THAT WAS WRONG PAYS. Pressure right after a load means that load holds
+        # more than it declared: it is shed (`footprint_exceeded`), and no established
+        # resident is evicted to make up for it. zz-leaky 2026-12-03: a qwen TTS load
+        # declared 8.7 GB, held 8.97 GiB, and the relief evicted inkling_mini, which was
+        # serving five histo stories. The node records the real figure it measured, so the
+        # next grant plans for it.
+        arrival = _recent_arrival(W, d.id, world.now, pol)
         while any(v < -_EPS for v in W.free(d.id).values()) and guard < 64:
             guard += 1
+            if arrival is not None and arrival.kind in W.resident[d.id]:
+                # Eviction precedes all loads on this host. A busy peer
+                # refuses it, blocking even requests for an unrelated card.
+                # Leave this card charged until its arrival is idle. Never
+                # transfer an active arrival's deficit to an older neighbour.
+                if _pressure_active(W, arrival):
+                    break
+                if world.now - arrival.loaded_at < world.units[arrival.kind].min_residency_s:
+                    break    # anti-thrash: inside its floor nothing is shed, the others least of all
+                deficit = -min(W.free(d.id).values())
+                W.evict(arrival.kind, d.id,
+                        f"footprint_exceeded: {arrival.kind} loaded "
+                        f"{world.now - arrival.loaded_at:.0f}s ago holds about "
+                        f"{deficit / 1e9:.2f} GB more than it declared; it is shed, not the "
+                        f"units already here", caused_by="footprint_exceeded")
+                arrival = None
+                continue
             victim = _shed_victim(W, d.id, pol, wanted_kinds)
             if victim is None:
                 break
@@ -1334,6 +1889,8 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                        r.created_at, r.id),
     )
     for req in reqs:
+        W.req_budget = req.wait_budget_s
+        W.req_since = req.created_at
         # A request may NAME a unit or merely STATE WHAT IT NEEDS. The caller
         # should not have to know which model is loaded, on which card, or
         # whether anything has to move to make room — that is the whole point of
@@ -1352,7 +1909,11 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         for kind in cands:
             u = world.units[kind]
             e = _eff_priority(req, u, world.now, pol)
-            o = _best_placement(W, Request(**{**req.__dict__, "kind": kind}), u, pol, e)
+            r = Request(**{**req.__dict__, "kind": kind})
+            o = _best_placement(W, r, u, pol, e)
+            s = _best_span_placement(W, r, u, pol, e)
+            if s is not None and (o is None or (s.cost, s.slack) < (o.cost, o.slack)):
+                o = s
             if o is not None:
                 unit, opt, eff = u, o, e
                 break
@@ -1382,28 +1943,33 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                                 W, d.id, _admission_need(u), e, pol, kind, unit=u)] if b),
                            None))
             if blocker is not None:
-                b_kind, b_floor, b_age = blocker
-                reason = (f"residency floor: {b_kind} loaded {b_age:.0f}s ago "
-                          f"is protected for {b_floor:.0f}s (min_residency_s); "
-                          f"the room exists behind the floor")
+                reason = f"{blocker}; the room exists behind it"
             W.defer(req, reason)
             continue
         req = Request(**{**req.__dict__, "kind": unit.kind})
         moved = {}
         for v in opt.victims:
-            W.evict(v.kind, opt.device_id,
+            if not W.is_present(v.kind, v.device_id):
+                continue    # a split victim already left with its other card
+            W.evict(v.kind, v.device_id,
                     f"preempted by {req.kind} (prio {eff})",
                     caused_by=req.owner)
             # Move it rather than drop it, when somewhere else has room. This is
             # the case the operator hits constantly: a small model took the empty
             # card, a model that needs a whole card arrives, and the small one
             # should step aside — not disappear until a debounce brings it back.
-            dest = _relocation_for(W, v, opt.device_id, pol)
+            dest = None if (v.span or W.w.units[v.kind].max_devices > 1) else \
+                _relocation_for(W, v, v.device_id, pol)
+            if dest is not None and dest in opt.devices:
+                dest = None     # the split is about to take that card too
             if dest is not None:
-                W.load(v.kind, dest, f"relocated from {opt.device_id} to make room for {req.kind}",
+                W.load(v.kind, dest, f"relocated from {v.device_id} to make room for {req.kind}",
                        caused_by=req.owner)
                 moved[v.kind] = dest
-        if opt.needs_load:
+        if opt.needs_load and opt.devices:
+            W.load_span(req.kind, opt.devices, opt.shares, opt.budgets,
+                        f"demand: {req.id}", caused_by=req.owner)
+        elif opt.needs_load:
             W.load(req.kind, opt.device_id, f"demand: {req.id}",
                    caused_by=req.owner)
         if opt.victims:
@@ -1422,7 +1988,13 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
         # The budget is the device's free resources as of NOW in the working
         # copy — after the evictions above and the load below were committed —
         # which is exactly what this unit may occupy.
-        W.grant(req, opt.device_id, why, budget=W.free(opt.device_id))
+        if opt.devices:
+            W.grant(req, opt.device_id, why, budget=opt.budgets[opt.device_id],
+                    devices=opt.devices, budgets=opt.budgets, shares=opt.shares)
+        else:
+            W.grant(req, opt.device_id, why, budget=W.free(opt.device_id))
+    W.req_budget = None                         # later rules place no request
+    W.req_since = None
 
     # 2) HARD_PIN floor: guarantee >= min_resident warm replicas (mandatory).
     for kind, unit in world.units.items():

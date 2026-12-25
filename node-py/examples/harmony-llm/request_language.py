@@ -239,6 +239,13 @@ def derived_requirements(path: str, body_json: dict) -> dict:
     kwargs = body_json.get("chat_template_kwargs")
     if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True:
         out["thinking"] = True
+    # NOT the other way round. `enable_thinking: false` is a generation parameter and
+    # must not change which unit is chosen: histo sends it on every call, and deriving
+    # `thinking_off` from it (5c73a1b9) refused its story writer (503 "nothing
+    # satisfies ... thinking_off") and moved its aa_index>=20 calls from inkling_mini to
+    # flash_next (2026-12-02). An always-reasoning unit instead gets its reasoning
+    # budget added to max_tokens (engines.model_dialect). A caller that needs a unit
+    # able to stop thinking says `thinking_off=true` in its requirement.
 
     # Tools: a request that ships tool schemas has said it needs a unit that can
     # CALL them, exactly as an image says it needs vision. Nobody should have to
@@ -248,4 +255,17 @@ def derived_requirements(path: str, body_json: dict) -> dict:
     tools = body_json.get("tools")
     if isinstance(tools, list) and tools and body_json.get("tool_choice") != "none":
         out["tools"] = True
+
+    # Structured output: a request that constrains its answer to a shape (a llama.cpp
+    # GBNF `grammar`, a `json_schema`, a JSON `response_format`) needs a unit whose engine
+    # ENFORCES it. One that ignores the field (Strata's flash_next) answers free text the
+    # caller then fails to parse -- the referent judge and the Overlord's answer step were
+    # routed there by `class=llm,params_b>=20` (2026-12-03). `structured_outputs` (vLLM's
+    # spelling) is deliberately NOT here: decision heads send `structured_outputs.choice`
+    # to Strata on purpose and read the label from logprobs (decisions/simple_jev.py).
+    rf = body_json.get("response_format")
+    if ((isinstance(body_json.get("grammar"), str) and body_json["grammar"].strip())
+            or body_json.get("json_schema") is not None
+            or (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"))):
+        out["structured_output"] = True
     return out

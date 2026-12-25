@@ -20,8 +20,13 @@ STAGE_REQUEST_BYTES = MAX_MANIFEST_BYTES + 64 * 1024
 
 class WorkloadClient:
     def __init__(self, url, token, *, timeout=15, edge_key=None):
-        if not url.startswith(('http://', 'https://')) or len(token) < 32:
+        # meshlink://<svc>@<label> or meshlink://<svc>: the authority as a meshlink service,
+        # dialled through the host's meshlinkd (livestack_node/meshlink_dial.py).
+        if not url.startswith(('http://', 'https://', 'meshlink://')) or len(token) < 32:
             raise ValueError('a workload URL and strong credential are required')
+        if url.startswith('meshlink://'):
+            from livestack_node import meshlink_dial
+            meshlink_dial.parse(urllib.parse.urlsplit(url).netloc)
         if edge_key is not None and (not isinstance(edge_key, str) or len(edge_key) < 32):
             raise ValueError('an edge key must contain at least 32 characters')
         self.url = url.rstrip('/') + '/v1/workloads/'

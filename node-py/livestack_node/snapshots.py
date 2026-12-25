@@ -55,21 +55,37 @@ def snapshot_hash(payload: dict) -> str:
 
 
 def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]:
+    """The exact inverse of `world_to_json`: EVERY WorldState field comes back.
+
+    2026-12-03, xc-tower-ubuntu: this read back eight fields and dropped the rest (host RAM
+    pools and reserve, device leases, the ledger's held bytes, load times), so a plan that
+    deferred flash_next on host RAM replayed as a grant, and 83 of 426 recorded plans
+    "mismatched" when replayed on the very build that made them.
+    `test_snapshots.test_every_world_field_survives_a_round_trip` fails when a field is
+    added to WorldState without a way back here."""
     w = payload["world"]
     units = {}
     for kind, u in w["units"].items():
         units[kind] = Unit(**{**u, "residency": Residency(u["residency"]),
-                              "servable_on": frozenset(u.get("servable_on") or ())})
-    world = WorldState(
-        devices=tuple(Device(**d) for d in w["devices"]),
-        units=units,
-        placements=tuple(Placement(**p) for p in w["placements"]),
-        requests=tuple(Request(**r) for r in w["requests"]),
-        now=w["now"],
-        last_evicted_at=w["last_evicted_at"],
-        demand=w["demand"],
-        measured_free=w["measured_free"],
-    )
+                              "servable_on": frozenset(u.get("servable_on") or ()),
+                              "measured_on": frozenset(u.get("measured_on") or ()),
+                              # JSON keys are strings; the planner looks the figure up by card
+                              # COUNT (an int). Read back as "1", a measured 2.1 GB figure
+                              # fell back to the 6.4 GB declaration, and a grant on 17 GB of
+                              # measured free replayed as a defer (xc-tower 2026-12-04).
+                              "footprint_by_cards": {int(k): v for k, v in
+                                                     (u.get("footprint_by_cards") or {}).items()}})
+    special = {
+        "devices": lambda v: tuple(Device(**d) for d in v),
+        "units": lambda v: units,
+        "placements": lambda v: tuple(Placement(**{**p, "span": tuple(p.get("span") or ())}) for p in v),
+        "requests": lambda v: tuple(Request(**r) for r in v),
+    }
+    kwargs = {}
+    for f in dataclasses.fields(WorldState):
+        if f.name in w:
+            kwargs[f.name] = special.get(f.name, lambda v: v)(w[f.name])
+    world = WorldState(**kwargs)
     pol = payload.get("policy")
     return world, (PlannerPolicy(**pol) if pol is not None else None)
 
@@ -86,13 +102,24 @@ def plan_signature(p: Plan) -> list:
 
 
 class SnapshotStore:
+    # The store is pruned at most this often, never on every write: a prune lists and
+    # stats every file, and it runs inside the plan an /admit waits on. zz-joe
+    # (2026-12-04): 345,971 snapshots after a month of uptime, under the byte cap
+    # (small files), and every admit spent over two minutes in `_prune`.
+    PRUNE_EVERY_S = 60.0
+
     def __init__(self, root: str, *, max_bytes: int = 512 * 1024 * 1024,
                  max_age_s: Optional[float] = None,
+                 max_files: int = 20000,
                  clock: Callable[[], float] = time.time,
                  log: Callable[[str], None] = lambda *_: None) -> None:
         self.root = root
         self.max_bytes = max_bytes
         self.max_age_s = max_age_s
+        # Bounded by count as well as bytes: the files are small, so a byte cap
+        # alone let them pile up without limit (and slowed every prune).
+        self.max_files = max_files
+        self._pruned_at: Optional[float] = None
         self._clock = clock
         self._log = log
         self.failed = 0
@@ -116,7 +143,7 @@ class SnapshotStore:
             with gzip.open(tmp, "wb") as fh:
                 fh.write(canonical(payload))
             os.replace(tmp, path)
-            self._prune()
+            self._maybe_prune()
             return h
         except Exception as exc:
             self.failed += 1
@@ -136,7 +163,7 @@ class SnapshotStore:
             with gzip.open(tmp, "wb") as fh:
                 fh.write(canonical(payload))
             os.replace(tmp, path)
-            self._prune()
+            self._maybe_prune()
             return h
         except Exception as exc:
             self.failed += 1
@@ -151,6 +178,13 @@ class SnapshotStore:
         with gzip.open(self._path(h), "rb") as fh:
             return world_from_json(json.loads(fh.read()))
 
+    def _maybe_prune(self) -> None:
+        now = time.monotonic()
+        if self._pruned_at is not None and now - self._pruned_at < self.PRUNE_EVERY_S:
+            return
+        self._pruned_at = now
+        self._prune()
+
     def _prune(self) -> None:
         entries = []
         for name in os.listdir(self.root):
@@ -161,17 +195,21 @@ class SnapshotStore:
                 st = os.stat(p)
             except OSError:
                 continue
-            entries.append((st.st_mtime, st.st_size, p))
+            # What the file takes on disk (blocks), not its length: small files
+            # cost a whole block each.
+            entries.append((st.st_mtime, getattr(st, "st_blocks", 0) * 512 or st.st_size, p))
         entries.sort()
         now = self._clock()
         total = sum(e[1] for e in entries)
+        count = len(entries)
         for mtime, size, p in entries:
             too_old = self.max_age_s is not None and now - mtime > self.max_age_s
-            if not too_old and total <= self.max_bytes:
+            if not too_old and total <= self.max_bytes and count <= self.max_files:
                 break
             try:
                 os.remove(p)
                 total -= size
+                count -= 1
             except OSError:
                 pass
 
@@ -180,7 +218,8 @@ def snapshot_store_from_env(name: str, log: Callable[[str], None] = lambda *_: N
                             ) -> Optional[SnapshotStore]:
     """Follows the ledger's switches: off with `LIVESTACK_LEDGER=0`, the same
     age window (`LIVESTACK_LEDGER_AGE_DAYS`, unset = no age deletion) and its
-    own byte cap (`LIVESTACK_SNAPSHOT_MAX_MB`, default 512)."""
+    own byte cap (`LIVESTACK_SNAPSHOT_MAX_MB`, default 512) and file cap
+    (`LIVESTACK_SNAPSHOT_MAX_FILES`, default 20000)."""
     if os.environ.get("LIVESTACK_LEDGER", "1") == "0":
         return None
     age = os.environ.get("LIVESTACK_LEDGER_AGE_DAYS", "").strip()
@@ -189,5 +228,6 @@ def snapshot_store_from_env(name: str, log: Callable[[str], None] = lambda *_: N
         root,
         max_bytes=int(float(os.environ.get("LIVESTACK_SNAPSHOT_MAX_MB", "512")) * 1024 * 1024),
         max_age_s=float(age) * 86400 if age else None,
+        max_files=int(os.environ.get("LIVESTACK_SNAPSHOT_MAX_FILES", "20000")),
         log=log,
     )

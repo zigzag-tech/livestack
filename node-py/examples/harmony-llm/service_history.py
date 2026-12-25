@@ -1,0 +1,81 @@
+"""Service observations behind a local batch queue's short-response estimates."""
+from collections import OrderedDict, deque
+import math
+import threading
+import time
+
+
+def _limit(body):
+    # Keep the cohort exact. In particular a stream can be held open by its
+    # reader, and a batch does not have a single response-length limit.
+    if not isinstance(body, dict) or body.get("stream", False) is not False:
+        return None
+    if any(type(body.get(k, 1)) is not int or body.get(k, 1) != 1 for k in ("n", "best_of")):
+        return None
+    if "n_predict" in body or ("max_tokens" in body and "max_completion_tokens" in body):
+        return None
+    tokens = body.get("max_completion_tokens", body.get("max_tokens"))
+    return tokens if type(tokens) is int and 1 <= tokens <= 256 else None
+
+
+class ServiceHistory:
+    """A finite, process-local sample of elapsed slot times. Never holds a request."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._groups = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _recent(self, key, now):
+        observed = self._groups.get(key)
+        if observed is not None:
+            while observed and now - observed[0][0] >= 3600:
+                observed.popleft()
+            if not observed:
+                del self._groups[key]
+                return None
+        return observed
+
+    def quote(self, unit, body, decode_s, *, classifier=False):
+        limit = _limit(body)
+        single_label = classifier and limit == 1
+        observed = []
+        if limit is not None:
+            with self._lock:
+                rows = self._recent((unit, limit, single_label), self._clock())
+                if rows:
+                    observed = [duration for _, duration in rows]
+        seconds = decode_s
+        source = "decode_bound" if decode_s is not None else "queue_default"
+        if (len(observed) >= 12 and decode_s is not None
+                and math.isfinite(decode_s) and decode_s > 0):
+            observed.sort()
+            tail = observed[math.ceil(0.9 * len(observed)) - 1]
+            if decode_s > 2 * tail:
+                seconds, source = tail, "short_duration"
+            elif single_label:
+                # Prompt processing can dominate one-token classification.
+                # Bound the impact of head-of-line stalls on the next quote.
+                median = min(5.0, observed[(len(observed) - 1) // 2])
+                if median > 2 * decode_s:
+                    seconds, source = median, "classifier_duration"
+        price = {"source": source, "samples": len(observed), "limit": limit,
+                 "decode_s": decode_s, "seconds": seconds}
+        if single_label:
+            price["classifier"] = True
+        return price
+
+    def observe(self, unit, price, duration):
+        limit = price.get("limit")
+        if limit is None or not math.isfinite(duration) or duration <= 0:
+            return
+        key = (unit, limit, price.get("classifier") is True and limit == 1)
+        with self._lock:
+            now = self._clock()
+            samples = self._recent(key, now)
+            if samples is None:
+                if len(self._groups) >= 64:
+                    self._groups.popitem(last=False)
+                samples = self._groups[key] = deque(maxlen=96)
+            samples.append((now, max(0.001, duration)))
+            self._groups.move_to_end(key)

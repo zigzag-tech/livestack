@@ -68,3 +68,22 @@ def test_remote_preserves_outer_deadline_cause(monkeypatch):
             control=control)
     assert caught.value.cause == "deadline"
     assert caught.value.status == 408
+
+
+def test_the_routed_node_gets_the_callers_deadline_as_its_wait(monkeypatch):
+    """xc-tower 2026-12-04: routed OCR requests (deadline 600 s) were refused at once behind
+    another OCR unit's serve grace, because the routed node saw no wait budget."""
+    seen = {}
+
+    class Reply(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+
+    def open_(request, timeout):
+        seen.update(headers=dict(request.header_items()))
+        return Reply(json.dumps({"schemaVersion": "jingway.perception.v1", "requestId": "r",
+                                 "outcome": "empty"}).encode())
+    monkeypatch.setattr("urllib.request.urlopen", open_)
+    RemotePerceptionAdapter(url="http://n/v1/perception", token="t").infer(
+        {"requestId": "r", "limits": {"deadlineMs": 600000}}, grant={"owner": "histo", "realm": "r"})
+    assert seen["headers"]["X-harmony-wait-s"] == "600"

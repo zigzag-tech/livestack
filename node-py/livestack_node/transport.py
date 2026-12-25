@@ -25,6 +25,11 @@ minted `bdsr1` capability and route policy from the mesh-route Picker, all of
 which live in MeshPeer; peers are scheme-selected at construction
 (hostd.make_peer), so the (target, method, path, headers, body) contract here
 stays urllib-shaped HTTP only.
+
+`meshlink://<svc>@<label>` and `meshlink://<svc>` targets DO flow through this
+seam: they are HTTP over a stream the host's `meshlinkd` opens
+(meshlink_dial.py), so all three forms below accept them with the same
+contract and error surface.
 """
 from __future__ import annotations
 
@@ -65,6 +70,14 @@ def split_target(url: str) -> Tuple[str, str]:
     return target, path
 
 
+def _connection_class(scheme: str):
+    """The http.client connection class for a direct dial, or None."""
+    if scheme == "meshlink":
+        from . import meshlink_dial
+        return meshlink_dial.MeshlinkConnection
+    return {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(scheme)
+
+
 def _refuse_mesh_scheme(target: str) -> None:
     """Mesh dials do NOT flow through this seam: a `mesh://` target needs a
     per-request WSS stream, a minted `bdsr1` capability and route policy from
@@ -91,6 +104,9 @@ def dial_stream(target: str, method: str, path: str,
     url = target.rstrip("/") + (path if path.startswith("/") else "/" + path)
     req = urllib.request.Request(
         url, data=body, headers=dict(headers or {}), method=method)
+    if req.type == "meshlink":
+        from . import meshlink_dial
+        return meshlink_dial.opener().open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -139,9 +155,9 @@ def _dial_cancellable(target, method, path, headers, body, timeout, cancel: Canc
     `KeptConnection`: no redirects or proxies, so for direct control dials."""
     _refuse_mesh_scheme(target)
     parts = urllib.parse.urlsplit(target)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError(f"cancellable dial needs an http(s) target: {target!r}")
-    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    cls = _connection_class(parts.scheme)
+    if cls is None or not parts.hostname:
+        raise ValueError(f"cancellable dial needs an http(s) or meshlink target: {target!r}")
     if not path.startswith("/"):
         path = "/" + path
     url = target.rstrip("/") + path
@@ -224,11 +240,10 @@ class KeptConnection:
     def __init__(self, target: str, timeout: float = 30.0):
         _refuse_mesh_scheme(target)
         parts = urllib.parse.urlsplit(target)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"kept connection needs an http(s) target: {target!r}")
+        self._cls = _connection_class(parts.scheme)
+        if self._cls is None or not parts.hostname:
+            raise ValueError(f"kept connection needs an http(s) or meshlink target: {target!r}")
         self.target = target.rstrip("/")
-        self._cls = (http.client.HTTPSConnection if parts.scheme == "https"
-                     else http.client.HTTPConnection)
         self._netloc = parts.netloc
         self.timeout = timeout
         self._conn = None

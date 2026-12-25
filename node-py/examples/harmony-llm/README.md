@@ -22,7 +22,7 @@ already been versioning — and it forked the deployed copy away for a month.
 Five commits of real work landed in a repo with no remote, on one machine's
 disk, absent from node-d and node-e: the requirement grammar, the
 resident-unit fix, `context_len` describing what a unit serves, two-sided
-tool-calling derivation, and the 413 context refusal. `1d434b6` among them is
+tool-calling derivation, and the 413 context refusal. `8a98b1e` among them is
 the hash `benchday/docs/livestack-harmony.md` cites as the fix that made the
 request language usable — a citation that resolved nowhere shared.
 
@@ -34,6 +34,9 @@ The paragraph above about `.bak-<timestamp>` copies being the entire safety net
 is why this file was moved here in the first place. The fork undid that, so the
 symlink is the structural fix: the drift cannot reopen while the deployed path
 cannot hold its own bytes.
+
+**Restart only through `safe_restart.py`** (this directory): it refuses while anything is in
+flight or loading, as the node itself reports it. See `HARMONY.md`, "Restarting harmony-llm".
 
 ## Shape
 
@@ -170,6 +173,24 @@ that describe the four behaviours instead of drafting them were not measured.
 processes quotes and strips the JSON's property-name quotes, which fails as
 `Expecting property name enclosed in double quotes: line 1 column 3`.
 
+A unit may opt into `short_slots` at the top level. With `max_concurrent`
+of five in the engine attributes and two short slots, the queue can admit
+at most five jobs and at most three ordinary jobs. Short jobs may borrow
+idle ordinary slots. A background call still leaves the last slot for
+higher urgency until it ages. This does not create slots or change the
+engine's context pool. Check the real engine launch and test the proposed
+concurrency on an isolated trial before enabling it.
+
+The worker checks the chat body itself. Only non-streaming single text
+answers with an explicit limit of 1–256 tokens, up to 32 messages and
+8 KiB of text can use protected slots. Tools, media, extra generation
+options and unknown fields use ordinary capacity. The exact accepted fields
+are in `bounded_text.py`. There is no caller override. Queue snapshots
+retain total occupancy and report the ordinary ceiling and both wait
+estimates. The router quotes capacity for the actual request. The worker
+makes the final admission decision, including the original wait budget.
+Omitting the setting or using zero keeps the shared queue.
+
 Unset, the node serves exactly one unit named `llm` from the single-model
 variables, byte-for-byte as before units existed.
 
@@ -293,8 +314,113 @@ starved the 27B everything actually wanted ("What NOT to offer", above).
 Named for the SLOT, deliberately, not the model. `tools/title-bakeoff` in
 benchday rewrites this unit's `model` in place, so `qwen38_27b` would go stale
 the first time the weights changed — the same dishonesty one axis over. What the
-weights are belongs in `attributes` (`params_b`, `family`, `quant`, `context_len`),
-where a caller's requirement string can match on it.
+weights are belongs in `attributes` (`params_b`, `family`, `quant`, `context_len`,
+`aa_index`), where a caller's requirement string can match on it.
+
+**`aa_index` — how smart, as one number.** Every `class=llm` unit declares its model's
+[Artificial Analysis Intelligence Index](https://artificialanalysis.ai/) score, so a caller
+asks for capability instead of a size or a family: `require:class=llm,aa_index>=20`,
+`aa_index=[15,25)`. Size is a poor stand-in for capability: Inkling 2 Mini (26.4B total,
+5.4B active) ties Qwen3.8-27B (xhigh) on the index. The declaring rules:
+
+- **The published score of the model**, the one AA prints. It is not a measurement of our
+  quantization: our Q4 GGUF carries the vendor model's number.
+- **One number for a model with several reasoning levels:** take the level that ranks
+  highest (the first one in AA's ranking). The unit runs with reasoning on.
+- **Scores are only comparable within one index version.** Today's values are v5.0.1.
+  When AA moves to a new version, re-read every LLM unit's score at once, and update the
+  callers' thresholds at the same time.
+- **Not on AA:** leave `aa_index` out. An undeclared attribute never satisfies a
+  requirement, so a caller asking `aa_index>=…` will never land on an unscored model.
+
+Declared today (v5.0.1, read 2026-11-23): Inkling 2 Mini `20` (all `inkling_mini*` units).
+AA moved to v5.0.2 by 2026-12-02; re-read then, Inkling 2 Mini is still `20`, and
+Qwen3.8-Flash-Next is `28` (its own page and the Flash-Next vs Inkling comparison, both v5.0.2).
+
+**A second family (2026-12-02).** xc-tower-ubuntu declares `flash_next` again (Strata,
+Q2_0, `exclusive_device`, 22 GB VRAM + 45 GB host RAM, priority 110 like Inkling, not
+`default`), with `family: qwen` and `aa_index: 28`, so a caller that needs a model other
+than the writer's can say so: the Polity Shorts critic asks
+`require:class=llm,family!=inkling,aa_index>=20`, which nothing satisfied while every LLM
+unit was Inkling. Its card (gpu1) holds no speech tenant, and Inkling there sits idle
+(generic demand is served warm by zz-whitby and zz-leaky), so the planner swaps them by
+demand. Generic `require:class=llm` demand can now also land on it (`/fleet/units/plan`
+warns so); a caller that needs Inkling's exact output says `family=inkling`. Config:
+xc-setup `config/machines/xc-tower-ubuntu/harmony-brokers/llm-units.json`.
+
+**Started into a full card, twice, the same day.** `require:class=llm,family!=inkling`
+began answering 503 (`strata exited during startup (rc=1)`): Strata had been started on
+GPU1 with 5-6 GiB free, shrank its expert cache to 0.41 GiB and died at
+`cublasCreate: cuBLAS status 1`. Two holes, each fixed generally:
+
+- **The planner counted memory held outside the plan as free for an exclusive claim.**
+  A FLUX depth worker was 15+ min into a load, its facade reporting nothing resident;
+  the broker's 900 s in-flight record lapsed, and 2 s later flash_next was LOADED there.
+  An exclusive claim was fitted against the whole card once its tenants left; it now
+  subtracts `_World.foreign` (capacity - measured free - the snapshot's placements),
+  so it defers instead (livestack bcb4ef6f).
+- **The broker granted flash_next "resident" from memory after this node evicted it**
+  (its own idle sweep, or a direct evict), because a harmony-llm absence was only a
+  probe sample. Each unit now reports `stopped` when it has no engine process and
+  nothing listens on its port, and the broker believes that at once (31acf48d).
+
+And a refusal is now a wait: admission carries the caller's `harmony_max_wait_s` as the
+broker's `wait_s` (be51d407), so a briefly full card is planned again as it changes.
+Proved through zz-whitby with an outside 18 GiB hold on GPU1: deferred 65 s with no
+Strata start, loaded 46 s after the hold was released, HTTP 200.
+
+**One prompt crashed a shared llama.cpp engine (2026-12-02 02:56:19, zz-whitby).** A
+~50 KB test prompt with no whitespace segfaulted `llama-server` (kernel: segfault in
+libc, fault 8 bytes above the stack pointer) and every request in flight on
+inkling_mini got 502, another caller's long writer call among them. llama.cpp's
+tokenizer splits text with a recursive regex, so a run with no whitespace boundary
+costs stack per character: `llama-tokenize` (b12633, the Inkling GGUF) dies at ~26,000
+characters of `x`, of spaces, or of plain Chinese under the default 8 MiB stack, about
+320 B/char; prose with spaces is fine at any length. Fixed in 2a5d2450:
+
+- llama.cpp units start through `prlimit --stack` (512 MiB; per-unit `stack_mb`), so
+  anything that fits a 131072-token window tokenizes, and an over-long prompt reaches
+  the existing 413 (`request (400013 tokens) exceeds the available context size`).
+- `Engine.request_refusal`: an engine names the requests that would crash it, answered
+  400 before a queue place. llama.cpp refuses an unbroken run over half what its stack
+  holds (838,860 characters at 512 MiB).
+- `require:class=nosuchthing` was answered 200: the path-derived `class=llm` overwrote
+  the caller's clause. A caller clause the request contradicts is now a 503, nothing
+  satisfies.
+
+Verified on zz-whitby with a 700-token generation running alongside, engine pid
+unchanged: 800 KB run 413, 50 KB run 200, 800 KB prose 413, 900 KB run 400,
+`class=nosuchthing` 503. Deployed on zz-whitby and xc-tower-ubuntu (xc-setup 5b25983)
+and zz-leaky (xc-setup, `config/machines/zz-leaky/harmony-llm.zzzzzzzzz-stackguard.conf`): a
+50 KB run through zz-whitby to inkling_mini_long 200 beside a normal request, 900 KB 400.
+zz-whitby's and zz-leaky's host brokers got bcb4ef6f and 31acf48d the same day (xc-setup,
+`config/machines/<host>/hostd-placement-fixes.conf`, backported onto
+livestack-e2bd4810-trial), and their harmony-llm the `stopped` report and the admission
+wait; a request straight after the restart no longer meets a remembered residency floor.
+
+**When to wait, and when to refuse (2026-12-02).** be51d407 offered the caller's
+`harmony_max_wait_s` to every admission, so `require:class=llm,params_b=[100000,]` hung
+120 s+ instead of a quick 503. The rules now:
+
+- **Nothing ever declared meets the need: refuse at once** (503, nothing satisfies). Admission
+  waits only for a need one of this node's own units meets (0a200438); another host's units
+  are reached by fleet routing first.
+- **A node that meets it is missing from the live fleet view** (restarting, re-announcing):
+  `fleet_route` remembers every node row for REMEMBER_S (15 min), and when only a remembered
+  node meets the need, the request waits for it within its budget, re-reading the view (647d42d6).
+- **The view says warm, the node just restarted**: its `409 route_stale/not_resident` with no
+  other target now sends it the request cold, so it may load (2b3ad041), instead of route_failed.
+- **The card filled between grant and start**: Strata raises `NoRoom` instead of starting into
+  it, and the request asks the broker for room again within its budget (6a8d8859).
+
+Verified through zz-whitby: the impossible need 503 in 0.6 s; a need waiting for room on a
+held card served after the hold ended (66 s); a request sent as zz-leaky restarted served in
+8 s. Deployed on zz-whitby, zz-leaky and xc-tower-ubuntu (xc-setup 3619b3c).
+
+**Open: GPU1 thrash on xc-tower-ubuntu.** flash_next (22 GB, exclusive) and
+drama3_unconditioned (19 GB TTS, priority 25) both have only GPU1 and both are in demand during
+a story run; the broker swaps them every minute or so (flash_next evicted 2 s after a 57 s
+load, before serving). NoRoom stops the doomed starts, but each swap is a full reload.
 
 **Almost nothing named it, which is the point of the requirement grammar.** The
 benchday hub asks for
@@ -317,6 +443,27 @@ Historical passages in this file and in the archived OpenSpec changes that cite
 `llm_title` are left as written: that was the name at the time, and rewriting
 measurement narration to use a name that did not exist when it was measured makes
 the evidence harder to trust, not easier.
+
+### Native llama.cpp on Apple silicon
+
+The broker must grant the local `/mlx0` device. Use a Metal-enabled binary and
+one explicit `--device MTL0` in `extra_args`. The engine owns the loopback
+address, port, context, parallelism and full offload setting. Automatic fitting
+is disabled. Linux uses prlimit. Darwin uses a conservative tokenizer limit
+based on the 512 KiB worker stack, including for tools and classifier inputs.
+
+Set both `footprint_gb` and `ram_gb` to cover the working set. Check measured
+host availability and the host reserve in addition to device fit. The startup
+reader retains two placement flags. It must observe the Metal device and full
+layer offload. The server uses the larger of the owned process's resident set
+and its lifetime peak physical footprint from `proc_pid_rusage`. Missing
+placement, unavailable process evidence or a measurement beyond the declared
+bound stops the load and releases the child.
+
+Stage the unit as a trial. Check generic route exclusion, a real admitted
+response, classification, latency and memory under the intended concurrency
+before enabling general service. A catalog dry run supplies no inference
+evidence.
 
 ### One copy per host
 
@@ -370,6 +517,22 @@ serves is a launch-line fact like `thinking` and `tools` — a vLLM started for
 pooling answers `/v1/chat/completions` with a 400 and vice versa, so a
 hand-declared `"class": "llm"` beside `--task embed` is an attribute that lies:
 it matches a chat request and the unit then refuses it.
+
+Turning thinking OFF is a parameter every caller spells one way,
+`chat_template_kwargs: {"enable_thinking": false}`, but not every model reads
+that switch. A unit whose model spells it otherwise declares the spelling as
+`thinking_off`: request fields Harmony adds to any request that turns thinking
+off (`engines.model_dialect`). `chat_template_kwargs` in it merge into the
+caller's; other fields are set unless the caller set them; the caller wins.
+Inkling-2-Mini always reasons, and its template reads only `reasoning_effort`.
+Effort "none" alone still reasoned past 16000 tokens on a long story prompt, so
+its unit carries `"thinking_off": {"chat_template_kwargs": {"reasoning_effort":
+"none"}, "thinking_budget_tokens": 1024}`. llama.cpp then ends the thinking
+after 1024 tokens (the prompt answered in 45 s). A budget of 0 made the model
+loop on empty thinking blocks, so it is never 0 (2026-11-30).
+Cut off at the budget without a word, about one answer in four came back empty;
+its unit also sets `"reasoning_budget_message": "Thinking time is over. Write
+the final answer now."`, which llama.cpp injects before ending the thinking.
 
 Callers say `require:class=embed`, or nothing at all — `class=embed` is derived
 from the `/v1/embeddings` path exactly as `class=llm` is derived from
@@ -427,8 +590,9 @@ measured numbers: `HARMONY.md`, "Speed as evidence".
 ## Changing the classifier principal table: reload, don't restart
 
 `/v1/classifier` authenticates against the principal file named by
-`LIVESTACK_FLEET_TOKENS_FILE` (node-a: `/etc/harmony/classifier-principals.json`,
-mode 0600, owned by the service user). It used to be read once at import, so
+`LIVESTACK_FLEET_TOKENS_FILE` (mode 0600, owned by the service user). Every node that
+serves `/v1/classifier` to the same callers needs the same table: a principal added on one
+node must be copied to the others, then `systemctl reload harmony-llm` on each. It used to be read once at import, so
 adding a principal meant a restart, which kills in-flight requests and drops the
 vLLM units. Now:
 

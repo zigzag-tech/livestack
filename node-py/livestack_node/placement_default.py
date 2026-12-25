@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from . import placement
-from .fleet_rank import rank
+from .fleet_rank import _serves, rank
 
 
 def _target_id(node: dict) -> str:
@@ -38,17 +38,19 @@ def _view_without(view: dict, exclude) -> dict:
 
 def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional[dict],
                        prefer: list, regions: Optional[List[str]], expected_tokens: Optional[int],
-                       exclude=(), now: Optional[float] = None) -> "tuple[dict, dict]":
+                       exclude=(), now: Optional[float] = None,
+                       max_wait_s: Optional[float] = None) -> "tuple[dict, dict]":
     """(problem, rank_result). `rank_result` is fleet_rank's own answer, returned
     so a caller can keep its explanatory record exactly as it was."""
     view = _view_without(view, exclude)
     result = rank(view, kind, vantage=vantage, require=require, prefer=prefer, now=now,
-                  expected_tokens=expected_tokens, allow_regions=regions)
+                  expected_tokens=expected_tokens, allow_regions=regions, max_wait_s=max_wait_s)
     nodes = {}
     for hid, h in (view.get("hosts") or {}).items():
         for n in h.get("nodes") or []:
             nodes[_target_id(n)] = (hid, n)
     cands = []
+    devices = set()
     for c in result["candidates"]:
         # A node that does not host the kind is not a candidate for it; carrying
         # every such node made a speech problem ~55 KB and the log's retention short.
@@ -56,6 +58,8 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
             continue
         hid, node = nodes.get(c.target_id, (c.host_id, {}))
         eligible = c.outcome != "filtered"
+        if node.get("device_id"):
+            devices.add((hid, node["device_id"]))
         cands.append({
             "id": c.target_id, "eligible": eligible,
             **({} if eligible else {"ineligible_reason": c.reason}),
@@ -66,11 +70,13 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
         })
     hosts = {hid: {"links": h.get("links") or {},
                    "region": next(((n.get("region") or "").strip().lower() or None
-                                   for n in h.get("nodes") or [] if n.get("region")), None)}
+                                   for n in h.get("nodes") or [] if n.get("region")), None),
+                   **_residents(h, {d for x, d in devices if x == hid}, kind)}
              for hid, h in (view.get("hosts") or {}).items()}
     problem = placement.make_problem(
         kind, {"require": require or {}, "prefer": prefer or [], "regions": list(regions or []),
-               "expected_tokens": expected_tokens},
+               "expected_tokens": expected_tokens,
+               **({"max_wait_s": max_wait_s} if max_wait_s is not None else {})},
         cands,
         {"fleet.vantage": vantage, "fleet.hosts": hosts, "fleet.relays": view.get("relays") or {},
          "fleet.generated_at": view.get("generated_at")},
@@ -78,12 +84,52 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
     return problem, result
 
 
+def _residents(host: dict, devices: set, kind: str) -> dict:
+    """The co-tenants a candidate's device could evict, as the fit rule reads them.
+
+    A node that does not host the kind is dropped from the problem, but its
+    resident units still share a candidate's device: `fleet_rank.cannot_fit`
+    counts an idle, lower-priority resident as room the planner would free.
+    Without them the re-rank saw a device holding an idle LLM as full and
+    dropped a candidate the problem had stamped eligible (2026-12-13, zz-leaky:
+    free 4.4 GB + evictable 0.0 GB < 4.7 GB for asr, with a 28 GB idle LLM at
+    priority 110 beside it). Only devices that carry a candidate, and only
+    resident units, so the problem stays small.
+    """
+    rows = []
+    for n in host.get("nodes") or []:
+        if not devices or n.get("device_id") not in devices or _serves(n, kind):
+            continue
+        units = [{**{k: u[k] for k in ("kind", "priority", "resident", "busy", "footprint") if k in u},
+                  **({"reload_s": back} if (back := _reload_s(n, u)) is not None else {})}
+                 for u in n.get("units") or [] if isinstance(u, dict) and u.get("resident")]
+        if units:
+            rows.append({"device_id": n["device_id"], "units": units})
+    return {"residents": rows} if rows else {}
+
+
+def _reload_s(node: dict, unit: dict) -> Optional[float]:
+    """What loading this unit again was measured to cost, or None when never measured."""
+    kind = unit.get("kind")
+    cold = ((node.get("load") or {}).get("cold_start_s") or {}).get(kind)
+    per_unit = ((node.get("inventory") or {}).get("units") or {}).get(kind) or {}
+    for row in (cold, (per_unit.get("llm") or {}).get("load_s")):
+        value = row.get("value") if isinstance(row, dict) else row
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            return float(value)
+    return None
+
+
 def _rebuild_view(problem: dict) -> dict:
     ctx = problem.get("context") or {}
     hosts: Dict[str, dict] = {}
+    residents: Dict[str, list] = {}
     for hid, meta in (ctx.get("fleet.hosts") or {}).items():
         stub = [{"region": meta["region"]}] if meta.get("region") else []
         hosts[hid] = {"links": meta.get("links") or {}, "nodes": stub}
+        # Peerless rows: fleet_rank filters them as "does not host" and reads
+        # their units only to count what a candidate's device could evict.
+        residents[hid] = [{"region": meta.get("region"), **r} for r in meta.get("residents") or []]
     for c in problem.get("candidates") or []:
         f = c.get("facts") or {}
         hid = f.get("fleet.host_id")
@@ -92,6 +138,8 @@ def _rebuild_view(problem: dict) -> dict:
             continue
         hosts.setdefault(hid, {"links": {}, "nodes": []})
         hosts[hid]["nodes"] = [n for n in hosts[hid]["nodes"] if n.get("peer")] + [node]
+    for hid, rows in residents.items():
+        hosts[hid]["nodes"] += rows
     return {"generated_at": ctx.get("fleet.generated_at"), "hosts": hosts,
             "relays": ctx.get("fleet.relays") or {}}
 
@@ -103,7 +151,7 @@ def default_v1(problem: dict) -> dict:
                   vantage=(problem.get("context") or {}).get("fleet.vantage") or "direct",
                   require=req.get("require") or None, prefer=req.get("prefer") or [],
                   now=problem.get("ts"), expected_tokens=req.get("expected_tokens"),
-                  allow_regions=req.get("regions") or None)
+                  allow_regions=req.get("regions") or None, max_wait_s=req.get("max_wait_s"))
     allowed = set(placement.eligible_ids(problem))
     rows = []
     for t in result["targets"]:
@@ -118,3 +166,5 @@ def default_v1(problem: dict) -> dict:
 
 
 placement.register(placement.DEFAULT_RANKER, default_v1, trusted=True)
+
+from . import placement_cost  # noqa: E402,F401 - registers `waiting-cost@1`

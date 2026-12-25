@@ -192,7 +192,8 @@ def attach(app, *, host_id: str, kind: str, units: Dict[str, object],
            in_flight: Optional[Callable[[], int]] = None,
            inventory=None,
            preload=None,
-           backend: Optional[str] = None):
+           backend: Optional[str] = None,
+           launch=None):
     """``device_meter``: a zero-arg callable -> measured {capacity,free} (see
     meters.py), ``"auto"`` to pick one by backend (CUDA/MLX), or ``None`` to report
     no live memory. Defaulting to "auto" means a node becomes memory-aware on
@@ -353,7 +354,8 @@ def attach(app, *, host_id: str, kind: str, units: Dict[str, object],
                      identity_node_id=os.environ.get("LIVESTACK_IDENTITY_NODE_ID"),
                      benchday_host_id=os.environ.get("BENCHDAY_HOST_ID"),
                      node_principals=node_principals,
-                     subsystems={"mesh": mesh_state.snapshot}),
+                     subsystems={"mesh": mesh_state.snapshot},
+                     launch=launch),
         prefix=prefix,
     )
 

@@ -1,0 +1,87 @@
+{
+  "id": "harmony-attempt",
+  "owner": "livestack",
+  "capability": "harmony-attempt-verification",
+  "module": "specs/tla/HarmonyAttempt.tla",
+  "affects": [
+    "node-py/livestack_node/workloads/**/*.py",
+    "node-py/tests/test_workload_*.py",
+    "specs/tla/HarmonyAttempt*"
+  ],
+  "imports": [],
+  "actions": {
+    "Rotate": "node-py/livestack_node/workloads/handler_registry.py",
+    "Revoke": "node-py/livestack_node/workloads/store.py",
+    "Silence": "node-py/livestack_node/workloads/placement.py",
+    "Clean": "node-py/livestack_node/workloads/store.py",
+    "Retry": "node-py/livestack_node/workloads/store.py",
+    "Complete": "node-py/livestack_node/workloads/store.py",
+    "Recover": "node-py/livestack_node/workloads/store.py",
+    "Replay": "node-py/livestack_node/workloads/store.py"
+  },
+  "replay": [
+    "node-py/tests/test_workload_handler_registry.py",
+    "node-py/tests/test_workload_store.py",
+    "node-py/tests/test_workload_routes.py",
+    "node-py/tests/test_mesh_peer.py",
+    "node-py/tests/mesh_stack.py",
+    "node-py/tests/mesh_relay_harness.mjs"
+  ],
+  "bounds": {
+    "jobs": 1,
+    "attempts": 2,
+    "hosts": 2,
+    "releases": 2,
+    "restarts": 1
+  },
+  "assumptions": [
+    "Durable serial store transitions and a single platform per release",
+    "Progress requires fair replacement claim, completion, receipt replay and cleanup"
+  ],
+  "cases": [
+    {
+      "config": "specs/tla/HarmonyAttempt_Fixed.cfg",
+      "kind": "safety"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_Progress.cfg",
+      "kind": "liveness",
+      "property": "Recovery"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_Witness.cfg",
+      "kind": "witness",
+      "property": "ReplacementWitness"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_stale.cfg",
+      "kind": "mutant",
+      "property": "CurrentAttemptOnly"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_cancel.cfg",
+      "kind": "mutant",
+      "property": "CancellationFinal"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_repin.cfg",
+      "kind": "mutant",
+      "property": "PinnedRelease"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_release.cfg",
+      "kind": "mutant",
+      "property": "HostCapacity"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_forget.cfg",
+      "kind": "mutant",
+      "property": "CleanupDebt"
+    },
+    {
+      "config": "specs/tla/HarmonyAttempt_receipt.cfg",
+      "kind": "mutant",
+      "property": "ReceiptIdentity"
+    }
+  ]
+}

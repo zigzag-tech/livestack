@@ -2,6 +2,7 @@
 case — polyasr/polytts/chipgen are separate processes). Fake peers stand in for the
 three servers; we assert the broker dispatches the right warm/evict calls."""
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -1430,6 +1431,23 @@ def test_a_unit_its_owner_says_is_gone_is_not_remembered_resident():
         "an owner-confirmed absence must be acted on at once, not after the grace window"
 
 
+def test_a_unit_reported_stopped_is_absent_whoever_owns_residence():
+    # harmony-llm's `resident` is a health probe, so its absence is only a sample;
+    # but a unit it reports `stopped` has no engine process at all. Remembering it
+    # resident granted flash_next "resident" onto a card an image worker had since
+    # filled (xc-tower-ubuntu 2026-12-02).
+    from livestack_node.hostbroker import RestPeer
+    peer = RestPeer("http://127.0.0.1:1")
+    peer._snap = {"units": [
+        {"kind": "flash_next", "resident": False, "stopped": True},
+        {"kind": "inkling_mini", "resident": False},
+        {"kind": "embed_multi", "resident": True, "stopped": False},
+    ]}
+    assert peer.authoritative_absent() == frozenset({"flash_next"})
+    peer._snap["residence_authority"] = "owner"
+    assert peer.authoritative_absent() == frozenset({"flash_next", "inkling_mini"})
+
+
 def _image_routing_unit(kind, quantization="nf4", depth=False):
     attributes = {
         "class": "imagegen", "task": "text_to_image",
@@ -1973,6 +1991,9 @@ def test_exclusive_drain_leaves_a_just_granted_unit_for_the_grant_hold():
     # before the caller's facade could start the request it was granted for.
     peer = ExclusivePeer("http://alpha", "alpha", resident=False, free=20_000,
                          reclaim_free=24_000)
+    # The grant hold alone: a unit whose residency floor is 0 (a reported load
+    # now carries its real load time, so a 15 s floor would hold it too).
+    peer.unit = replace(peer.unit, min_residency_s=0.0)
     broker = _exclusive_broker(peer, clock=time.monotonic)
     broker.grant_hold_s = 0.4
     p = broker.plan_and_apply([Request("tts-1", "alpha", owner="voice",
@@ -2064,3 +2085,35 @@ def test_lease_drain_evict_is_written_to_the_decision_ledger(tmp_path):
     assert (out["device_id"], out["needed_bytes"], out["free_bytes"], out["footprint_bytes"]) == (
         "gpu0", 20_000, 15_000, 6_000)
     assert out["lease_id"] == result["lease_id"]
+
+
+def test_active_oversize_arrival_on_one_card_does_not_block_a_grant_on_another(tmp_path):
+    # Reproduce a 409 at the busy peer. HostBroker dispatches pressure
+    # evictions first, so an unrelated worker cannot warm if it reaches it.
+    first = Device("joe/0", "joe", capacity={"vram_bytes": 8e9})
+    second = Device("joe/1", "joe", capacity={"vram_bytes": 8e9}, reserved={"vram_bytes": 0.3e9})
+    llm = FakePeer("joe", first.id, Unit("trial", {"vram_bytes": 5e9}, priority=5000,
+                                        selector={"device_id": first.id}))
+    earlier = FakePeer("joe", second.id, Unit("embed", {"vram_bytes": 1e9}), resident=True)
+    voice = FakePeer("joe", second.id, Unit("voice", {"vram_bytes": 5e9}, min_residency_s=0),
+                     resident=True, busy=True)
+    voice.placements = lambda: [Placement("voice", second.id, loaded_at=890, served=True, busy=voice._busy)]
+    voice.device_memory = lambda: {"vram_bytes": 0.1e9}
+    ledger = JsonlLedger(str(tmp_path / "history.jsonl"))
+    broker = HostBroker([first, second], [earlier, voice, llm], clock=lambda: 1000.0, ledger=ledger)
+    def reject_if_busy(kind):
+        if voice._busy:
+            raise RuntimeError("HTTP 409: busy")
+        FakePeer.evict(voice, kind)
+    voice.evict = reject_if_busy
+    actions = broker.plan_and_apply([Request("r", "trial", created_at=1000)])
+    assert [g.device_id for g in actions.of(Grant)] == [first.id]
+    assert llm.calls == [("warm", "trial")]
+    assert voice.calls == earlier.calls == []
+    decisions = [r["decision"] for r in ledger.read()]
+    assert "grant" in decisions and "evict" not in decisions
+    voice._busy = False
+    broker.plan_and_apply([])
+    assert voice.calls == [("evict", "voice")]
+    assert not earlier.calls
+    assert any(row["decision"] == "evict" and "footprint_exceeded" in str(row) for row in ledger.read())

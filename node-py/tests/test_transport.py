@@ -444,7 +444,8 @@ def test_lease_helper_routes_through_dial(recorder):
     assert recorder.calls[-1]["path"] == "/lease/l9/heartbeat"
 
 
-def test_transfer_put_routes_through_dial(recorder, tmp_path):
+@pytest.mark.parametrize("resumable", [True, False])
+def test_transfer_put_routes_through_dial(recorder, tmp_path, resumable):
     from livestack_node.workloads.client import WorkloadClient
     from livestack_node.workloads.transfer import InputTransfer
 
@@ -454,12 +455,20 @@ def test_transfer_put_routes_through_dial(recorder, tmp_path):
     digest = hashlib.sha256(payload).hexdigest()
     client = WorkloadClient("http://authority:1", "x" * 40)
     transfer = InputTransfer(client)
-    recorder.queue(ok({"digest": digest, "size": len(payload)}))
+    path = f"/v1/workloads/objects/{digest}"
+    upload = path + "/upload"
+    if resumable:
+        recorder.queue(ok({"offset": 0}), ok({"offset": len(payload), "complete": True,
+                                              "digest": digest, "size": len(payload)}))
+    else:
+        recorder.queue(urllib.error.HTTPError(client.url, 404, "missing", {}, io.BytesIO()),
+                       ok({"digest": digest, "size": len(payload)}))
     result = transfer.put(source)
     assert result["digest"] == digest
-    (call,) = recorder.calls
-    assert (call["method"], call["path"]) == ("PUT", f"/v1/workloads/objects/{digest}")
-    assert call["body"] == payload  # the file stream rode the seam as the body
+    probe, call = recorder.calls
+    assert (probe["method"], probe["path"]) == ("GET", upload)
+    assert (call["method"], call["path"]) == ("PUT", upload if resumable else path)
+    assert call["body"] == payload
     assert call["headers"]["Content-Length"] == str(len(payload))
 
 

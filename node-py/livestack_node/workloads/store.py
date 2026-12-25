@@ -1,12 +1,14 @@
 """Durable workload authority. Every state transition is a SQLite transaction.
 
 The database is the reservation ledger, not an advisory cache. Lease expiration
-fences execution but does NOT free host capacity until cleanup is acknowledged.
+fences execution. A cleanup charge lasts until acknowledgement or prolonged
+worker silence. The cleanup obligation itself lasts until acknowledgement.
 """
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import hashlib
+import importlib.resources
 import json
 import logging
 import math
@@ -48,6 +50,21 @@ def validate_cpu_signal(value):
             or not isinstance(value["policy"], str) or len(value["policy"]) > 32
             or any(not isinstance(value.get(k, ""), str) or len(value.get(k, "")) > 200 for k in ("detail", "selftest"))):
         raise WorkloadError("invalid cpu_signal report")
+    return value
+
+
+def validate_device_fences(value):
+    """A worker's read of its host's exclusive device fences (host_release.device_fences). Closed and bounded."""
+    lease_keys = {"device_id", "owner", "state"}
+    if (not isinstance(value, dict) or set(value) - {"state", "leases", "reason"} or "state" not in value
+            or value["state"] not in ("clear", "fenced", "no_broker", "unknown")
+            or not isinstance(value.get("leases", []), list) or len(value.get("leases", [])) > 16
+            or not isinstance(value.get("reason", ""), str) or len(value.get("reason", "")) > 200
+            or any(not isinstance(lease, dict) or set(lease) != lease_keys
+                   or any(not isinstance(lease[k], str) or not 0 < len(lease[k]) <= 128 for k in lease_keys)
+                   for lease in value.get("leases", []))
+            or (value["state"] == "fenced") != bool(value.get("leases"))):
+        raise WorkloadError("invalid device_fences report")
     return value
 
 
@@ -94,6 +111,11 @@ class WorkloadStore:
         self.limits = limits or Limits()
         self.clock = clock
         self.compilation_policy = compilation_policy
+        # worker id -> the policy refusal of its LAST worker/report (cleared by the next accepted one), so the
+        # roster says "refused by policy" instead of "silent". Keyed by the authenticated worker principal, so
+        # it is bounded by the configured worker count; in memory because a refused worker re-reports within
+        # its retry interval of an authority restart.
+        self.policy_refusals = {}
         self.execution_providers = dict(execution_providers or {})
         self.remote_hosts = dict(remote_hosts or {})
         self.environment_handlers = self.parse_environment_handlers(environment_handlers, self.handlers)
@@ -111,7 +133,8 @@ class WorkloadStore:
         with closing(self.connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA journal_size_limit=16777216")
-            db.executescript(Path(__file__).with_name("schema.sql").read_text())
+            # importlib.resources, not Path(__file__): the package also runs from a zip (benchday runtime.zip).
+            db.executescript(importlib.resources.files(__package__).joinpath("schema.sql").read_text())
             # Additive migrations for databases created before these columns.
             if "labels" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN labels TEXT NOT NULL DEFAULT '{}'")
@@ -406,9 +429,25 @@ class WorkloadStore:
                            (conclusion or 'completed', now, job_id))
             return self._job(db, job_id)
 
+    # A GitHub runner's worker grant lives only as long as its run: once the run is completed and the attempt's lease
+    # has been expired this long, no worker can ever report its cleanup, so the authority ends it. Without this one
+    # unconfirmed cleanup held the provider slot forever and every later job waited "no fresh worker" (2026-12-13).
+    REMOTE_CLEANUP_GRACE_S = 600
+
     def remote_finalize_cleanup(self):
         now = self.clock()
         with self.transaction() as db:
+            orphaned = db.execute(
+                "SELECT a.* FROM attempts a JOIN github_remote_jobs r ON r.job=a.job "
+                "WHERE r.state IN ('running','cancel_requested') AND r.run_status='completed' "
+                "AND a.state='cleanup' AND a.expires<=? LIMIT 64", (now-self.REMOTE_CLEANUP_GRACE_S,)).fetchall()
+            for row in orphaned:
+                db.execute("UPDATE attempts SET state='ended',result=COALESCE(result,?) WHERE id=? AND state='cleanup'",
+                           (self._terminal_result(db, row["job"], "remote run completed without a cleanup report"),
+                            row["id"]))
+                self._release_environment_writer(db, row, now)
+                logging.warning('github_remote_cleanup_orphaned: job=%s attempt=%s worker=%s',
+                                row["job"], row["id"], row["worker"])
             db.execute("UPDATE github_remote_jobs SET state='terminal',updated=? WHERE state IN ('running','cancel_requested') "
                        "AND run_status='completed' AND NOT EXISTS "
                        "(SELECT 1 FROM attempts a WHERE a.job=github_remote_jobs.job AND a.state IN ('running','cleanup'))",
@@ -505,6 +544,13 @@ class WorkloadStore:
         if result["cause"] is None and result["state"] in TERMINAL:
             # A row ended before causes existed says so; it is not `unknown`.
             result["cause_reason"] = "predates_causes"
+        if result["state"] == "queued" and not result.get("reason") and self.compilation_policy is not None:
+            # Placement runs only when a fresh worker claims, so a job whose workers are all refused at report by
+            # an unusable compilation policy would wait with no verdict at all. Name the cause instead.
+            from .placement import _policy_cause
+            cause = _policy_cause(self.compilation_policy, self.clock())
+            if cause:
+                result["reason"] = "not placed: no worker has claimed" + cause
         result["placement"] = json.loads(result["placement"]) if result.get("placement") else None
         # What placement avoids on a retry, and what a caller creating the
         # NEXT job after this one failed carries forward. None unless the last
@@ -879,14 +925,22 @@ class WorkloadStore:
 
         A caller sizing its own outstanding work reads this instead of keeping a
         number in its config that goes stale whenever a worker is added or retired.
+
+        `ready_workers` counts SEATS; `admissible` (capacity.py) counts the jobs those seats could
+        run at once under placement's ledger, with a per-host breakdown and its `basis`. Callers
+        sizing concurrency should prefer `admissible`; `ready_workers` keeps its meaning.
         """
+        from .capacity import admissible
         name(handler, 'handler')
         with self.transaction() as db:
+            now = self.clock()
             rows = db.execute("SELECT id, report FROM workers WHERE ready=1 AND seen>? ORDER BY id",
-                              (self.clock()-self.limits.fresh_seconds,)).fetchall()
+                              (now-self.limits.fresh_seconds,)).fetchall()
+            answer = admissible(db, now, self.limits, self.principals, self.compilation_policy, handler,
+                                draining=draining)
         workers = sum(1 for row in rows if row['id'] not in draining
                       and handler in json.loads(row['report']).get('handlers', ()))
-        return dict(handler=handler, ready_workers=workers, fresh_seconds=self.limits.fresh_seconds)
+        return dict(answer, handler=handler, ready_workers=workers, fresh_seconds=self.limits.fresh_seconds)
 
     def register(self, worker_id, host_id, boot, report, *, cleaned=()):
         """Worker credential binds worker+host at the HTTP boundary.
@@ -897,12 +951,17 @@ class WorkloadStore:
         for value, field in ((worker_id, "worker"), (host_id, "host"), (boot, "boot")):
             name(value, field)
         if self.compilation_policy is not None and host_id not in self.remote_hosts.values():
-            host_id = self.compilation_policy.physical_host(host_id, self.clock())
+            try:
+                host_id = self.compilation_policy.physical_host(host_id, self.clock())
+            except WorkloadError as error:
+                self.policy_refusals[worker_id] = dict(code=str(error), at=self.clock(), host=host_id)
+                raise
+            self.policy_refusals.pop(worker_id, None)
         if not isinstance(report, dict) or set(report) - {"capacity", "available", "labels", "handlers", "ready", "host",
                                                           "environment_profiles", "environment_replicas", "handler_inventory",
                                                           "handler_activation_failures", "handler_gc_receipts",
                                                           "handler_platform_skips",
-                                                          "disk_unavailable", "cpu_signal", "unit",
+                                                          "disk_unavailable", "cpu_signal", "unit", "device_fences",
                                                           "local_artifacts", "execution_limit"}:
             raise WorkloadError("invalid worker report")
         capacity, available = resources(report.get("capacity")), resources(report.get("available"))
@@ -930,6 +989,8 @@ class WorkloadStore:
             body['disk_unavailable'] = validate_disk_unavailable(report['disk_unavailable'])
         if 'cpu_signal' in report:
             body['cpu_signal'] = validate_cpu_signal(report['cpu_signal'])
+        if 'device_fences' in report:
+            body['device_fences'] = validate_device_fences(report['device_fences'])
         if 'handler_inventory' in report:
             from .handler_release import validate_worker_inventory
             inventory = validate_worker_inventory(report['handler_inventory'])
@@ -1440,11 +1501,12 @@ class WorkloadStore:
                 reason = breach["detail"]
                 # The typed cause rides on the job result; the attempt keeps the raw completion.
                 job_raw = encode(dict(completion, cause=breach), self.limits.record_bytes)
-            elif outcome == "infrastructure" and fence < self.limits.attempts:
+            elif outcome == "infrastructure" and self._spent(db, job["id"], fence) < self.limits.attempts:
                 state, reason = "queued", "infrastructure retry"
             if state != "queued":
                 derived = (success_terminal["cause"] if success_terminal is not None else
-                           causes.derive(outcome, result, breach=breach, fence=fence, attempts=self.limits.attempts))
+                           causes.derive(outcome, result, breach=breach, fence=self._spent(db, job["id"], fence),
+                                         attempts=self.limits.attempts))
                 # A handler that failed on its own code says what broke instead of leaving `reason` empty.
                 reason = reason or causes.reason_of(derived)
                 cause = encode(derived, causes.CAUSE_BYTES)
@@ -1614,6 +1676,15 @@ class WorkloadStore:
                            "WHERE job=? AND state='queued'", (self.clock(), job_id))
             return self._job(db, job_id)
 
+    def _worker_losses(self, db, job_id):
+        """How many of this job's attempts ended because their worker went dark."""
+        return sum(1 for row in db.execute("SELECT result FROM attempts WHERE job=? AND result IS NOT NULL", (job_id,))
+                   if ((json.loads(row["result"]) or {}).get("result") or {}).get("worker_loss") is True)
+
+    def _spent(self, db, job_id, fence):
+        """Attempts that count against `limits.attempts`: all but the excused worker losses."""
+        return fence - min(self._worker_losses(db, job_id), self.limits.worker_losses)
+
     def _terminal_result(self, db, job_id, reason):
         """The verdict every terminal row must carry. Absence and failure must
         never look alike: an abandoned attempt names what ended it."""
@@ -1623,11 +1694,17 @@ class WorkloadStore:
                       self.limits.record_bytes)
 
     def _abandon(self, db, attempt, now, reason):
-        raw = self._terminal_result(db, attempt["job"], reason)
+        lost = json.loads(self._terminal_result(db, attempt["job"], reason))
+        lost["result"]["worker_loss"] = True
+        raw = encode(lost, self.limits.record_bytes)
         # COALESCE: the first terminal reason for an attempt is the true one.
         db.execute("UPDATE attempts SET state='cleanup',result=COALESCE(result,?) WHERE id=?", (raw, attempt["id"]))
         db.execute("UPDATE workers SET ready=0 WHERE id=?", (attempt["worker"],))
-        state = "queued" if attempt["fence"] < self.limits.attempts else "failed"
+        state = "queued" if self._spent(db, attempt["job"], attempt["fence"]) < self.limits.attempts else "failed"
+        if state == "queued":
+            reason = ("requeued: worker %s went dark (%s), loss %d; %d do not count as attempts"
+                      % (attempt["worker"], reason, self._worker_losses(db, attempt["job"]),
+                         self.limits.worker_losses))
         cause = (encode(causes.make("worker_lost", {"detail": reason[:160], "worker": attempt["worker"]}),
                         causes.CAUSE_BYTES) if state == "failed" else None)
         db.execute("UPDATE jobs SET state=?,reason=?,result=?,cause=?,updated=? WHERE id=? AND fence=? AND state='running'",
@@ -1829,12 +1906,29 @@ class WorkloadStore:
                 doomed.append(row)
         return doomed
 
+    @staticmethod
+    def _prune_forgotten(db):
+        """Forgotten registrations (claims.forget): a report since the forget un-forgets it; otherwise the
+        row goes once no attempt references it (attempts.worker is a foreign key). Runs after the job
+        prune, whose cascade removes the attempts that held it."""
+        db.execute('DELETE FROM forgotten_workers WHERE NOT EXISTS (SELECT 1 FROM workers w '
+                   'WHERE w.id=forgotten_workers.worker AND w.seen<=forgotten_workers.seen)')
+        gone = [r[0] for r in db.execute(
+            'SELECT f.worker FROM forgotten_workers f WHERE NOT EXISTS '
+            '(SELECT 1 FROM attempts a WHERE a.worker=f.worker)')]
+        if gone:
+            marks = ','.join('?' * len(gone))
+            db.execute(f'DELETE FROM worker_claims WHERE worker IN ({marks})', gone)
+            db.execute(f'DELETE FROM workers WHERE id IN ({marks})', gone)
+            db.execute(f'DELETE FROM forgotten_workers WHERE worker IN ({marks})', gone)
+
     def _prune(self, db, now):
         db.execute('DELETE FROM shared_jobs WHERE expires<=?', (now,))
         db.execute('DELETE FROM shared_objects WHERE expires<=?', (now,))
         db.execute('DELETE FROM local_artifacts WHERE expires<=?', (now,))
         db.execute('DELETE FROM build_history WHERE at<?', (now-build_delivery.HISTORY_AGE,))
         if self.limits.terminal_seconds is None and self.retention_tiers is None:
+            self._prune_forgotten(db)
             return  # Missing destructive window fails closed; submission still enforces a hard cap.
         for row in self._prune_candidates(db, now):
             db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
@@ -1846,6 +1940,7 @@ class WorkloadStore:
             db.execute("DELETE FROM scopes WHERE state='closed' AND updated<? AND NOT EXISTS "
                        "(SELECT 1 FROM jobs WHERE jobs.owner=scopes.owner AND jobs.scope=scopes.key)",
                        (now - self.limits.terminal_seconds,))
+        self._prune_forgotten(db)
 
     def retention_plan(self):
         """Dry run of the job part of a retention pass: counts per outcome. Deletes nothing."""

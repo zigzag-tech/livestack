@@ -789,6 +789,51 @@ def test_a_specialist_unit_is_not_a_candidate_for_generic_demand():
     assert g3 and g3[0].kind == "ocr", "naming the unit is still an explicit choice"
 
 
+def test_a_unit_on_trial_serves_only_demand_that_names_trial():
+    """A model under evaluation (Inkling 2 Mini, 2026-11-22: 26.4B, so it meets the
+    hub's `class=llm,params_b>=20` decision demand) must not start answering
+    production callers because it is resident. `trial: true` keeps it out of
+    generic demand; a test request names `trial`, or the unit, to reach it."""
+    units = dict(_catalogue())
+    units["candidate"] = Unit("candidate", {"vram": 9}, priority=20, residency=Residency.UNPINNED,
+                              reload_cost=30, spread_group="llm", min_residency_s=0,
+                              attributes={"class": "llm", "params_b": 26.4, "trial": True})
+    generic = WorldState(devices=(gpu("gpu0"),), units=units,
+                         requests=(Request("r1", "", created_at=1000,
+                                           requires={"class": "llm", "params_b>=": 20}),),
+                         now=1000)
+    assert not [l for l in plan(generic).of(Load) if l.kind == "candidate"]
+    assert all(g.kind != "candidate" for g in plan(generic).of(Grant))
+    asked = WorldState(devices=(gpu("gpu0"),), units=units,
+                       requests=(Request("r2", "", created_at=1000,
+                                         requires={"class": "llm", "trial": True}),),
+                       now=1000)
+    g = [x for x in plan(asked).of(Grant) if x.request_id == "r2"]
+    assert g and g[0].kind == "candidate"
+
+
+def test_a_resident_trial_unit_yields_its_card_to_production_demand():
+    """node-h, 2026-11-23: a resident trial unit declared priority 60 (MORE
+    important than flash_next's 110, lower number wins) and production demand was
+    refused "blocked by pins/priority". Declared above production it is evicted."""
+    def world(trial_priority):
+        units = {
+            "prod": Unit("prod", {"vram": 19}, priority=110, residency=Residency.UNPINNED,
+                         reload_cost=120, min_residency_s=180, attributes={"class": "llm", "params_b": 125}),
+            "candidate": Unit("candidate", {"vram": 25.33}, priority=trial_priority,
+                              residency=Residency.UNPINNED, reload_cost=30, min_residency_s=60,
+                              attributes={"class": "llm", "params_b": 26.4, "trial": True}),
+        }
+        return WorldState(devices=(gpu("gpu0", cap=32, reserved=0.25),), units=units,
+                          placements=(Placement("candidate", "gpu0", loaded_at=0),),
+                          requests=(Request("r1", "", created_at=1000,
+                                            requires={"class": "llm", "params_b>=": 20}),), now=1000)
+    assert not plan(world(60)).of(Grant)
+    out = plan(world(200))
+    assert [g.kind for g in out.of(Grant)] == ["prod"]
+    assert [e.kind for e in out.of(Evict)] == ["candidate"]
+
+
 def test_a_unit_with_several_specialist_capabilities_serves_demand_naming_any_of_them():
     """FLUX.2 Fun Union does depth guidance and inpainting with one controller, so its unit declares both. Demand that
     names either may use it; generic image demand, naming neither, still never lands on it."""
@@ -830,6 +875,32 @@ def test_a_depth_guided_image_unit_serves_only_demand_that_names_depth_guide():
     assert granted({"class": "imagegen", "params_b>=": 20}) == ["qwen_image"]
     assert granted({"class": "imagegen", "depth_guide": True}) == ["flux_depth"]
 
+
+
+def test_an_unguided_capable_specialist_serves_demand_that_pins_its_model():
+    """FLUX.2 Fun Union also paints from the prompt alone. A request pinning its model is a choice of that model and
+    may use it unguided; generic demand, and a specialist that cannot paint unguided, are still kept apart."""
+    image = dict(priority=30, residency=Residency.UNPINNED, reload_cost=120,
+                 spread_group="imagegen", min_residency_s=0)
+    flux = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "params_b": 32,
+            "model": "black-forest-labs/FLUX.2-dev", "depth_guide": True, "inpaint": True}
+    units = {
+        "qwen_image": Unit("qwen_image", {"vram": 20.5}, **image,
+                           attributes={"class": "imagegen", "task": "text_to_image", "params_b": 20}),
+        "flux_union": Unit("flux_union", {"vram": 20}, **image, attributes={**flux, "unguided": True}),
+        "sdxl_depth": Unit("sdxl_depth", {"vram": 8}, **image,
+                           attributes={"class": "imagegen", "task": "text_to_image", "params_b": 3,
+                                       "model": "stabilityai/sdxl", "depth_guide": True}),
+    }
+    def granted(requires):
+        w = WorldState(devices=(gpu("gpu0"),), units=units,
+                       requests=(Request("r", "", created_at=1000, requires=requires),), now=1000)
+        g = [x for x in plan(w).of(Grant) if x.request_id == "r"]
+        return g[0].kind if g else None
+    assert granted({"class": "imagegen", "task": "text_to_image", "model": "black-forest-labs/FLUX.2-dev"}) == "flux_union"
+    assert granted({"class": "imagegen", "params_b>=": 20}) == "qwen_image", "generic demand still skips it"
+    assert granted({"class": "imagegen", "task": "text_to_image", "model": "stabilityai/sdxl"}) is None, \
+        "a depth unit that cannot paint unguided is never handed an unguided request"
 
 def test_naming_a_kind_still_means_that_kind():
     w = WorldState(devices=(gpu("gpu0"),), units=_catalogue(),
@@ -996,3 +1067,51 @@ def test_servable_on_empty_constrains_nothing():
     u = {"x": Unit("x", {"vram": 3}, residency=Residency.SOFT_PIN)}
     w = WorldState(devices=(gpu(id="gpu0", cap=24),), units=u, now=1000)
     assert "x" in kinds_of(plan(w).of(Load), Load)
+
+
+def test_a_load_takes_a_free_card_before_evicting_on_a_full_one():
+    """xc-tower 2026-12-04: flash_next evicted drama3 on GPU1 while GPU0 sat empty, because
+    flash_next's node offered only GPU1. Offered both, a load goes to the free card."""
+    g0, g1 = gpu("gpu0"), gpu("gpu1")
+    units = {"drama3": Unit("drama3", {"vram": 18}, priority=100),
+             "flash": Unit("flash", {"vram": 22}, priority=100)}
+    w = WorldState(devices=(g0, g1), units=units, now=1000.0,
+                   placements=(Placement("drama3", "gpu1", loaded_at=0.0, served=True, last_busy_at=900.0),),
+                   requests=(Request("r", "flash", created_at=1000.0),))
+    p = plan(w)
+    assert [(l.kind, l.device_id) for l in p.of(Load)] == [("flash", "gpu0")]
+    assert p.of(Evict) == []
+
+
+def _dictation_and_a_big_model(**placement):
+    us = {"asr": Unit("asr", {"vram": 6}, priority=10, reload_cost=3),
+          "big": Unit("big", {"vram": 20}, priority=50, reload_cost=10)}
+    return dict(units=us, requests=(Request("r1", "big", created_at=1000),), now=1000,
+                placements=(Placement("asr", "large", loaded_at=0, **placement),))
+
+
+def test_a_more_important_unit_steps_aside_when_another_card_has_room():
+    """Dictation loaded on the large card first; then a model only that card can hold
+    arrives. Dictation outranks it, so it may not be dropped -- but it can be moved."""
+    w = WorldState(devices=(gpu("large", cap=24), gpu("small", cap=8)),
+                   **_dictation_and_a_big_model())
+    p = plan(w)
+    assert [g.device_id for g in p.of(Grant) if g.kind == "big"] == ["large"]
+    assert [l.device_id for l in p.of(Load) if l.kind == "asr"] == ["small"]
+
+
+def test_a_more_important_unit_is_never_dropped_or_interrupted_for_a_move():
+    nowhere = {"nowhere to go": ((gpu("large", cap=24),), {}),
+               "other card too small": ((gpu("large", cap=24), gpu("small", cap=5)), {}),
+               "busy": ((gpu("large", cap=24), gpu("small", cap=8)), {"busy": True}),
+               "leased": ((gpu("large", cap=24), gpu("small", cap=8)), {"leases": 1})}
+    for why, (devices, placement) in nowhere.items():
+        p = plan(WorldState(devices=devices, **_dictation_and_a_big_model(**placement)))
+        assert not p.of(Evict) and not p.of(Grant), why
+
+
+def test_a_unit_is_not_moved_to_a_card_under_an_exclusive_lease():
+    w = WorldState(devices=(gpu("large", cap=24), gpu("small", cap=8)),
+                   device_leases={"small": {"state": "exclusive"}},
+                   **_dictation_and_a_big_model())
+    assert not plan(w).of(Evict)

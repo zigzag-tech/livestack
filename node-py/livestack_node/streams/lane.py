@@ -12,7 +12,7 @@ was given, drives them with scripted sources, and prints one JSON object per lin
 `{"event": "up"|"log"|"done", ...}`. Exit status 0 when it ran its time, 2 on a usage error.
 
     --units-glob     enables harmony.host/1 (digest of the matching files; edit a file to see it change)
-    --fleet-json     enables harmony.fleet/1 from a /fleet document (with --status-json for /status)
+    --fleet-json     enables harmony.fleet/2 from a /fleet document (with --status-json for /status)
     --units-json     enables harmony.request/1: a JSON list of {name, host, attributes, resident, footprint}
     --workload       enables harmony.workload/1 over `ScriptedBackend`: the intent's `kind` picks the
                      outcome: `ok` runs to done; `fail-product` ends failed/workload; `fail-infra` ends

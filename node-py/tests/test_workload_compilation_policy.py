@@ -343,3 +343,72 @@ def test_narrowing_policy_revision_revokes_admitted_attempt(authority, change):
         with pytest.raises(WorkloadError) as error:
             call()
         assert b'compilation_not_admitted' in str(error.value).encode()
+
+
+def _roster(clients):
+    from livestack_node.workloads import roster
+    return roster.build(clients['caller'].fixture_store, clients['caller'].fixture_server.principals)
+
+
+@pytest.mark.parametrize('days,expected', [(2, 'expiring'), (10, 'ok')])
+def test_roster_warns_before_the_policy_expires(authority, days, expected):
+    # Positive control (2 days, inside EXPIRY_WARN_SECONDS) and its negative (10 days): the warning is the
+    # authority's, so every roster consumer (harmony-roster, fleet-drift, the hub recorder) sees the same thing.
+    clients, submit, register, value, write, _ = authority
+    value['expires'] = time.time() + days*86400
+    write()
+    register('builder')
+    doc = _roster(clients)
+    assert doc['compilation_policy']['state'] == expected
+    assert doc['compilation_policy']['revision'] == 'revision-1'
+    warned = [w for w in doc['warnings'] if w['kind'] == 'compilation_policy_expiring']
+    if expected == 'expiring':
+        assert len(warned) == 1 and warned[0]['worker'] is None
+        assert 'revision-1' in warned[0]['detail'] and 'Renew' in warned[0]['detail']
+        assert 0 < warned[0]['expires_in_s'] <= 3*86400
+    else:
+        assert not warned
+
+
+def test_expired_policy_names_refused_workers_and_waiting_jobs(authority):
+    clients, submit, register, value, write, _ = authority
+    register('builder')
+    value['expires'] = time.time() - 60
+    write()
+    for host in ('builder', 'ui'):
+        with pytest.raises(WorkloadError) as error:
+            register(host)
+        assert 'compilation_policy_expired' in str(error.value)
+    doc = _roster(clients)
+    assert doc['compilation_policy']['state'] == 'expired'
+    assert doc['compilation_policy']['revision'] == 'revision-1'
+    unusable = [w for w in doc['warnings'] if w['kind'] == 'compilation_policy_unusable']
+    assert len(unusable) == 1 and unusable[0]['refused_workers'] == ['ui']  # builder is still fresh from before
+    ui = next(e for e in doc['workers'] if e['id'] == 'ui')
+    assert ui['state'] == 'refused' and ui['policy_refusal']['code'] == 'compilation_policy_expired'
+    assert ui['ineligible_reasons'] == ['refused_by_policy: compilation_policy_expired']
+    assert any(d['worker'] == 'ui' and d['kind'] == 'refused_by_policy' for d in doc['disagreements'])
+    assert not any(d['worker'] == 'ui' and d['kind'].startswith('configured_') for d in doc['disagreements'])
+    # A queued job with no fresh worker says the policy is why, not just "no fresh worker".
+    clients['caller'].fixture_store.limits = replace(clients['caller'].fixture_store.limits, fresh_seconds=0.01)
+    time.sleep(0.05)  # builder's pre-expiry report goes stale: no worker is fresh
+    job = submit('waits')
+    reason = clients['caller'].request('jobs/'+job['id'])['reason']
+    assert 'compilation policy' in reason and 'expired' in reason and 'revision-1' in reason, reason
+    # Renewal clears the refusal on the next accepted report; no restart.
+    clients['caller'].fixture_store.limits = replace(clients['caller'].fixture_store.limits, fresh_seconds=60)
+    value['expires'] = time.time() + 14*86400
+    value['revision'] = 'revision-renewed'
+    write()
+    register('ui')
+    doc = _roster(clients)
+    assert doc['compilation_policy']['state'] == 'ok'
+    assert 'policy_refusal' not in next(e for e in doc['workers'] if e['id'] == 'ui')
+    assert not [w for w in doc['warnings'] if w['kind'].startswith('compilation_policy')]
+
+
+def test_status_names_an_unreadable_policy_without_raising(tmp_path):
+    policy = CompilationPolicy(tmp_path/'absent.json', {'build.v1': ['rust']})
+    status = policy.status(time.time())
+    assert status['state'] == 'compilation_policy_unavailable' and status['revision'] is None
+    assert CompilationPolicy(None, {}).status(time.time())['state'] == 'compilation_policy_missing'

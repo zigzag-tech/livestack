@@ -10,9 +10,68 @@ import time
 from pathlib import Path
 
 from ..freeing import free_cuda
-from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL,
-                      _decode_control_image, stop_when, validate_depth_variant,
-                      validate_image)
+from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL, GrantedCardsTooSmall,
+                      _decode_control_image, granted_memory, granted_need, stop_when,
+                      validate_depth_variant, validate_image)
+
+
+def stored_bytes(tensor) -> int:
+    """Bytes a tensor occupies. A tensor subclass (torchao's int8 weights) reports its logical dtype,
+    bf16, and accelerate sizes it by that: the INT8 FLUX.2 transformer counted as 67.7 GiB, twice
+    what it holds, so a placement=gpu grant of two 24 GB cards looked 30 GiB short (2026-11-29)."""
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        return sum(stored_bytes(getattr(tensor, name)) for name in names)
+    return tensor.numel() * tensor.element_size()
+
+
+def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
+    """Run ``module`` on ``device`` while its weights stay in host RAM: each block
+    small enough to move (`max_bytes`) is copied to the device just before its
+    forward and back just after. For a model that runs ONE forward per request,
+    FLUX.2's 24B text encoder, that costs one PCIe pass over the weights (seconds)
+    instead of the forward on a few CPU threads (about 18 minutes on node-a,
+    2026-11-28), and it needs only one block of device memory, so it fits beside
+    a transformer that fills the cards."""
+    import torch
+
+    def size(m):
+        return sum(stored_bytes(p) for p in m.parameters())
+
+    def move(mod, target):
+        # Tensor by tensor, not `Module.to`: its in-place swap asks torchao's int8 weights for
+        # `_has_compatible_shallow_copy_type`, which they do not implement (2026-11-29).
+        for sub in mod.modules():
+            for name, param in list(sub._parameters.items()):
+                if param is not None:
+                    sub._parameters[name] = torch.nn.Parameter(param.data.to(target), requires_grad=False)
+            for name, buf in list(sub._buffers.items()):
+                if buf is not None:
+                    sub._buffers[name] = buf.to(target)
+
+    def to_device(mod, _args):
+        move(mod, device)
+
+    def to_host(mod, _args, output):
+        move(mod, "cpu")
+        return output
+
+    def visit(m):
+        children = list(m.children())
+        if size(m) <= max_bytes or not children:
+            m.register_forward_pre_hook(to_device)
+            m.register_forward_hook(to_host)
+            return
+        # Weights a big container owns itself (not through a child) are used by its
+        # own forward; they are small, so they simply live on the device.
+        for name, param in list(m.named_parameters(recurse=False)):
+            param.data = param.data.to(device)
+        for name, buf in list(m.named_buffers(recurse=False)):
+            m._buffers[name] = buf.to(device)
+        for child in children:
+            visit(child)
+
+    visit(module)
 
 
 def offload_scratch_dir() -> str | None:
@@ -38,8 +97,10 @@ class Flux2ImageRuntime:
         validate_depth_variant(model, unit, quantization)
         if not videox_fun_root:
             raise DepthConfigurationError("FLUX.2 requires a pinned videox_fun_root")
-        if not isinstance(offload, dict) or offload.get("strategy") != "auto":
-            raise DepthConfigurationError("FLUX.2 requires automatic device offload")
+        # `auto`: the configured per-card split, spilling to CPU; `granted`: the cards Harmony granted, nothing
+        # off the GPU (see below). Rejecting `granted` here left the placement=gpu unit unloadable (2026-11-29).
+        if not isinstance(offload, dict) or offload.get("strategy") not in ("auto", "granted"):
+            raise DepthConfigurationError("FLUX.2 requires automatic or granted device offload")
         import sys
         sys.path.insert(0, videox_fun_root)
         import torch
@@ -79,7 +140,18 @@ class Flux2ImageRuntime:
             transformer_additional_kwargs={"control_layers": [0, 2, 4, 6], "control_in_dim": 260},
             quantization_config=transformer_quantization)
         control_state = load_file(str(Path(depth_guide["snapshot"]) / "diffusion_pytorch_model.safetensors"))
-        missing, unexpected = transformer.load_state_dict(control_state, strict=False)
+        if quantization_backend == "torchao":
+            # torchao quantized the controller's freshly initialised Linears with the rest, and an int8
+            # weight cannot be copied into: assign the controller's bf16 weights, then quantize them the
+            # same way, so the controller is INT8 like the transformer it extends.
+            control_state = {key: value.to(torch.bfloat16) for key, value in control_state.items()}
+            missing, unexpected = transformer.load_state_dict(control_state, strict=False, assign=True)
+            from torchao.quantization import quantize_
+            control_linears = {key.rsplit(".", 1)[0] for key in control_state if key.endswith(".weight")}
+            quantize_(transformer, Int8WeightOnlyConfig(),
+                      filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and name in control_linears)
+        else:
+            missing, unexpected = transformer.load_state_dict(control_state, strict=False)
         if unexpected:
             raise DepthConfigurationError(f"FLUX.2 controller has unexpected keys: {unexpected[:8]}")
         missing_control = [key for key in missing if key.startswith("control_")
@@ -90,20 +162,48 @@ class Flux2ImageRuntime:
         meta += [name for name, value in transformer.named_buffers() if value.is_meta]
         if meta:
             raise DepthConfigurationError(f"FLUX.2 tensors were not materialized: {meta[:8]}")
-        budgets = offload.get("transformer_gib")
-        max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
-        max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
+        # `granted`: the cards Harmony chose and what it left free on each, and
+        # NOTHING on CPU or disk (placement=gpu). Otherwise the configured split.
+        self.granted = offload.get("strategy") == "granted"
+        if self.granted:
+            max_memory = granted_memory(offload)
+            # accelerate sizes modules by logical dtype; scale each card's room by the same factor
+            # so the map it draws fits what the weights really occupy.
+            from accelerate.utils import compute_module_sizes
+            counted = compute_module_sizes(transformer)[""]
+            held = sum(stored_bytes(t) for t in list(transformer.parameters()) + list(transformer.buffers()))
+            overcount = max(1.0, counted / held)
+            map_memory = {device: int(room * overcount) for device, room in max_memory.items()}
+        else:
+            budgets = offload.get("transformer_gib")
+            max_memory = {int(device): f"{value}GiB" for device, value in budgets.items()}
+            max_memory["cpu"] = f"{offload.get('cpu_gib', 48)}GiB"
+            map_memory = max_memory
+        no_split = ["Flux2SingleTransformerBlock", "Flux2TransformerBlock",
+                    "Flux2ControlTransformerBlock"]
         device_map = infer_auto_device_map(
-            transformer, max_memory=max_memory,
-            no_split_module_classes=[
-                "Flux2SingleTransformerBlock", "Flux2TransformerBlock",
-                "Flux2ControlTransformerBlock",
-            ])
+            transformer, max_memory=map_memory, no_split_module_classes=no_split)
         for prefix in ("transformer_blocks", "control_transformer_blocks"):
             if prefix in device_map:
                 device = device_map.pop(prefix)
                 for name, _child in transformer.get_submodule(prefix).named_children():
                     device_map[f"{prefix}.{name}"] = device
+        if self.granted:
+            elsewhere = sorted({name for name, device in device_map.items()
+                                if not isinstance(device, int)})
+            if elsewhere:
+                # accelerate adds "cpu"/"disk" by itself when the weights do not fit;
+                # a placement=gpu unit must not quietly become a 75-minute one.
+                # It says what it needs, so Harmony grants that next time.
+                block = max((sum(stored_bytes(t) for t in list(m.parameters()) + list(m.buffers()))
+                             for m in transformer.modules() if type(m).__name__ in no_split),
+                            default=0)
+                needs = granted_need(offload, held, block, len(max_memory))
+                raise GrantedCardsTooSmall(
+                    f"placement=gpu refused: {len(elsewhere)} modules do not fit the granted "
+                    f"cards {max_memory}; the transformer holds {held / 2**30:.2f} GiB "
+                    f"(first: {elsewhere[:4]}); it needs {needs} bytes on {len(max_memory)} cards",
+                    {"vram_bytes": needs})
         self.gpu_devices = sorted({device for device in device_map.values()
                                    if isinstance(device, int)})
         if self.device not in device_map.values():
@@ -165,6 +265,12 @@ class Flux2ImageRuntime:
             snapshot, subfolder="text_encoder", torch_dtype=torch.bfloat16,
             quantization_config=text_quantization,
             device_map={"": "cpu"}, low_cpu_mem_usage=True)
+        # Where prompts are encoded: on the primary card with the weights streamed
+        # from RAM (`stream_through`), or on the CPU for a configured offload.
+        self.encode_device = torch.device("cuda", self.device) if self.granted else torch.device("cpu")
+        self.text_encoder_label = "GPU INT8, streamed from RAM" if self.granted else "CPU INT8"
+        if self.granted:
+            stream_through(text_encoder, self.encode_device)
         scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(snapshot, subfolder="scheduler")
         self.pipe = Flux2ControlPipeline(
             vae=vae, tokenizer=tokenizer, text_encoder=text_encoder,
@@ -193,7 +299,7 @@ class Flux2ImageRuntime:
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
-            embeds, _ = self.pipe.encode_prompt(request["prompt"], device=torch.device("cpu"))
+            embeds, _ = self.pipe.encode_prompt(request["prompt"], device=self.encode_device)
             encoded = time.monotonic()
             free_cuda()
             result = self.pipe(
@@ -209,7 +315,8 @@ class Flux2ImageRuntime:
         validate_image(result)
         return result, {
             "steps": self.steps, "quantization": self.quantization, "quantization_backend": self.quantization_backend,
-            "offload": self.offload, "offload_map": self.offload_map, "text_encoder": "CPU INT8",
+            "offload": self.offload, "offload_map": self.offload_map, "text_encoder": self.text_encoder_label,
+            "placement": "gpu" if self.granted else "offloaded",
             "inpaint": {"image_sha256": image_sha256, "mask_sha256": mask_sha256,
                         "context_scale": self.INPAINT_CONTEXT_SCALE, "controlnet_model": self.depth_guide["model"],
                         "controlnet_revision": self.depth_guide["revision"]},
@@ -217,7 +324,7 @@ class Flux2ImageRuntime:
             "generation_s": round(time.monotonic() - encoded, 3),
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
             "generation_settings": {"steps": self.steps, "guidance_scale": self.guidance_scale,
-                                    "negative_prompt": self.negative_prompt, "text_encoder": "CPU INT8",
+                                    "negative_prompt": self.negative_prompt, "text_encoder": self.text_encoder_label,
                                     "quantization_backend": self.quantization_backend},
         }
 
@@ -225,19 +332,27 @@ class Flux2ImageRuntime:
         if request["harmony_requires"].get("task") == "inpaint":
             return self._inpaint(request, cancel)
         torch = self.torch
-        guide, image_sha256 = _decode_control_image(
-            request["control_image"], request["width"], request["height"])
+        # Unguided text_to_image (the unit advertises it): the Fun-Union pipeline always runs its control
+        # branch, so it gets a blank control at scale 0, which adds nothing to the image.
+        guided = "control_image" in request
+        if guided:
+            guide, image_sha256 = _decode_control_image(
+                request["control_image"], request["width"], request["height"])
+            scale = request["controlnet_conditioning_scale"]
+        else:
+            from PIL import Image
+            guide, image_sha256, scale = Image.new("RGB", (request["width"], request["height"])), None, 0.0
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
             embeds, _ = self.pipe.encode_prompt(
-                request["prompt"], device=torch.device("cpu"))
+                request["prompt"], device=self.encode_device)
             encoded = time.monotonic()
             free_cuda()
             image = self.pipe(
                 prompt=None, prompt_embeds=embeds.to(self.device, dtype=torch.bfloat16),
                 control_image=guide,
-                control_context_scale=request["controlnet_conditioning_scale"],
+                control_context_scale=scale,
                 width=request["width"], height=request["height"],
                 num_inference_steps=self.steps, guidance_scale=self.guidance_scale,
                 generator=torch.Generator(self.device).manual_seed(request["seed"]),
@@ -245,7 +360,7 @@ class Flux2ImageRuntime:
         if image.size != (request["width"], request["height"]):
             raise RuntimeError("guided image dimensions do not match the request")
         validate_image(image)
-        depth_metrics = {
+        depth_metrics = None if not guided else {
             "image_sha256": image_sha256,
             "conditioning_scale": request["controlnet_conditioning_scale"],
             "controlnet_model": self.depth_guide["model"],
@@ -259,7 +374,8 @@ class Flux2ImageRuntime:
             "steps": self.steps, "quantization": self.quantization,
             "quantization_backend": self.quantization_backend,
             "offload": self.offload, "offload_map": self.offload_map,
-            "text_encoder": "CPU INT8", "compute_dtype": "torch.bfloat16",
+            "placement": "gpu" if self.granted else "offloaded",
+            "text_encoder": self.text_encoder_label, "compute_dtype": "torch.bfloat16",
             "vae_dtype": str(self.pipe.vae.dtype), "depth_guide": depth_metrics,
             "prompt_encoding_s": round(encoded-started, 3),
             "generation_s": round(time.monotonic()-encoded, 3),
@@ -271,7 +387,7 @@ class Flux2ImageRuntime:
             } for device in self.gpu_devices},
             "generation_settings": {
                 "steps": self.steps, "guidance_scale": self.guidance_scale,
-                "negative_prompt": self.negative_prompt, "text_encoder": "CPU INT8",
+                "negative_prompt": self.negative_prompt, "text_encoder": self.text_encoder_label,
                 "quantization_backend": self.quantization_backend,
             },
         }

@@ -70,12 +70,13 @@ def stack():
     peer = _make_peer(harness, account_id=CALLER_ACCOUNT,
                       device_id=CALLER_DEVICE, priorities={"qwen": 20},
                       fallback_footprints={"qwen": 9 * GB})
+    active = type("Stack", (), {"harness": harness, "facade": facade,
+                                "peer": peer, "loop": loop, "att": att})
     try:
         wait_attached(peer)
-        yield type("Stack", (), {"harness": harness, "facade": facade,
-                                 "peer": peer, "loop": loop, "att": att})
+        yield active
     finally:
-        stop_attach(loop, att)        # before the loop stops: stop schedules tasks
+        stop_attach(loop, active.att)  # key rotation replaces the attachment
         peer.close()
         loop.close()
         facade.stop()

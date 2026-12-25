@@ -497,9 +497,38 @@ def test_a_refused_announce_leaves_no_peer_object_behind():
                         membership=MembershipPolicy(max_peers=1))
     broker.register_url(live.base, make_peer=lambda _: live)
     other = FakePeer("http://b/livestack")
+    other.closed = 0
+    other.close = lambda: setattr(other, "closed", other.closed + 1)
     with pytest.raises(RosterFull):
         broker.register_url(other.base, make_peer=lambda _: other)
     assert [p.base for p in broker.peers] == [live.base]
+    # The object it built is closed, not just dropped: a MeshPeer holds a loop
+    # thread and fds, and a refused mesh node re-announces every heartbeat
+    # (xc-tower-ubuntu fleetd, 2026-12-04: 338 leaked loops, EMFILE).
+    assert other.closed == 1
+
+
+def test_a_forgotten_peer_is_closed_by_prune_and_by_yield():
+    clock = Clock()
+    closed = []
+
+    def closing(base):
+        p = FakePeer(base)
+        p.close = lambda: closed.append(base)
+        return p
+    broker = HostBroker(devices=[Device("gpu0", "h", capacity={"vram": 24})],
+                        peers=[], clock=clock,
+                        membership=MembershipPolicy(max_peers=1, mia_after_s=600,
+                                                    prune_after_s=86400))
+    dead = closing("http://100.64.241.1:8100/livestack")
+    broker.register_url(dead.base, make_peer=lambda _: dead)
+    clock.advance(700)
+    fresh = closing("http://100.64.215.1:8217/livestack")
+    broker.register_url(fresh.base, make_peer=lambda _: fresh)   # dead yields its slot
+    assert closed == [dead.base]
+    clock.advance(86400 + 1)
+    assert broker.prune_absent() == [fresh.base]
+    assert closed == [dead.base, fresh.base]
 
 
 def test_a_peer_that_cannot_be_built_leaves_no_roster_row():

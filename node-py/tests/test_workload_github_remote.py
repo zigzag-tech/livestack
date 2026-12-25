@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from livestack_node.workloads.model import WorkloadError
@@ -245,6 +247,41 @@ def test_provider_uses_an_existing_private_cli_token_file_without_logging_it(tmp
     assert token not in caplog.text
 
 
+def test_provider_reconciles_a_workflow_run_from_a_large_response(tmp_path):
+    token_file = tmp_path / 'github-token'
+    token_file.write_text('gho_' + 'x' * 40)
+    token_file.chmod(0o600)
+    config = provider_config(tmp_path)
+    del config['app']
+    config['token_file'] = str(token_file)
+    correlation = 'a' * 32
+    run = dict(id=3333, display_title=config['identity']['correlation_prefix'] + correlation,
+               event=config['identity']['event_name'], workflow_id=config['workflow_id'],
+               run_attempt=1, status='completed', conclusion='cancelled')
+    metadata = {'repository': {'description': 'x' * 12000}}
+    raw = json.dumps({'workflow_runs': [metadata] * 99 + [run]}).encode()
+    assert len(raw) > 1024 * 1024
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, maximum):
+            return raw[:maximum]
+
+    provider = GitHubActionsProvider('github-actions', config, b'k' * 32,
+                                     opener=lambda request, timeout: Response())
+    assert provider.find_run(correlation) == dict(run_id='3333', run_attempt=1,
+                                                  status='completed', conclusion='cancelled')
+    with pytest.raises(WorkloadError, match='github_provider_api_oversized'):
+        provider.run_status('3333')
+
+
 def test_provider_rejects_a_group_or_world_readable_cli_token(tmp_path):
     token_file = tmp_path/'github-token'
     token_file.write_text('gho_'+'x'*40)
@@ -276,3 +313,29 @@ def test_terminal_job_cannot_release_provider_slot_before_github_run_cleanup(tmp
     assert store.reserve_remote_dispatch('github-actions',1) is None
     with pytest.raises(WorkloadError,match='job not found'):
         store.get('publisher',job['id'])
+
+
+def test_completed_run_whose_worker_never_reports_cleanup_releases_the_slot_after_grace(tmp_path):
+    # 2026-12-13: a run lost its lease, GitHub finished the run, and the runner's grant died with it; the attempt sat in
+    # cleanup forever and held the only provider slot, so every later job waited "no fresh worker".
+    store, now = remote_store(tmp_path)
+    job = store.submit('publisher', spec('lost-cleanup'))
+    dispatch = store.reserve_remote_dispatch('github-actions', 1)
+    store.remote_dispatch_unknown(job['id'])
+    store.remote_bind_run('github-actions', job['id'], dispatch['correlation'], '7777', 1)
+    store.register('gha-7777','github-actions-macos','run-attempt-1',report())
+    attempt = store.claim('gha-7777','run-attempt-1',job_id=job['id'])
+    store.remote_run_status('github-actions', job['id'], '7777', 'completed', 'failure')
+    nxt = store.submit('publisher', spec('next-release'))
+    store.remote_finalize_cleanup()
+    # Control: inside the lease and the grace the hold stands (the worker may still confirm).
+    assert store.get('publisher', job['id'])['remote_execution']['state'] == 'running'
+    assert store.reserve_remote_dispatch('github-actions', 1) is None
+    with store.transaction() as db:
+        expires = db.execute("SELECT expires FROM attempts WHERE id=?", (attempt['attempt_id'],)).fetchone()[0]
+    now[0] = expires + store.REMOTE_CLEANUP_GRACE_S + 1
+    store.remote_finalize_cleanup()
+    assert store.get('publisher', job['id'])['remote_execution']['state'] == 'terminal'
+    with store.transaction() as db:
+        assert db.execute("SELECT state FROM attempts WHERE id=?", (attempt['attempt_id'],)).fetchone()[0] == 'ended'
+    assert store.reserve_remote_dispatch('github-actions', 1)['job_id'] == nxt['id']

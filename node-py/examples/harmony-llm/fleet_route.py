@@ -28,6 +28,7 @@ body byte has reached its caller. See openspec change harmony-regional-llm-routi
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -39,7 +40,48 @@ from typing import Callable, NamedTuple, Optional
 import httpx
 
 from livestack_node import placement
+from livestack_node.fleet_rank import fast_but_unavailable, slow_answer_s
 from livestack_node.placement_default import problem_from_fleet
+
+class CallerGone(Exception):
+    """The transport reported that the request no longer has a reader."""
+
+
+async def while_connected(request, operation, discard):
+    """Wait only after consuming the request body and before streaming.
+
+    Uvicorn reports disconnect via receive. It need not cancel the request
+    task. Give the operation exclusive ownership of any result until it is
+    returned here, including a slot granted while checking the connection.
+    """
+    check = getattr(request, "is_disconnected", None)
+    if check is None:
+        return await operation
+    task = asyncio.ensure_future(operation)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=0.25)
+            if not done and await check():
+                raise CallerGone()
+    except BaseException:
+        task.cancel()
+        # A completed task ignores cancel(). Join before releasing any
+        # resource it won at the same instant the caller left.
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled() and task.exception() is None:
+            await discard(task.result())
+        raise
+    return task.result()
+
+
+async def discard_response(response):
+    await response.aclose()
+
+
+async def discard_routed(result):
+    # The router owns the shared client. Close just this HTTP stream.
+    await result[0].aclose()
+
 
 # Kinds whose units declare a `class` attribute, so "class=<kind>" is a real
 # default requirement. Anything else (speech: polyasr, polytts) ranks on kind alone.
@@ -70,7 +112,7 @@ DEFAULT_EXPECTED_TOKENS = 512
 
 _lock = threading.Lock()
 _cache: "dict[str, tuple[float, dict]]" = {}
-_refreshed: "set[str]" = set()   # URLs a start_refresher thread keeps fresh
+_refreshed: "dict[str, int]" = {}  # lifetimes can overlap while the old fetch unwinds
 
 
 class Routed(NamedTuple):
@@ -104,16 +146,22 @@ def new_request_id() -> str:
     return uuid.uuid4().hex
 
 
-def wants_fleet_route(prefer, headers, *, no_warm_local: bool = False) -> "str | None":
+def wants_fleet_route(prefer, headers, *, no_warm_local: bool = False,
+                      saturated: bool = False, slow: bool = False) -> "str | None":
     """Why this request should be ranked over the fleet, or None to serve as
-    before: a speed clause in `prefer` ("speed"), or no resident, unsaturated,
-    in-policy local unit can serve it ("no_warm_local"). Never for a request that
-    was already routed -- two nodes with different views could bounce it."""
+    before: a speed clause in `prefer` ("speed"), a local unit that is resident
+    but full ("saturated"), one whose measured speed collapsed ("slow"), or no resident, unsaturated, in-policy local unit can
+    serve it ("no_warm_local"). Never for a request that was already routed --
+    two nodes with different views could bounce it."""
     if headers.get(ROUTED_HEADER):
         return None
     if any(isinstance(c, dict) and c.get("metric") in SPEED_METRICS
            for c in (prefer or [])):
         return "speed"
+    if saturated:
+        return "saturated"
+    if slow:
+        return "slow"
     return "no_warm_local" if no_warm_local else None
 
 
@@ -149,10 +197,105 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
         return None
     with _lock:
         _cache[url] = (now, view)
+        _note_seen(url, view, now)
     return view
 
 
-def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S):
+# Every node row a view has shown, by fleet URL and peer, with when it was last
+# seen: a node missing from the live view (restarting, re-announcing) is still
+# DECLARED for this long, so a need only it meets is waited for, not refused
+# (zz-whitby 2026-12-02: the critic's family!=inkling got "nothing satisfies"
+# twice while flash_next's node restarted).
+REMEMBER_S = 900.0
+_seen: "dict[str, dict[str, dict]]" = {}
+
+
+def _note_seen(url: str, view: dict, now: float) -> None:
+    """Remember each node row, and each UNIT it shows, by when it was last seen.
+    A unit's absence never erases it: a node restarting stays in the view with
+    no units, and overwriting the row then forgot flash_next exactly when it was
+    needed (zz-whitby 2026-12-02, 12 "nothing satisfies" in 30 min)."""
+    rows = _seen.setdefault(url, {})
+    for hid, host in (view.get("hosts") or {}).items():
+        for n in (host or {}).get("nodes") or []:
+            peer = str((n or {}).get("peer") or "")
+            if not peer:
+                continue
+            prev = rows.get(peer) or {}
+            units = dict(prev.get("units") or {})
+            for u in (n or {}).get("units") or []:
+                if isinstance(u, dict) and u.get("kind"):
+                    units[u["kind"]] = (now, u)
+            rows[peer] = {"at": now, "hid": hid, "node": n, "units": units}
+
+
+# How long a unit the fleet once declared is still named when it is gone: a need only it
+# meets is then refused as an OUTAGE ("unreachable since T"), not as a bad requirement.
+# xc-tower-ubuntu 2026-12-03: tailscaled was stopped for 20 minutes, flash_next fell out of
+# the 900 s memory, and histo's critic got "nothing satisfies" for a valid requirement.
+OUTAGE_REMEMBER_S = 7 * 86400.0
+
+
+def absent_since(view: "dict | None", url: str, target: str,
+                 now: "float | None" = None) -> "dict | None":
+    """For `target` (a peer URL chosen from a remembered view): its host, the units the fleet
+    declared for it that the live `view` does not show, and when they were last seen. None
+    when the live view shows everything remembered for it."""
+    now = time.time() if now is None else now
+    live: "dict[str, set]" = {}
+    for host in ((view or {}).get("hosts") or {}).values():
+        for n in (host or {}).get("nodes") or []:
+            live[str((n or {}).get("peer") or "")] = {
+                u.get("kind") for u in (n or {}).get("units") or [] if isinstance(u, dict)}
+    with _lock:
+        rows = dict(_seen.get(url) or {})
+    for peer, row in rows.items():
+        if not (_same(peer, target) or peer.startswith(target.rstrip("/"))
+                or target.startswith(peer.rstrip("/"))):
+            continue
+        gone = {k: at for k, (at, _u) in (row.get("units") or {}).items()
+                if k not in live.get(peer, set())}
+        if not gone:
+            return None
+        last = max(gone.values())
+        return {"host": row.get("hid"), "peer": peer, "units": sorted(gone),
+                "last_seen": last, "absent_s": round(now - last, 1)}
+    return None
+
+
+def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
+                now: "float | None" = None) -> "dict":
+    """The view plus what the fleet DECLARED within `max_age_s` and does not show
+    now, as not ready and holding nothing: a node missing from the view, and a
+    unit missing from a node that is still in it. Routing against it answers
+    "could anything ever meet this need?". No view at all is an empty one."""
+    if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+        view = {"hosts": {}}
+    now = time.time() if now is None else now
+    hosts = {hid: {**(host or {}), "nodes": [dict(n) for n in (host or {}).get("nodes") or []]}
+             for hid, host in view["hosts"].items()}
+    live = {str(n.get("peer") or ""): n for host in hosts.values() for n in host["nodes"]}
+    with _lock:
+        rows = dict(_seen.get(url) or {})
+    for peer, row in rows.items():
+        recent = [{**u, "resident": False} for (at, u) in (row.get("units") or {}).values()
+                  if now - at <= max_age_s]
+        if not recent:
+            continue
+        if peer in live:
+            n = live[peer]
+            have = {u.get("kind") for u in n.get("units") or [] if isinstance(u, dict)}
+            missing = [u for u in recent if u.get("kind") not in have]
+            if missing:
+                n["units"] = list(n.get("units") or []) + missing
+        else:
+            hosts.setdefault(row.get("hid") or "", {"nodes": []})["nodes"].append(
+                {**(row.get("node") or {}), "ready": False, "remembered": True,
+                 "detail": "remembered: not in the live view", "units": recent})
+    return {**view, "hosts": hosts}
+
+
+def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S, *, on_first_view=None):
     """Keep the cached view for `url` fresh from a background thread, so a request
     never waits on the fleet broker. A router far from its broker (node-e ->
     the tower's fleetd: 1-6 s over the mesh) otherwise blocks its event loop on
@@ -161,21 +304,37 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
     STALE_MAX_S, exactly as `fleet_view` does)."""
     stop = threading.Event()
     with _lock:
-        _refreshed.add(url)
+        _refreshed[url] = _refreshed.get(url, 0) + 1
 
     def loop():
+        notify = on_first_view
         while not stop.is_set():
             try:
-                view = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s).json()
-                if isinstance(view, dict) and isinstance(view.get("hosts"), dict):
-                    with _lock:
-                        _cache[url] = (time.time(), view)
-            except Exception:
-                pass
+                response = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s)
+                response.raise_for_status()
+                view = response.json()
+                if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+                    raise ValueError("not a fleet view")
+                if stop.is_set():
+                    break
+                with _lock:
+                    now = time.time()
+                    _note_seen(url, view, now)
+                    _cache[url] = (now, view)
+            except Exception as exc:
+                # A malformed row or a broken connection must not kill refresh.
+                print(json.dumps({"event": "fleet_refresh_failed", "error": type(exc).__name__}), flush=True)
+            else:
+                if notify is not None:
+                    notify()
+                    notify = None
             stop.wait(every_s)
 
         with _lock:
-            _refreshed.discard(url)
+            if _refreshed[url] == 1:
+                del _refreshed[url]
+            else:
+                _refreshed[url] -= 1
 
     t = threading.Thread(target=loop, name="fleet-view-refresher", daemon=True)
     t.start()
@@ -187,6 +346,32 @@ def view_age_s(url: str) -> "float | None":
     with _lock:
         hit = _cache.get(url)
     return None if hit is None else round(time.time() - hit[0], 1)
+
+
+def host_of(view: "dict | None", target_id: str) -> "str | None":
+    """The fleet host id whose node answers at `target_id`, per this view."""
+    for host_id, host in ((view or {}).get("hosts") or {}).items():
+        for n in host.get("nodes") or []:
+            if _same(str(n.get("peer") or "").rsplit("/livestack", 1)[0], target_id):
+                return host_id
+    return None
+
+
+def served_by(own: str, forwarded: bool, upstream: "str | None", attempts: list,
+              view: "dict | None") -> "str | None":
+    """The host whose engine produced an answer, or None when this node cannot know.
+
+    A relaying node repeats what the serving node said. A serving node too old to
+    say is named from the view only if it was routed WARM: a warm target answers
+    from its own resident unit, while a cold one may itself have relayed."""
+    if not forwarded:
+        return own
+    if upstream:
+        return upstream
+    last = attempts[-1] if attempts else {}
+    if last.get("expect") == "warm" and last.get("result") == "ok":
+        return host_of(view, last["target"])
+    return None
 
 
 def mark_cold(url: str, target_id: str) -> None:
@@ -246,11 +431,34 @@ def busy_advice(status: int, headers, raw: bytes) -> "tuple[bool, str, float | N
 
 
 def node_vantage() -> str:
-    """The caller's position as the ranker names it: `region:<LIVESTACK_NODE_REGION>`
-    on a regional node or router, else the broker's own ("direct"). The ranking
-    answers "closest to the ASKER", not to the fleet broker that was consulted."""
+    """The caller's position as the ranker names it: `host:<LIVESTACK_HOST_ID>`
+    when this machine's host id is declared, else `region:<LIVESTACK_NODE_REGION>`,
+    else the broker's own ("direct"). Vantage is measurement origin, never a region
+    eligibility filter."""
+    host_id = (os.environ.get("LIVESTACK_HOST_ID") or os.environ.get("HARMONY_HOST_ID")
+               or os.environ.get("LIVESTACK_MACHINE_ID") or "").strip()
+    if host_id:
+        return f"host:{host_id}"
     region = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
     return f"region:{region}" if region else "direct"
+
+
+def effective_vantage(view: dict, vantage: "str | None" = None) -> str:
+    """Resolve `host:<id>` vantage against fleet view: a pure router host absent from
+    `hosts` (or with neither links nor region rows) cannot measure its own links, so
+    fall back to `region:<LIVESTACK_NODE_REGION>` median rather than `unknown` bands.
+    Measurement origin only — never sets region policy."""
+    v = vantage or node_vantage()
+    if not v.startswith("host:"):
+        return v
+    hid = v.split(":", 1)[1]
+    row = (view.get("hosts") or {}).get(hid)
+    has_links = bool(row and row.get("links"))
+    has_region = bool(row and any((n or {}).get("region") for n in (row.get("nodes") or [])))
+    if has_links or has_region:
+        return v
+    region = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
+    return f"region:{region}" if region else v
 
 
 def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
@@ -259,7 +467,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
            vantage: "str | None" = None,
            regions: "list[str] | None" = None,
            exclude: "tuple | list" = (),
-           kind: str = "llm") -> "tuple[Optional[str], dict]":
+           kind: str = "llm", max_wait_s: "float | None" = None) -> "tuple[Optional[str], dict]":
     """(base URL to forward to, or None to serve here; the routing record).
 
     The record is the explanation: who won, every ranked target with its
@@ -269,7 +477,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
     the ranking (the receiver then serves resident-only) or cold (it may load).
     `exclude` drops targets a first attempt already failed against."""
     tokens = expected_tokens or DEFAULT_EXPECTED_TOKENS
-    vantage = vantage or node_vantage()
+    vantage = effective_vantage(view, vantage)
     # `class` is an LLM/embed unit attribute. A speech node's units (`asr`,
     # `align`) declare none, so defaulting the clause there would filter every
     # speech node as "no unit satisfies class=polyasr".
@@ -278,7 +486,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
     # configured ranker's, falling back to default-v1 (livestack_node.placement).
     problem, result = problem_from_fleet(view, kind, vantage=vantage, require=require,
                                          prefer=prefer, regions=regions, expected_tokens=tokens,
-                                         exclude=exclude, now=now)
+                                         exclude=exclude, now=now, max_wait_s=max_wait_s)
     decision = placement.run(problem)
     by_id = {t["target_id"]: t for t in result.get("targets") or []}
     targets = [{**by_id[r["id"]], "rank": i + 1} if r["id"] in by_id else {"target_id": r["id"], "rank": i + 1}
@@ -297,10 +505,12 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
                   if chosen else None,
         "contract_version": ROUTE_CONTRACT,
         "expected_tokens": tokens,
+        **({"max_wait_s": max_wait_s} if max_wait_s is not None else {}),
         "view_generated_at": view.get("generated_at"),
-        "targets": [{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
-                                           "preferences", "finish_s")}
-                    for t in targets],
+        "targets": [{**{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
+                                               "preferences", "finish_s")},
+                     **{k: t[k] for k in ("estimated_wait_s", "estimated_service_s",
+                                          "slot_available") if k in t}} for t in targets],
         "filtered": [{"target_id": c.target_id, "host_id": c.host_id, "reason": c.reason}
                      for c in result.get("candidates") or []
                      if getattr(c, "outcome", "") == "filtered"
@@ -309,6 +519,13 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
                       "fallback": decision["fallback"], "shadow": decision["shadow"],
                       "attempt_policy": decision["attempt_policy"]},
     }
+    # The best there is right now has collapsed: say so, and name what is fast but
+    # cannot take the request at this moment, so the caller can decide to wait.
+    at = time.time() if now is None else now
+    slow_s = slow_answer_s(top.get("inventory"), tokens, at) if kind == "llm" else None
+    if slow_s:
+        record["slow_answer_s"] = slow_s
+        record["fast_but_unavailable"] = fast_but_unavailable(result, at)
     if not chosen or _same(chosen, self_base):
         return None, record
     return chosen, record
@@ -328,23 +545,34 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                       headers: dict, params: dict, timeout, attempts: list,
                       on_stale: "Callable[[str], None] | None" = None,
                       max_attempts: int = 2, retry_unavailable: bool = False,
-                      on_busy: "Callable[[str], None] | None" = None):
-    """Forward to `first = (target base, expect)`; on a refusal that costs no
-    caller-visible byte -- `409 route_stale`, a connection failure before the
-    response, or `429` -- ask `rechoose(excluded targets)` once and try the one
-    target it names. Returns `(response, client)` of the attempt that answered,
+                      on_busy: "Callable[[str], None] | None" = None,
+                      client: "httpx.AsyncClient | None" = None):
+    """Forward to `first = (target base, expect)`. A stale route or a connection
+    failure before the response can ask `rechoose(excluded targets)` once.
+    A queue refusal (429) is final and consumes no further attempts.
+    Returns `(response, client)` of the attempt that answered,
     still unread, for the caller to stream. Raises RouteFailed with every attempt
     when nothing answered. A refusal is only ever acted on BEFORE the first body
     byte reaches the caller (nothing here streams), so a retry cannot replay a
     half-delivered answer.
 
-    `max_attempts` bounds the tries (default 2). `retry_unavailable` (speech)
-    also treats a pre-byte `503` as a refusal to fail over from: `busy: <reason>`
+    `max_attempts` bounds the tries (default 2). A pre-byte `503` from a
+    COLD-routed attempt (the target's admission declined to load) is always a
+    refusal to fail over from; a warm target's 503 is its answer.
+    `retry_unavailable` (speech) also treats a warm pre-byte `503` that way: `busy: <reason>`
     when it carries busy advice (`busy_advice`), `unavailable` otherwise. A busy
     target is dropped from the cached view via `on_busy`. `RouteFailed.retry_after_s`
     is the shortest advertised busy window, for the caller's `Retry-After`.
 
-    `attempts` is appended in place: `{target, expect, result}` per try."""
+    `attempts` is appended in place: `{target, expect, result}` per try.
+
+    `client`: a long-lived pooled client to send on (the router's, so a warm
+    keep-alive connection is reused instead of paying a TCP handshake and slow
+    start per request on a relayed link). It is never closed here, and the one
+    returned is that same client: the caller closes only a client it did not
+    pass. Without one, each attempt gets its own client, closed on refusal and
+    handed back with the answer for the caller to close."""
+    owned = client is None
     tried: list = []
     retry_after_s: "float | None" = None
     target, expect = first
@@ -352,11 +580,12 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         tried.append(target)
         hdrs = {**headers, ROUTED_HEADER: format_routed(router_id, expect),
                 "x-request-id": request_id}
-        client = httpx.AsyncClient(timeout=timeout)
+        if owned:
+            client = httpx.AsyncClient(timeout=timeout)
         refused, status = None, 502
         try:
             req = client.build_request(method, f"{target}/v1/{path}", content=body,
-                                       headers=hdrs, params=params)
+                                       headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             # Queue admission refusal is final: do not turn a caller deadline
             # into a retry or a new model load on another host.
@@ -375,7 +604,12 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                     # answer, not a stale view: hand it back untouched.
                     attempts.append({"target": target, "expect": expect, "result": "409"})
                     return _Replay(resp.status_code, resp.headers, raw), client
-            elif retry_unavailable and resp.status_code == 503:
+            # A COLD-routed 503 is the target's admission refusing to load (no
+            # byte sent, nothing loaded): the next cold target may load and
+            # serve. Handing it to the caller 503'd every chat completion for
+            # two minutes on 2026-11-21 while node-g's planner refused and
+            # node-h, ranked second, could have loaded in ~28 s.
+            elif (retry_unavailable or expect == "cold") and resp.status_code == 503:
                 raw = await resp.aread()
                 busy, why, ra = busy_advice(503, resp.headers, raw)
                 refused, status = (f"busy: {why}" if busy else f"unavailable: {why}"), 503
@@ -384,16 +618,25 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                 if ra is not None:
                     retry_after_s = ra if retry_after_s is None else min(retry_after_s, ra)
             if refused is None:
-                attempts.append({"target": target, "expect": expect, "result": "ok"})
+                attempts.append({"target": target, "expect": expect,
+                                 "result": "ok" if resp.status_code < 400 else str(resp.status_code)})
                 return resp, client
             await resp.aclose()
         except Exception as e:
             refused, status = f"{type(e).__name__}: {e or '(no message)'}", 502
-        await client.aclose()
+        if owned:
+            await client.aclose()
         attempts.append({"target": target, "expect": expect, "result": refused})
         if attempt == max_attempts - 1:
             break
         nxt, nxt_expect = rechoose(list(tried))
+        if not nxt and expect == "warm" and refused == "route_stale/not_resident":
+            # The target ANSWERED: it is up and holds nothing resident (it just
+            # restarted, or idled out), and nothing else can serve. Send it the same
+            # request cold, so its own admission may load the unit, rather than
+            # fail a need it can meet (zz-whitby 2026-12-02: route_failed 503 in 3 s
+            # while flash_next's node restarted).
+            nxt, nxt_expect = target, "cold"
         if not nxt:
             break
         target, expect = nxt, nxt_expect
@@ -408,16 +651,18 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         first_target = attempts[0]["target"]
         hdrs = {**headers, ROUTED_HEADER: format_routed(router_id, "cold"),
                 "x-request-id": request_id}
-        client = httpx.AsyncClient(timeout=timeout)
+        if owned:
+            client = httpx.AsyncClient(timeout=timeout)
         try:
             req = client.build_request(method, f"{first_target}/v1/{path}", content=body,
-                                       headers=hdrs, params=params)
+                                       headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             attempts.append({"target": first_target, "expect": "cold",
                              "result": "ok" if resp.status_code < 400 else str(resp.status_code)})
             return resp, client
         except Exception as e:
-            await client.aclose()
+            if owned:
+                await client.aclose()
             attempts.append({"target": first_target, "expect": "cold",
                              "result": f"{type(e).__name__}: {e or '(no message)'}"})
             status = 502

@@ -15,6 +15,7 @@ An engine is NEVER a requestable attribute: a caller states what it needs
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -65,6 +66,15 @@ class LineCapture:
         self.lines.append(line)
 
 
+class NoRoom(RuntimeError):
+    """The card this engine would start on MEASURES less free memory than the unit
+    needs, so a start could only fail (and claim the card while failing). Raised
+    before anything is launched; the caller asks the broker for room again
+    instead (xc-tower-ubuntu 2026-12-02: Strata started into 2.4 GiB free a
+    second after the broker evicted it for a TTS unit, failed after 70 s, and
+    the doomed claim evicted the TTS unit too)."""
+
+
 class Engine:
     """What harmony-llm must know to run one unit's engine. Nothing more.
 
@@ -75,6 +85,15 @@ class Engine:
     """
     #: The name a units file selects it by ("vllm", "strata").
     name: str = ""
+    #: A cached prompt is reusable only from a checkpoint near its end, so a shared
+    #: prefix must be read once on its own (prefix_prime.py). vLLM reuses by block.
+    primes_prefix: bool = False
+
+    def check_placement(self, spec: dict, expected: str, device: Optional[str]) -> None:
+        """Engine-specific preconditions for a new process, before spawning."""
+
+    def check_measurement(self, spec: dict, row: dict) -> None:
+        """Reject a process that did not honor a required placement."""
 
     def capture(self) -> LineCapture:
         """A fresh startup-line capture for one launch."""
@@ -132,6 +151,20 @@ class Engine:
         engine that serves none (or serves them without flags)."""
         return []
 
+    def prepare_request(self, spec: dict, path: str, body: bytes) -> bytes:
+        """The request body as THIS engine must receive it (``path`` is the
+        OpenAI route after ``/v1/``, e.g. ``chat/completions``). Callers speak
+        one dialect, vLLM's; an engine that spells a field differently, or
+        lacks one, translates here. The default sends the body unchanged."""
+        return body
+
+    def request_refusal(self, spec: dict, path: str, body) -> Optional[str]:
+        """A request THIS engine cannot take without failing as a whole (not a
+        caller error it would answer itself): the reason, answered 400 before the
+        engine sees it, or None. ``body`` is the parsed JSON request. The default
+        refuses nothing."""
+        return None
+
     def context_refusal(self, status: int, body: bytes) -> Optional[str]:
         """Does this refusal mean "the prompt is too long"? Returns the
         vendor's text when it does (the router turns it into a routing fact);
@@ -147,6 +180,72 @@ class Engine:
 
     def _version_file(self, spec: dict) -> str:
         return ""
+
+
+# Request fields that only SHORTEN a model's reasoning. A unit whose way of turning
+# thinking off is one of these cannot turn it off: it still reasons, and a small
+# max_tokens is spent on reasoning_content (Inkling-2-Mini, `content` empty at
+# max_tokens 40 with enable_thinking false, zz-whitby 2026-12-02).
+THINKING_BUDGET_FIELDS = frozenset({"thinking_budget_tokens", "reasoning_budget",
+                                    "reasoning_budget_tokens"})
+
+
+def can_think_off(spec: Mapping, attrs: Mapping) -> bool:
+    """Can this unit answer WITHOUT reasoning when a request says
+    `enable_thinking: false`? A unit that does not think can; a thinking unit can
+    unless its declared `thinking_off` only budgets the reasoning. Derived, never
+    declared: it is the capability a request's `enable_thinking: false` implies
+    (request_language.derived_requirements), as `thinking` is for `true`."""
+    if not attrs.get("thinking"):
+        return True
+    off = spec.get("thinking_off")
+    return not (isinstance(off, Mapping) and THINKING_BUDGET_FIELDS & set(off))
+
+
+def model_dialect(spec: Mapping, path: str, body: bytes) -> bytes:
+    """The request as THIS MODEL must receive it, whatever the engine. Callers
+    say ``chat_template_kwargs.enable_thinking: false`` (the vLLM/Qwen
+    spelling); a model that reads another switch never sees it.
+
+    A unit declares its spelling as ``thinking_off``: request fields to add
+    when a request turns thinking off explicitly. ``chat_template_kwargs`` in
+    it merges into the caller's (the caller's own kwargs win); any other field
+    is set unless the caller set it. Anything else passes byte for byte.
+
+    Inkling-2-Mini always reasons. Its template reads only ``reasoning_effort``
+    (default 0.9), and effort "none" only shortened the reasoning (median 2382
+    to 1463 tokens over five seeds). On histo's 10k-character story prompt it
+    still reasoned past 16000 tokens and never answered (2026-11-30). llama.cpp's
+    ``thinking_budget_tokens`` ends the thinking: at 1024 the same prompt
+    answered in 1702 tokens and 45 s. At 0 the model looped on empty thinking
+    blocks until max_tokens, so its unit declares a budget, never 0:
+    ``{"chat_template_kwargs": {"reasoning_effort": "none"},
+    "thinking_budget_tokens": 1024}``."""
+    off = spec.get("thinking_off")
+    if not (isinstance(off, Mapping) and off and path.endswith("completions")):
+        return body
+    try:
+        req = json.loads(body)
+    except ValueError:
+        return body
+    kw = req.get("chat_template_kwargs") if isinstance(req, dict) else None
+    if not (isinstance(kw, dict) and kw.get("enable_thinking") is False):
+        return body
+    for key, value in off.items():
+        if key == "chat_template_kwargs" and isinstance(value, Mapping):
+            req["chat_template_kwargs"] = {**value, **kw}
+        else:
+            req.setdefault(key, value)
+    # A unit that can only BUDGET its reasoning still reasons (`can_think_off`), and the
+    # reasoning comes out of the same token allowance. The caller's limit was meant for
+    # the answer: add the budget to it, so a named unit asked for no thinking still
+    # answers instead of returning empty `content` (Inkling at max_tokens 40).
+    budget = next((off[k] for k in THINKING_BUDGET_FIELDS if k in off), None)
+    if isinstance(budget, (int, float)) and budget > 0:
+        for limit in ("max_tokens", "max_completion_tokens"):
+            if isinstance(req.get(limit), int) and req[limit] > 0:
+                req[limit] = req[limit] + int(budget)
+    return json.dumps(req).encode()
 
 
 ENGINES: "dict[str, Engine]" = {}
@@ -173,6 +272,8 @@ def engine_for(spec: Mapping) -> Engine:
 # the registry to exist yet.
 from . import strata as _strata        # noqa: E402
 from . import vllm as _vllm            # noqa: E402
+from . import llamacpp as _llamacpp    # noqa: E402
 
 register(_vllm.VllmEngine())
 register(_strata.StrataEngine())
+register(_llamacpp.LlamaCppEngine())

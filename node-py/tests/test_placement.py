@@ -21,13 +21,13 @@ class Log:
 @pytest.fixture
 def log(monkeypatch):
     lg = Log()
-    placement.set_decision_log(lg)
+    # Test registrations are local to this fixture. Deleting all non-default
+    # rankers also deleted the waiting-cost policy imported during collection.
+    monkeypatch.setattr(placement, "_REGISTRY", placement._REGISTRY.copy())
+    monkeypatch.setattr(placement, "_LOG", lg)
     for v in ("HARMONY_PLACEMENT_RANKERS", "HARMONY_PLACEMENT_SHADOW"):
         monkeypatch.delenv(v, raising=False)
-    yield lg
-    placement.set_decision_log(None)
-    for n in [n for n in placement.registered() if n != placement.DEFAULT_RANKER]:
-        placement._REGISTRY.pop(n)
+    return lg
 
 
 def node(peer, region="na", ready=True, in_flight=0, busy=None):
@@ -182,3 +182,53 @@ def test_replay_scores_a_ranker_against_what_actually_succeeded(log):
     assert bad["illegal"] == 1 and bad["scored"] == 0
     out = [r for r in rows if r["event"] == "outcome"][0]
     assert out["first_partial_ms"] is None and out["problem_id"] == p["problem_id"]  # unknown is None, not 0
+
+
+# -- co-tenants on a candidate's device ---------------------------------------
+
+def _shared_device_fleet(llm_busy=False, llm_priority=110):
+    """2026-12-13 07:02:52: zz-leaky's asr node (cold, 4.7 GB) shares a GPU with
+    free 4.4 GB and an idle LLM at priority 110; the only other speech node is
+    cold and an ocean away. The LLM node does not host speech, so it is dropped
+    from the problem — its resident must still count as room."""
+    gb = 1e9
+    asr = {**node("http://leaky", region="cn", ready=False), "device_id": "leaky/gpu0",
+           "device_mem": {"free": 4.4 * gb},
+           "units": [{"kind": "asr", "resident": False, "priority": 10,
+                      "footprint": {"vram_bytes": 4.7 * gb}}]}
+    llm = {"peer": "http://leaky:8188/livestack", "state": "fresh", "ready": True, "kinds": ["llm"],
+           "region": "cn", "device_id": "leaky/gpu0",
+           "units": [{"kind": "qwen", "resident": True, "busy": llm_busy, "priority": llm_priority,
+                      "footprint": {"vram_bytes": 28 * gb}}]}
+    return fleet(("b", asr), ("b", llm), ("a", node("http://a", ready=False)))
+
+
+def test_an_idle_lower_priority_co_tenant_counts_as_room_in_the_re_rank(log):
+    p, result = problem(_shared_device_fleet())
+    assert "http://leaky" in placement.eligible_ids(p)
+    d = placement.run(p)
+    # The re-rank agrees with the eligibility stage: leaky is near and fits once
+    # the idle LLM is evicted, so it beats the far cold node.
+    assert ids(d) == [t["target_id"] for t in result["targets"]]
+    assert d["chosen"] == "http://leaky"
+    # And the problem stays small: only the co-tenant's resident unit is carried.
+    (row,) = p["context"]["fleet.hosts"]["b"]["residents"]
+    assert row["device_id"] == "leaky/gpu0" and [u["kind"] for u in row["units"]] == ["qwen"]
+
+
+@pytest.mark.parametrize("busy,prio", [(True, 110), (False, 5)])
+def test_a_busy_or_higher_priority_co_tenant_is_not_room(log, busy, prio):
+    p, _ = problem(_shared_device_fleet(llm_busy=busy, llm_priority=prio))
+    by = {c["id"]: c for c in p["candidates"]}
+    assert by["http://leaky"]["eligible"] is False
+    assert "cannot fit" in by["http://leaky"]["ineligible_reason"]
+    assert placement.run(p)["chosen"] == "http://a"
+
+
+def test_the_re_rank_keeps_a_near_cold_speech_node_ahead_of_a_far_warm_one(log):
+    near = {**node("http://near", region="cn", ready=False), "device_id": "near/gpu0",
+            "device_mem": {"free": 30e9},
+            "units": [{"kind": "asr", "resident": False, "priority": 10, "footprint": {"vram_bytes": 5e9}}]}
+    p, result = problem(fleet(("b", near), ("a", node("http://far"))))
+    d = placement.run(p)
+    assert ids(d) == [t["target_id"] for t in result["targets"]] == ["http://near", "http://far"]

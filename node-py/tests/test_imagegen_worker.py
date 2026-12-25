@@ -67,6 +67,16 @@ def _capture_attach(monkeypatch):
     return captured
 
 
+def test_advertises_qualified_generation_size(tmp_path, monkeypatch):
+    captured = _capture_attach(monkeypatch)
+    config = _legacy_config(tmp_path)
+    config["max_dimension"] = 1280
+    worker.create_app(config)
+    attributes = captured["units"]["z"].attributes
+    assert worker.satisfies(attributes, {"max_dimension>=": 1280})
+    assert not worker.satisfies(attributes, {"max_dimension>=": 1296})
+
+
 def _write_control_config(config, raw, update_hash):
     depth = config["depth_guide"]
     Path(depth["snapshot"], "config.json").write_bytes(raw)

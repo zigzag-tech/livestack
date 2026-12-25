@@ -476,7 +476,7 @@ def test_a_503_names_an_error_that_has_no_message(setup):
 
     response = TestClient(create_app(config, call=timing_out)).post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}}, headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503
-    assert response.json()["detail"] == "TimeoutError during the image request"
+    assert response.json()["detail"].startswith("TimeoutError during the image request (request ")
 
 
 # --- a cut request's device-lease hold is bounded and keyed to the worker's real state ---
@@ -540,3 +540,64 @@ def test_a_cut_request_releases_its_leases_within_the_cap(setup, monkeypatch):
         "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503 and len(exits) == 1 and exits[0] - start < 10
+
+
+def _card_agnostic(call, ran_on):
+    """The fleet grants tower/gpu1; the node starts its worker on the cards its host broker
+    grants (device_candidates), which put the split's primary on another card."""
+    def wrapped(*args, **kwargs):
+        result = call(*args, **kwargs)
+        if args[2] == "/fleet":
+            result["hosts"]["tower"]["nodes"][0]["device_candidates"] = ["tower/gpu0", "tower/gpu1"]
+        if args[2] == "/v1/images/generations":
+            result["harmony"].update(device_id=ran_on[0], device_ids=list(ran_on))
+        return result
+    return wrapped
+
+
+def test_a_split_whose_primary_is_another_card_of_the_granted_node_is_served(setup):
+    # xc-tower-ubuntu 2026-12-04: a finished FLUX painting on both cards, primary card 1, was
+    # refused "worker result does not match the fleet grant" because the fleet grant named card 0.
+    config, _, call = setup
+    response = TestClient(create_app(config, call=_card_agnostic(call, ["tower/gpu0", "tower/gpu1"]))).post(
+        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        headers={"Authorization": "Bearer worker-secret"})
+    assert response.status_code == 200, response.text
+
+
+def test_a_worker_on_a_card_outside_the_granted_node_is_still_refused(setup):
+    config, _, call = setup
+    response = TestClient(create_app(config, call=_card_agnostic(call, ["elsewhere/gpu9"]))).post(
+        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        headers={"Authorization": "Bearer worker-secret"})
+    assert response.status_code == 503 and "does not match the fleet grant" in response.text
+
+
+def test_every_refusal_names_the_request_and_the_admission_carries_it(setup):
+    # 2026-12-04: a finished FLUX painting was refused "worker result does not match the fleet
+    # grant" with no id to trace it by.
+    config, calls, call = setup
+    def substitution(*args, **kwargs):
+        result = call(*args, **kwargs)
+        if args[2] == "/v1/images/generations":
+            result["harmony"]["unit"] = "z-image"
+        return result
+    client = TestClient(create_app(config, call=substitution))
+    r = client.post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+                    headers={"Authorization": "Bearer worker-secret", "X-Request-Id": "hook-cannons-1"})
+    assert r.status_code == 503
+    assert r.json()["detail"].endswith("(request hook-cannons-1)")
+    assert r.headers["x-request-id"] == "hook-cannons-1"
+    admit = [c for c in calls if c[2] == "/admit"][-1]
+    assert admit[3]["id"] == "hook-cannons-1"
+    r = client.post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+                    headers={"Authorization": "Bearer worker-secret"})
+    assert r.status_code == 503 and "(request image-" in r.json()["detail"]
+
+
+def test_a_served_result_names_its_request(setup):
+    config, _, call = setup
+    r = TestClient(create_app(config, call=call)).post(
+        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        headers={"Authorization": "Bearer worker-secret", "X-Request-Id": "inset-2"})
+    assert r.status_code == 200 and r.json()["harmony"]["request_id"] == "inset-2"

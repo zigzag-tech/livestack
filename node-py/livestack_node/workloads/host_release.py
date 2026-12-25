@@ -6,8 +6,10 @@ operation succeeded, 1 when it failed with a named `failure`.
 
     install   {"release": NAME, "content_hash": H, "releases_dir": D}   (after a push into .stage-NAME/NAME)
     status    {"worker": W, "release": NAME?}            unit state, running release and its content hash;
-                                                          with `release`, whether that directory is installed
-    switch    {"worker": W, "release": NAME, "content_hash": H, "releases_dir": D}
+                                                          with `release`, whether that directory is installed;
+                                                          `fence`: this host's exclusive device fences
+    switch    {"worker": W, "release": NAME, "content_hash": H, "releases_dir": D}   refuses `host_fenced` /
+                                                          `host_fence_unknown` before it changes anything
     rollback  {"worker": W, "release": NAME}   (only undoes the switch to NAME made within the last 2 h)
     smoke     {"worker": W, "release": NAME, "releases_dir": D, "probes": [...], "window_s": N, "modules": [...]?}
 
@@ -19,7 +21,9 @@ state is the file's absence (or its previous bytes, recorded under ~/.local/stat
 `rollback` is: restore or remove that one file, daemon-reload, restart.
 
 It never restarts a unit that has an attempt in flight (state_dir/active.json present) and never touches the
-authority: the caller drains and waits for idle first, this is the second lock.
+authority: the caller drains and waits for idle first, this is the second lock. Nor does it switch while an
+exclusive device fence is active on this host (`device_fences`: a `fenced_exclusive_run` training job holds the
+host broker's durable lease), or while it cannot tell whether one is: unknown is never "no fence".
 """
 import glob
 import hashlib
@@ -30,11 +34,26 @@ import subprocess
 import sys
 import time
 
+# Run as a file (the tests do), this directory leads sys.path and its http.py would shadow the stdlib `http` that
+# urllib imports. Piped over ssh (`python3 -`) the path starts with '' instead and nothing is dropped.
+if __name__ == '__main__' and globals().get('__file__') and sys.path and \
+        os.path.abspath(sys.path[0] or '.') == os.path.dirname(os.path.abspath(__file__)):
+    del sys.path[0]
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
 HOME = os.path.expanduser('~')
 UNIT_DIR = os.path.join(HOME, '.config/systemd/user')
 STATE_ROOT = os.path.join(HOME, '.local/state/livestack-rollout')
 MANAGED = '~rollout-release.conf'
 DEFAULT_RELEASES = os.path.join(HOME, '.local/share/livestack-workload-releases')
+# The host broker (hostd) owns exclusive device leases (device_leases.py); this read is what a node asks to know
+# whether its card is held. Active states are device_leases.ACTIVE_STATES (this file imports nothing from livestack).
+FENCE_URL = 'http://127.0.0.1:8799/harmony/device-leases'
+FENCE_ACTIVE = ('draining', 'exclusive', 'expired_draining')
+HOSTD_UNIT_FILES = ('/etc/systemd/system/livestack-hostd.service', '/lib/systemd/system/livestack-hostd.service',
+                    '/usr/lib/systemd/system/livestack-hostd.service',
+                    os.path.join(HOME, '.config/systemd/user/livestack-hostd.service'))
 RELEASE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,200}$')
 
 
@@ -126,6 +145,37 @@ def release_of(pythonpath):
     return os.path.dirname(rel[0]), [p for p in parts if p != rel[0]]
 
 
+def device_fences(url=None, unit_files=HOSTD_UNIT_FILES, timeout=3):
+    """This host's exclusive device fences: {'state': 'clear'|'fenced'|'no_broker'|'unknown', 'leases': [...]}.
+
+    `no_broker` only when the broker refuses the connection AND no hostd unit is installed: without a broker no
+    broker-owned lease can exist. Every other failure (timeout, an installed but stopped hostd, a bad answer) is
+    `unknown` with its reason, never `clear`."""
+    try:
+        with urllib.request.urlopen(url or FENCE_URL, timeout=timeout) as response:
+            rows = json.loads(response.read(1 << 20).decode())['device_leases']
+        leases = [dict(device_id=str(r['device_id'])[:128], owner=str(r['owner'])[:128], state=str(r['state'])[:32])
+                  for r in rows if r.get('state') in FENCE_ACTIVE][:16]
+    except urllib.error.URLError as error:
+        refused = isinstance(error.reason, ConnectionRefusedError)
+        if refused and not any(os.path.exists(path) for path in unit_files):
+            return dict(state='no_broker', leases=[])
+        return dict(state='unknown', leases=[], reason=('broker_refused_connection' if refused else
+                                                        'broker_unreachable:%s' % str(error.reason)[:120]))
+    except Exception as error:
+        return dict(state='unknown', leases=[], reason='broker_answer_unreadable:%s' % type(error).__name__)
+    return dict(state='fenced' if leases else 'clear', leases=leases)
+
+
+def fence_failure(fence):
+    """None when the host may be restarted; else (failure, detail)."""
+    if fence['state'] == 'fenced':
+        return 'host_fenced', dict(fence=fence)
+    if fence['state'] not in ('clear', 'no_broker'):
+        return 'host_fence_unknown', dict(fence=fence)
+    return None
+
+
 def worker_busy(cfg):
     return os.path.exists(os.path.join(cfg.get('state_dir', ''), 'active.json'))
 
@@ -151,7 +201,8 @@ def op_status(a):
                busy=worker_busy(cfg), managed=os.path.exists(os.path.join(UNIT_DIR, unit + '.service.d', MANAGED)),
                running_pythonpath=running_pythonpath(pid) if pid else None, effective_pythonpath=p['effective_pythonpath'],
                release=os.path.basename(rel_dir) if rel_dir else None,
-               content_hash=content_hash(rel_dir) if rel_dir and os.path.isdir(rel_dir) else None)
+               content_hash=content_hash(rel_dir) if rel_dir and os.path.isdir(rel_dir) else None,
+               fence=device_fences(a.get('fence_url')))
     if a.get('release'):
         if not RELEASE_NAME.match(a['release']):
             raise Fail('bad_release_name')
@@ -194,6 +245,9 @@ def op_switch(a):
         raise Fail('release_content_hash_mismatch', release=a['release'])
     if worker_busy(cfg):
         raise Fail('worker_busy')
+    fenced = fence_failure(device_fences(a.get('fence_url')))
+    if fenced:
+        raise Fail(fenced[0], **fenced[1])
     before = props(unit)
     current = before['effective_pythonpath']
     cur_dir, others = release_of(current)

@@ -357,6 +357,10 @@ def test_cancel_fences_but_requires_cleanup(harness):
     j = store.submit('owner', request())
     a = store.claim('w1', 'boot1')
     assert store.cancel('owner', j['id'])['state'] == 'cancelled'
+    store.recover()
+    with pytest.raises(WorkloadError, match='fenced'):
+        complete(store, a)
+    assert store.get('owner', j['id'])['state'] == 'cancelled'
     with pytest.raises(WorkloadError, match='valid'):
         store.heartbeat('w1', 'boot1', a['attempt_id'], a['fence'])
     assert not register(store)['ready']
@@ -613,7 +617,7 @@ def test_an_abandoned_attempt_and_job_carry_the_terminal_reason(harness):
     now[0] += store.limits.lease_seconds + 1
     store.sweep()
     requeued = store.get('owner', job['id'])
-    assert requeued['reason'] == 'execution lease expired'
+    assert '(execution lease expired)' in requeued['reason']
     assert requeued['result']['outcome'] == 'infrastructure'
     assert requeued['result']['result']['detail'] == 'execution lease expired'
     register(store, cleaned=[attempt['attempt_id']])
@@ -965,3 +969,76 @@ def test_starved_job_holds_only_the_host_closest_to_fitting_it(harness):
     assert claimed and claimed['job_id'] == young['id'], 'h1 is not the host being held for the starved job'
     assert store.get('owner', big['id'])['state'] == 'queued'
     assert store.claim('f2', 'boot1') is None, 'h2, the closest host, stays held for the starved job'
+
+
+def register_as(store, worker, host, boot='boot1', *, cleaned=()):
+    return store.register(worker, host, boot, dict(
+        capacity={'cpu': 4, 'ram': 8}, available={'cpu': 4, 'ram': 8},
+        labels={'os': 'linux'},
+        handlers=['test.v1'], ready=True), cleaned=cleaned)
+
+
+def lose(store, now, worker, host, *, how='offline', cycle=0):
+    """One claim that ends because the machine went away, then its return."""
+    a = store.claim(worker, 'boot%d' % cycle)
+    assert a, 'the returning worker takes the job again'
+    if how == 'offline':  # asleep: its lease lapses, then the same process returns and reports the stop
+        now[0] += 1000
+        store.sweep()
+    register_as(store, worker, host, 'boot%d' % (cycle+1))
+    register_as(store, worker, host, 'boot%d' % (cycle+1), cleaned=[a['attempt_id']])
+    return a
+
+
+@pytest.mark.parametrize('how', ['offline', 'reboot'])
+def test_a_worker_going_dark_does_not_spend_the_jobs_attempts(harness, how):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap', 'boot0')
+    job = store.submit('owner', request())
+    for cycle in range(4):
+        lose(store, now, 'laptop', 'lap', how=how, cycle=cycle)
+        seen = store.get('owner', job['id'])
+        assert seen['state'] == 'queued', cycle
+        assert 'worker laptop went dark' in seen['reason']
+    a = store.claim('laptop', 'boot4')
+    assert a['fence'] == 5
+    assert complete(store, a)['state'] == 'succeeded'
+
+
+def test_worker_losses_leave_the_attempt_budget_untouched(harness):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap', 'boot0')
+    store.submit('owner', request())
+    lose(store, now, 'laptop', 'lap')
+    assert infra(store, store.claim('laptop', 'boot1'))['state'] == 'queued'
+    lose(store, now, 'laptop', 'lap', cycle=1)
+    assert infra(store, store.claim('laptop', 'boot2'))['state'] == 'failed', 'a reported fault still spends one'
+
+
+def test_worker_losses_are_bounded(harness):
+    _, now, path = harness
+    store = WorkloadStore(path, handlers={'test.v1'}, clock=lambda: now[0], limits=Limits(worker_losses=2))
+    register_as(store, 'laptop', 'lap', 'boot0')
+    job = store.submit('owner', request())
+    states = []
+    for cycle in range(4):
+        lose(store, now, 'laptop', 'lap', cycle=cycle)
+        states.append(store.get('owner', job['id'])['state'])
+    assert states == ['queued', 'queued', 'queued', 'failed']
+
+
+def test_a_lost_job_moves_to_another_worker(harness):
+    store, now, _ = harness
+    register_as(store, 'laptop', 'lap')
+    job = store.submit('owner', request())
+    late = store.claim('laptop', 'boot1')
+    now[0] += 1000
+    register_as(store, 'w2', 'host2')
+    b = store.claim('w2', 'boot1')
+    assert b['job_id'] == job['id'] and b['fence'] == 2
+    try:  # the laptop wakes and reports the attempt it no longer owns
+        complete(store, late)
+    except WorkloadError:
+        pass
+    assert store.get('owner', job['id'])['state'] == 'running'
+    assert complete(store, b)['state'] == 'succeeded'

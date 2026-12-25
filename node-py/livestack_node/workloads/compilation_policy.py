@@ -21,6 +21,11 @@ MAX_BYTES = 16384
 # `windows`: the MSVC toolchain, Windows SDK and signing tools, which only a
 # Windows host has (openspec/changes/windows-host-worker).
 CLASSES = frozenset({'rust', 'flutter', 'image', 'node', 'native', 'apple', 'windows'})
+# The expiry is operator control and stays; what must not happen is it passing unseen. On 2026-10-31
+# and again on 2026-12-01 it lapsed, every compilation host's worker/report was refused 403, and for
+# hours nothing named the cause. `status` reports `expiring` this far ahead so the roster (and every
+# consumer of it) warns while there is still time to renew.
+EXPIRY_WARN_SECONDS = 3 * 86400
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,28 @@ class CompilationPolicy:
             self.handler_classes[handler] = tuple(sorted(classes))
 
     def _read(self, now):
+        value = self._load()
+        expiry = value['expires']
+        if expiry <= now:
+            raise WorkloadError('compilation_policy_expired', 403)
+        return value
+
+    def status(self, now):
+        """The policy as an operator needs to see it, never raising: `state` is `ok`, `expiring`
+        (inside EXPIRY_WARN_SECONDS), `expired`, or the refusal code that makes every decision fail
+        (`compilation_policy_missing`, `_unavailable`, `_untrusted`, ...). Revision and expiry are
+        reported whenever the file parsed, so an expired policy still names what to renew."""
+        out = dict(path=str(self.path) if self.path is not None else None, warn_seconds=EXPIRY_WARN_SECONDS)
+        try:
+            value = self._load()
+        except WorkloadError as error:
+            return dict(out, state=str(error), revision=None, expires=None, expires_in_s=None)
+        left = round(value['expires'] - now, 1)
+        state = 'expired' if left <= 0 else 'expiring' if left <= EXPIRY_WARN_SECONDS else 'ok'
+        return dict(out, state=state, revision=value['revision'], expires=value['expires'], expires_in_s=left)
+
+    def _load(self):
+        """The file, fully validated except for expiry (which `_read` and `status` judge)."""
         if self.path is None:
             raise WorkloadError('compilation_policy_missing', 403)
         # Open once, refuse symlinks, inspect the same descriptor that is read.
@@ -73,9 +100,8 @@ class CompilationPolicy:
             raise WorkloadError('compilation_policy_unsupported', 403)
         name(value['revision'], 'policy revision')
         expiry = value['expires']
-        if (isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or
-                not math.isfinite(expiry) or expiry <= now):
-            raise WorkloadError('compilation_policy_expired', 403)
+        if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
+            raise WorkloadError('compilation_policy_invalid_expiry', 403)
         hosts, enrollments = value['hosts'], value['enrollments']
         if (not isinstance(hosts, dict) or not 1 <= len(hosts) <= 128 or
                 not isinstance(enrollments, dict) or not 1 <= len(enrollments) <= 128):

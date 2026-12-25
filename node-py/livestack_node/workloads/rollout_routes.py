@@ -68,6 +68,12 @@ def route(server, principal, method, parts, body):
             if row is None:
                 raise WorkloadError('no claim row for this worker', 404)
             return True, row
+        if method == 'POST' and len(parts) == 3 and parts[2] == 'forget':
+            if not operator:
+                raise WorkloadError('forget requires an admin principal', 403)
+            configured = {p.worker for p in server.principals if p.role == 'worker'}
+            return True, server.claims.forget(parts[1], owner=body.get('owner') or principal.id,
+                                              reason=body.get('reason', ''), configured=configured)
         if method == 'POST' and writer and len(parts) == 3 and parts[2] in ('drain', 'enable'):
             owner = body.get('owner') or principal.id
             if body.get('force') and not operator:

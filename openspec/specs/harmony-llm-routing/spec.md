@@ -204,3 +204,267 @@ An undeclared attribute SHALL satisfy no clause, negated or not.
 #### Scenario: Undeclared attribute fails negation
 - **WHEN** a request requires `refusals: {"not": "stock"}` and no unit declares `refusals`
 - **THEN** nothing satisfies it
+
+### Requirement: Classifier output estimates follow the question contract
+
+For a classification request with a nonempty bounded question map the request router SHALL price one output token per question. It SHALL pass that estimate to initial and subsequent placement, outstanding sends and the route record. This estimate SHALL NOT alter the request body, queue eligibility, regions or model constraints. The normal chat estimate SHALL remain unchanged.
+
+#### Scenario: A saturated fast worker competes with an idle worker
+- **WHEN** a one-question classifier request can finish sooner on the idle compatible worker
+- **THEN** placement prices one output token and the route receipt records that count
+- **AND** the backlog estimate for the chosen worker accounts for that same request
+
+#### Scenario: Several decisions are transported together
+- **WHEN** a classifier request contains three questions
+- **THEN** its output estimate is three regardless of how many choices each question offers
+
+#### Scenario: An ordinary chat shares the endpoint family
+- **WHEN** a chat completion supplies an output limit or leaves it unspecified
+- **THEN** its estimate follows the existing chat contract, even if its body contains a questions field
+
+### Requirement: Guarded requester router archive activation
+
+A guarded archive upgrade SHALL stage the selected revision independently of the running installation and verify the requested prior revision, unchanged launcher and routing settings, local loopback listener ownership and zero-unit role. It SHALL require a bounded quiet period and a fresh check for pending and connected inbound clients at cutover. Any missing evidence, concurrent change or busy deadline SHALL leave the prior installation active. A successful upgrade SHALL demonstrate a matching contract and revision and a route selecting a target.
+
+#### Scenario: A reader is still connected
+- **WHEN** a requester has an open HTTP or WebSocket connection or a pending accept through the deadline
+- **THEN** the guarded update reports busy and leaves the source and service unchanged
+
+#### Scenario: A reader timed out
+- **WHEN** only upstream sockets remain on a verified zero-unit requester and the listener is quiet for the required interval
+- **THEN** the installer may switch to the pinned revision
+- **AND** the same guard cannot be used for a serving node or a broker
+
+### Requirement: Independent fleet readiness observations
+
+For the observe-only fleet broker, unrelated residence probes SHALL progress independently up to a fixed worker limit. Only a successful reading of a current peer SHALL certify its liveness. Overlapping observations SHALL preserve canonical peer and placement order and existing eligibility, age and backoff rules. A host broker that can dispatch actions SHALL retain its serialized snapshot behavior.
+
+#### Scenario: A slow peer cannot hold back a healthy node
+
+- **WHEN** a fleet snapshot has a free worker and a slow peer is awaiting a response
+- **THEN** an eligible independent peer can complete and record its own successful reading before the slow request returns
+- **AND** the healthy peer receives only one residence request in that snapshot
+
+#### Scenario: A late failure does not refresh a peer
+
+- **WHEN** a probe fails while other observations succeed
+- **THEN** it does not certify life and the ordinary membership, degradation and placement rules apply
+- **AND** the result contains at most one placement per canonical node and kind as before
+
+### Requirement: Readiness reporting is bounded independently
+
+An observe-only fleet view SHALL issue at most six capability reads simultaneously across its concurrent requesters. Overlapping requests SHALL NOT start a second capability probe for an outstanding peer. They SHALL retain the peer row and never infer readiness from missing, failed or expired observations.
+
+#### Scenario: A descriptor is still outstanding
+
+- **WHEN** a view is waiting for a peer and a second view requests that peer
+- **THEN** the second request starts no duplicate probe or recursive wait
+- **AND** a different peer can report its successful observation during the same window
+
+#### Scenario: A descriptor fails after its last value expired
+
+- **WHEN** an expired descriptor cannot be refreshed
+- **THEN** the peer remains visible with a named failure and the old descriptor cannot certify readiness
+
+#### Scenario: Missing nodes occupy the front of the roster
+
+- **WHEN** descriptors expire together for a full window of missing peers and a peer with current residence proof
+- **THEN** the peer with current proof can refresh before the missing peers complete
+- **AND** all eligible peers still receive their one descriptor read in that round
+
+### Requirement: Capacity is measured for the requested unit
+
+The router SHALL evaluate a candidate's measured free memory and reclaim against units that can serve the complete request, honoring specialist-only attributes. A resident or cold unit that cannot serve the request SHALL NOT establish warmth, waive a shortfall, or cause a refusal by its own size. Ranking SHALL prefer an eligible unit that fits without eviction over one needing reclaim at the same distance and SHALL retain a node with inconclusive memory evidence for host admission.
+
+#### Scenario: Another model cannot fit
+
+- **WHEN** a cold node has one eligible 9.1 GB unit, an unrelated 22.5 GB unit and 12.7 GB free
+- **THEN** the node is eligible for cold routing regardless of unit declaration order
+
+#### Scenario: A smaller resident cannot serve the request
+
+- **WHEN** all eligible units would exceed measured free memory plus permitted reclaim
+- **AND** an ineligible unit is already resident
+- **THEN** ranking rejects the candidate and records the measured shortfall for an eligible unit
+
+#### Scenario: Room is inconclusive
+
+- **WHEN** one eligible cold unit is too large and another has no measured footprint
+- **THEN** the router does not reject the node for a proven memory shortfall and does not count it as known to fit
+
+### Requirement: Warm LLM placement observes an explicit wait allowance
+
+For a request specifying a JSON queue budget the LLM router SHALL carry the budget through first placement, explanation and default placement replay. Where every candidate in the finish-time comparison is warm and measured, and the normal winner would exceed that budget, it SHALL prefer a worker with a measured immediately available slot under the caller's urgency. It SHALL preserve all hard filters, model requirements, payload, queue budget and attempt limits. The bound applies to queue delay alone. A refusal SHALL be recorded as such.
+
+#### Scenario: A quicker decode cannot start in time
+
+- **WHEN** a caller allows ten seconds in the queue, a warm target has twelve seconds of estimated waiting and a two-second service estimate, and a second warm target can start now but has a twenty-second service estimate
+- **THEN** placement and its explanation pick the second target and distinguish the queue and service components
+
+#### Scenario: A full worker reports zero seconds
+
+- **WHEN** the alternative has no free slot for this urgency, lacks queue evidence, or the winning target exactly meets the wait budget
+- **THEN** the existing ordering is preserved
+
+#### Scenario: The chosen worker refuses admission
+
+- **WHEN** a worker answers HTTP 429 during LLM dispatch
+- **THEN** the router passes the refusal back once, records the attempt as 429 and does not try another worker or trigger a load
+
+### Requirement: Bounded initial discovery for routing
+When background refresh is enabled and a fleet source is configured, a requester SHALL report unavailable for routing until a valid fleet view is available. Incoming routing operations SHALL share one initial wait budget measured from startup of at most three seconds and no greater than the fetch timeout. They SHALL NOT perform discovery themselves, prolong that budget, or extend stale validity. A public health response SHALL conceal the source.
+
+#### Scenario: Cold start with concurrent requests
+- **WHEN** several requests arrive before the initial view is published and it arrives in budget
+- **THEN** the requests proceed through normal selection using the background view and no extra discovery is issued
+
+#### Scenario: Startup deadline and recovery
+- **WHEN** no valid view has arrived within the shared budget
+- **THEN** requests and readiness report an explicit failure without a fresh wait on every request and a later valid background refresh restores normal operation
+
+### Requirement: A collapsed unit does not keep long answers
+
+A resident unit whose measured decode rate is below the collapse floor SHALL NOT count as ready for an answer that would take longer than the short-answer limit there, even with a free slot. The request SHALL be ranked over the fleet by expected finish time, and SHALL stay when no eligible target finishes sooner. A unit without a measured rate SHALL NOT be treated as collapsed.
+
+#### Scenario: Near, free and collapsed
+
+- **WHEN** a request without a speed preference allows 2,500 tokens, the entry node's unit measured 1.6 tok/s and has a free slot, and another warm eligible node measured 67 tok/s
+- **THEN** the request is forwarded to the other node with trigger `slow`
+
+#### Scenario: Slower but healthy
+
+- **WHEN** the entry node's unit measures above the floor, was never measured, or the answer is short
+- **THEN** placement is unchanged
+
+### Requirement: Background work waits briefly for a fast unit
+
+When the best target is a collapsed unit and an eligible unit measured above the floor is only momentarily unavailable, a request with background urgency SHALL wait for it for a bounded time of at most half of its wait allowance, and SHALL then be served by the best target there is. The time waited SHALL be deducted from the allowance. Requests of any other urgency SHALL NOT wait.
+
+#### Scenario: The fast unit comes back
+
+- **WHEN** the fast node regains room during the wait
+- **THEN** the request goes there with its remaining allowance
+
+#### Scenario: It does not come back
+
+- **WHEN** the bound passes
+- **THEN** the collapsed unit serves the request
+
+### Requirement: A collapsed unit is a named fault
+
+A node SHALL name each resident unit whose measured decode rate is below the floor in its health answer, and SHALL log the fault at a bounded rate.
+
+#### Scenario: Up but collapsed
+
+- **WHEN** a resident unit measures 1.6 tok/s
+- **THEN** `/health` lists it under `slow_units` with that rate
+
+### Requirement: Reserved engine slots serve bounded text jobs
+
+A worker MAY declare a bounded response reserve smaller than its engine slot count. The worker SHALL admit only validated single, non-streaming, text-only chat requests with explicit output and bounded input to this capacity. All requests SHALL count against the full engine maximum. Other requests SHALL also count against a separate ceiling equal to that maximum minus the reserve. Neither caller identity nor any client declaration SHALL confer eligibility. Missing configuration SHALL preserve existing capacity behavior. Invalid declarations SHALL be rejected.
+
+#### Scenario: Long work saturates general capacity
+
+- **WHEN** three long jobs occupy a five-slot unit with two reserved slots and another long job is waiting
+- **THEN** a bounded background job can use the fourth slot and another unaged background job cannot take the last slot
+- **AND** a bounded interactive job can use that last slot without resubmitting or changing any request
+
+#### Scenario: Releasing capacity
+
+- **WHEN** a slot is released or a waiting job is cancelled or expires
+- **THEN** the highest-urgency eligible waiter is served first with FIFO among equals
+- **AND** the original waiting bound, aging, cancellation and deadlines apply
+
+#### Scenario: Ordinary traffic and misleading inputs
+
+- **WHEN** a call streams, includes non-text content, lacks a single valid cap, requests multiple outputs or exceeds the input allowance
+- **THEN** the worker cannot count it as bounded text work and ordinary background traffic still leaves room for a general interactive call
+
+#### Scenario: A router compares different jobs
+
+- **WHEN** a worker reports protected capacity, ordinary saturation and spare physical slots
+- **THEN** the router and worker distinguish the offers for bounded and ordinary calls without changing the measured total, urgency, hard filters, attempt limit or request body
+
+### Requirement: A disconnected completion releases local placement
+
+After reading a completion or chat body the node SHALL cancel its pending broker admission connection and stop its admission retries when the caller disconnects. It SHALL also cut the connection on task cancellation. A disconnect observed before engine submission SHALL prevent new inference work and produce one HTTP 499 demand outcome with elapsed waiting time. A connected caller SHALL retain its existing refusal, grant and wait allowance.
+
+#### Scenario: A disconnected caller is ahead of a live request
+
+- **WHEN** the first caller leaves while a cold placement waits inside the broker
+- **THEN** the broker observes the closed connection, releases the wait and lets the live request advance without waiting for the first caller's allowance
+
+#### Scenario: The caller departs before a retry or another placement
+
+- **WHEN** the caller disconnects during a retry delay or a new admission after an eviction
+- **THEN** no further placement starts, any held queue slot is released and the request records abandonment
+
+#### Scenario: A caller remains connected
+
+- **WHEN** the broker gives a definitive refusal or an ordinary grant
+- **THEN** the proxy handles that answer without extra attempts or a different target
+
+### Requirement: Active readiness is renewed before expiry
+
+An observe-only fleet broker with a positive descriptor lifetime SHALL allow an active peer with measured residence, fresh membership and an explicit ready descriptor to renew during the last third of its lifetime, at most five seconds early. The existing concurrency limit and single refresh owner SHALL apply. Scheduling SHALL NOT extend a descriptor lifetime. A missing, failed or negative observation SHALL NOT be advanced for renewal. A dispatching host SHALL retain its existing cadence.
+
+#### Scenario: A second reader arrives during renewal
+
+- **WHEN** an ordinary fleet read starts a renewal of an active peer before expiry and the response has not completed
+- **THEN** a concurrent reader can see the original positive observation only for its remaining lifetime
+- **AND** no duplicate read or wait is started
+
+#### Scenario: Renewal cannot establish readiness
+
+- **WHEN** the original deadline passes without a new proof or the renewal fails earlier
+- **THEN** the observer reports pending or failed readiness respectively
+- **AND** only a new positive observation from the current registration can supply readiness again
+
+### Requirement: Cold observer publication requires an inventory
+
+For an observe-only broker with registered or seeded peers, the first successful HTTP fleet response SHALL follow a completed residence snapshot in that process. The first reader MAY perform one such snapshot under the normal observation lock. A reader overlapping an incomplete first observation SHALL NOT wait on the owner or start another snapshot. It SHALL return a named temporary failure. This rule SHALL NOT cause additional observations on dispatching hosts, empty rosters or subsequent reads.
+
+#### Scenario: A reader precedes the first reconcile
+
+- **WHEN** a healthy peer provides its model attributes only through residence and the first read arrives before the periodic reconcile
+- **THEN** the view includes its measured unit with normal membership and descriptor checks
+- **AND** later reads use the ordinary observer state
+
+#### Scenario: A cold peer is still being measured
+
+- **WHEN** a second reader arrives before the initial observation completes
+- **THEN** it gets HTTP 503 with a named pending condition and no further probe
+- **AND** once the owner finishes a normal read can succeed
+
+#### Scenario: A peer is not reporting
+
+- **WHEN** a completed snapshot finds no usable units
+- **THEN** the observer preserves the ordinary membership and failure information
+- **AND** it does not probe again on every fleet read
+
+### Requirement: Initial observer publication can require measured service classes
+
+An observe-only broker configured with startup service classes SHALL publish its first complete discovery response only after every required class is present in one current view, or the 30-second registration window has expired. Each class SHALL be supported by an explicitly ready fresh peer with a measured unit declaring that class. This condition SHALL NOT trigger additional probes, authorize a target or extend the lifetime of an observation.
+
+#### Scenario: Registration is incomplete
+
+- **WHEN** a required class is missing before the startup deadline
+- **THEN** the discovery response is HTTP 503 with a named pending reason and missing classes
+- **AND** an overlapping partial read cannot claim a complete view from another reader
+
+#### Scenario: All classes arrive together
+
+- **WHEN** a current view meets all startup classes
+- **THEN** it can be published and the gate opens
+- **AND** a subsequent loss remains visible under the ordinary rules
+
+#### Scenario: A registration never arrives
+
+- **WHEN** the deadline passes with required classes missing
+- **THEN** the observer returns the measured inventory with an explicit degradation naming the missing classes
+- **AND** it publishes no substitute service
+
+#### Scenario: No declaration applies
+
+- **WHEN** the broker dispatches work or no startup classes are configured
+- **THEN** it keeps the usual first inventory behavior

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import os
 import json
+import math
 import re
 import shlex
 import signal
@@ -28,11 +29,9 @@ import time
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from livestack_node import drains as _drains
 from livestack_node import request_log as _request_log
 from livestack_node.decisions.simple_jev import SimpleJevError, classify as simple_jev_classify
-from livestack_node.decisions.pane_ask_ingress import install_pane_ask_route
-from livestack_node.decisions.resident_extraction_scope import ResidentExtractionScope
-from livestack_node.decisions.pane_ask_runtime_install import register_pane_ask_runtime_installer
 from livestack_node.demand_log import (LoadTimes, SpeedStats, UnitCostStore, UsageTail,
                                        demand_log_from_env, owner_namespace,
                                        requirement_hash)
@@ -52,19 +51,35 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 from engines import engine_for as _engine_for          # noqa: E402
+import prefix_prime as _prefix                         # noqa: E402
+from engines import model_dialect as _model_dialect      # noqa: E402
+from engines import can_think_off                         # noqa: E402
 from engines import vllm as _vllm_engine               # noqa: E402
+from engines import NoRoom as _NoRoom                  # noqa: E402
 from selection import unit_inventory as _unit_inventory  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_nodes,  # noqa: E402
                          fetch_fleets as _fetch_fleets, pick as _pick_embed,
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
+from service_history import ServiceHistory   # noqa: E402
+from bounded_text import bounded_text as _bounded_text   # noqa: E402
+from unit_queue import validate_short_slots as _short_slots   # noqa: E402
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
+from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
+from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _as_seen_by   # noqa: E402
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
+                         CallerGone as _CallerGone, while_connected as _while_connected,
+                         discard_response as _discard_response, discard_routed as _discard_routed,
                          fleet_view as _fleet_view, mark_cold as _mark_cold,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
-                         send_routed as _send_routed, view_age_s as _view_age_s,
-                         wants_fleet_route as _wants_fleet_route)
+                         send_routed as _send_routed, served_by as _served_by, view_age_s as _view_age_s,
+                         wants_fleet_route as _wants_fleet_route,
+                         with_recent as _with_recent, absent_since as _absent_since,
+                         DEFAULT_EXPECTED_TOKENS as _DEFAULT_EXPECTED_TOKENS,
+                         OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
+from livestack_node.fleet_rank import (SLOW_DECODE_TOK_S as _SLOW_DECODE_TOK_S,  # noqa: E402
+                                       slow_answer_s as _slow_answer_s)
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -157,7 +172,9 @@ def _attributes_for(spec: dict) -> dict:
     """A unit's attributes: declared, with the launch-line facts the ENGINE
     derives always winning (an attribute that lies is worse than one that is
     missing — see engines/*.py)."""
-    return _engine_for(spec).launch_attributes(spec)
+    attrs = _engine_for(spec).launch_attributes(spec)
+    attrs["thinking_off"] = can_think_off(spec, attrs)
+    return attrs
 
 
 def _unit_specs() -> "list[dict]":
@@ -170,6 +187,18 @@ def _unit_specs() -> "list[dict]":
                  "exclusive_device": False}]
     out = []
     for spec in json.loads(_UNITS_ENV):
+        attributes = _attributes_for(spec)
+        reserve = spec.get("short_slots", 0)
+        if "short_slots" in spec:
+            _short_slots(reserve, int(attributes.get("max_concurrent") or 1))
+        if reserve and spec.get("engine") == "llamacpp":
+            # llama-server accepts repeated flags. A late override would
+            # separate the queue ceiling from the real slot count.
+            capacity = (spec.get("attributes") or {}).get("max_concurrent")
+            flags = shlex.split(spec.get("extra_args", "")) or EXTRA_ARGS
+            if type(capacity) is not int or capacity < 1 or any(
+                    f.split("=", 1)[0] in ("-np", "--parallel") for f in flags):
+                raise ValueError("short_slots requires integer attributes.max_concurrent and no parallel override")
         out.append({
             "name": spec["name"],
             "model": spec["model"],
@@ -197,7 +226,18 @@ def _unit_specs() -> "list[dict]":
             # Strata placement knobs (root checkout, `family/size` or a direct
             # .gguf path), read by engines/strata.py and ignored elsewhere.
             "strata_root": str(spec.get("strata_root") or ""),
+            # How this unit's model spells "thinking off" (engines.model_dialect).
+            # Dropped here, the key never reached a request (2026-12-01).
+            "thinking_off": dict(spec.get("thinking_off") or {}),
             "strata_model": str(spec.get("strata_model") or ""),
+            # A vLLM unit's own `vllm` executable (engines/vllm.py), for a model that
+            # needs a newer vLLM than the node's venv; empty = the node's.
+            "vllm_bin": str(spec.get("vllm_bin") or ""),
+            # llama.cpp placement (engines/llamacpp.py): the server binary, the
+            # GGUF and an optional vision projector.
+            "llamacpp_bin": str(spec.get("llamacpp_bin") or ""),
+            "gguf": str(spec.get("gguf") or ""),
+            "mmproj": str(spec.get("mmproj") or ""),
             "gpu_fraction": str(spec.get("gpu_fraction", GPU_FRACTION)),
             "max_model_len": str(spec.get("max_model_len", MAX_MODEL_LEN) or ""),
             "extra_args": shlex.split(spec.get("extra_args", "")) or EXTRA_ARGS,
@@ -218,7 +258,8 @@ def _unit_specs() -> "list[dict]":
             # What this unit IS, for requests that state a requirement rather
             # than a name. Carried verbatim to the broker; the planner compares,
             # it never interprets.
-            "attributes": _attributes_for(spec),
+            "attributes": attributes,
+            "short_slots": reserve,
             "adapters": dict(spec.get("adapters") or {}),
             # Label heads the classifier may apply to this unit's replies
             # (options.head); name -> .npz file.
@@ -404,6 +445,7 @@ ROUTES = demand_log_from_env(f"{HOST_ID}-routes", log=lambda m: print(m, flush=T
 # caller asking for speed reaches the hardware that has delivered it. Re-read
 # from the demand log at start: evidence a node earned survives its restart.
 SPEED = SpeedStats()
+PRIMED = _prefix.Primed()
 # How long each unit took to load here: what a cold unit costs a caller before
 # its first token, published as `llm.load_s` for fleet_rank's finish-time rule.
 LOADS = LoadTimes(os.environ.get("HARMONY_UNIT_LOADS_FILE") or os.path.join(
@@ -442,7 +484,9 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
     # None here made every such reading `unknown` (node-g 2026-10-18).
     proc = _procs.get(name)
     pid = proc.pid if proc is not None and proc.poll() is None else None
-    row = dict(_engine_for(spec).measure(spec, capture, pid, cmd) or {})
+    engine = _engine_for(spec)
+    row = dict(engine.measure(spec, capture, pid, cmd) or {})
+    engine.check_measurement(spec, row)
     if not row:
         return                          # this engine reports nothing at all
     composition = row.pop("composition", None)
@@ -571,6 +615,7 @@ def _load(name: str = "", device: "str | None" = None,
                 f"{name}: port {spec['port']} is already served by a "
                 f"{engine.name} this node did not start; refusing to load a second "
                 f"copy. Give each node on this host its own HARMONY_LLM_PORT_OFFSET.")
+        engine.check_placement(spec, DEVICE_ID_SELF, device)
         env = engine.env(spec, dict(os.environ))
         cmd = engine.argv(spec, budget)
         started = time.time()
@@ -609,6 +654,12 @@ def _load(name: str = "", device: "str | None" = None,
                     f"(rc={proc.returncode}); see `journalctl -u harmony-llm` "
                     f"for its stderr")
             if _vllm_up(name=name):
+                try:
+                    _record_measurement(name, spec, cmd, capture)
+                except Exception as exc:
+                    _free(name)
+                    _note_start_failure(name, str(exc)[:240])
+                    raise
                 load_s = time.time() - started
                 print(f"[harmony-llm] {engine.name} ready: {name} after {load_s:.1f}s",
                       flush=True)
@@ -618,7 +669,6 @@ def _load(name: str = "", device: "str | None" = None,
                 except OSError as exc:    # evidence, never a reason to fail a load
                     print(f"[harmony-llm] {name}: could not record load time: {exc}",
                           flush=True)
-                _record_measurement(name, spec, cmd, capture)
                 return proc
             time.sleep(2)
         _free(name)
@@ -818,7 +868,6 @@ async def _shared_client() -> httpx.AsyncClient:
 
 
 app = FastAPI(title="harmony-llm", version="1.0.0")
-install_pane_ask_route(app, _classifier_principals)
 
 # EAGER. The whole point: a credential source that cannot be read is a startup
 # line, not a per-request 500 discovered by whoever was calling at the time.
@@ -843,9 +892,20 @@ def _gpu_call(fn):
 
 from livestack_node import ManagedUnit, ResidencyPolicy, attach, counting  # noqa: E402
 from livestack_node.client import admit  # noqa: E402
+from livestack_node.transport import Cancel as _Cancel  # noqa: E402
+
+
+class _QueuedUnit(ManagedUnit):
+    @property
+    def busy(self) -> bool:
+        # A slot, not the whole facade's proxy load or a waiting ticket, owns
+        # the engine until release. Sample under the queue's own lock. No
+        # separate flag to go stale on a disconnect or concurrent completion.
+        return _QUEUES.status(self.name, _max_concurrent(self.name))["in_flight"] > 0
+
 
 _UNITS = {
-    name: ManagedUnit(
+    name: _QueuedUnit(
         name,
         # `device` is accepted, so livestack passes the planner's placement in
         # (ManagedUnit introspects the loader). A loader without it is called
@@ -894,8 +954,39 @@ _UNITS = {
     )
     for name, spec in SPECS.items()
 }
+def _stopped(name: str) -> bool:
+    """No engine process for this unit: none this node started, and nothing
+    accepting connections on its port (an engine adopted across a restart is
+    not ours but is up). A FACT, unlike the health probe behind `resident`
+    (a busy engine can miss one): the broker believes it at once instead of
+    keeping the unit resident for its grace period (hostbroker
+    `authoritative_absent`). Without it, after this node's own idle sweep the
+    broker granted flash_next as "resident" on a card an image worker had
+    since filled, and the start died at cublasCreate (xc-tower-ubuntu 2026-12-02)."""
+    import socket
+    p = _procs.get(name)
+    if p is not None and p.poll() is None:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(SPECS[name]["port"])), timeout=0.5):
+            return False
+    except OSError:
+        return True
+
+
+def _host_held(name: str) -> int:
+    """Host RAM the engine this node started holds now. While the unit loads, the broker
+    charges its `ram_bytes` less this (`hostbroker._host_pools`)."""
+    from livestack_node.process_node import worker_host_memory
+    p = _procs.get(name)
+    return worker_host_memory(p.pid)["resident"] if p is not None and p.poll() is None else 0
+
+
 for _name, _u in _UNITS.items():
-    _u.extra_report = (lambda n=_name: {"demand_log": DEMAND.status(),
+    _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
+                                        "host_held_bytes": _host_held(n),
+                                        "served_count": _SERVED.get(n, 0),
+                                        "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
                                         # what is in flight and what is waiting,
                                         # so a saturated unit is visible before
@@ -937,6 +1028,7 @@ def _readiness() -> dict:
         detail = "no unit resident"
     return {
         "ready": bool(live),
+        "load": {"requests_open": _requests_open()},
         "detail": detail,
         "model": ", ".join(SPECS[n]["model"] for n in live) or MODEL,
     }
@@ -947,9 +1039,31 @@ def _readiness() -> dict:
 # many generations are in flight. Count our own, and let the facade label it
 # `in_flight_source: "server"` so a consumer can tell that 0 means idle.
 _busy = counting()
+# Engine occupancy omits clients uploading the body or waiting on the broker.
+# Track them for node drains independently of placement and slot ownership.
+_requests_open = counting()
+
+
+class _CountRequests:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/v1/"):
+            return await self.app(scope, receive, send)
+        # ASGI includes the final response body and preserves disconnects.
+        # A classifier and its internal chat can both be open. Only zero
+        # means the facade has no outstanding HTTP work.
+        with _requests_open:
+            return await self.app(scope, receive, send)
+
+
+app.add_middleware(_CountRequests)
+
 # Per-unit admission queues (design §4a): at most `max_concurrent` in flight,
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
-_QUEUES = _Queues()
+_QUEUES = _Queues(reserves={n: s.get("short_slots", 0) for n, s in SPECS.items()})
+_SERVICE_HISTORY = ServiceHistory()
 
 
 from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
@@ -974,10 +1088,84 @@ def _ensure_while_counted(ensure):
         raise
 
 
-def _ensure_on_gpu(unit: str):
+async def _nothing_held(_):
+    # A nonexclusive admission has no lease or other handle to return.
+    pass
+
+
+async def _admit_while_connected(request, *args, **kwargs):
+    """Cancel the broker socket too. Canceling a run_in_executor future
+    alone leaves hostd waiting for a connection that is still open."""
+    if getattr(request, "is_disconnected", None) is None:
+        return await _off_loop(lambda: admit(*args, **kwargs))
+    if await _caller_gone(request):
+        raise _CallerGone()
+    cut = _Cancel()
+    try:
+        answer = await _while_connected(
+            request, _off_loop(lambda: admit(*args, **kwargs, cancel=cut)), _nothing_held)
+    except BaseException:
+        cut.cancel()
+        raise
+    # A fast reply (or one racing the disconnect) can win without a
+    # single poll. Never turn a known disconnect into a fresh engine load.
+    if await _caller_gone(request):
+        raise _CallerGone()
+    return answer
+
+
+async def _await_room(unit: str, body, why: str, request=None) -> None:
+    """Re-admit `unit` (the broker may evict an idle tenant for it) and start it,
+    until it starts or the caller's wait budget runs out; then raise NoRoom."""
+    try:
+        budget = min(_wait_budget(body if isinstance(body, dict) else None),
+                     max(0.0, ADMIT_TIMEOUT - 30.0))
+    except ValueError:
+        budget = 0.0
+    deadline = time.time() + budget
+    print(f"[harmony-llm] {unit}: {why}; asking for room again for up to {budget:.0f}s", flush=True)
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise _NoRoom(why)
+        seen = dict(manager.evictions)
+        res = await _admit_while_connected(
+            request, unit, owner_id=f"harmony-llm:{HOST_ID}", token=_FLEET_TOKEN,
+            timeout=ADMIT_TIMEOUT, queue_wait_s=remaining)
+        if res.get("granted"):
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    _ENSURE_POOL, lambda: _ensure_on_gpu(unit, seen))
+                return
+            except _NoRoom as e:
+                why = str(e)
+        pause = min(NO_ROOM_POLL_S, max(0.0, deadline - time.time()))
+        await _while_connected(request, asyncio.sleep(pause), _nothing_held)
+
+
+def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None):
     """The proxy's ensure: counted (`_ensure_while_counted`) and under
-    `_gpu_call`, which fixes the lock order (see `_gpu_call`)."""
-    return _ensure_while_counted(lambda: _gpu_call(lambda: manager.ensure(unit)))
+    `_gpu_call`, which fixes the lock order (see `_gpu_call`).
+
+    `evictions_seen` is `manager.evictions` as it was before this request was
+    admitted (or took the resident shortcut, which skips admission). If `unit`
+    has been evicted since and is not resident, that admission no longer holds:
+    loading it now would start an engine the broker never placed, on a card it
+    may have just drained for an exclusive lease (zz-whitby 2026-12-19 20:58: a
+    request queued behind a busy qwen4_35b restarted it 0 s after the lease
+    drain evicted it, and the leaseholder ran out of memory). Raise NoRoom
+    instead, so the caller asks the broker again. Checked under `_gpu_call`,
+    which evictions also run under, so no eviction can land between the check
+    and the load."""
+    def ensure():
+        if (evictions_seen is not None and unit not in manager.resident
+                and manager.evictions.get(unit, 0) != evictions_seen.get(unit, 0)):
+            raise _NoRoom(f"{unit} was evicted after this request was admitted")
+        return manager.ensure(unit)
+    return _ensure_while_counted(lambda: _gpu_call(ensure))
+
+
+_SERVED: "dict[str, int]" = {}
 
 
 def _release_slot(ctx: dict) -> None:
@@ -990,11 +1178,11 @@ def _release_slot(ctx: dict) -> None:
     name = ctx.get("unit")
     if slot is not None:
         slot.release()
-        try:
-            if slot._queue.status()["in_flight"] == 0 and name:
-                manager.units[name].busy = False
-        except Exception:
-            pass
+        # A request this unit took is done: the broker reads the rise in
+        # `served_count` as "it has served since it loaded" (hostbroker
+        # `_stamp_lifecycle`), which ends its unserved protection.
+        if name:
+            _SERVED[name] = _SERVED.get(name, 0) + 1
 
 def _service_estimate(name, body):
     """Approximate time occupying one batch slot, using measured decode speed.
@@ -1011,17 +1199,59 @@ def _service_estimate(name, body):
     return None
 
 
-async def _queue_admit(name, body, ctx):
+async def _discard_slot(slot):
+    slot.release()
+
+
+def _check_drain(ctx, name):
     try:
-        budget = _wait_budget(body)
+        fence = _drains.serving_fence(SELF_BASE + "/livestack", name)
+    except _drains.DrainSnapshotError as exc:
+        ctx["drain_error"] = "drain_snapshot_unavailable"
+        raise HTTPException(status_code=503, detail={"error": ctx["drain_error"],
+                                                     "reason": str(exc)}) from exc
+    if fence is not None:
+        ctx["drain_id"] = fence["drain_id"]
+        raise HTTPException(status_code=429, detail=fence,
+                            headers={"Retry-After": str(fence["retry_after_s"])})
+
+
+def _retry_after(detail) -> dict:
+    """When a refused caller's own wait budget would fit the queue, clamped 1..300 s.
+    A 429 without it was retried every 0.15 s for hours (public-tokyo, 2026-12-22)."""
+    wait = float(detail["estimated_wait_s"]) - float(detail["max_wait_s"])
+    return {"Retry-After": str(int(max(1, min(300, math.ceil(wait)))))}
+
+
+async def _queue_admit(name, body, ctx, request=None):
+    try:
+        budget, urgency = _wait_budget(body), _urgency_of(body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    ctx["unit"] = name
+    _check_drain(ctx, name)
     try:
-        slot = await _QUEUES.acquire_async(name, _max_concurrent(name),
-                                         max_wait_s=budget, service_s=_service_estimate(name, body))
+        broker_ms = ctx.get("broker_wait_ms", 0.0)
+        if isinstance(body, dict) and "harmony_max_wait_s" in body:
+            budget = max(0.0, budget - broker_ms / 1000)
+        queued_at = time.monotonic()
+        price = _SERVICE_HISTORY.quote(
+            name, body if ctx.get("path") == "chat/completions" else None,
+            _service_estimate(name, body), classifier=ctx.get("route") == "classifier")
+        short = ctx.get("path") == "chat/completions" and _bounded_text(body)
+        ctx["service_price"] = price
+        ctx["bounded_text"] = short
+        acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
+                                            service_s=price["seconds"], urgency=urgency,
+                                            short=short)
+        slot = await _while_connected(request, acquisition, _discard_slot)
+    except _CallerGone as e:
+        ctx["unit"] = name
+        ctx["queue_ms"] = broker_ms + (time.monotonic() - queued_at) * 1000
+        raise HTTPException(status_code=499, detail="the caller went away while queued") from e
     except _QueueFull as e:
-        raise HTTPException(status_code=429, detail=e.detail)
-    ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
+        raise HTTPException(status_code=429, detail=e.detail, headers=_retry_after(e.detail))
+    ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms + broker_ms
     ctx["in_flight"] = _QUEUES.status(name, _max_concurrent(name))["in_flight"]
     return slot
 
@@ -1063,12 +1293,47 @@ def _fleet_inventory() -> dict:
     return {"units": {n: _inventory_for(n) for n in SPECS}, "host": _HARDWARE}
 
 
+def _launch_recipe() -> dict:
+    """How this node runs its units, for the unit catalog (livestack catalog_node.py writes a
+    host's unit file from it): the unit rows exactly as declared, the interpreter and the
+    directory. Rows hold no credentials (tokens live in the environment, not here)."""
+    return {"kind": "harmony-llm", "argv": [_sys.executable, os.path.abspath(_sys.argv[0])],
+            "cwd": os.getcwd(), "units": json.loads(_UNITS_ENV) if _UNITS_ENV else []}
+
+
 manager, residence = attach(
     app, host_id=HOST_ID, kind=NODE_KIND, units=_UNITS,
     idle_seconds=IDLE_EVICT_SECONDS, coload=COLOAD,
     gpu_call=_gpu_call, port=NODE_PORT, readiness=_readiness,
-    in_flight=_busy, inventory=_fleet_inventory,
+    in_flight=_busy, inventory=_fleet_inventory, launch=_launch_recipe,
 )
+
+
+def _view_with_self(view):
+    """The fleet view with THIS node's row as it is now: which units are resident
+    and each unit's live queue, from this process rather than the broker's last
+    snapshot of it. The node is the authority on itself, and the snapshot lags:
+    2026-11-25, right after a restart node-g's row still said nothing was
+    resident while its 2 slots were full with 4 waiting, so every target was
+    "cold, the only llm", no finish time could be compared, and the overflow went
+    by distance to an 18 s load on the tower over a 4 s one on node-h."""
+    if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
+        return view
+    resident = {n for n in getattr(manager, "resident", ()) if n in SPECS and _vllm_up(name=n)}
+    hosts = {}
+    for hid, host in view["hosts"].items():
+        nodes = []
+        for n in (host or {}).get("nodes") or []:
+            peer = str(n.get("peer") or "")
+            if peer.endswith("/livestack") and peer[: -len("/livestack")].rstrip("/") == SELF_BASE.rstrip("/"):
+                n = {**n, "ready": bool(resident),
+                     "detail": "resident" if resident else "no unit resident",
+                     "inventory": _fleet_inventory(),
+                     "units": [{**u, "resident": u.get("kind") in resident} if isinstance(u, dict) else u
+                               for u in n.get("units") or []]}
+            nodes.append(n)
+        hosts[hid] = {**host, "nodes": nodes}
+    return {**view, "hosts": hosts}
 
 
 @app.post("/harmony/route")
@@ -1089,23 +1354,29 @@ async def route_explain(request: Request):
     requirement = _requirement_from(body)
     try:
         prefer = _prefer_from(body)
-        _wait_budget(body)
+        budget = _wait_budget(body)
+        urgency = _urgency_of(body)
     except (_PreferenceError, ValueError) as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
     derived = _derived_requirements("chat/completions", body)
     if requirement is not None and derived:
-        requirement = {**requirement, **derived}
+        requirement = _and_derived(requirement, derived)
+    short = _bounded_text(body)
     local = []
     for n in _ordered(prefer):
         _k, receipt = _prefer_key(n, prefer)
+        offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency, short)
+        price = _SERVICE_HISTORY.quote(
+            n, body, _service_estimate(n, body),
+            classifier=request.headers.get("x-harmony-origin") == "classifier")
         local.append({"unit": n,
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
                       "speed": SPEED.summary(n), "preferences": receipt,
-                      "queue_offer": {**_QUEUES.status(n, _max_concurrent(n)),
-                                      "request_service_s": _service_estimate(n, body),
-                                      "caller_max_wait_s": _wait_budget(body),
-                                      "within_wait_budget": _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"] <= _wait_budget(body)}})
+                      "queue_offer": {**offer, "bounded_text": short,
+                                      "request_service_s": price["seconds"], "service_price": price,
+                                      "caller_max_wait_s": budget,
+                                      "within_wait_budget": offer["estimated_wait_s"] <= budget}})
     out = {"node": SELF_BASE, "host": HOST_ID, "hardware": _HARDWARE,
            "requirement": requirement, "prefer": prefer, "local": local}
     regions, regions_source = _request_regions(request, body)
@@ -1116,9 +1387,11 @@ async def route_explain(request: Request):
         trigger = _wants_fleet_route(
             prefer, request.headers,
             no_warm_local=(named is None
-                           and not _local_ready(requirement, prefer, unit, regions)))
+                           and not _local_ready(requirement, prefer, unit, regions, urgency, short)),
+            saturated=named is None and _local_saturated(requirement, prefer, unit, regions, urgency, short),
+            slow=named is None and _local_slow(requirement, prefer, unit, regions, _expected_tokens(body)))
     if trigger:
-        view = _fleet_view(FLEET_URL)
+        view = _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short)
         if view is None:
             out["fleet"] = {"decision": "no fleet view", "fleet": FLEET_URL}
         else:
@@ -1135,11 +1408,6 @@ async def route_explain(request: Request):
                                 "a resident, unsaturated, in-policy unit here serves it, and "
                                 "no speed preference asks for more")}
     return JSONResponse(out)
-app.state.pane_ask_execution_scope = ResidentExtractionScope(
-    manager=manager, queues=_QUEUES, busy=_busy, max_concurrent=_max_concurrent,
-    engine_is_up=lambda name: _vllm_up(name=name), device_id=DEVICE_ID_SELF,
-)
-register_pane_ask_runtime_installer(app, host_id=HOST_ID, device_id=DEVICE_ID_SELF, units=manager.units)
 
 
 # A unit whose vLLM died is NOT resident, whatever this process last believed.
@@ -1154,6 +1422,16 @@ register_pane_ask_runtime_installer(app, host_id=HOST_ID, device_id=DEVICE_ID_SE
 # So: reconcile against the processes we started, and tell the manager to drop
 # what is gone. Cheap (a poll of Popen.poll()), and it runs regardless of whether
 # anything is asking, because the wrong answer is what a planner reads.
+def _reap(name: str):
+    """Drop a unit whose engine is gone. Under `_gpu_call`, so the lock order is the one
+    every path keeps: node `_lock`, then the manager's `_guard`. The reaper used to call
+    `manager.request_evict` bare (guard, then `_lock` inside `_free`), the reverse of every
+    `_gpu_call`: xc-tower-ubuntu 2026-12-04, the reaper held the guard waiting for `_lock`
+    while an ensure held `_lock` waiting for the guard, and the node stopped answering
+    (`/livestack/capability` timing out) with its in-flight counts frozen for over an hour."""
+    return _gpu_call(lambda: manager.request_evict(name))
+
+
 def _reap_dead_units():
     while True:
         time.sleep(float(os.environ.get("HARMONY_LLM_REAP_SECONDS", "20")))
@@ -1169,10 +1447,7 @@ def _reap_dead_units():
                       flush=True)
                 _procs.pop(name, None)
                 try:
-                    # Keep lock order manager -> GPU, the same as `ensure`.
-                    # Taking `_lock` first here while an ensure holds the
-                    # manager guard and waits for `_lock` deadlocks both paths.
-                    manager.request_evict(name)
+                    _reap(name)
                 except Exception as e:            # never let the reaper die
                     # Print the TYPE too. This handler swallowed a NameError
                     # (`gpu_call` for `_gpu_call`) once every 20s for hours: the
@@ -1280,6 +1555,14 @@ SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip(
 # through admission there would only add a round trip. Set this when a node
 # shares its card with other tenants that Harmony may need to shed for it.
 MULTI_NODE = os.environ.get("HARMONY_LLM_ADMIT", "").strip().lower() in {"1", "true", "yes"}
+# How long a start refused for a full card waits before asking for room again.
+NO_ROOM_POLL_S = float(os.environ.get("HARMONY_LLM_NO_ROOM_POLL_S", "5"))
+# How often a request waiting for a remembered fleet node re-reads the view.
+FLEET_REMEMBERED_POLL_S = float(os.environ.get("HARMONY_LLM_FLEET_REMEMBERED_POLL_S", "2"))
+# How long BACKGROUND work waits for a fast unit when the only one free has collapsed
+# (fleet_rank.SLOW_DECODE_TOK_S). 2026-12-23: the fast host's card was lent to dictation for
+# 2.5 minutes and its model came back in 6 s, while requests settled into 25-minute answers here.
+SLOW_WAIT_S = float(os.environ.get("HARMONY_LLM_SLOW_WAIT_S", "180"))
 # Long: admission BLOCKS while the broker evicts victims and warms the grant,
 # and warming a 15 GB model is minutes, not seconds.
 ADMIT_TIMEOUT = float(os.environ.get("HARMONY_LLM_ADMIT_TIMEOUT", "600"))
@@ -1445,7 +1728,10 @@ def _peer_at(device_id: str) -> "str | None":
 # request was answered by the OCR unit, which had stopped the resident 27B to
 # load. Stating the attribute in the requirement, or naming the unit, still
 # works — only generic selection is refused.
-_LOCAL_SPECIALIST_ONLY = ("ocr",)
+# The planner's own list, never a copy: a copy here stayed ("ocr",) while the
+# planner learned depth_guide, inpaint and trial, and on 2026-11-22 a `trial`
+# unit on node-g answered production `class=llm` demand through this path.
+from livestack_node.planner import _SPECIALIST_ONLY_ATTRS as _LOCAL_SPECIALIST_ONLY  # noqa: E402
 
 
 def _local_satisfies(name: str, requires: dict) -> bool:
@@ -1519,6 +1805,10 @@ def _named_route(named: "str | None", requirement) -> "str | None":
 
 # Attributes that describe a unit's CAPACITY on one node, not what the unit is.
 _CAPACITY_ATTRIBUTES = frozenset({"max_concurrent"})
+# Capabilities derived from other attributes and the units file, not part of what a
+# unit IS: `thinking_off` (engines.can_think_off) is new, and a node that does not
+# publish it yet still serves the same unit.
+_DERIVED_ATTRIBUTES = frozenset({"thinking_off"})
 
 
 def _identity_of(name: str) -> dict:
@@ -1526,7 +1816,7 @@ def _identity_of(name: str) -> dict:
     minus per-node capacity (`max_concurrent` -- node-g's flash_next 3,
     node-a's 1 -- would make the same unit look like another)."""
     return {k: v for k, v in _attributes_for(SPECS[name]).items()
-            if k not in _CAPACITY_ATTRIBUTES}
+            if k not in _CAPACITY_ATTRIBUTES and k not in _DERIVED_ATTRIBUTES}
 
 
 def _model_choice(body) -> "str | None":
@@ -1594,7 +1884,7 @@ def health():
     # loaded a second copy of a 27B onto the other card. A process that exists
     # but is not yet serving is a CLAIM on that unit, and a claim nobody can see
     # is the same as no claim at all.
-    return {"status": "ok",
+    return {"status": "ok", "requests_open": _requests_open(),
             "units": {n: {"model": SPECS[n]["model"],
                           "resident": _vllm_up(name=n),
                           "loading": n in _procs and not _vllm_up(name=n)}
@@ -1605,6 +1895,8 @@ def health():
             # What a router rollout pins to: the revision this node runs and the
             # routed-request contract it speaks (fleet_route.SUPPORTED_CONTRACT).
             "revision": _REVISION, "contract": _SUPPORTED_CONTRACT,
+            # Resident but collapsed: up, and not healthy ({unit: tok/s}, empty when none).
+            "slow_units": _slow_units(),
             "region": NODE_REGION or None}
 
 
@@ -1698,6 +1990,19 @@ async def classifier(request: Request):
         payload = await request.json()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="classifier body must be JSON") from exc
+    # Admission belongs to the classifier request, outside the prompt. Each
+    # question goes through chat and shares the caller's queue allowance.
+    admission = {}
+    wait_s = None
+    if isinstance(payload, dict):
+        try:
+            if _URGENCY_FIELD in payload:
+                admission[_URGENCY_FIELD] = _urgency_of(payload)
+            if "harmony_max_wait_s" in payload:
+                wait_s = _wait_budget(payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        payload = {k: v for k, v in payload.items() if k not in (_URGENCY_FIELD, "harmony_max_wait_s")}
 
     owner = request.headers.get("x-harmony-owner")
     authorization = request.headers.get("authorization")
@@ -1719,24 +2024,69 @@ async def classifier(request: Request):
         except AuthError as e:
             raise HTTPException(status_code=e.status, detail=e.detail)
 
+    waited_ms = 0.0
+    hosts: "set[str | None]" = set()
+
     async def invoke_chat(body: dict) -> dict:
+        nonlocal waited_ms
         headers = {"content-type": "application/json", "x-harmony-origin": "classifier"}
         if owner:
             headers["x-harmony-owner"] = owner
         if authorization:
             headers["authorization"] = authorization
         client = await _shared_client()
-        response = await client.post(
-            f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions", json=body, headers=headers)
+        if wait_s is not None:
+            admission["harmony_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
+        # Each classification calls chat over a new HTTP hop. Otherwise the
+        # queue sees this node's client as alive even after the reader leaves.
+        send = client.post(f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions",
+                           json={**body, **admission}, headers=headers)
+        try:
+            response = await _while_connected(request, send, _discard_response)
+        except _CallerGone as e:
+            raise HTTPException(status_code=499, detail="the caller went away during classification") from e
+        if response.status_code == 429:
+            # Chat already returns a FastAPI detail envelope. Wrapping its
+            # serialized body in another detail string hid queue admission
+            # from classifier clients and charged their circuit breakers.
+            text = response.text
+            retry = {"Retry-After": response.headers["Retry-After"]} if "Retry-After" in response.headers else None
+            try:
+                data = json.loads(text) if len(text) <= 1000 else None
+            except (ValueError, RecursionError):
+                data = None
+            detail = data.get("detail") if isinstance(data, dict) else None
+            if isinstance(detail, dict) and detail.get("error") in (
+                    "queue_full", "wait_budget_exceeded", "queue_deadline_exceeded"):
+                fields = ("error", "unit", "estimated_wait_s", "estimated_service_s",
+                          "max_wait_s", "urgency", "approximate")
+                raise HTTPException(status_code=429, headers=retry,
+                                    detail={k: detail[k] for k in fields if k in detail})
+            raise HTTPException(status_code=429, detail="upstream rate limit", headers=retry)
         if response.status_code >= 400:
             raise HTTPException(status_code=response.status_code, detail=response.text[:1000])
+        waited_ms += float(response.headers.get(QUEUE_WAIT_HEADER) or 0)
+        hosts.add(response.headers.get(SERVED_BY_HEADER))
         return response.json()
 
     try:
-        return JSONResponse(await simple_jev_classify(payload, invoke_chat, _decision_heads()))
+        answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
+        told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
+        if hosts and None not in hosts:      # every question's host, or no claim at all
+            told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
+        return JSONResponse(answer, headers=told)
     except SimpleJevError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
+# How long a request waited for its engine slot, told to the caller: waiting is not GPU
+# time, and a caller that meters by elapsed time must be able to subtract it. A node that
+# only relayed the request passes the serving node's own value through.
+QUEUE_WAIT_HEADER = "x-arbiter-queue-wait-ms"
+# The fleet host whose engine produced the answer, relayed or not. Absent when this node
+# cannot know, so a caller that must keep data on its own hosts can refuse the answer.
+# The public router drops every x-harmony-* response header.
+SERVED_BY_HEADER = "x-harmony-served-by"
 
 _DEMAND_PATHS = {"chat/completions", "completions", "embeddings"}
 
@@ -1752,6 +2102,10 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
         return
     prompt, completion = tail.tokens() if tail is not None else (None, None)
     unit = ctx.get("unit")
+    cached, computed = tail.reuse() if tail is not None else (None, None)
+    if outcome == "ok" and unit and ctx.get("prefix_state") in ("held", "primed"):
+        PRIMED.served(unit, _engine_pid(unit), ctx["prefix"], cached,
+                      just_primed=ctx["prefix_state"] == "primed")
     speed = (tail.speed(ctx.get("sent_at")) if tail is not None
              else {"decode_tok_s": None, "first_token_ms": None, "speed_source": None})
     if outcome == "ok" and unit:
@@ -1759,10 +2113,15 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
                       in_flight=ctx.get("in_flight") or 1)
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
+        service_price=ctx.get("service_price"), bounded_text=ctx.get("bounded_text"),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
         prompt_tokens=prompt, completion_tokens=completion, n=ctx.get("n"),
+        # Prompt tokens the engine reused and read, the handle of the caller's stable
+        # part (a hash, never text), and what was done about it (prefix_prime.py).
+        cached_tokens=cached, computed_tokens=computed, prefix=ctx.get("prefix"),
+        prefix_state=ctx.get("prefix_state"), prime_ms=ctx.get("prime_ms"),
         elapsed_ms=round((time.time() - ctx["t0"]) * 1000, 1),
         # How long this request waited in the unit's queue (design §4a): a
         # demand record that cannot say that cannot show a saturated unit.
@@ -1782,12 +2141,17 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
         route_stale=ctx.get("route_stale"),
         # How long the load waited for task attempts to drain (host_ledger.py).
         drain_ms=ctx.get("drain_ms"),
+        **{k: ctx[k] for k in ("drain_id", "drain_error") if k in ctx},
         outcome=outcome, http_status=status)
 
 
 def _outcome_for(status: int, detail: str = "") -> str:
+    if status == 499:
+        return "abandoned"
     if status == 503 and "nothing satisfies" in detail:
         return "unsatisfied"
+    if status == 503 and detail.startswith("unreachable:"):
+        return "unreachable"
     if status in (502, 504):
         return "transport"
     return "refused"
@@ -1797,13 +2161,15 @@ def _outcome_for(status: int, detail: str = "") -> str:
 async def proxy(path: str, request: Request):
     """Serve the request and leave one demand record for it, whatever happens."""
     routed = _parse_routed(request.headers.get(_ROUTED_HEADER))
-    ctx = {"t0": time.time(), "path": path,
+    ctx = {"t0": time.time(), "t0_mono": time.monotonic(), "path": path,
            # Minted by the first node that routes it, then carried unchanged so a
            # router's route record and the target's demand record join on it.
            "request_id": (request.headers.get("x-request-id") or "").strip() or _new_request_id(),
            "routed_in": routed, "routed_by": routed.router_id if routed else None,
            "route": request.headers.get("x-harmony-origin"),
-           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner"))}
+           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner")),
+           # Before any residency check or admission: see `_ensure_on_gpu`.
+           "evictions_seen": dict(manager.evictions)}
     try:
         ctx["principal"] = _request_log.principal_label(
             request.headers.get("authorization"), _classifier_principals())
@@ -1843,6 +2209,9 @@ class _Retargeted:
     async def body(self) -> bytes:
         return self._body
 
+    async def is_disconnected(self) -> bool:
+        return await self._request.is_disconnected()
+
 
 _EMBED_VIEW = _EmbedView()
 
@@ -1877,6 +2246,7 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
     timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     deadline = time.monotonic() + float(os.environ.get("HARMONY_EMBED_BUSY_WAIT_S", "30"))
     delay = 0.05
+    refused = None
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             dead, busy_resp = None, None
@@ -1895,9 +2265,19 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
                 if _embed_node_busy(resp):
                     busy_resp = resp
                     continue
+                if resp.status_code >= 500:
+                    # It could not serve (no room to load, a crashed worker). Another node of
+                    # the same model may hold it; this one is not asked again.
+                    refused = resp
+                    nodes = [n for n in nodes if n is not node]
+                    continue
                 return Response(content=resp.content, status_code=resp.status_code,
+                                headers={SERVED_BY_HEADER: node["host"]} if node.get("host") else None,
                                 media_type=resp.headers.get("content-type", "application/json"))
             if busy_resp is None:
+                if refused is not None:     # nobody could serve: the node's own reason
+                    return Response(content=refused.content, status_code=refused.status_code,
+                                    media_type=refused.headers.get("content-type", "application/json"))
                 raise dead                  # every node of the model is down
             if time.monotonic() + delay >= deadline:
                 return Response(content=busy_resp.content, status_code=503,
@@ -1951,15 +2331,67 @@ def _git_revision() -> str:
 _REVISION = _git_revision()
 
 
-def _local_ready(requirement, prefer, unit, regions) -> bool:
-    """Can THIS node offer resident service, including its bounded queue: a
-    resident, running unit that meets the requirement, in a region
-    the request allows. False sends the request to be ranked over the fleet."""
+def _local_resident(requirement, prefer, unit, regions) -> list:
+    """The resident, running units here that meet the requirement, in a region
+    the request allows."""
     if regions and NODE_REGION not in regions:
-        return False
+        return []
     cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
              if requirement is not None else [unit])
-    return any(n in getattr(manager, "resident", ()) and _vllm_up(name=n) for n in cands)
+    return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
+
+
+def _local_ready(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
+    """Can THIS node offer resident, UNSATURATED service: a resident, running
+    unit that meets the requirement, in a region the request allows, with a free
+    slot. False sends the request to be ranked over the fleet.
+
+    A full unit is not ready. Until 2026-11-25 this said yes to a resident unit
+    whatever its queue, so the busy node never asked the fleet: every llm request
+    queued behind node-g's 2 slots (one held a ~60 s reasoning call) while the
+    same model sat unloaded on node-h (measured load 4 s) and the tower's second
+    card. The ranking decides; a full unit still wins when nothing finishes sooner,
+    and the request then queues here exactly as before."""
+    return any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency, short)
+               for n in _local_resident(requirement, prefer, unit, regions))
+
+
+def _local_saturated(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
+    """Resident here, but every satisfying unit is full: the trigger is named
+    `saturated` rather than `no_warm_local`, so a route record says which."""
+    resident = _local_resident(requirement, prefer, unit, regions)
+    return bool(resident) and not any(_QUEUES.has_capacity(n, _max_concurrent(n), urgency, short) for n in resident)
+
+
+def _local_slow(requirement, prefer, unit, regions, tokens) -> bool:
+    """Every resident unit here that could serve this has a MEASURED decode rate that
+    collapsed, and the answer is long enough to matter. A free slot on such a unit is
+    not readiness: the request is ranked by finish time, and stays if nothing is sooner."""
+    resident = _local_resident(requirement, prefer, unit, regions)
+    tokens = tokens or _DEFAULT_EXPECTED_TOKENS
+    return bool(resident) and all(_slow_answer_s(_inventory_for(n), tokens, time.time()) for n in resident)
+
+
+_SLOW_SAID: "dict[str, float]" = {}
+
+
+def _slow_units() -> dict:
+    """Resident units whose measured decode rate has collapsed: {unit: tok/s}."""
+    out = {}
+    for n in list(getattr(manager, "resident", ()) or ()):
+        rate = SPEED.summary(n).get("decode_tok_s") if n in SPECS else None
+        if rate and rate < _SLOW_DECODE_TOK_S:
+            out[n] = rate
+    return out
+
+
+def _say_slow() -> None:
+    """One fault line per collapsed unit every 10 minutes, whoever is asking."""
+    for n, rate in _slow_units().items():
+        if time.time() - _SLOW_SAID.get(n, 0.0) >= 600:
+            _SLOW_SAID[n] = time.time()
+            print(f"[harmony-llm] FAULT slow_unit: {n} decodes {rate} tok/s (healthy is over "
+                  f"{_SLOW_DECODE_TOK_S:.0f}); long answers are routed past it", flush=True)
 
 
 def _stale_response(ctx: dict, reason: str, detail: str = ""):
@@ -1979,6 +2411,139 @@ async def _off_loop(fn):
     return await asyncio.get_running_loop().run_in_executor(None, fn)
 
 
+class SseStamper:
+    """Adds `"harmony": {"t_ms": N}` to every `data:` JSON chunk of an SSE stream.
+
+    N is integer milliseconds from when this node received the request to when
+    it received the chunk's bytes from the engine. A lossy link between this
+    node and the caller delivers a smooth stream in bursts; with the generation
+    time on each chunk a client can re-pace it (an RTP-style playout buffer).
+    The stamp is taken when the bytes arrive, before anything is held back here:
+    only a line split across reads waits, for the read that completes it.
+
+    `data: [DONE]`, comments, `event:` lines and any non-JSON payload pass
+    through byte-for-byte; a chunk that already carries a `harmony` object keeps
+    its other keys. Unknown top-level fields are tolerated by the OpenAI-
+    compatible parsers our clients use (AI SDK `looseObject`, serde's default).
+    """
+
+    def __init__(self, t0: float, clock=time.monotonic):
+        self._t0 = t0
+        self._clock = clock
+        self._buf = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        t_ms = max(0, int((self._clock() - self._t0) * 1000))
+        data = self._buf + chunk
+        cut = data.rfind(b"\n") + 1
+        self._buf = data[cut:]
+        if not cut:
+            return b""
+        return b"".join(self._line(l, t_ms) for l in data[:cut].splitlines(keepends=True))
+
+    def flush(self) -> bytes:
+        rest, self._buf = self._buf, b""
+        return self._line(rest, max(0, int((self._clock() - self._t0) * 1000))) if rest else b""
+
+    @staticmethod
+    def _line(line: bytes, t_ms: int) -> bytes:
+        if not line.startswith(b"data:"):
+            return line
+        body = line[5:]
+        end = body[len(body.rstrip(b"\r\n")):]
+        payload = body[:len(body) - len(end)].strip()
+        if not payload.startswith(b"{"):
+            return line
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return line
+        if not isinstance(obj, dict):
+            return line
+        prev = obj.get("harmony")
+        obj["harmony"] = {**(prev if isinstance(prev, dict) else {}), "t_ms": t_ms}
+        return b"data: " + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + end
+
+
+# NO GENERATION WITHOUT A READER, AND NONE WITHOUT AN END (2026-11-24).
+#
+# Measured on node-a: a caller that gave up while its request waited in the queue was still sent to the
+# engine afterwards, and a caller that disconnected mid-generation left the engine generating — with no max_tokens,
+# llama.cpp's n_predict is -1, and two such orphans held both Inkling slots for over an hour (34k and 26k tokens)
+# while every other caller timed out behind them. Three bounds, each enough on its own for one of the paths:
+#   - every chat/completions request gets an output bound when it names none (HARMONY_LLM_DEFAULT_MAX_TOKENS);
+#   - a request whose caller left while it was queued is not sent;
+#   - while the engine works on a request (a non-streamed one sends nothing until it is done, so the response
+#     stream cannot notice the caller leaving), the caller is checked every second and the upstream request is
+#     cancelled when it has gone.
+_DEFAULT_MAX_TOKENS = int(os.environ.get("HARMONY_LLM_DEFAULT_MAX_TOKENS", "4096"))
+
+
+def _bound_output(path: str, parsed_body, body: bytes) -> bytes:
+    """The request with an output bound: unchanged when it names one, or is not a completion."""
+    if not isinstance(parsed_body, dict) or path.strip("/") not in ("chat/completions", "completions") \
+            or any(k in parsed_body for k in ("max_tokens", "max_completion_tokens", "n_predict")):
+        return body
+    bounded = json.loads(body)
+    bounded["max_tokens"] = _DEFAULT_MAX_TOKENS
+    return json.dumps(bounded).encode()
+
+
+async def _caller_gone(request) -> bool:
+    check = getattr(request, "is_disconnected", None)
+    return bool(check and await check())
+
+
+def _engine_pid(unit: str):
+    """The engine process a primed prefix lives in (None: not started by this node)."""
+    return getattr(_procs.get(unit), "pid", None)
+
+
+async def _prime_prefix(client, unit: str, path: str, body: bytes, mark, headers: dict, ctx: dict) -> None:
+    """Read the caller's stable part on its own first, when this engine needs that and
+    has not done it. A hint: whatever goes wrong here, the request is still sent."""
+    engine = _engine_for(SPECS[unit])
+    if mark is None or not engine.primes_prefix or path.strip("/") != "chat/completions":
+        return
+    built = _prefix.prime_body(json.loads(body), mark)
+    if built is None:
+        return
+    ctx["prefix"], prime = built
+    pid = _engine_pid(unit)
+    ctx["prefix_state"] = state = PRIMED.state(unit, pid, ctx["prefix"])
+    if state != "new":
+        return
+    started = time.monotonic()
+    try:
+        r = await client.post(f"{_base_of(unit)}/v1/{path}", json=prime, headers=headers,
+                              timeout=_prefix.PRIME_TIMEOUT_S)
+        r.raise_for_status()
+        PRIMED.mark(unit, pid, ctx["prefix"], int(r.json()["usage"]["prompt_tokens"]))
+        ctx["prefix_state"] = "primed"
+    except Exception as e:
+        ctx["prefix_state"] = "prime_failed"
+        print(f"[harmony-llm] {ctx.get('request_id')}: priming {ctx['prefix']} on {unit} failed "
+              f"({type(e).__name__}: {e or 'no message'}); served without it", flush=True)
+    ctx["prime_ms"] = round((time.monotonic() - started) * 1000, 1)
+
+
+async def _send_while_caller_waits(client, req, request):
+    return await _while_connected(request, client.send(req, stream=True), _discard_response)
+
+
+def _and_derived(requirement: dict, derived: dict) -> dict:
+    """The caller's need ANDed with what the request itself implies. A caller
+    clause the request contradicts makes it unsatisfiable: overwriting it served
+    `require:class=nosuchthing` as class=llm with a 200 (zz-whitby 2026-12-02)."""
+    clash = {k: (requirement[k], v) for k, v in derived.items()
+             if k in requirement and requirement[k] != v}
+    if clash:
+        raise HTTPException(status_code=503, detail=(
+            f"nothing satisfies {requirement}: this request itself needs "
+            + ", ".join(f"{k}={v!r} (asked {mine!r})" for k, (mine, v) in clash.items())))
+    return {**requirement, **derived}
+
+
 async def _proxy_impl(path: str, request: Request, ctx: dict):
     """OpenAI-compatible surface. Every call goes through `manager.ensure`, so a
     request against an evicted unit reloads it through Harmony's admission
@@ -1992,6 +2557,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     requirement = None
     prefer: "list[dict]" = []
     parsed_body = None
+    prefix_mark = None      # where the caller's stable prompt part ends (prefix_prime.py)
     regions, ctx["regions_source"] = None, "none"
     named = None            # the unit the caller's `model` CHOSE (None: no opinion)
     if body:
@@ -2024,6 +2590,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             regions, ctx["regions_source"] = _request_regions(request, parsed_body)
             try:
                 _wait_budget(parsed_body)
+                prefix_mark = _prefix.parse(parsed_body)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
             derived = _derived_requirements(path, parsed_body)
@@ -2032,7 +2599,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 # Derived clauses are ANDed in and may only make the query
                 # STRICTER. A caller cannot declare `vision: false` to escape
                 # having sent an image.
-                requirement = {**requirement, **derived}
+                # ...and a caller clause the derived one CONTRADICTS makes the
+                # request unsatisfiable: overwriting it served
+                # `require:class=nosuchthing` as class=llm with a 200 (zz-whitby
+                # 2026-12-02), when nothing satisfies it.
+                requirement = _and_derived(requirement, derived)
             elif requirement is None and named:
                 # A CALLER THAT NAMES A UNIT HAS CHOSEN ONE.
                 #
@@ -2114,6 +2685,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # router chose for being warm. A cold-routed (or unmarked) request keeps
     # today's behaviour.
     routed_in = ctx.get("routed_in")
+    queue_reader = request if path in ("chat/completions", "completions") else None
     warm_only = routed_in is not None and routed_in.expect == "warm"
     if warm_only:
         cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
@@ -2128,10 +2700,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # A resident offer owns a bounded queue. Saturation is not stale
             # capability and must not trigger a cold replica elsewhere.
             unit = min(up, key=lambda n: _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"])
-            slot = await _queue_admit(unit, parsed_body, ctx)
+            slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         if stale:
             return _stale_response(ctx, stale)
-        manager.units[unit].busy = True        # pinned against idle eviction while held
         ctx["queue_slot"], ctx["queue_ms"] = slot, slot.queue_ms
         try:
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
@@ -2147,6 +2718,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # travels to pay a load when nothing warm anywhere can serve it.
     fleet_target, fleet_expect, view = None, "cold", None
     trigger = None
+    try:
+        urgency = _urgency_of(parsed_body if isinstance(parsed_body, dict) else None)
+        short = ctx.get("path") == "chat/completions" and _bounded_text(parsed_body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     # A caller that NAMED a unit chose it: "nothing warm here" is never a reason
     # to answer with whichever OTHER model is warm elsewhere. It is a reason to
     # use the SAME unit warm elsewhere before cold-loading a second copy here:
@@ -2158,14 +2734,18 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # unit loads here exactly as before.
     named_route = _named_route(named, requirement)
     if FLEET_URL and not warm_only:
+        routable = named is None or requirement is not None or named_route is not None
         trigger = _wants_fleet_route(
             prefer, request.headers,
-            no_warm_local=((named is None or requirement is not None or named_route is not None)
-                           and not _local_ready(requirement, prefer, unit, regions)))
+            no_warm_local=routable and not _local_ready(requirement, prefer, unit, regions, urgency, short),
+            saturated=routable and _local_saturated(requirement, prefer, unit, regions, urgency, short),
+            slow=routable and _local_slow(requirement, prefer, unit, regions, _expected_tokens(parsed_body)))
+    if trigger:
+        _say_slow()
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
     if trigger:
-        view = await _off_loop(lambda: _fleet_view(FLEET_URL))
+        view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
         if view is None:
             ctx["fleet_route"] = {"decision": "no fleet view", "fleet": FLEET_URL,
                                   "trigger": trigger, "request_id": ctx["request_id"]}
@@ -2173,6 +2753,92 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             fleet_target, ctx["fleet_route"] = _fleet_choose(
                 view, route_require, prefer, SELF_BASE,
                 expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+        # ONLY A COLLAPSED UNIT IS FREE, AND A FAST ONE IS COMING BACK: background work
+        # waits for it, at most half its own budget, and then takes what there is.
+        rec = ctx["fleet_route"]
+        if urgency == "background" and rec.get("fast_but_unavailable"):
+            try:
+                patience = min(SLOW_WAIT_S, _wait_budget(parsed_body) / 2, rec["slow_answer_s"] / 2)
+            except ValueError:
+                patience = 0.0
+            waited_from = time.time()
+
+            async def fast_one():
+                nonlocal view, fleet_target
+                while (ctx["fleet_route"].get("fast_but_unavailable")
+                       and time.time() - waited_from + FLEET_REMEMBERED_POLL_S <= patience):
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(
+                        lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
+                    if polled is not None:
+                        view = polled
+                        fleet_target, ctx["fleet_route"] = _fleet_choose(
+                            view, route_require, prefer, SELF_BASE,
+                            expected_tokens=_expected_tokens(parsed_body), regions=regions,
+                            **route_kind)
+
+            try:
+                await _while_connected(queue_reader, fast_one(), _nothing_held)
+            except _CallerGone as e:
+                raise HTTPException(status_code=499,
+                                    detail="the caller went away while waiting for a fast unit") from e
+            waited = time.time() - waited_from
+            if "harmony_max_wait_s" in parsed_body:
+                # The wait came out of the caller's own allowance, here and wherever it goes.
+                parsed_body = {**parsed_body, "harmony_max_wait_s":
+                               max(0.0, _wait_budget(parsed_body) - waited)}
+                body = json.dumps(parsed_body).encode()
+            ctx["fleet_route"]["waited_for_fast_s"] = round(waited, 1)
+        # NOT ADVERTISED IS NOT UNDECLARED. A need no unit here meets, with no
+        # target in the live view (or no view at all: the fleet broker answered
+        # slowly), may still be met by a unit the view showed minutes ago and has
+        # dropped while its node restarts: wait for it within the caller's budget,
+        # re-reading the view. A need nothing ever declared meets is refused at
+        # once, as before (zz-whitby 2026-12-02: both).
+        if (not fleet_target and requirement is not None
+                and not any(_local_satisfies(n, requirement) for n in SPECS)):
+            known, _ = _fleet_choose(
+                _view_with_self(_with_recent(view, FLEET_URL)), route_require, prefer, SELF_BASE,
+                expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+            if known:
+                try:
+                    budget = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                except ValueError:
+                    budget = 0.0
+                waited_from = time.time()
+                print(f"[harmony-llm] {route_require}: met only by {known}, not in the live "
+                      f"fleet view; waiting up to {budget:.0f}s for it", flush=True)
+                while not fleet_target and time.time() - waited_from < budget:
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    if polled is not None:
+                        view = polled
+                        fleet_target, ctx["fleet_route"] = _fleet_choose(
+                            view, route_require, prefer, SELF_BASE,
+                            expected_tokens=_expected_tokens(parsed_body), regions=regions,
+                            **route_kind)
+                ctx["fleet_route"]["waited_for_remembered_s"] = round(time.time() - waited_from, 1)
+            # STILL NOTHING, BUT SOMETHING DID MEET IT: an outage, not a bad requirement.
+            # A unit the fleet declared within the last week and no longer shows is named,
+            # with when it was last seen, so a caller can tell "the host is gone" from "no
+            # such model" (xc-tower-ubuntu 2026-12-03: 20 minutes off the mesh read as
+            # "nothing satisfies" to histo's critic).
+            if not fleet_target:
+                lost, _ = _fleet_choose(
+                    _view_with_self(_with_recent(view, FLEET_URL, max_age_s=_OUTAGE_REMEMBER_S)),
+                    route_require, prefer, SELF_BASE,
+                    expected_tokens=_expected_tokens(parsed_body), regions=regions, **route_kind)
+                gone = _absent_since(view, FLEET_URL, lost) if lost else None
+                if gone:
+                    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(gone["last_seen"]))
+                    ctx["fleet_route"] = {**(ctx.get("fleet_route") or {}), "unreachable": gone}
+                    raise HTTPException(
+                        status_code=503, headers={"Retry-After": "30"},
+                        detail=(f"unreachable: {route_require} is met by "
+                                f"{', '.join(gone['units'])} on {gone['host']}, absent from the "
+                                f"fleet view since {since} ({gone['absent_s']:.0f}s): an outage, "
+                                f"not a requirement nothing meets"))
+        if view is not None:
             age = _view_age_s(FLEET_URL)
             ctx["fleet_route"].update(
                 trigger=trigger, request_id=ctx["request_id"],
@@ -2228,7 +2894,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                       and _vllm_up(name=n)), None)
         # Residency remains valid when the batch fills. Admit to that unit's
         # bounded queue instead of asking the placement planner for a replica.
-        if local is not None and not _QUEUES.has_capacity(local, _max_concurrent(local)):
+        if local is not None and not _QUEUES.has_capacity(local, _max_concurrent(local), urgency, short):
             ctx["shortcut"] = f"resident {local}: queued within caller wait budget"
         if local:
             unit, already_here = local, True
@@ -2263,6 +2929,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # delegating token. Absent header => the caller was anonymous to the
         # hub too, and the admission is charged to the engine's own identity,
         # marked owner_asserted=False so the ledger can tell the two apart.
+        # A requirement does not yet name a unit. A node drain still
+        # covers it, including time spent waiting for a cold placement.
+        _check_drain(ctx, unit if requirement is None else "")
         asserted = (request.headers.get("x-harmony-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
@@ -2271,31 +2940,111 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # probe timeout per admission, during which every stream this node
             # is relaying stops being read and its engine stops decoding
             # (node-g 2026-10-18; tests/test_harmony_llm_loop_blocking.py).
-            def _ask():
-                return admit(unit if requirement is None else "",
-                             requires=requirement,
-                             owner_id=asserted or f"harmony-llm:{HOST_ID}",
-                             owner_asserted=bool(asserted),
-                             token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT)
-            res = await _off_loop(_ask)
-            # DRAIN, DON'T KILL (livestack host_ledger.py): a load refused for
-            # HOST MEMORY is waiting for task attempts on this machine to
-            # finish, and the broker has written it to the host's ledger so no
-            # new attempt is admitted meanwhile. Asking again is what keeps
-            # that entry alive; giving up is what lets it lapse. Bounded by
-            # HARMONY_LLM_DRAIN_WAIT_S, and the wait lands in `queue_ms`.
-            drain_started = time.time()
-            while (not res.get("granted") and "host memory" in str(res.get("defer_reason") or "")
-                   and time.time() - drain_started < DRAIN_WAIT_S):
-                if not ctx.get("drain_logged"):
-                    ctx["drain_logged"] = True
-                    print(f"[harmony-llm] {requirement or unit}: waiting for host RAM "
-                          f"(draining task attempts): {res.get('defer_reason')}", flush=True)
-                await asyncio.sleep(DRAIN_POLL_S)
-                res = await _off_loop(_ask)
-            if ctx.get("drain_logged"):
-                ctx["drain_ms"] = round((time.time() - drain_started) * 1000, 1)
+            # The caller's own wait budget is how long the broker may hold the
+            # admission for room (an idle tenant evicted, a lease ended, a worker
+            # done loading) before a refusal is final. Without it a card briefly
+            # full answered 503 at once (xc-tower-ubuntu 2026-12-02). Bounded so
+            # the HTTP call outlives the broker's wait.
+            try:
+                admit_wait = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+            except ValueError:
+                admit_wait = 0.0
+            # ...but only for a need one of THIS node's units can meet: the host
+            # broker places only them (another host's unit is reached by fleet
+            # routing, before this point), so for any other need waiting can
+            # never end in a grant. Waiting anyway turned the instant "nothing
+            # satisfies" for require:class=llm,params_b=[100000,] into a
+            # 120 s+ hang (zz-whitby 2026-12-02).
+            if requirement is not None and not any(_local_satisfies(n, requirement) for n in SPECS):
+                admit_wait = 0.0
+
+            # Repeated grants, memory defers and engine admission share a
+            # caller's explicit allowance. The first broker call may always
+            # try immediate service, even when the wait budget is zero.
+            asked_from = time.monotonic()
+            retry_until = asked_from + admit_wait
+            explicit_wait = isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body
+
+            async def _pause(seconds, deadline):
+                # A retry arriving exactly at the deadline cannot start a
+                # fresh wait. Never sleep past the caller's remaining time.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or seconds >= remaining:
+                    return False
+                await _while_connected(queue_reader, asyncio.sleep(max(0, seconds)), _nothing_held)
+                return time.monotonic() < deadline
+
+            first_attempt = True
+            drain_started = None
+            try:
+                while True:
+                    try:
+                        wait_s = admit_wait if first_attempt else max(0.0, retry_until - time.monotonic())
+                        first_attempt = False
+                        res = await _admit_while_connected(
+                            queue_reader, unit if requirement is None else "",
+                            requires=requirement, owner_id=asserted or f"harmony-llm:{HOST_ID}",
+                            owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
+                            queue_wait_s=wait_s)
+                    except OSError:
+                        if await _pause(2.0, retry_until):
+                            continue
+                        raise
+                    if not res.get("granted") and res.get("retry_after_s"):
+                        if await _pause(min(float(res["retry_after_s"]), 30.0), retry_until):
+                            continue
+                    elif not res.get("granted") and "host memory" in str(res.get("defer_reason") or ""):
+                        # Maintain the host's drain while task attempts finish.
+                        # A caller that supplied no shorter limit retains the
+                        # configured host drain window.
+                        if drain_started is None:
+                            drain_started = time.monotonic()
+                            print(f"[harmony-llm] {requirement or unit}: waiting for host RAM "
+                                  f"(draining task attempts): {res.get('defer_reason')}", flush=True)
+                        drain_until = drain_started + DRAIN_WAIT_S
+                        if explicit_wait:
+                            drain_until = min(drain_until, retry_until)
+                        if await _pause(DRAIN_POLL_S, drain_until):
+                            continue
+                    elif res.get("granted") and res.get("degraded") and not res.get("kind"):
+                        if await _pause(NO_ROOM_POLL_S, retry_until):
+                            continue
+                    break
+            finally:
+                finished = time.monotonic()
+                if drain_started is not None:
+                    ctx["drain_ms"] = round((finished - drain_started) * 1000, 1)
+                ctx["broker_wait_ms"] = (finished - asked_from) * 1000
             served = res.get("kind")
+            # A GRANT THAT NAMES NO UNIT answers no requirement. It is the degrade
+            # shape (`granted: True, device_id: None, degraded: <why>`: no broker
+            # answered, or planning raised inside hostd). Read as "no kind", it
+            # became `503 nothing satisfies {...}` with no reason and no log line
+            # while flash_next cold-loaded (xc-tower-ubuntu 2026-12-02), and the
+            # "arbitration unavailable" refusal below never ran. A unit that
+            # satisfies the need and whose engine THIS node already started needs
+            # no placement, so wait on it; otherwise refuse, naming the degrade.
+            if requirement is not None and not served and res.get("granted"):
+                why = res.get("degraded") or "the broker granted without naming a unit"
+                started = next((n for n in _ordered(prefer)
+                                if _local_satisfies(n, requirement) and n in _procs), None)
+                if started is None:
+                    print(f"[harmony-llm] admit(requires={requirement}) answered without a "
+                          f"unit ({why}); refusing", flush=True)
+                    # No unit here meets it at all: that is still "nothing
+                    # satisfies", now with the degrade named beside it.
+                    if not any(_local_satisfies(n, requirement) for n in SPECS):
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(f"nothing satisfies {requirement} — no unit on this node "
+                                    f"meets it, and arbitration is unavailable ({why})"))
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"cannot resolve {requirement}: arbitration unavailable ({why})")
+                print(f"[harmony-llm] admit(requires={requirement}) answered without a unit "
+                      f"({why}); serving {started}, already started on this node", flush=True)
+                served = started
+                res = {**res, "kind": started, "device_id": DEVICE_ID_SELF, "degraded": None}
             # A loading transition temporarily withholds this facade's fleet
             # registration. During that gap the broker can answer "nothing
             # satisfies" even though this process's static catalogue declares
@@ -2342,11 +3091,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     # satisfies {...}" and "residency floor: llm_general loaded
                     # 37s ago is protected for 60s" are different answers and
                     # cost different actions (change the request vs wait).
-                    why = str(res.get("defer_reason") or res.get("reason") or "")
+                    why = str(res.get("defer_reason") or res.get("reason")
+                              or "the broker refused without a reason")
                     raise HTTPException(
                         status_code=503,
-                        detail=(f"nothing satisfies {requirement}"
-                                + (f" — {why}" if why else "")))
+                        detail=f"nothing satisfies {requirement} — {why}")
                 # WHICH unit a requirement resolved to, every time it changes
                 # the answer. Only refusals were logged, so a grant that chose
                 # a different model than the caller had in mind left no trace
@@ -2370,6 +3119,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 if ctx.get("drain_ms") is not None:
                     refused += (f"; waited {ctx['drain_ms'] / 1000:.0f} s for task "
                                 f"attempts to drain (HARMONY_LLM_DRAIN_WAIT_S)")
+        except _CallerGone as e:
+            ctx["queue_ms"] = ctx["broker_wait_ms"]
+            raise HTTPException(status_code=499, detail="the caller went away during placement") from e
         except HTTPException:
             raise                             # a refusal we raised ourselves, not a fault
         except Exception as e:                # unreachable: arbitration is not the model
@@ -2429,7 +3181,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     if prefer:
         _k, ctx["preference_receipt"] = _prefer_key(unit, prefer)
     # PER-UNIT ADMISSION QUEUE (design §4a): the engine admits `max_concurrent`
-    # requests; the rest wait FIFO (bound 64), and the overflow is a 429 naming
+    # requests; the rest wait by `harmony_urgency` (bound 64), and the overflow is a 429 naming
     # the queue state — never an unbounded pile-up inside a saturated engine.
     # `queue_ms` (how long this one waited) goes on the demand record.
     # OFF THE EVENT LOOP: `acquire` BLOCKS while the engine is at its limit
@@ -2441,21 +3193,24 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # A request the FLEET placed elsewhere is that node's to queue: holding a
     # place in a local unit's queue for it would make this node's own unit
     # look busy (and one slot tighter) while serving nothing.
+    # A request this unit's ENGINE cannot take without dying (llama.cpp's
+    # tokenizer on a long unbroken run) is refused here, before it costs a queue
+    # place, and before it can crash the engine under every other caller
+    # (zz-whitby 2026-12-02: one ~50 KB test prompt segfaulted inkling_mini and
+    # 502'd every request in flight).
+    if not elsewhere and not fleet_target and unit in SPECS and isinstance(parsed_body, dict):
+        _why = _engine_for(SPECS[unit]).request_refusal(SPECS[unit], path, parsed_body)
+        if _why:
+            print(f"[harmony-llm] refused for {unit}: {_why[:160]}", flush=True)
+            raise HTTPException(status_code=400, detail=_why)
     if not fleet_target and not warm_only:
-        _slot = await _queue_admit(unit, parsed_body, ctx)
+        _slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
         # How many requests this unit is running, this one included: a batched
         # engine decodes each stream slower, and the speed evidence must say which.
         try:
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
         except Exception:
             ctx["in_flight"] = None
-        # The queue brackets the in-flight window, so it is the unit's busy truth:
-        # a co-tenant acquire refuses to evict a unit that is serving (idle-only
-        # preemption, as the planner has it).
-        try:
-            manager.units[unit].busy = True
-        except Exception:
-            pass
     if elsewhere:
         _busy.acquire()
         url = f"{elsewhere}/v1/{path}"
@@ -2472,7 +3227,26 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # on a full card). A dedicated pool keeps those waits from also
             # starving the default executor the broker calls use.
             await asyncio.get_running_loop().run_in_executor(
-                _ENSURE_POOL, lambda: _ensure_on_gpu(unit))
+                _ENSURE_POOL, lambda: _ensure_on_gpu(unit, ctx.get("evictions_seen")))
+        except _NoRoom as e:
+            # The card filled between the grant and the start (the broker gave it
+            # to another tenant). Ask for room again, within the caller's budget,
+            # rather than start into it or give up at once.
+            try:
+                remaining_body = parsed_body
+                if isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body:
+                    remaining_body = {**parsed_body, "harmony_max_wait_s":
+                                      max(0.0, _wait_budget(parsed_body) - ctx.get("queue_ms", 0.0) / 1000)}
+                room_from = time.monotonic()
+                try:
+                    await _await_room(unit, remaining_body, str(e), queue_reader)
+                finally:
+                    ctx["queue_ms"] = ctx.get("queue_ms", 0.0) + (time.monotonic() - room_from) * 1000
+            except _CallerGone as e2:
+                raise HTTPException(status_code=499, detail="the caller went away seeking room") from e2
+            except Exception as e2:
+                _release_slot(ctx)
+                raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e2}")
         except Exception as e:
             _release_slot(ctx)
             raise HTTPException(status_code=503, detail=f"{unit} unavailable: {e}")
@@ -2523,10 +3297,23 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         body = json.dumps(out).encode()
 
     # Named/local requests also carry the queue contract; engines do not.
-    if not elsewhere and not fleet_target and isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body:
+    if not elsewhere and not fleet_target and isinstance(parsed_body, dict) \
+            and any(k in parsed_body for k in ("harmony_max_wait_s", _URGENCY_FIELD, _prefix.FIELD)):
         engine_body = json.loads(body)
         engine_body.pop("harmony_max_wait_s", None)
+        engine_body.pop(_URGENCY_FIELD, None)
+        engine_body.pop(_prefix.FIELD, None)
         body = json.dumps(engine_body).encode()
+    if not elsewhere and not fleet_target:
+        body = _bound_output(path, parsed_body, body)
+    # The caller's dialect is vLLM's; this unit's engine translates what it must
+    # (llama.cpp: structured_outputs.choice -> a wider top_logprobs). Only for our
+    # own engine: a peer or fleet target translates for its own.
+    if not elsewhere and not fleet_target and unit in SPECS:
+        # The model's own spelling of the request first (its template's thinking
+        # switch), then the engine's.
+        body = _model_dialect(SPECS[unit], path, body)
+        body = _engine_for(SPECS[unit]).prepare_request(SPECS[unit], path, body)
 
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length"}}
@@ -2547,32 +3334,88 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         attempts: list = []
         ctx["fleet_route"]["attempts"] = attempts
 
-        def _rechoose(tried, _view=view):
-            tgt, rec = _fleet_choose(_view, route_require, prefer, SELF_BASE,
-                                     expected_tokens=_expected_tokens(parsed_body),
-                                     regions=regions, exclude=tried, **route_kind)
-            return tgt, (rec.get("expect") or "cold")
-
         ctx["sent_at"] = time.time()
+        # A need no unit HERE meets has nowhere else to go: if every target
+        # refused before a byte reached the caller (a node restarting refuses
+        # connections, or answers not-resident), route again from a fresh view
+        # within the caller's budget rather than fail it (zz-whitby 2026-12-02:
+        # route_failed 502 in 3.5 s while flash_next's node restarted).
         try:
-            resp, client = await _send_routed(
-                first=(fleet_target, fleet_expect), rechoose=_rechoose,
-                router_id=HOST_ID, request_id=ctx["request_id"],
-                method=request.method, path=path, body=body, headers=headers,
-                params=dict(request.query_params), timeout=timeout, attempts=attempts,
-                on_stale=lambda t: _mark_cold(FLEET_URL, t))
-        except _RouteFailed as e:
+            retry_budget = (min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                            if requirement is not None
+                            and not any(_local_satisfies(n, requirement) for n in SPECS) else 0.0)
+        except ValueError:
+            retry_budget = 0.0
+        route_from = time.time()
+        # This facade owns the upstream pool for one forwarded call. Stop
+        # its retries too if the reader leaves between attempts.
+        client = httpx.AsyncClient(timeout=timeout)
+
+        async def forward(target, expect, live):
+            def rechoose(tried):
+                tgt, rec = _fleet_choose(live, route_require, prefer, SELF_BASE,
+                                         expected_tokens=_expected_tokens(parsed_body),
+                                         regions=regions, exclude=tried, **route_kind)
+                return tgt, (rec.get("expect") or "cold")
+
+            while True:
+                try:
+                    return await _send_routed(
+                        first=(target, expect), rechoose=rechoose,
+                        router_id=HOST_ID, request_id=ctx["request_id"],
+                        method=request.method, path=path, body=body, headers=headers,
+                        params=dict(request.query_params), timeout=timeout, attempts=attempts,
+                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client)
+                except _RouteFailed as e:
+                    if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
+                        raise HTTPException(status_code=e.status,
+                                            detail={"error": "route_failed", "attempts": e.attempts})
+                    await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
+                    polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    latest = polled if polled is not None else live
+                    tgt, _ = _fleet_choose(latest, route_require, prefer, SELF_BASE,
+                                           expected_tokens=_expected_tokens(parsed_body),
+                                           regions=regions, **route_kind)
+                    if tgt:
+                        # A restarted node may no longer hold its resident unit.
+                        target, expect, live = tgt, "cold", latest
+
+        try:
+            resp, _ = await _while_connected(
+                queue_reader, forward(fleet_target, fleet_expect, view), _discard_routed)
+        except BaseException as e:
             _busy.release()
             _release_slot(ctx)
-            raise HTTPException(status_code=e.status,
-                                detail={"error": "route_failed", "attempts": e.attempts})
+            await client.aclose()
+            if isinstance(e, _CallerGone):
+                raise HTTPException(status_code=499, detail="the caller went away during forwarding") from e
+            raise
     else:
         client = httpx.AsyncClient(timeout=timeout)
         try:
             req = client.build_request(request.method, url, content=body, headers=headers,
                                        params=dict(request.query_params))
+            if await _caller_gone(request):
+                raise _CallerGone()
+            if prefix_mark is not None and not elsewhere:
+                await _prime_prefix(client, unit, path, body, prefix_mark, headers, ctx)
+                if await _caller_gone(request):
+                    raise _CallerGone()
             ctx["sent_at"] = time.time()          # first-token time starts here, not at the queue
-            resp = await client.send(req, stream=True)
+            resp = await _send_while_caller_waits(client, req, request)
+        except asyncio.CancelledError:
+            # Parent cancellation is not translated to a reader refusal.
+            # The active request has stopped, so return all capacity.
+            _busy.release()
+            _release_slot(ctx)
+            await client.aclose()
+            raise
+        except _CallerGone:
+            _busy.release()
+            _release_slot(ctx)
+            await client.aclose()
+            print(f"[harmony-llm] {ctx.get('request_id')}: the caller went away; not served", flush=True)
+            raise HTTPException(status_code=499, detail="the caller went away")
         except Exception as e:
             await client.aclose()
             _busy.release()
@@ -2701,41 +3544,123 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         return StreamingResponse(
             replay_400(), status_code=400,
             headers={k: v for k, v in resp.headers.items()
-                     if k.lower() not in {"content-length", "transfer-encoding"}},
+                     if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive"}},
         )
+
+    # Stamp each streamed chunk with when this node got it from its ENGINE
+    # (`harmony.t_ms`, see SseStamper). Only when the upstream IS the engine: a
+    # node relaying another Harmony node (fleet-placed, or a same-kind peer that
+    # holds the unit) passes the serving node's stamp through, which is the one
+    # taken nearest the engine.
+    stamper = None
+    if not fleet_target and not elsewhere and resp.status_code < 400 \
+            and path.strip("/") == "chat/completions" \
+            and isinstance(parsed_body, dict) and parsed_body.get("stream") \
+            and not resp.headers.get("content-encoding"):
+        stamper = SseStamper(ctx.get("t0_mono") or time.monotonic())
 
     async def body_iter():
         # The request is in flight until the LAST byte has been streamed to the
         # caller, not until the upstream accepted it — a generation that is still
         # producing tokens is still occupying the card.
         tail = UsageTail()
+        # The upstream status only describes the headers. These accounting
+        # outcomes cannot change the status already sent to the caller.
+        result = ("transport", 502, None)
         try:
             async for chunk in resp.aiter_raw():
                 tail.feed(chunk)
-                yield chunk
+                if stamper is None:
+                    yield chunk
+                    continue
+                out = stamper.feed(chunk)
+                if out:
+                    yield out
+            if stamper is not None:
+                out = stamper.flush()
+                if out:
+                    yield out
+            # Only a complete, local reply can teach the queue. This point is
+            # never reached if the stream was cut or its reader went away.
+            slot, price = ctx.get("queue_slot"), ctx.get("service_price")
+            if (slot is not None and price and price["limit"] is not None and
+                    resp.status_code == 200 and not fleet_target and not elsewhere):
+                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started)
+            result = ("ok" if resp.status_code < 400 else "refused", resp.status_code, tail)
+        except (asyncio.CancelledError, GeneratorExit):
+            result = ("abandoned", 499, None)
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            _busy.release()
-            _release_slot(ctx)
-            _note_demand(ctx, "ok" if resp.status_code < 400 else "refused",
-                         resp.status_code, tail)
+            try:
+                try:
+                    await resp.aclose()
+                finally:
+                    await client.aclose()
+            finally:
+                _busy.release()
+                _release_slot(ctx)
+                _note_demand(ctx, *result)
 
-    return StreamingResponse(
-        body_iter(), status_code=resp.status_code,
-        headers={k: v for k, v in resp.headers.items()
-                 if k.lower() not in {"content-length", "transfer-encoding"}},
-    )
+    out_headers = {k: v for k, v in resp.headers.items()
+                   if k.lower() not in {"content-length", "transfer-encoding", "connection", "keep-alive",
+                                        SERVED_BY_HEADER}}
+    host = _served_by(HOST_ID, bool(elsewhere), resp.headers.get(SERVED_BY_HEADER),
+                      attempts if fleet_target else [], view)
+    if host:
+        out_headers[SERVED_BY_HEADER] = host
+    if ctx.get("queue_ms") is not None:
+        out_headers[QUEUE_WAIT_HEADER] = str(round(ctx["queue_ms"]))
+    return StreamingResponse(body_iter(), status_code=resp.status_code, headers=out_headers)
 
 
-if __name__ == "__main__":
+STOP_IDLE_S = 5.0
+
+
+def _server(port: int):
+    """The HTTP server, whose stop waits for requests and not for connections.
+
+    A stop lets a running generation finish (TimeoutStopSec=600). But uvicorn waits for every
+    open CONNECTION too, so a client that never closes one held a node with nothing in flight
+    for the full ten minutes, refusing new work, until systemd killed it (zz-whitby
+    2026-12-10; the router had the same, c30c28a4). Once no request has been in flight for
+    STOP_IDLE_S, what is still open is dropped and the normal shutdown goes on."""
     import uvicorn
 
     class _Server(uvicorn.Server):
         def handle_exit(self, sig, frame):
             _SHUTDOWN.set()
+            threading.Thread(target=self._drop_idle, name="stop-idle", daemon=True).start()
             super().handle_exit(sig, frame)
 
+        async def startup(self, *a, **k):
+            self._loop = asyncio.get_running_loop()
+            await super().startup(*a, **k)
+
+        def _drop_idle(self):
+            quiet_from = time.monotonic()
+            while time.monotonic() - quiet_from < STOP_IDLE_S:
+                time.sleep(0.2)
+                if _busy():
+                    quiet_from = time.monotonic()
+
+            def drop():
+                left = [c for c in list(self.server_state.connections) if getattr(c, "transport", None)]
+                if left or self.server_state.tasks:
+                    print(f"[harmony-llm] stopping: no request in flight for {STOP_IDLE_S:.0f}s, "
+                          f"dropping {len(left)} open connection(s)", flush=True)
+                for c in left:
+                    c.transport.abort()
+                for t in list(self.server_state.tasks):
+                    t.cancel()
+            try:
+                self._loop.call_soon_threadsafe(drop)
+            except RuntimeError:
+                pass                        # the loop already closed: the stop is done
+
+    return _Server(uvicorn.Config(app, host="0.0.0.0", port=port))
+
+
+if __name__ == "__main__":
     # Without a handler SIGHUP would terminate the process.
     signal.signal(signal.SIGHUP, lambda *_: _reload_classifier_principals())
-    _Server(uvicorn.Config(app, host="0.0.0.0", port=NODE_PORT)).run()
+    _server(NODE_PORT).run()

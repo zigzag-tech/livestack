@@ -182,6 +182,19 @@ def test_the_log_status_is_on_residence(srv):
     assert "dropped" in rep["demand_log"]
 
 
+def test_the_engines_host_ram_is_on_residence_while_it_runs(srv):
+    assert srv._UNITS["llm_general"].extra_report()["host_held_bytes"] == 0
+    proc = subprocess.Popen([sys.executable, "-c", "import time; x = bytearray(32 << 20); print(1, flush=True); time.sleep(30)"],
+                            stdout=subprocess.PIPE)
+    try:
+        proc.stdout.readline()
+        srv._procs["llm_general"] = proc
+        assert srv._UNITS["llm_general"].extra_report()["host_held_bytes"] >= 32 << 20
+    finally:
+        srv._procs.pop("llm_general", None)
+        proc.kill(); proc.wait(); proc.stdout.close()
+
+
 def test_composition_facts_are_what_the_composer_reads(srv, upstream):
     from fastapi.testclient import TestClient
     client = TestClient(srv.app)

@@ -45,8 +45,8 @@ class _FakeAdmit:
 
     def __call__(self, kind="", *, requires=None, owner_id="node",
                  token=None, owner_asserted=False, timeout=240.0,
-                 brokers=None):
-        self.calls.append({"kind": kind, "requires": requires,
+                 brokers=None, queue_wait_s=None, cancel=None):
+        self.calls.append({"kind": kind, "requires": requires, "cancel": cancel,
                            "owner_id": owner_id, "token": token,
                            "owner_asserted": owner_asserted})
         return {"granted": False, "degraded": "fake broker unavailable"}
@@ -63,6 +63,7 @@ def test_the_hub_asserted_owner_is_admitted_as_owner(monkeypatch):
     assert r.status_code == 503           # the fake declined; the call happened
     assert len(fake.calls) == 1
     call = fake.calls[0]
+    assert call["cancel"] is not None and not call["cancel"].cancelled
     assert call["owner_id"] == "benchday:acct_b"
     assert call["owner_asserted"] is True
     assert call["token"] is None          # HARMONY_LLM_FLEET_TOKEN unset here

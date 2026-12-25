@@ -82,6 +82,18 @@ def _verify_guided_result(request, actual, target):
             raise RuntimeError(f"worker generation setting mismatch: {key}")
 
 
+def _verify_upscale_result(request, actual):
+    """An upscale must come back at exactly init_image × scale; anything else is a substituted unit."""
+    if (actual.get("width"), actual.get("height")) != (request["width"], request["height"]):
+        raise RuntimeError("worker result dimensions do not match the requested upscale")
+    evidence = actual.get("upscale")
+    if not isinstance(evidence, dict) or evidence.get("scale") != request["scale"]:
+        raise RuntimeError("worker result is missing upscale evidence")
+    if (evidence.get("input_size") is not None
+            and tuple(evidence["input_size"]) != tuple(request["init_size"])):
+        raise RuntimeError("worker upscale evidence does not match the supplied init_image")
+
+
 def _exclusive_units(config):
     """Per-unit whole-device lease profiles: {unit kind: {broker, owner, device_ids,
     min_free_bytes, wait_timeout_s, ttl_seconds}}. Units not listed run without leases."""
@@ -146,7 +158,7 @@ def _device_leases(profile, token, wait_deadline, cancel=None):
 
 WORKER_IDLE_POLL_S = 2.0
 # How long a cut request may keep its devices exclusive. The facade cuts the worker's
-# call when the caller hangs up (bd05436d), so a worker that is really generating stops
+# call when the caller hangs up (9ddd9cfe), so a worker that is really generating stops
 # within seconds; this only bounds a worker that never says idle.
 CUT_HOLD_MAX_S = 120.0
 
@@ -220,7 +232,8 @@ def create_app(config=None, call=json_call):
     @app.post("/v1/images/generations")
     async def generate(http_request: Request, body: dict = Body(...),
                        authorization: str | None = Header(None),
-                       x_harmony_owner: str | None = Header(None)):
+                       x_harmony_owner: str | None = Header(None),
+                       x_request_id: str | None = Header(None)):
         # A caller that hangs up must not keep GPUs: its leases are released and
         # its work is not started (or is cut, which the worker's facade sees).
         # Observed 2026-11-03 on node-a: histo's chain was killed while
@@ -241,12 +254,24 @@ def create_app(config=None, call=json_call):
         wait_s = body.get("harmony_wait_s", 0)
         wait_s = wait_s if type(wait_s) in (int, float) and 0 <= wait_s <= 3600 else 0
         limit = config.get("total_timeout_s") or wait_s + 2 * request_timeout + 300
+        # One id for the whole request: the fleet admission is made under it and every refusal
+        # names it, so a 503 can be traced in the brokers' decisions (2026-12-04: a finished FLUX
+        # painting was refused with nothing to look up).
+        rid = (x_request_id or "").strip()[:64] or f"image-{secrets.token_hex(12)}"
         try:
-            return await asyncio.wait_for(
-                run_in_threadpool(serve, body, authorization, x_harmony_owner, cancel), limit)
+            result = await asyncio.wait_for(
+                run_in_threadpool(serve, body, authorization, x_harmony_owner, cancel, rid), limit)
+            result.setdefault("harmony", {})["request_id"] = rid
+            return result
         except asyncio.TimeoutError:
             cancel.cancel()
-            raise HTTPException(504, f"image request exceeded its {limit:g} s limit") from None
+            raise HTTPException(504, f"image request exceeded its {limit:g} s limit (request {rid})",
+                                headers={"X-Request-Id": rid}) from None
+        except HTTPException as e:
+            if e.status_code >= 500:
+                raise HTTPException(e.status_code, f"{e.detail} (request {rid})",
+                                    headers={**(e.headers or {}), "X-Request-Id": rid}) from e
+            raise
         finally:
             watcher.cancel()
 
@@ -263,7 +288,7 @@ def create_app(config=None, call=json_call):
             raise HTTPException(e.status, e.detail) from e
         return owner, principal.name
 
-    def serve(body, authorization, requested_owner, cancel):
+    def serve(body, authorization, requested_owner, cancel, rid=None):
         owner, principal = caller(authorization, requested_owner)
         try:
             request = validate_request(body)
@@ -286,6 +311,7 @@ def create_app(config=None, call=json_call):
                 "requires": request["harmony_requires"],
                 "wait_s": wait_s,
                 "owner": owner if config.get("admit_as_caller") else config.get("owner", "acct_harmony-image"),
+                **({"id": rid} if rid else {}),
             }
             grant = call(config["fleet"], "POST", "/admit", admission, token=fleet_token,
                          timeout=wait_s + 60, cancel=cancel)
@@ -318,7 +344,15 @@ def create_app(config=None, call=json_call):
                               "releasing device leases", flush=True)
                     raise
                 actual = result.get("harmony", {})
-                if actual.get("unit") != grant["kind"] or actual.get("device_id") != grant["device_id"]:
+                # The worker ran this unit on cards of the node the grant resolved to. A node that
+                # starts its worker on the cards its host broker grants (device_candidates) may name
+                # another of them primary than the fleet's plan did: xc-tower-ubuntu 2026-12-04, a
+                # finished FLUX painting split across both cards was refused because its primary was
+                # card 1 and the fleet grant named card 0.
+                ran_on = actual.get("device_ids") or [actual.get("device_id")]
+                cards = target.get("cards") or [grant["device_id"]]
+                if (actual.get("unit") != grant["kind"] or actual.get("device_id") not in cards
+                        or any(d not in cards for d in ran_on)):
                     raise RuntimeError("worker result does not match the fleet grant")
                 if lease_ids and actual.get("device_leases") != [
                         {"lease_id": value, "device_id": device}
@@ -326,6 +360,8 @@ def create_app(config=None, call=json_call):
                     raise RuntimeError("worker result does not match every device lease")
                 if request["harmony_requires"].get("depth_guide") is True:
                     _verify_guided_result(request, actual, target)
+                if request["harmony_requires"].get("upscale") is True:
+                    _verify_upscale_result(request, actual)
                 actual["fleet_grant"] = grant
                 actual["owner"] = owner
                 if principal:

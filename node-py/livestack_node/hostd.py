@@ -90,6 +90,9 @@ Config via env:
                          timed on the reconcile loop and its own `links` row is
                          collected, so the fleet holds a measured MATRIX rather
                          than one broker's star. Unmeasured pairs have no opinion.
+    LIVESTACK_FLEET_BROKERS_FILE  one fleet list of `host_id=url` lines, the same on every
+                         host (default /etc/livestack/fleet-brokers), joined to
+                         LIVESTACK_LINK_PEERS; re-read when it changes; own line skipped.
     LIVESTACK_RELAYS     JSON of relay vantage points the fleet cannot measure
                          itself: {"<id>": {"region": "na", "links": {"<host>":
                          <ms>}}}. A caller with no links row ranks from
@@ -107,6 +110,9 @@ Config via env:
 from __future__ import annotations
 
 import json
+import uuid
+import urllib.parse
+from pathlib import Path
 import os
 import sys
 import time
@@ -125,9 +131,11 @@ from .mesh_peer import MeshPeer, RelayRoute, facade_id
 from . import meshlink_runtime, relay_control
 from .membership import MembershipPolicy, RosterFull, policy_from_env
 from .fleet_scheduler import SchedulerPolicy
-from .planner import Defer, Device, Request, Residency, Unit, Evict, Grant, Load, plan as _plan
+from .planner import (DEFAULT_DEVICE_RESERVE_BYTES, Defer, Device, Request, Residency,
+                      Unit, Evict, Grant, Load, plan as _plan)
 
 GB = 1_000_000_000
+DEFAULT_RESERVED_GB = DEFAULT_DEVICE_RESERVE_BYTES / GB
 
 # `wait_s` on POST /admit: the longest a caller may ask to be held, and how often
 # a held request is planned again.
@@ -228,7 +236,7 @@ def _relay_ids_for(urls) -> Dict[str, str]:
 
 
 def build_broker(peer_urls: List[str], device_config=None,
-                 default_vram_gb: float = 24.0, default_reserved_gb: float = 2.0,
+                 default_vram_gb: float = 24.0, default_reserved_gb: float = DEFAULT_RESERVED_GB,
                  membership=None, extra_units=None, dispatch: bool = True,
                  ledger=None, emitter_id: str = "host-broker",
                  node_control_token: Optional[str] = None,
@@ -260,11 +268,47 @@ def build_broker(peer_urls: List[str], device_config=None,
                       emitter_id=emitter_id)
 
 
+def _http_json(url: str, timeout: float = 5.0) -> dict:
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _delete_json(url: str, timeout: float = 30.0) -> dict:
+    import urllib.request
+    req = urllib.request.Request(url, method="DELETE")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def _post_json(url: str, body: dict, timeout: float = 30.0) -> dict:
+    import urllib.request
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+# Fleet placement (increment 4) acts only when this is "on": until the dry-run record has
+# been checked, a fleet placement request is refused and the ranking is only reported.
+FLEET_PLACEMENT = os.environ.get("LIVESTACK_FLEET_PLACEMENT", "dry-run").strip().lower()
+# Weight fetch (increment 5) serves and fetches only when this is "on"; nothing fetches on
+# its own even then (a fetch is asked for by hand).
+KEEP_WEIGHTS_EVERY_S = float(os.environ.get("LIVESTACK_KEEP_WEIGHTS_EVERY_S", "600"))
+STAGE_HUB = Path(os.environ.get("LIVESTACK_WEIGHT_STAGE_HUB") or os.path.expanduser("~/.cache/livestack/stage-hub"))
+WEIGHT_FETCH = os.environ.get("LIVESTACK_WEIGHT_FETCH", "off").strip().lower()
+# Free disk a fetch must leave on the cache's filesystem.
+WEIGHT_FETCH_MIN_FREE = float(os.environ.get("LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB", "20")) * 1e9
+DRAIN_TRANSFER_GRACE_S = float(os.environ.get("LIVESTACK_DRAIN_TRANSFER_GRACE_S", "60"))
+
+
 def build_app(broker: HostBroker):
     from fastapi import FastAPI, Body, Header, HTTPException
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import HTMLResponse, JSONResponse
 
     from .ui import page as ui_page
+    from .observer_startup import StartupInventory
+    startup_inventory = StartupInventory(observer=getattr(broker, "dispatch", None) is False)
     app = FastAPI(title="Livestack Harmony broker")
     # One journal line per mutating request and per auth refusal, with source
     # address and principal name — the evidence the R.3 inventory gate reads
@@ -276,7 +320,22 @@ def build_app(broker: HostBroker):
         principal_for=lambda headers: request_log.principal_label(
             headers.get("authorization"),
             getattr(broker, "fleet_principals", None)))
-    state = {"last_evicted_at": {}}
+    state = {"last_evicted_at": {}, "started": time.monotonic()}
+
+    def not_ready_yet(reason: Optional[str]) -> bool:
+        """Is this refusal only the broker not having heard from its nodes yet? Within
+        LIVESTACK_STARTUP_GRACE_S of a (re)start, "unknown kind" or "no unit satisfies"
+        means a node has not registered or been probed, not that the unit does not exist:
+        an intent seconds after a restart was refused "unknown kind" (zz-whitby 2026-12-02)."""
+        grace = float(os.environ.get("LIVESTACK_STARTUP_GRACE_S", "45"))
+        return bool(reason) and time.monotonic() - state["started"] < grace and (
+            reason == "unknown kind" or reason.startswith("no unit satisfies"))
+
+    def starting(reason: str) -> dict:
+        left = max(1.0, float(os.environ.get("LIVESTACK_STARTUP_GRACE_S", "45"))
+                   - (time.monotonic() - state["started"]))
+        return {"granted": False, "not_ready": True, "retry_after_s": min(5.0, left),
+                "reason": f"host broker starting: not yet heard from every node ({reason}); ask again"}
     if hasattr(broker, "use_exclusive_store"):
         ledger_dir = os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack")
         os.makedirs(ledger_dir, exist_ok=True)
@@ -308,8 +367,373 @@ def build_app(broker: HostBroker):
 
     admit_queue = AdmitQueue()
 
+    # Adding a model: the runbook, the vocabulary and a fit/match check, as MCP
+    # (POST /mcp) and plain HTTP. All reads over the fleet view; see fleet_mcp.py.
+    from . import fleet_mcp
+    fleet_mcp.mount(app, lambda: broker.fleet_view(), lease_peers=lambda: broker.link_peers)
+
+    # ---- DRAIN (openspec harmony-fleet-units-measured-footprints-drain, capability
+    # harmony-drain-restart, scope "broker"). A restart used to drop every admission
+    # waiting inside this process: a Gettysburg FLUX painting's round 3 got "Harmony
+    # admission unavailable" on 2026-12-02. A drain fences NEW admissions (they are
+    # refused with `retry_after_s`, and callers ask again within their budget), lets the
+    # ones in progress finish, and reports `drained` when none is left; only then may
+    # the caller restart this broker. A drain past its deadline is `timeout` and lifts
+    # the fence: it never acts. Loads in flight survive the restart (the ledger adopts
+    # them from node reports).
+    import threading as _threading
+    from . import drains as _drains
+    drain_store = _drains.DrainStore()
+    admissions = {"in_progress": 0, "inflight": {}}
+    admissions_lock = _threading.Lock()
+    from . import drain_actions as _drain_actions
+    for closed in drain_store.recover():
+        if closed.get("handoff") and getattr(broker, "reservations", None) is not None:
+            # A broker that drained and restarted itself left its in-flight ledger here.
+            n = _drain_actions.load_handoff(broker.reservations, closed["handoff"], time.monotonic())
+            print(f"[harmony] drain {closed['drain_id']}: {n} ledger entries handed over", flush=True)
+        _drains.notify("drain-ended", closed, closed["notified"] + closed["refused_owners"])
+    drain_runner = _drain_actions.Runner()
+    drain_workers = {}
+
+    def _local_addresses() -> set:
+        import socket
+        out = {"127.0.0.1", "localhost", "::1"}
+        try:
+            out |= {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None)}
+        except OSError:
+            pass
+        try:
+            import subprocess as _sp
+            out |= set(_sp.run(["hostname", "-I"], capture_output=True, text=True,
+                               timeout=5).stdout.split())
+        except Exception:
+            pass
+        return out
+
+    def _own_service() -> Optional[str]:
+        try:
+            with open("/proc/self/cgroup") as fh:
+                last = fh.read().strip().splitlines()[-1].split("/")[-1]
+            return last if _drain_actions.valid_unit(last) else None
+        except OSError:
+            return None
+
+    def _act(rec: dict) -> None:
+        """Carry out a drained drain's action (drain_actions.py), off the request path."""
+        def update(**kw):
+            out = drain_store.update(rec["drain_id"], **kw)
+            if kw.get("state") not in (None,) + _drains.OPEN:
+                print(f"[harmony] drain {rec['drain_id']} {kw['state']}"
+                      + (f": {kw.get('why')}" if kw.get("why") else ""), flush=True)
+                _drains.notify("drain-ended", out, out["notified"] + out["refused_owners"])
+            return out
+        try:
+            if rec["scope"] == "broker":
+                handoff = (_drain_actions.ledger_handoff(broker.reservations)
+                           if getattr(broker, "reservations", None) is not None else {})
+                update(state="acting", handoff=handoff)
+                # --no-block: systemd restarts this process after the call returns.
+                done = drain_runner.systemctl(["--no-block", "restart", rec["service"]])
+                if done.returncode != 0:
+                    update(state="failed", why=f"systemctl restart: {done.stderr.strip()[-300:]}")
+                return
+            drain_runner.run(rec, update)
+        except Exception as e:
+            update(state="failed", why=f"{type(e).__name__}: {e}")
+
+    def _drive_drains() -> None:
+        """Advance drains on their own: a drained drain with an action is carried out."""
+        while True:
+            time.sleep(float(os.environ.get("LIVESTACK_DRAIN_POLL_S", "1")))
+            try:
+                for rec in list(drain_store.records.values()):
+                    if rec["state"] in ("fencing", "drained"):
+                        rec = _drain_state(rec, check_nodes=True)
+                    if (rec["state"] == "drained" and rec.get("action")
+                            and rec["drain_id"] not in drain_workers):
+                        t = _threading.Thread(target=_act, args=(dict(rec),), daemon=True,
+                                              name=f"drain-{rec['drain_id']}")
+                        drain_workers[rec["drain_id"]] = t
+                        t.start()
+            except Exception as e:
+                print(f"[harmony] drain driver: {type(e).__name__}: {e}", flush=True)
+
+    _threading.Thread(target=_drive_drains, daemon=True, name="drain-driver").start()
+
+    def _in_scope(rec: dict) -> List[tuple]:
+        """Admissions in progress inside a drain's scope, as (kind, owner)."""
+        with admissions_lock:
+            now = list(admissions["inflight"].values())
+        return now if rec["scope"] == "broker" else [(k, o) for k, o in now if k in rec["kinds"]]
+
+    def _scope_nodes(rec: dict) -> List[str]:
+        """The nodes a node or unit drain covers, by what they reported to this broker."""
+        if rec["scope"] == "node":
+            return [rec["target"]]
+        if rec["scope"] == "unit":
+            return sorted({str(key) for (k, key) in (getattr(broker, "peer_units", None) or {})
+                           if k in rec["kinds"] and str(key).startswith("http")})
+        return []
+
+    def _drain_state(rec: dict, check_nodes: bool = False) -> dict:
+        """A drain's state now. Its admissions are counted here; for a node or unit drain
+        the nodes' own in-flight work is asked only by the drain driver (``check_nodes``),
+        off the request path, and a drain is `drained` only when both are idle."""
+        if rec["state"] == "fencing":
+            # Outgoing weight transfers hold a broker drain only for a grace period: a
+            # receiver resumes a cut transfer (HTTP Range), so a 4 GB fetch over a slow link
+            # must not hold a restart for hours.
+            sending = (transfers["n"] if time.time() - rec["started"] < DRAIN_TRANSFER_GRACE_S else 0)
+            busy = (admissions["in_progress"] + sending if rec["scope"] == "broker"
+                    else len(_in_scope(rec)))
+            node_busy = []
+            if busy == 0 and rec["scope"] != "broker":
+                if not check_nodes:
+                    return {**rec, "in_progress": 0}
+                node_busy = [f"{url}: {why}" for url in _scope_nodes(rec)
+                             for why in _drain_actions.node_busy(url)]
+                if node_busy != rec.get("node_busy"):
+                    rec = drain_store.update(rec["drain_id"], node_busy=node_busy)
+            if busy == 0 and not node_busy:
+                rec = drain_store.update(rec["drain_id"], state="drained", node_busy=[])
+            elif time.time() > rec["deadline"]:
+                rec = drain_store.update(rec["drain_id"], state="timeout",
+                                         blocked_by=[f"{k} for {o or 'unnamed owner'}"
+                                                     for k, o in _in_scope(rec)]
+                                         + list(rec.get("node_busy") or []))
+                _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
+        in_progress = (admissions["in_progress"] + transfers["n"] if rec["scope"] == "broker"
+                       else len(_in_scope(rec)))
+        return {**rec, "in_progress": in_progress,
+                **({"transfers": transfers["n"]} if rec["scope"] == "broker" else {})}
+
+    def _fenced(rec: dict, owner: Optional[str], kind: Optional[str] = None) -> JSONResponse:
+        drain_store.note_refused(rec["drain_id"], owner)
+        emit = getattr(broker, "_emit", None)
+        if emit is not None and getattr(broker, "ledger", None) is not None:
+            # A fenced admission is a deferral like any other, and says which drain held it.
+            from .ledger import Decision
+            emit(Decision(emitter=broker.emitter, emitter_id=broker.emitter_id, decision="defer", kind=kind,
+                          candidates=[], chosen=None,
+                          request={"kind": kind, "owner": owner, "drain_id": rec["drain_id"]},
+                          reason=f"fenced by drain {rec['drain_id']} ({rec['scope']}"
+                                 f"{' ' + rec['target'] if rec.get('target') else ''}: "
+                                 f"{rec['reason'] or 'a restart'})"))
+        return JSONResponse(_fence_answer(rec), headers={"Retry-After": "5"})
+
+    def _fence_answer(rec: dict) -> dict:
+        what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
+        return {"granted": False, "draining": True, "retry_after_s": 5,
+                "drain_id": rec["drain_id"],
+                "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
+                          f"(drain {rec['drain_id']}); ask again"}
+
+    # Weight files this broker is sending to another host are work in progress too: a broker
+    # drain waits for them. 2026-12-03, a drain-restart of xc-tower-ubuntu cut zz-leaky's
+    # 4.5 GB fetch at 2.1 GB (the receiver's sha256 check refused the partial file). Counted
+    # in a raw ASGI wrapper, because a streamed file is still being sent after the handler
+    # returns.
+    transfers = {"n": 0}
+    transfers_lock = _threading.Lock()
+
+    class _CountTransfers:
+        def __init__(self, inner):
+            self.inner = inner
+
+        async def __call__(self, scope, receive, send):
+            path = scope.get("path", "") if scope.get("type") == "http" else ""
+            if not path.startswith(("/harmony/weights/file", "/harmony/weights/path-file")):
+                return await self.inner(scope, receive, send)
+            with transfers_lock:
+                transfers["n"] += 1
+            done = {"v": False}
+
+            async def counted(message):
+                if (message.get("type") == "http.response.body" and not message.get("more_body")
+                        and not done["v"]):
+                    done["v"] = True
+                    with transfers_lock:
+                        transfers["n"] -= 1
+                await send(message)
+            try:
+                await self.inner(scope, receive, counted)
+            finally:
+                if not done["v"]:
+                    done["v"] = True
+                    with transfers_lock:
+                        transfers["n"] -= 1
+
+    app.add_middleware(lambda inner: _CountTransfers(inner))
+
+    class _CountAdmissions:
+        # Keep the server's receive callable intact. After reading the body,
+        # /admit probes it for disconnects with an already-cancelled scope.
+        # BaseHTTPMiddleware adds an await before receive, so the probe would
+        # always return False, even once the caller had closed its socket.
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http" or scope.get("path") != "/admit":
+                return await self.app(scope, receive, send)
+            rec = drain_store.fence_for("")
+            if rec is not None and rec["scope"] == "broker":
+                request = HTTPRequest(scope)
+                response = _fenced(rec, request.headers.get("x-harmony-owner"))
+                return await response(scope, receive, send)
+            with admissions_lock:
+                admissions["in_progress"] += 1
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                with admissions_lock:
+                    admissions["in_progress"] -= 1
+
+    app.add_middleware(_CountAdmissions)
+
+    @app.get("/harmony/admissions")
+    async def admissions_view():
+        """Admissions this broker is handling right now (waiting for room included)."""
+        open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
+        return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
+                "drains": open_, "transfers": transfers["n"]}
+
+    @app.post("/harmony/drain")
+    async def drain_start(payload: dict = Body(default={})):
+        """Fence new admissions for a scope until those in progress finish (`drained`).
+        {scope: broker|unit|node, target, reason, deadline_s, owner}. Durable: see drains.py."""
+        scope = payload.get("scope", "broker")
+        target = payload.get("target")
+        if scope not in _drains.SCOPES:
+            raise HTTPException(400, f"scope must be one of {', '.join(_drains.SCOPES)} "
+                                     "(a card drains through an exclusive lease)")
+        if scope != "broker" and not target:
+            raise HTTPException(400, f"scope {scope!r} needs a target")
+        deadline_s = float(payload.get("deadline_s", 600))
+        if not 0 < deadline_s <= 3600:
+            raise HTTPException(400, "deadline_s must be in (0, 3600]")
+        existing = drain_store.open_matching(scope, target if scope != "broker" else None)
+        if existing is not None:
+            return _drain_state(existing)
+        if scope == "unit":
+            kinds = [target]
+        elif scope == "node":
+            # What the node reported to this broker (the roster), plus the catalog. The
+            # catalog alone missed polyasr's and polytts's units, which carry no attributes
+            # (xc-tower-ubuntu 2026-12-03: both fenced restarts refused with 404).
+            want = target.rstrip("/")
+            kinds = sorted({k for (k, key) in (getattr(broker, "peer_units", None) or {})
+                            if str(key).rstrip("/") == want})
+            rows = broker.catalog.view() if getattr(broker, "catalog", None) is not None else []
+            kinds = sorted(set(kinds) | {n for r in rows for n in r.get("names") or []
+                                         if any(v.get("node", "").rstrip("/") == want
+                                                for v in (r.get("served_by") or {}).values())})
+            if not kinds:
+                raise HTTPException(404, f"no unit is served by node {target!r}")
+        else:
+            kinds = []
+        action = payload.get("action")
+        extra = {}
+        if action is not None:
+            if action not in _drain_actions.ACTIONS:
+                raise HTTPException(400, f"action must be one of {', '.join(_drain_actions.ACTIONS)}")
+            if scope == "unit":
+                raise HTTPException(400, "a unit drain has no service to act on; drain its node")
+            if scope == "broker":
+                if action != "restart":
+                    raise HTTPException(400, "a broker drain's only action is restart")
+                service = _own_service()
+            else:
+                peer = next((p for p in broker.peers
+                             if str(getattr(p, "base", "")).rstrip("/") == target.rstrip("/")), None)
+                service = ((getattr(peer, "_snap", None) or {}).get("service")
+                           if peer is not None else None)
+                if not service and target:
+                    # A node from before service reporting: on this host, the process
+                    # listening on its port names its systemd service.
+                    u = urllib.parse.urlparse(target)
+                    if u.port and u.hostname in _local_addresses():
+                        service = _drain_actions.service_listening_on(u.port)
+            if not service or not _drain_actions.valid_unit(service):
+                raise HTTPException(409, f"{target or 'this broker'} names no service to act on: "
+                                         "it reports none (a process node older than service "
+                                         "reporting, or an attached provider) and no systemd "
+                                         "service listens on its port here; drain without an "
+                                         "action and restart it yourself")
+            why = _drain_actions.unsupported(service, action)
+            if why:
+                raise HTTPException(409, why)
+            extra = {"action": action, "service": service,
+                     "ready_timeout_s": float(payload.get("ready_timeout_s", 240))}
+            if action == "switch-release":
+                rel = payload.get("release") or {}
+                spec, why = _drain_actions.release_spec(rel)
+                if spec is None:
+                    raise HTTPException(400, why)
+                extra["release"] = spec
+        rec = drain_store.start(scope, target if scope != "broker" else None, kinds,
+                                str(payload.get("reason") or ""), deadline_s, payload.get("owner"),
+                                **extra)
+        owners = sorted({o for _, o in _in_scope(rec) if o})
+        rec = drain_store.update(rec["drain_id"], notified=owners)
+        print(f"[harmony] drain {rec['drain_id']} {scope} {target or ''} "
+              f"({rec['reason'] or 'no reason given'}): fencing new admissions"
+              + (f" for {kinds}" if kinds else ""), flush=True)
+        _drains.notify("drain-started", rec, owners)
+        return _drain_state(rec)
+
+    @app.get("/harmony/drain/{drain_id}")
+    async def drain_status(drain_id: str):
+        rec = drain_store.records.get(drain_id)
+        if rec is None:
+            raise HTTPException(404, "unknown drain")
+        return _drain_state(rec)
+
+    @app.delete("/harmony/drain/{drain_id}")
+    async def drain_close(drain_id: str, outcome: str = "cancelled"):
+        """Close a drain: `outcome=done` once its requester has acted, else `cancelled`.
+        Owners told it started (and those refused during it) are told it ended. The drain
+        endpoints are async: a drain must answer exactly when the broker is busiest
+        (2026-12-03: sync ones waited behind a full thread pool and stranded four fences)."""
+        rec = drain_store.records.get(drain_id)
+        if rec is None:
+            raise HTTPException(404, "unknown drain")
+        if outcome not in ("done", "cancelled"):
+            raise HTTPException(400, "outcome must be done or cancelled")
+        if rec["state"] in _drains.ACTING:
+            raise HTTPException(409, f"drain {drain_id} is {rec['state']}; it ends on its own")
+        if rec["state"] in _drains.OPEN:
+            rec = drain_store.update(drain_id, state=outcome)
+            _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
+        return _drain_state(rec)
+
     @app.post("/admit")
     def admit(http_request: HTTPRequest, payload: dict = Body(...), authorization: str = Header(None)):
+        # Unit and node drains fence by kind, which only the body names (the broker scope
+        # is fenced before the body is read, in `_CountAdmissions`).
+        kind = payload.get("kind") or ""
+        owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
+        # Every answer names the request it answers, so a refusal can be traced through
+        # the broker's journal and decisions (2026-12-04: a FLUX painting was refused with
+        # nothing to look up).
+        payload.setdefault("id", f"{kind or 'req'}-{uuid.uuid4().hex[:12]}")
+
+        def named(out):
+            return {**out, "request_id": payload["id"]} if isinstance(out, dict) else out
+        rec = drain_store.fence_for(kind) if kind else None
+        if rec is not None and rec["scope"] != "broker":
+            return named(_fenced(rec, owner, kind))
+        token = object()
+        with admissions_lock:
+            admissions["inflight"][token] = (kind, owner)
+        try:
+            return named(_admit(http_request, payload, authorization))
+        finally:
+            with admissions_lock:
+                admissions["inflight"].pop(token, None)
+
+    def _admit(http_request: HTTPRequest, payload: dict, authorization: Optional[str]):
         def caller_gone() -> bool:
             # A waiting caller that hung up (killed, or its own caller left)
             # must not keep a place in line or be granted a device for nobody.
@@ -319,7 +743,9 @@ def build_app(broker: HostBroker):
 
         kind = payload.get("kind") or ""
         requires = payload.get("requires") or {}
-        if not kind and not requires:
+        # An exclusive device request claims a card, not a unit: `exclusive_run` (histo
+        # training on zz-tower0) admits with no kind.
+        if not kind and not requires and payload.get("exclusive_device") is not True:
             raise HTTPException(400, "'kind' or 'requires' is required")
         # WHO, before the request is planned — exactly as /fleet/admit: the
         # credential decides the owner; the body is consulted only for a
@@ -375,12 +801,24 @@ def build_app(broker: HostBroker):
                       # from an anonymous caller to LIFT an owner — it only
                       # annotates whichever owner the credential path resolved.
                       owner_asserted=bool(payload.get("owner_asserted")))
-        try:
-            wait_s = float(payload.get("wait_s", 0) or 0)
-        except (TypeError, ValueError):
-            raise HTTPException(400, "'wait_s' must be a number of seconds")
-        if not 0 <= wait_s <= ADMIT_WAIT_MAX_S:
-            raise HTTPException(400, f"'wait_s' must be between 0 and {ADMIT_WAIT_MAX_S:g}")
+        # How long the caller can wait, by any of the names Harmony accepts elsewhere
+        # (a facade reads `harmony_wait_s` and the `X-Harmony-Wait-S` header): the
+        # largest wins. 2026-12-04: histo's ASR admits sent `harmony_wait_s` 900 and the
+        # header, this read only `wait_s`, and every one was planned once and refused at
+        # once, so the waiter-fairness rule never weighed them against flash_next.
+        wait_s = 0.0
+        for name, raw in (("wait_s", payload.get("wait_s")),
+                          ("harmony_wait_s", payload.get("harmony_wait_s")),
+                          ("X-Harmony-Wait-S", http_request.headers.get("x-harmony-wait-s"))):
+            if raw is None or raw == "":
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"'{name}' must be a number of seconds")
+            if isinstance(raw, bool) or not 0 <= value <= ADMIT_WAIT_MAX_S:
+                raise HTTPException(400, f"'{name}' must be between 0 and {ADMIT_WAIT_MAX_S:g}")
+            wait_s = max(wait_s, value)
         exclusive = payload.get("exclusive_device", False)
         if type(exclusive) is not bool:
             raise HTTPException(400, "exclusive_device must be a boolean")
@@ -442,16 +880,41 @@ def build_app(broker: HostBroker):
         # room from. Waiters for the same requirement are served in arrival
         # order; a different requirement is never held up behind them.
 
+        admit_started = time.monotonic()
+
         def attempt():
+            # What this request can still wait: a protected load (planner
+            # `_protected`) stands aside only when its protection outlasts it. A
+            # request that declares no wait has stated no budget to weigh, and
+            # does not override (it is refused now and asks again).
+            budget_req = (replace(req, wait_budget_s=max(0.0, wait_s - (time.monotonic() - admit_started)))
+                          if wait_s > 0 else req)
             try:
                 if device_lease_id is None:
-                    p = broker.plan_and_apply([req], state["last_evicted_at"])
+                    p = broker.plan_and_apply([budget_req], state["last_evicted_at"])
                 else:
-                    p = broker.plan_and_apply([req], state["last_evicted_at"], device_lease_id)
+                    p = broker.plan_and_apply([budget_req], state["last_evicted_at"], device_lease_id)
             except Exception as e:  # a peer down etc. — degrade: let the caller proceed
                 if device_lease_id is not None:
                     return {"granted": False, "reason": str(e), "device_id": req.selector.get("device_id")}
-                return {"granted": True, "device_id": None, "degraded": str(e)}
+                if wait_s > 0:
+                    # A request that can wait is not answered by a fault in one planning
+                    # pass: it stays in line and is planned again (the wait loop below), and
+                    # only a fault that outlasts its window is its answer. 2026-12-04 on
+                    # xc-tower-ubuntu: making room for a FLUX painting (harmony_wait_s 3600)
+                    # evicted inkling_mini while it was serving, the evict timed out after
+                    # 60 s, and the painting was answered "degraded" and refused at once.
+                    print(f"[hostbroker] admit {req.id} kind={kind or None}: planning raised "
+                          f"{type(e).__name__}: {e} -- the request keeps waiting", flush=True)
+                    return {"granted": False, "device_id": None, "plan": {},
+                            "reason": f"planning failed: {type(e).__name__}: {e}",
+                            "defer_reason": f"planning failed: {type(e).__name__}: {e}"}
+                # Said out loud: an answer that lets the caller proceed without
+                # arbitration left no trace here, so a node's 503 during a cold
+                # load had nothing to be traced to (xc-tower-ubuntu 2026-12-02).
+                print(f"[hostbroker] admit {req.id} kind={kind or None} requires={requires or None}: "
+                      f"planning raised {type(e).__name__}: {e} -- answering degraded", flush=True)
+                return {"granted": True, "device_id": None, "degraded": f"{type(e).__name__}: {e}"}
             _track(p)
             grant = next((g for g in p.of(Grant) if g.request_id == req.id), None)
             dev = grant.device_id if grant is not None else None
@@ -468,6 +931,9 @@ def build_app(broker: HostBroker):
                     [k for k, u in units.items()
                      if (k == kind or (requires and _unit_satisfies(u, requires)))],
                     defer)
+            if dev is None and not_ready_yet(defer):
+                return {**starting(defer), "device_id": None, "plan": p.summary(),
+                        "defer_reason": defer}
             served_kind = grant.kind if grant is not None else None
             lease_id = None
             if dev is not None and broker.device_config.get(dev, {}).get("hosted"):
@@ -487,6 +953,12 @@ def build_app(broker: HostBroker):
                     # How much room the unit actually has, so the node can size the
                     # engine to it instead of an operator guessing a fraction.
                     "budget": dict(grant.budget) if grant is not None else {},
+                    # A split unit: every card it was granted (primary =
+                    # `device_id` first) and what it may use on each.
+                    **({"devices": list(grant.devices),
+                        "budgets": {d: dict(b) for d, b in grant.budgets.items()},
+                        "shares": {d: dict(b) for d, b in grant.shares.items()}}
+                       if grant is not None and grant.devices else {}),
                     "lease_id": lease_id,
                     **({} if dev is not None else
                        {"reason": "the planner could not place it on any device",
@@ -533,6 +1005,14 @@ def build_app(broker: HostBroker):
                 if caller_gone():
                     return {"granted": False, "device_id": None, "plan": {},
                             "reason": "caller_gone", "defer_reason": None}
+                fence = drain_store.fence_for(kind or "")
+                if fence is not None:
+                    # A request still waiting for room is not work in progress: a drain that
+                    # began meanwhile tells it to ask again (callers do, within their budget)
+                    # rather than holding every admission on the host for its whole wait.
+                    # 2026-12-03: a FLUX painting waiting with harmony_wait_s 3600 would have
+                    # kept xc-tower-ubuntu's broker drain fencing for an hour.
+                    return _fence_answer(fence)
                 time.sleep(min(ADMIT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
 
     # `:path`, because a fleet lease id names its device and a hosted device
@@ -559,6 +1039,20 @@ def build_app(broker: HostBroker):
         if lease_id.startswith("device-lease-"):
             return {"ok": broker.exclusive_release(lease_id)}
         return {"ok": broker.hosted_release(lease_id, **extra)}
+
+    @app.post("/device-requests/{request_id}/cancel")
+    def cancel_device_request(request_id: str, payload: dict = Body(...)):
+        """Cancel an exclusive request by id (an `exclusive_run` interrupted while its
+        admission was still draining). Durable: a request cancelled before the broker
+        began it is refused when it arrives."""
+        try:
+            accepted = broker.exclusive_store.cancel_request(request_id, payload.get("owner"),
+                                                             broker._now())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        with broker._exclusive_condition:
+            broker._exclusive_condition.notify_all()
+        return {"ok": accepted}
 
     # `:path`: a device id names its host (`node-d/2aef6b61`), so a bare
     # `{device_id}` 404s on every real card.
@@ -645,6 +1139,13 @@ def build_app(broker: HostBroker):
                 "peers": broker.membership_snapshot(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()}}
 
+    @app.get("/harmony/device-leases")
+    async def device_leases_view():
+        """The active exclusive device leases, and nothing else: what a node asks to know
+        whether its card is held. Async and one SQLite read, so it answers even when every
+        worker thread is busy (unlike `/fleet`, which probes every node)."""
+        return {"device_leases": broker.exclusive_store.active()}
+
     @app.get("/status")
     def status():
         out = []
@@ -679,6 +1180,9 @@ def build_app(broker: HostBroker):
                 "host_health": broker.host_health.read(),
                 "meshlink": meshlink_runtime.probe(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()},
+                # Active exclusive device leases: a provider facade defers its own model
+                # startup while one names its card (`process_node_warm_fence`).
+                "device_leases": broker.exclusive_store.active(),
                 "counters": counters}
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -693,6 +1197,614 @@ def build_app(broker: HostBroker):
         """
         return HTMLResponse(ui_page())
 
+    from .weights import FetchJobs, FetchLedger
+    fetch_jobs = FetchJobs()
+    fetch_ledger = FetchLedger()
+
+    def _local_root(row, weights_path: str, kind: Optional[str] = None) -> Optional[str]:
+        """Where ``weights_path`` is on THIS host: as given when absolute; else under the
+        working directory of a node here that serves the row, or (``kind``) of any node here
+        that runs that worker kind (it is where the weights would go). Relative paths keep a
+        unit's identity the same on every host (polytts `models/<checkpoint>`)."""
+        if os.path.isabs(weights_path):
+            return weights_path
+        here = [v.get("launch") for v in (row.get("served_by") or {}).values()
+                if v.get("host") == broker.host_id and v.get("launch")]
+        if not here and kind:
+            here = [v.get("launch") for r in (broker.catalog.view() if broker.catalog else [])
+                    for v in (r.get("served_by") or {}).values()
+                    if v.get("host") == broker.host_id and (v.get("launch") or {}).get("kind") == kind]
+        if not here and kind:
+            # The nodes' own live reports: a node whose units carry no attributes is not in the
+            # catalog, but it still says how it runs (xc-mac-studio's polytts, 2026-12-03).
+            here = [(getattr(p, "_snap", None) or {}).get("launch") for p in broker.peers
+                    if ((getattr(p, "_snap", None) or {}).get("launch") or {}).get("kind") == kind]
+        cwd = next((l.get("cwd") for l in here if l and l.get("cwd")), None)
+        return os.path.join(cwd, weights_path) if cwd else None
+
+    def _served_here():
+        """(Hugging Face models, weights paths on this host) of the units a node here serves."""
+        models, roots = set(), set()
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                a = (r.get("identity") or {}).get("attributes") or {}
+                if isinstance(a.get("weights_path"), str):
+                    root = _local_root(r, a["weights_path"])
+                    if root:
+                        roots.add(root)
+                elif isinstance(a.get("model"), str) and "/" in a["model"]:
+                    models.add(a["model"])
+        return models, roots
+
+    def _keep_served_weights():
+        """Mark the weights of every unit a node here serves so disk cleaners keep them."""
+        from .weights import mark_kept, repo_dir
+        models, roots = _served_here()
+        return mark_kept([repo_dir(m) for m in sorted(models)] + sorted(roots),
+                         f"Harmony: weights of a unit served on {broker.host_id}; do not reap "
+                         f"(livestack weights.mark_kept)")
+
+    def _keep_loop():
+        while True:
+            try:
+                marked = _keep_served_weights()
+                if marked:
+                    print(f"[harmony] marked served weights kept: {marked}", flush=True)
+                if WEIGHT_FETCH == "on":
+                    healed = _heal_missing()
+                    if healed:
+                        print(f"[harmony] missing served weights: {healed}", flush=True)
+            except Exception as e:
+                print(f"[harmony] keep-marking served weights failed: {e}", flush=True)
+            time.sleep(KEEP_WEIGHTS_EVERY_S)
+
+
+    def _in_use_keys():
+        models, roots = _served_here()
+        return ({k for k in fetch_ledger.entries
+                 if k.startswith("hf:") and k[3:].rsplit("@", 1)[0] in models}
+                | {f"path:{r}" for r in roots})
+
+    def _weights_on():
+        if WEIGHT_FETCH != "on":
+            raise HTTPException(403, "weight fetch is off on this host (LIVESTACK_WEIGHT_FETCH)")
+
+    def _weights_of(unit_id: str):
+        """A catalog unit's weights: ("path", root) when it declares `weights_path`, else
+        ("hf", model, revision) for a Hugging Face model."""
+        row = next((r for r in unit_catalog(scope="fleet")["units"] if r["unit_id"] == unit_id), None)
+        if row is None:
+            raise HTTPException(404, f"no catalog unit {unit_id!r}")
+        a = row["identity"]["attributes"]
+        if isinstance(a.get("weights_path"), str):
+            return row, ("path", a["weights_path"])
+        if not isinstance(a.get("model"), str) or "/" not in a["model"]:
+            raise HTTPException(409, "the unit names neither a weights_path nor a Hugging Face model")
+        return row, ("hf", a["model"], a.get("revision"))
+
+    def _root_param(root: Optional[str], unit_id: Optional[str]) -> str:
+        """The weights path asked for: ``root`` as given, or a catalog unit's, on this host."""
+        if unit_id:
+            row, spec = _weights_of(unit_id)
+            # Served here, or (as a mirror) under a local node of the kind that serves it.
+            kind = next((((v.get("launch") or {}).get("kind")) for v in (row.get("served_by") or {}).values()
+                         if (v.get("launch") or {}).get("kind")), None)
+            local = _local_root(row, spec[1], kind) if spec[0] == "path" else None
+            if not local:
+                raise HTTPException(404, "that unit's weights path is not on this host")
+            return local
+        if not root:
+            raise HTTPException(400, "root or unit_id is required")
+        return root
+
+    @app.get("/harmony/weights/path-file")
+    def weights_path_file(root: Optional[str] = None, path: str = "", unit_id: Optional[str] = None):
+        by_unit = unit_id is not None
+        root = _root_param(root, unit_id)
+        _weights_on()
+        from fastapi.responses import FileResponse
+        from .weights import open_path_file
+        try:
+            # A unit's own path (by unit_id) is allowed: its bytes are checked by the receiver.
+            return FileResponse(open_path_file(root, path, _served_here()[1] | ({root} if by_unit else set())))
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e))
+
+    @app.get("/harmony/weights/manifest")
+    def weights_manifest(model: Optional[str] = None, revision: Optional[str] = None,
+                         root: Optional[str] = None, unit_id: Optional[str] = None):
+        """What this host has of a model's weights (serving side of a fetch): a cached
+        Hugging Face snapshot (`model`), or the files of a unit's `weights_path` (`root`),
+        served only for units a node here serves."""
+        _weights_on()
+        from .weights import manifest, path_manifest
+        if unit_id is not None:
+            root = _root_param(None, unit_id)
+        if root is not None:
+            if root not in _served_here()[1]:
+                raise HTTPException(404, "not the weights path of a unit served here")
+            m = path_manifest(root)
+            if m is None:
+                raise HTTPException(404, "the weights path is not on this host")
+            return m
+        if not model:
+            raise HTTPException(400, "model or root is required")
+        m = manifest(model, revision) or manifest(model, revision, hub=STAGE_HUB)
+        if m is None:
+            raise HTTPException(404, "this host has no cached snapshot of that model")
+        return m
+
+    @app.get("/harmony/weights/file")
+    def weights_file(model: str, revision: str, path: str):
+        _weights_on()
+        from fastapi.responses import FileResponse
+        from .weights import open_file
+        try:
+            return FileResponse(open_file(model, revision, path))
+        except FileNotFoundError:
+            try:
+                return FileResponse(open_file(model, revision, path, hub=STAGE_HUB))
+            except FileNotFoundError as e:
+                raise HTTPException(404, str(e))
+
+    # STAGING FOR A PEER: download a model with THIS host's own credential into a staging cache
+    # that only fetches read, so a host whose login cannot read a gated repo pulls it from here
+    # and no token leaves its host (xc-tower-ubuntu 2026-12-04: its Hugging Face login had
+    # expired on the gated LocateAnything-3B; zz-tower0's still read it).
+    stage_jobs = FetchJobs()
+
+    @app.post("/harmony/weights/stage")
+    def stage_weights(payload: dict = Body(...)):
+        _weights_on()
+        from .weights import manifest
+        model, revision = str(payload.get("model") or ""), payload.get("revision")
+        if "/" not in model:
+            raise HTTPException(400, "model is required (org/name)")
+        if manifest(model, revision) or manifest(model, revision, hub=STAGE_HUB):
+            return {"state": "done", "model": model, "revision": revision}
+
+        def run(progress):
+            from huggingface_hub import snapshot_download
+            path = snapshot_download(model, revision=revision, cache_dir=str(STAGE_HUB))
+            return {"path": path}
+        return stage_jobs.start(f"{model}@{revision or 'main'}", run, 0)
+
+    @app.get("/harmony/weights/stage")
+    def stage_state(model: str, revision: Optional[str] = None):
+        job = stage_jobs.jobs.get(f"{model}@{revision or 'main'}")
+        if job is None:
+            raise HTTPException(404, "nothing staged for that model here")
+        return job
+
+    @app.delete("/harmony/weights/stage")
+    def stage_drop(model: str, revision: Optional[str] = None):
+        _weights_on()
+        import shutil as _sh
+        from .weights import repo_dir
+        _sh.rmtree(repo_dir(model, STAGE_HUB), ignore_errors=True)
+        stage_jobs.jobs.pop(f"{model}@{revision or 'main'}", None)
+        return {"dropped": True}
+
+    heal_pending: Dict[str, str] = {}      # unit_id -> peer base a stage was asked of
+
+    def _heal_missing():
+        """A served unit whose Hugging Face snapshot is not on this host is fetched again on
+        its own: from a fleet peer that has it, or else staged on a peer whose credential can
+        read it, fetched from there, and the staging dropped (OpenSpec 3.4b)."""
+        from .weights import snapshot
+        started = []
+        bases = [(e.split("=", 1)[1] if "=" in e else e).rstrip("/") for e in broker.link_peers]
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if not any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                continue
+            a = (r.get("identity") or {}).get("attributes") or {}
+            model, revision = a.get("model"), a.get("revision")
+            if not isinstance(model, str) or "/" not in model or isinstance(a.get("weights_path"), str):
+                continue
+            if not revision:
+                # A model id with no pinned revision names what a unit IS, not what it loads:
+                # inkling_mini says thinkingmachines/Inkling-2-Mini and loads a local gguf. Staging
+                # that repo would pull tens of GB nobody uses. Only a pinned revision is fetched.
+                continue
+            uid = r["unit_id"]
+            job = fetch_jobs.jobs.get(uid)
+            if snapshot(model, revision) is not None:
+                peer = heal_pending.pop(uid, None)
+                if peer and job and job.get("state") == "done":
+                    try:
+                        _delete_json(f"{peer}/harmony/weights/stage?model={urllib.parse.quote(model)}"
+                                     + (f"&revision={revision}" if revision else ""))
+                    except Exception:
+                        pass
+                continue
+            if job and job.get("state") == "running":
+                continue
+            q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
+            source = None
+            for base in bases:
+                try:
+                    _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=30)
+                    source = base
+                    break
+                except Exception:
+                    continue
+            if source:
+                try:
+                    out = _start_fetch(uid, {"from": source})
+                    started.append((model, source, out.get("started")))
+                except HTTPException as e:
+                    started.append((model, source, e.detail))
+                continue
+            if uid in heal_pending:
+                continue                      # a peer is staging it; fetch once it has it
+            for base in bases:
+                try:
+                    _post_json(f"{base}/harmony/weights/stage",
+                               {"model": model, "revision": revision}, timeout=30)
+                    heal_pending[uid] = base
+                    started.append((model, base, "staging"))
+                    break
+                except Exception:
+                    continue
+        return started
+
+    app.state.heal_missing = _heal_missing          # driven by the keep loop; tests call it
+    if getattr(broker, "catalog", None) is not None and KEEP_WEIGHTS_EVERY_S > 0:
+        _threading.Thread(target=_keep_loop, daemon=True, name="keep-served-weights").start()
+
+    @app.post("/harmony/units/{unit_id}/fetch")
+    def fetch_weights(unit_id: str, payload: dict = Body(...)):
+        """Fetch a catalog unit's weights to THIS host from host ``from`` (a linked host's
+        name or a broker URL), verified blob by blob (fleet placement increment 5). Refused
+        when off, when the source has no snapshot, or when it would leave less than
+        LIVESTACK_WEIGHT_FETCH_MIN_FREE_GB of disk. Runs in the background:
+        GET the same path for its state."""
+        _weights_on()
+        return _start_fetch(unit_id, payload)
+
+    def _start_fetch(unit_id: str, payload: dict):
+        from .weights import (disk_room, fetch, fetch_path, manifest as local_manifest,
+                              path_manifest as local_path_manifest, repo_dir)
+        row, spec = _weights_of(unit_id)
+        source = str(payload.get("from") or "")
+        bases = {}
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            bases[named or base] = base.rstrip("/")
+        base = bases.get(source) or (source if source.startswith("http") else None)
+        if not base:
+            raise HTTPException(400, f"unknown source host {source!r}")
+        # Nearer copies to pull the bytes from (`via`): each file is checked against the
+        # manifest of `from`, so any host with the same bytes will do.
+        mirrors = []
+        for v in payload.get("via") or []:
+            mb = bases.get(str(v)) or (str(v) if str(v).startswith("http") else None)
+            if not mb:
+                raise HTTPException(400, f"unknown mirror host {v!r}")
+            mirrors.append(mb)
+        if spec[0] == "path":
+            # Where the weights go here: the same path, or (relative) under a local node of
+            # the kind that serves the unit at the source.
+            kind = next((((v.get("launch") or {}).get("kind")) for v in (row.get("served_by") or {}).values()
+                         if (v.get("launch") or {}).get("kind")), None)
+            root = _local_root(row, spec[1], kind)
+            if not root:
+                return {"started": False, "refusal": f"{spec[1]} is relative to a {kind or 'worker'} "
+                                                     f"node's directory, and no such node runs here"}
+            q = f"unit_id={unit_id}"
+        else:
+            model, revision = spec[1], spec[2]
+            q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
+        try:
+            m = _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=600)
+        except Exception as e:
+            raise HTTPException(502, f"source has no manifest: {e}"[:300])
+        if spec[0] == "path":
+            mine = {(f["path"], f["sha256"]) for f in ((local_path_manifest(root) or {}).get("files") or [])}
+            need = sum(f["size"] for f in m["files"] if (f["path"], f["sha256"]) not in mine)
+            key, where, created = f"path:{root}", root, not os.path.exists(root)
+            what = root
+        else:
+            have = {f["blob"] for f in ((local_manifest(model, m["revision"]) or {}).get("files") or [])}
+            need = sum(f["size"] for f in m["files"] if f["blob"] not in have)
+            where = str(repo_dir(model))
+            key, created = f"hf:{model}@{m['revision']}", not os.path.exists(where)
+            what = f"{model}@{m['revision'][:12]}"
+        room = disk_room()
+        evicted = []
+        if room - need < WEIGHT_FETCH_MIN_FREE:
+            # The weight cache: free room by evicting what earlier fetches put here, least
+            # recently served first, never the weights of a unit a node here serves.
+            in_use = _in_use_keys()
+            fetch_ledger.touch(in_use)
+            victims = fetch_ledger.victims(WEIGHT_FETCH_MIN_FREE - (room - need), in_use | {key})
+            if not victims:
+                return {"started": False, "refusal": f"{need / 1e9:.1f} GB to fetch would leave "
+                                                     f"{(room - need) / 1e9:.1f} GB free "
+                                                     f"(minimum {WEIGHT_FETCH_MIN_FREE / 1e9:.0f} GB), "
+                                                     f"and no fetched weights here are free to evict"}
+            for v in victims:
+                print(f"[weights] evicting {v} (least recently served) for {what}", flush=True)
+                fetch_ledger.evict(v)
+                evicted.append(v)
+        print(f"[weights] fetching {what} from {source}: {need / 1e9:.2f} GB", flush=True)
+
+        if created:
+            # Recorded when the fetch STARTS: a cut fetch leaves the path behind, and the
+            # fetch that resumes it must still know it was a fetch's (zz-leaky 2026-12-03:
+            # the resumed qwen fetch found the path existing and recorded nothing).
+            fetch_ledger.record(key, where, m["bytes"])
+
+        def run(progress):
+            return (fetch_path(base, root, m["files"], progress=progress, unit_id=unit_id,
+                               mirrors=mirrors)
+                    if spec[0] == "path"
+                    else fetch(base, model, m["revision"], m["files"], progress=progress,
+                               mirrors=mirrors))
+        job = fetch_jobs.start(unit_id, run, need)
+        return {"started": True, "weights": what, "evicted": evicted, **job}
+
+    @app.get("/harmony/units/{unit_id}/fetch")
+    def fetch_state(unit_id: str):
+        job = fetch_jobs.jobs.get(unit_id)
+        if job is None:
+            raise HTTPException(404, "no fetch for that unit since this broker started")
+        return job
+
+    @app.post("/harmony/units/{unit_id}/place")
+    def place_here(unit_id: str, payload: dict = Body(default={})):
+        """A PLACEMENT INTENT for this host (fleet placement increment 4): make catalog unit
+        ``unit_id`` resident here, decided by this host's own planner. Refused, with the
+        planner's reason, when it cannot (no room it may make, a floor, a lease) or when
+        this host does not serve the unit at all (its weights are not here; fetching them
+        is a later increment). The unit is not held: it stays resident under the usual rules."""
+        rows = {r["unit_id"]: r for r in (broker.catalog.view() if broker.catalog else [])}
+        row = rows.get(unit_id)
+        here = sorted({v["kind"] for v in (row or {}).get("served_by", {}).values()
+                       if v.get("host") == broker.host_id})
+        if row is None or not here:
+            if not_ready_yet("unknown kind"):
+                return {"placed": False, "host": broker.host_id, **starting("unit not seen yet")}
+            return {"placed": False, "host": broker.host_id,
+                    "refusal": "this host does not serve the unit (its weights are not here)"}
+        owner = str(payload.get("owner") or "fleet-placement")
+        req = Request(id=f"place-{unit_id}-{int(time.monotonic() * 1000)}", kind=here[0],
+                      owner=f"placement:{owner}", created_at=time.monotonic(),
+                      wait_budget_s=float(payload.get("wait_s") or 0) or None)
+        p = broker.plan_and_apply([req], state["last_evicted_at"])
+        grant = next((g for g in p.of(Grant) if g.request_id == req.id), None)
+        if grant is None:
+            why = next((d.reason for d in p.of(Defer) if d.request_id == req.id),
+                       "the planner placed nothing")
+            if not_ready_yet(why):
+                return {"placed": False, "host": broker.host_id, "kind": here[0], **starting(why)}
+            print(f"[placement] {here[0]} refused here: {why}", flush=True)
+            return {"placed": False, "host": broker.host_id, "kind": here[0], "refusal": why}
+        print(f"[placement] {here[0]} placed here on {grant.devices or (grant.device_id,)}", flush=True)
+        return {"placed": True, "host": broker.host_id, "kind": here[0],
+                "devices": list(grant.devices or (grant.device_id,)),
+                "loaded": any(ld.kind == here[0] for ld in p.of(Load))}
+
+    @app.post("/harmony/placement/place")
+    def place_in_fleet(payload: dict = Body(...)):
+        """Place a catalog unit in the fleet (fleet placement increment 4): rank the hosts
+        (`/harmony/placement`), send the intent to the best, and on its refusal to the next.
+        Acts only with LIVESTACK_FLEET_PLACEMENT=on; otherwise it reports the ranking and
+        places nothing."""
+        unit_id = str(payload.get("unit_id") or "")
+        ranking = placement_dry_run(unit_id)
+        if FLEET_PLACEMENT != "on":
+            return {"placed": False, "dry_run": True, "ranked": ranking["ranked"],
+                    "refusal": "fleet placement is in dry run (LIVESTACK_FLEET_PLACEMENT)"}
+        tried = []
+        bases = {broker.host_id: None}
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            bases[named or base] = base.rstrip("/")
+        for cand in [c for c in ranking["ranked"] if c["fits"]]:
+            host = cand["host"]
+            if cand.get("weights_missing"):
+                # Its node serves the unit but its weights are not there (OpenSpec 3.3): have it
+                # fetch them from a host that has them, and place elsewhere meanwhile.
+                source = next(iter(cand.get("weights_from") or []), None)
+                body = {"from": source}
+                try:
+                    answer = (_start_fetch(unit_id, body) if host == broker.host_id
+                              else _post_json(f"{bases[host]}/harmony/units/{unit_id}/fetch", body))
+                    tried.append({"placed": False, "host": host, "fetching_from": source,
+                                  "fetch": answer})
+                except Exception as e:
+                    tried.append({"placed": False, "host": host,
+                                  "refusal": f"weights missing; fetch from {source} failed: {e}"[:200]})
+                continue
+            body = {"owner": payload.get("owner"), "wait_s": payload.get("wait_s")}
+            try:
+                answer = (place_here(unit_id, body) if bases.get(host, "") is None and host == broker.host_id
+                          else _post_json(f"{bases[host]}/harmony/units/{unit_id}/place", body))
+            except Exception as e:
+                gap = _fleet_gap(host, e)
+                answer = {"placed": False, "host": host, "gap": gap["gap"],
+                          "refusal": f"{gap['gap']}: {gap['error']}"[:200]}
+            tried.append(answer)
+            if answer.get("placed"):
+                return {"placed": True, "host": host, "answer": answer, "tried": tried}
+        return {"placed": False, "tried": tried,
+                "refusal": "no host took it" if tried else "no host fits it now"}
+
+    fleet_gaps_logged = set()
+
+    def _fleet_gap(host, e):
+        """A linked broker this host cannot see through, NAMED: `old-build` when it answers
+        404 (a build before the fleet endpoints, e.g. zz-tower0 and xc-mac-studio on
+        2026-12-02), `unreachable` otherwise. Logged once per host and kind, and returned in
+        every fleet view's `unreachable`, so a partial fleet view never reads as the fleet."""
+        old = getattr(e, "code", None) == 404
+        gap = {"host": host, "gap": "old-build" if old else "unreachable",
+               "error": ("its broker predates the fleet endpoints (HTTP 404); upgrade it"
+                         if old else str(e)[:200])}
+        if (host, gap["gap"]) not in fleet_gaps_logged:
+            fleet_gaps_logged.add((host, gap["gap"]))
+            print(f"[fleet] view gap: {host} {gap['gap']}: {gap['error']}", flush=True)
+        return gap
+
+    @app.get("/harmony/placement")
+    def placement_dry_run(unit_id: str):
+        """DRY RUN (fleet placement increment 3): where catalog unit ``unit_id`` could be placed
+        in the fleet, ranked, with why each host can or cannot take it. Nothing is placed."""
+        from .fleet_placement import load_reservations, rank
+        units = unit_catalog(scope="fleet")
+        row = next((r for r in units["units"] if r["unit_id"] == unit_id), None)
+        if row is None:
+            raise HTTPException(404, f"no catalog unit {unit_id!r}")
+        caps = capacity(scope="fleet")
+        ranked = rank(row, caps["adverts"], getattr(broker, "link_ms", {}) or {}, load_reservations())
+        print(f"[placement] dry run for {row['names']}: "
+              + ", ".join(f"{e['host']}={'fits ' + str(e['cost_s']) + 's' if e['fits'] else 'no'}"
+                          for e in ranked), flush=True)
+        return {"dry_run": True, "unit": row, "ranked": ranked,
+                "unreachable": caps["unreachable"]}
+
+    def _weights_here():
+        """The weight cache's contents, for the advert (OpenSpec 3.2): every unit a node here
+        serves that declares its weights (a weights_path, or a Hugging Face model at a pinned
+        revision), with whether they are on this host now. The ranker reads it (3.3): a host
+        whose node serves the unit but lacks its weights is fetched to, from one that has them."""
+        from .weights import snapshot
+        out = []
+        for r in (broker.catalog.view() if getattr(broker, "catalog", None) else []):
+            if not any(v.get("host") == broker.host_id for v in (r.get("served_by") or {}).values()):
+                continue
+            a = (r.get("identity") or {}).get("attributes") or {}
+            if isinstance(a.get("weights_path"), str):
+                root = _local_root(r, a["weights_path"])
+                key, present = f"path:{a['weights_path']}", bool(root and os.path.exists(root))
+            elif isinstance(a.get("model"), str) and "/" in a["model"] and a.get("revision"):
+                key = f"hf:{a['model']}@{a['revision']}"
+                present = snapshot(a["model"], a["revision"]) is not None
+            else:
+                continue
+            out.append({"unit_id": r["unit_id"], "names": r.get("names") or [], "weights": key,
+                        "present": present})
+        return out
+
+    @app.get("/harmony/capacity")
+    def capacity(scope: str = "host"):
+        """What each host could take (READ-ONLY; fleet placement increment 2): cards with the
+        ledger's placed/held/foreign/free, host RAM, engines, residents. `scope=fleet` adds
+        every linked host broker's advert; nothing is placed from it."""
+        mine = broker.capacity_advert()
+        mine["weights"] = _weights_here()
+        if scope != "fleet":
+            return mine
+        adverts, unreachable = [mine], []
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            try:
+                adverts.append(_http_json(base.rstrip("/") + "/harmony/capacity", timeout=5))
+            except Exception as e:
+                unreachable.append(_fleet_gap(named or base, e))
+        return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
+
+    @app.post("/harmony/gpu/facts")
+    def gpu_facts(payload: dict = Body(...)):
+        """This host's OS, architecture, CPUs, free disk, and whether the asked paths exist."""
+        from .gpu_need import host_facts, validate
+        try:
+            paths = validate({"vram_gib": 1, "paths": payload.get("paths") or []})["paths"]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"host": broker.host_id, **host_facts(paths)}
+
+    @app.post("/harmony/gpu/plan")
+    def gpu_plan(payload: dict = Body(...)):
+        """Which card should a raw GPU job take? (READ-ONLY.) The caller states a need
+        (`gpu_need.NEED_KEYS`) and its owner, never a host; every card comes back with a
+        verdict. `gpu_run` takes the lease on the chosen one."""
+        from .fleet_placement import load_reservations
+        from .gpu_need import host_facts, rank, validate
+        owner = payload.get("owner")
+        if not isinstance(owner, str) or not owner:
+            raise HTTPException(400, "owner required")
+        try:
+            need = validate(payload.get("need"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        caps = capacity(scope="fleet")
+        facts, bases = {broker.host_id: host_facts(need["paths"])}, {broker.host_id: None}
+        gaps = list(caps["unreachable"])
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            base = base.rstrip("/")
+            try:
+                got = _post_json(base + "/harmony/gpu/facts", {"paths": need["paths"]})
+                facts[got["host"]], bases[got["host"]] = got, base
+            except Exception as e:
+                gaps.append(_fleet_gap(named or base, e))
+        ranked = rank(need, caps["adverts"], facts, owner, load_reservations())
+        best = next((r for r in ranked if r["fits"]), None)
+        for row in ranked:
+            if row["fits"]:
+                row.update(broker=bases.get(row["host"]), runner=facts[row["host"]]["runner"])
+        print(f"[gpu] plan for {owner}: " + (f"{best['device']} evicts={best['evicts']}" if best
+              else "no card fits now"), flush=True)
+        return {"need": need, "owner": owner, "chosen": best, "ranked": ranked, "unreachable": gaps}
+
+    @app.post("/harmony/units")
+    def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
+        """Declare a unit (openspec 3.1): {names, attributes (with class), engine,
+        engine_rev, footprint, max_devices, launch, requires_host}. Listed at once, served by
+        no node until one starts it; nothing is placed or loaded by declaring."""
+        if broker.catalog is None:
+            raise HTTPException(409, "this broker keeps no unit catalog")
+        try:
+            return broker.catalog.declare(payload, by=str(payload.get("by") or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.delete("/harmony/units/{unit_id}")
+    def retire_unit(unit_id: str, node: str = ""):
+        """Retire a unit from this host's catalog (stop the node serving it first). 2026-12-04:
+        the Real-ESRGAN upscaler on xc-tower-ubuntu had no callers and was retired; without
+        this its rows stayed and catalog_node regenerated its unit file.
+        ``?node=<url>`` removes only that node; the unit stays with the nodes that are left."""
+        if broker.catalog is None:
+            raise HTTPException(409, "this broker keeps no unit catalog")
+        if node:
+            if not broker.catalog.retire_node(unit_id, node):
+                raise HTTPException(404, f"unit {unit_id} is not served by {node} in this catalog")
+            return {"retired": unit_id, "node": node}
+        if not broker.catalog.retire(unit_id):
+            raise HTTPException(404, f"no unit {unit_id} in this catalog")
+        return {"retired": unit_id}
+
+    @app.get("/harmony/units")
+    def unit_catalog(scope: str = "host"):
+        """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
+        IS (`unit_catalog.identity_of`), where it is served and its largest footprint seen.
+        `scope=fleet` merges every linked host broker's catalog; nothing is placed."""
+        from .unit_catalog import merge
+        mine = broker.catalog.view() if broker.catalog is not None else []
+        if scope != "fleet":
+            return {"scope": "host", "host": broker.host_id, "units": mine}
+        catalogs, hosts, unreachable = [mine], [broker.host_id], []
+        for entry in broker.link_peers:
+            named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
+            try:
+                doc = _http_json(base.rstrip("/") + "/harmony/units", timeout=5)
+                catalogs.append(doc.get("units") or [])
+                hosts.append(doc.get("host") or named or base)
+            except Exception as e:
+                unreachable.append(_fleet_gap(named or base, e))
+        return {"scope": "fleet", "hosts": hosts, "unreachable": unreachable,
+                "units": merge(catalogs)}
+
+    @app.get("/harmony/ledger")
+    def reservation_ledger():
+        """The reservation ledger (`reservations.py`): loads still arriving and what
+        they reserve, evictions not yet released, the foreign tenant on each card,
+        measured load times, and the discrepancy events. Read-only."""
+        return broker.reservations.view()
+
     @app.get("/fleet")
     def fleet():
         """The whole-fleet view: every node the broker knows, grouped by host,
@@ -703,6 +1815,9 @@ def build_app(broker: HostBroker):
         what it cannot reach can only report health, which is not what anyone
         opens it to find out.
         """
+        checking_startup = startup_inventory.pending
+        if not broker.ensure_first_inventory():
+            raise HTTPException(status_code=503, detail="fleet_inventory_pending")
         view = broker.fleet_view()
         # The elastic pools in force and the operations outstanding, beside the
         # machines that exist. A reader asking "why did nothing burst?" needs to
@@ -744,6 +1859,13 @@ def build_app(broker: HostBroker):
             # missing native module, a record stream dropping or unavailable.
             view["policy"] = runtime.status()
             view["degraded"] = list(view["policy"]["degraded"])
+        if checking_startup:
+            missing = startup_inventory.inspect(view)
+            if missing:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"reason": "fleet_registration_pending", "missing_classes": missing},
+                    headers={"Retry-After": "1"})
         return view
 
     @app.get("/fleet/rank")
@@ -1482,6 +2604,7 @@ def main():
         peer_urls = ["http://127.0.0.1:8766/livestack",   # polyasr
                      "http://127.0.0.1:8100/livestack",   # polytts
                      "http://127.0.0.1:8844/livestack"]   # chipgen
+    guessed_peers = [] if peers_env else list(peer_urls)
     import json
     device_config = {}
     dev_env = os.environ.get("LIVESTACK_DEVICES", "").strip()
@@ -1506,7 +2629,7 @@ def main():
                                       if k in c}
                 continue
             device_config[did] = {"vram_bytes": int(float(c["vram_gb"]) * GB),
-                                  "reserved": int(float(c.get("reserved_gb", 2)) * GB)}
+                                  "reserved": int(float(c.get("reserved_gb", DEFAULT_RESERVED_GB)) * GB)}
     # Kinds no peer reports — e.g. "build" on a peerless BUILD-host broker:
     # {"build": {"priority": 20}}. Without this, admit() defers "unknown kind".
     extra_units = {}
@@ -1633,7 +2756,7 @@ def main():
     broker = build_broker(
         peer_urls, device_config=device_config,
         default_vram_gb=float(os.environ.get("LIVESTACK_VRAM_GB", "24")),
-        default_reserved_gb=float(os.environ.get("LIVESTACK_RESERVED_GB", "2")),
+        default_reserved_gb=float(os.environ.get("LIVESTACK_RESERVED_GB", str(DEFAULT_RESERVED_GB))),
         membership=membership,
         extra_units=extra_units,
         dispatch=dispatch, ledger=ledger, emitter_id=emitter_id,
@@ -1641,7 +2764,23 @@ def main():
         device_meters=json.loads(os.environ.get("LIVESTACK_DEVICE_METERS", "{}")),
     )
     broker.node_control_token = node_control_token
+    for url in guessed_peers:
+        # Defaults, not configuration: one that never answers is forgotten once mia.
+        broker.roster.seed(url.rstrip("/"), guessed=True)
     broker.host_id = host_id
+    # Every broker keeps a catalog: a host broker observes its nodes into it; the fleet
+    # broker holds units declared to it (`POST /harmony/units`).
+    from .unit_catalog import UnitCatalog, default_path
+    broker.catalog = UnitCatalog(default_path(host_id if dispatch else f"fleet-{host_id}"))
+    if dispatch:
+        # Measured load times survive a restart (`reservations.py`); the rest of the
+        # reservation ledger is rebuilt from what nodes report and cards read.
+        from .reservations import ReservationLedger
+        broker.reservations = ReservationLedger(
+            log=lambda m: print(m, flush=True),
+            load_times_path=os.path.join(
+                os.environ.get("LIVESTACK_LEDGER_DIR") or os.path.expanduser("~/.cache/livestack"),
+                f"load-times-{host_id}.json"))
     # The shared host-RAM ledger (host_ledger.py), on the broker that DISPATCHES
     # on this Linux machine — the one master of its RAM, as of its cards. A
     # fleet broker observes other machines and has no local ledger to keep.

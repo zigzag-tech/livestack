@@ -95,3 +95,64 @@ Each door is its own `edge_relay` route (own key, own status check, own budget);
 and the transfer resumes on the next door, then the authority. Names and URLs must be distinct; unknown fields
 and URLs with credentials, a query or a fragment are refused. Fewer than two doors on a cross-region worker is
 reported as `single_route`. A worker picks the change up on its next restart.
+
+## The authority as a meshlink service (`meshlink://`)
+
+A worker or submitter can reach the authority through the host's `meshlinkd` instead of a mesh-VPN
+address (openspec/changes/workloads-over-meshlink). The authority URL names a meshlink service:
+
+    "authority": "meshlink://harmony-workloads",          // the roster names the one host exposing it
+    "authority": "meshlink://harmony-workloads@node-a",   // pinned to host node-a
+    "object_authority": "meshlink://harmony-objects",     // optional: object bulk on its own service
+
+`livestack_node/meshlink_dial.py` opens one stream per HTTP connection with `{"op":"connect"}` on
+`meshlinkd`'s owner-only socket (`$MESHLINK_HOME/meshlinkd.sock`, default `~/.config/meshlink`;
+`LIVESTACK_MESHLINK_SOCKET` overrides it) and runs HTTP/1.1 over it, so every caller of the dial seam
+gets it unchanged. `meshlinkd` picks the path: the target's direct endpoint when reachable, else a
+permitted relay door (`mesh-route-core`). An unpinned service is resolved from the roster (cached 60 s,
+dropped when the resolved host refuses); zero or several hosts fail the dial as `meshlink_no_service`
+/ `meshlink_ambiguous`. A missing daemon fails as `meshlink_unavailable`, a refused stream as
+`meshlink_refused`; both are connection errors (`URLError`), never an empty answer.
+
+Objects: with a `meshlink://` object authority the route set is `meshlink` (priority 0) first, then
+any `object_relay` doors (priority 1, `degraded_path: edge_relay_fallthrough`). A failed meshlink
+stream resumes on the doors at the offset already moved. With an `http(s)` authority nothing changes.
+
+Bulk isolation is a service choice on the authority host: expose the authority twice, control
+without `--isolate`, objects with it, so object bulk has its own attachment and cannot starve the
+heartbeat (meshlink `meshlink-reach` spec, "Bulk traffic cannot starve liveness"):
+
+    meshlinkd expose harmony-workloads <authority-listen-addr> --access hosts
+    meshlinkd expose harmony-objects   <authority-listen-addr> --access hosts --isolate
+
+The worker must run as the user that owns `meshlinkd` (the socket is 0600). On Windows the API is a
+named pipe that answers only `meshlinkd`'s own account, and the worker service runs as its own account
+(`harmony-worker`), so a Windows worker uses the loopback forward below instead; so do WSL workers on
+the same host, which reach Windows loopback under `networkingMode=mirrored`.
+
+Submitters whose callers do not all speak `meshlink://` (Node `fetch` callers, Python from an older
+checkout) reach the same service through a persistent `meshlinkd` loopback forward instead, and keep
+a plain `http://` authority:
+
+    meshlinkd forward add harmony-workloads <authority-host>/harmony-workloads --port 18810
+    "authority": "http://127.0.0.1:18810"
+
+`meshlinkd run` picks up `forwards.json` changes without a restart. Path choice stays meshlink's; only
+the per-caller dial is replaced by one loopback socket. The forward carries control and object traffic
+on the one (non-isolated) service, as the direct address did. Probe: an unauthenticated
+`GET /v1/workloads/workers` through the forward answers 401 when the authority is reached.
+
+## In-region package sources (`region` label)
+
+Object transfers ride doors (above); package installs ride the region policy in
+`livestack_node/workloads/region_mirrors.py`. A worker labelled `region=<r>` starts its handler
+environment from `REGION_POLICIES[r]`, and anything in the worker config's `environment` overrides it,
+so no worker needs hand-set mirror variables. `region=cn` sets npm (`registry.npmmirror.com` plus the
+better-sqlite3/nodejieba/sharp/electron/playwright binary hosts and `disturl`), PyPI and uv
+(`mirrors.aliyun.com`), Hugging Face (`hf-mirror.com`, Xet off), rustup and crates.io sparse
+(`rsproxy.cn`), Go (`goproxy.cn`, `sum.golang.google.cn`) and Flutter/pub (`flutter-io.cn`).
+Measured from node-h 2026-11-21: registry.npmjs.org and pypi.org timed out at 20 s; the mirrors
+answered in 0.3-0.8 s, and `pip download cryptography==48.0.1` took 2.9 s through the mirror.
+Registries are verified by their clients (npm integrity, pip hashes, cargo checksums), so a mirror
+cannot change a pinned dependency's bytes. Docker's registry mirror is host daemon configuration
+(`/etc/docker/daemon.json` `registry-mirrors`), not handler environment.

@@ -17,6 +17,14 @@ What it does for ONE worker at a time (groups are listed in order; a group is a 
     enable     claims API
     soak       watch the worker for `soak_seconds`: still connected, no activation failures, no restart
 
+Exclusive device fences (a `fenced_exclusive_run` training job holding the host broker's lease): the host helper
+reads the host's fences on every `status`, and a worker whose host is fenced, or whose fences cannot be read, is not
+selected (`waiting` names `host_fenced:<device>:<owner>` or `host_fence_unknown:<reason>`). `drain` reads them again
+before draining, and the helper's `switch` refuses on its own just before the restart (the second lock, as for a job
+in flight). A fence met after selection aborts the roll, gives the worker back and does not count as an attempt.
+There is no override flag: a fenced host is rolled after its fence ends. `rollback` does not look at fences, because
+it puts back the release the worker ran before (refusing it would leave a failed release in place).
+
 Any failure after `switch` rolls the worker back (the host helper undoes its one drop-in and restarts), marks the
 release REJECTED for that worker (never retried until the config or release changes), counts a failure for the
 group, and stops the group after `failure_budget` failures (`paused`, notified). A rollback that itself fails
@@ -42,7 +50,8 @@ from .model import WorkloadError
 from . import rollout
 
 OWNER = rollout.ROLLOUT_OWNER
-PRE_SWITCH_FAILURES = {'bad_release_name', 'release_missing', 'release_content_hash_mismatch', 'worker_busy',
+FENCE_FAILURES = {'host_fenced', 'host_fence_unknown'}
+PRE_SWITCH_FAILURES = FENCE_FAILURES | {'bad_release_name', 'release_missing', 'release_content_hash_mismatch', 'worker_busy',
                        'unit_not_found', 'pythonpath_has_no_single_release_entry', 'managed_dropin_not_effective'}
 SMOKE_EXTRA = ('release_import',)
 MAX_REJECTED = 64
@@ -263,6 +272,10 @@ class Executor:
                 if here.get('content_hash') == release['content_hash']:
                     state['verified'][worker] = [release['name'], now]   # already on the declared release
                     continue
+                fenced = rollout.fence_refusal(here.get('fence'))
+                if fenced:
+                    self.waiting[f"{group['name']}/{worker}"] = fenced
+                    continue
                 state['attempts'][key] = state['attempts'].get(key, 0) + 1
                 state['active'] = dict(worker=worker, group=group['name'], set=group.get('set'), host=host, release=release['name'],
                                        content_hash=release['content_hash'], step='stage', started=now, step_started=now,
@@ -325,7 +338,19 @@ class Executor:
         self.note('staged', worker=active['worker'], release=active['release'])
         return self.goto(active, 'drain')
 
+    def fence_abort(self, cfg, state, active, reason, release_drain):
+        """A fence met after selection: nothing changed on the host, the release is not at fault, and the attempt
+        does not count toward the cap (a 19 h training run must not turn into `needs_operator`)."""
+        key = f"{active['worker']}|{active['release']}"
+        state['attempts'][key] = max(0, state['attempts'].get(key, 1) - 1)
+        return self.abort(cfg, state, active, reason, cooldown=cfg.get('fence_cooldown_seconds', 900),
+                          release_drain=release_drain, notify=True)
+
     def step_drain(self, cfg, status, entries, state, active):
+        here = self.helper(active, 'status', {})
+        fenced = rollout.fence_refusal(here.get('fence')) if here.get('ok') else f"host_status_failed:{here.get('failure')}"
+        if fenced:
+            return self.fence_abort(cfg, state, active, fenced, release_drain=False)
         try:
             self.drain(cfg, active['worker'], f"rollout to {active['release']}")
         except WorkloadError as error:
@@ -362,6 +387,9 @@ class Executor:
         done = self.helper(active, 'switch', args)
         if not done.get('ok'):
             failure = done.get('failure')
+            if failure in FENCE_FAILURES:
+                return self.fence_abort(cfg, state, active, rollout.fence_refusal(done.get('fence')) or failure,
+                                        release_drain=True)
             active['switched'] = failure not in PRE_SWITCH_FAILURES
             return self.fail(cfg, state, active, f'switch:{failure}', done.get('detail'))
         active['switched'] = True

@@ -15,6 +15,13 @@ httpx = pytest.importorskip("httpx")
 from livestack_node.hostd import build_app  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def stop_background_reconciliation(monkeypatch):
+    # These HTTP tests supply just the lease methods. A real reconcile loop
+    # outlives the client and fails on every tick against this partial broker.
+    monkeypatch.setenv("LIVESTACK_REPLAN_INTERVAL", "0")
+
+
 class _Broker:
     peers = []
     fleet_principals = None

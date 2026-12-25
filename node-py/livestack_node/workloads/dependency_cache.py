@@ -14,7 +14,6 @@ Nothing here may fail an attempt: `restore` and `save` return named outcomes and
 swallow their own faults, and an unusable cache is exactly today's cold install.
 """
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +23,9 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
+if sys.platform != 'win32':  # the worker disables dependency_cache on Windows, so its locks never run there
+    import fcntl
 import time
 
 from .docker_cache import namespace
@@ -328,10 +330,17 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
+def _copy_argv(source, destination, system=sys.platform):
+    """`cp -a` keeps links as links and modes and times; GNU cp also reflinks where the filesystem can.
+    macOS (BSD) cp has `-a` but no `--reflink`."""
+    reflink = [] if system == 'darwin' else ['--reflink=auto']
+    return ['cp', '-a', *reflink, '--', str(source), str(destination)]
+
+
 def _copy(source, destination):
     """Copy a tree (links kept as links, modes and times kept); reflink where the filesystem has it."""
     Path(destination).parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cp', '-a', '--reflink=auto', '--', str(source), str(destination)],
+    subprocess.run(_copy_argv(source, destination),
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
 
 

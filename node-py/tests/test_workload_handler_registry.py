@@ -4,11 +4,17 @@ import io
 import json
 import sys
 import tarfile
+import time
+from contextlib import ExitStack
+from types import SimpleNamespace
+from urllib.error import HTTPError
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Thread
 
 import pytest
+
+from test_workload_routes import Proxy, serve
 
 from livestack_node.workloads.client import WorkloadClient
 from livestack_node.workloads.handler_release import validate_manifest
@@ -405,7 +411,44 @@ def test_default_submission_keeps_original_digest_and_placement_is_exact(authori
         clients['worker'].request('worker/complete', wrong)
 
 
-def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path):
+def _mesh_completion(proxy, replacement, reply):
+    # Keep this dependency optional for the direct-only registry tests.
+    from test_mesh_peer import DAEMON_ID, _make_peer
+    from mesh_stack import MeshKeys, RelayHarness, start_attach, stop_attach
+    from livestack_node.mesh_peer import MeshTunnelDown, _LoopThread
+
+    with ExitStack() as stack:
+        harness = RelayHarness(MeshKeys.cap_ring_keys)
+        stack.callback(harness.stop)
+        loop = _LoopThread()
+        stack.callback(loop.close)
+        target = SimpleNamespace(base_url=proxy.url + '/livestack')
+        attachment = start_attach(loop, harness, target, DAEMON_ID)
+        stack.callback(stop_attach, loop, attachment)
+        peer = _make_peer(harness)
+        stack.callback(peer.close)
+        # Only the isolated test attachment points to the workload authority.
+        # Normal MeshPeer targets serve a node's /livestack facade.
+        endpoint = peer.base.removesuffix('/livestack') + '/v1/workloads/worker/complete'
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with pytest.raises(HTTPError) as denied:
+                    peer._http(endpoint, reply, timeout=2)
+                assert denied.value.code == 401
+                break
+            except MeshTunnelDown:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        with pytest.raises(HTTPError) as lost:
+            peer._http(endpoint, reply, headers={'Authorization': 'Bearer ' + replacement.token})
+        assert lost.value.code == 502
+
+
+@pytest.mark.parametrize('route', ['reported', 'partition', 'mesh'])
+def test_infrastructure_retry_keeps_accepted_release_after_default_changes(authority, tmp_path, monkeypatch, route):
+    partition = route != 'reported'
     server, clients = authority
     first, second = package(tmp_path, 'retry-a'), package(tmp_path, 'retry-b')
     stage(clients['operator'], first)
@@ -436,26 +479,72 @@ def test_infrastructure_retry_keeps_accepted_release_after_default_changes(autho
     result_identity = dict(job_id=assignment['job_id'], attempt_id=assignment['attempt_id'],
         fence=assignment['fence'], worker=assignment['worker'], boot=assignment['boot'],
         input_digest=input_digest, handler_release=identity(first))
-    retry = clients['worker'].request('worker/complete', dict(boot='boot-retry',
+    first_reply = dict(boot='boot-retry',
         attempt_id=assignment['attempt_id'], fence=assignment['fence'], input_digest=input_digest,
         outcome='infrastructure', result={'exit_code': 75, 'artifacts': []},
-        handler_result_identity=result_identity))
+        handler_result_identity=result_identity)
+    if partition:
+        expired = server.store.clock() + server.store.limits.lease_seconds + 1
+        monkeypatch.setattr(server.store, 'clock', lambda: expired)
+        server.store.recover()
+        retry = clients['caller'].get(job['id'])
+        replacement = clients['worker-b']
+    else:
+        retry = clients['worker'].request('worker/complete', first_reply)
+        replacement = clients['worker']
     assert retry['state'] == 'queued'
 
     stage(clients['operator'], second)
     activate(clients['operator'], 'test.v1', second[1], 1, '6'*32)
-    clients['worker'].request('worker/report', report([first, second], 2, second[1]))
-    retried = clients['worker'].request('worker/claim', {'boot': 'boot-retry'})['assignment']
+    replacement.request('worker/report', report([first, second], 2, second[1]))
+    retried = replacement.request('worker/claim', {'boot': 'boot-retry'})['assignment']
+    assert retried['fence'] == assignment['fence'] + 1
+    if partition:
+        with pytest.raises(WorkloadError, match='fenced'):
+            clients['worker'].request('worker/complete', first_reply)
     assert retried['handler_release']['release_digest'] == first[1]
     assert retried['spec']['handler_release']['release_digest'] == first[1]
     terminal_identity = dict(job_id=retried['job_id'], attempt_id=retried['attempt_id'],
         fence=retried['fence'], worker=retried['worker'], boot=retried['boot'],
         input_digest=input_digest, handler_release=identity(first))
-    result = clients['worker'].request('worker/complete', dict(boot='boot-retry',
+    reply = dict(boot='boot-retry',
         attempt_id=retried['attempt_id'], fence=retried['fence'], input_digest=input_digest,
         outcome='product_failure', result={'exit_code': 2, 'artifacts': []},
-        handler_result_identity=terminal_identity))
-    assert result['state'] == 'failed'
+        handler_result_identity=terminal_identity)
+    if partition:
+        reply.update(outcome='succeeded', result={'exit_code': 0, 'artifacts': [],
+                     'resources': {'oom_kill': 0, 'pids_max_events': 0}})
+        # The relay delivers the operation but loses the acknowledgement.
+        # Read independently before retry to prove the commit already happened.
+        relay = serve(Proxy(server.server_port, lambda req: ('ack_lost',) if req['method'] == 'POST' else None))
+        try:
+            if route == 'mesh':
+                _mesh_completion(relay, replacement, reply)
+            else:
+                via_relay = WorkloadClient(relay.url, replacement.token)
+                try:
+                    with pytest.raises(WorkloadError) as lost:
+                        via_relay.request('worker/complete', reply)
+                    assert lost.value.status == 502
+                finally:
+                    via_relay.close()
+            statuses = [request['upstream_status'] for request in relay.requests('POST')]
+            assert statuses == ([401, 200] if route == 'mesh' else [200])
+        finally:
+            relay.shutdown()
+            relay.server_close()
+        result = clients['caller'].get(job['id'])
+        assert result['state'] == 'succeeded'
+        with pytest.raises(WorkloadError, match='fenced'):
+            clients['worker'].request('worker/complete', first_reply)
+    else:
+        result = replacement.request('worker/complete', reply)
+        assert result['state'] == 'failed'
+    server.store.recover()
+    replayed = replacement.request('worker/complete', reply)
+    assert replayed['result'] == result['result']
+    with pytest.raises(WorkloadError, match='result input digest differs'):
+        replacement.request('worker/complete', dict(reply, input_digest='0' * 64))
     assert result['spec']['handler_release']['release_digest'] == first[1]
     assert result['result']['handler_result_identity']['handler_release']['release_digest'] == first[1]
     with server.store.transaction() as db:

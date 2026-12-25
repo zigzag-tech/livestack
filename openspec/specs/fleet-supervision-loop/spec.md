@@ -71,7 +71,7 @@ SHALL NOT stop admission to healthy existing workers.
 ### Requirement: Fleet observations come from an authenticated bounded stream
 
 FleetD SHALL obtain its fleet observation from an authenticated Hub subscription
-to `harmony.fleet/1` with account scope. The subscription's authenticated
+to `harmony.fleet/2` with account scope. The subscription's authenticated
 `account_id` SHALL match an explicitly configured expected account. FleetD SHALL
 not request `GET /fleet` or use an HTTP fallback for fleet observations; the
 existing planning and operation routes remain the authorities for placement and
@@ -95,7 +95,7 @@ observation is fresh and complete.
 
 #### Scenario: Fresh complete account stream
 
-- **WHEN** the authenticated resident account matches the configured account and a non-empty source set reports complete, fresh `harmony.fleet/1` coverage
+- **WHEN** the authenticated resident account matches the configured account and a non-empty source set reports complete, fresh `harmony.fleet/2` coverage
 - **THEN** FleetD supplies the stream-derived host facts to the supervision loop and may request `POST /fleet/plan`
 - **AND** it issues no `GET /fleet` request
 

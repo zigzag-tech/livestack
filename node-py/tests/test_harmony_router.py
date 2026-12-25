@@ -38,6 +38,7 @@ class _Node:
 
     def __init__(self, stream_status=200):
         self.got, outer = [], self
+        self.extra_headers = []
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -48,7 +49,8 @@ class _Node:
             def do_POST(self):
                 n = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(n)
-                outer.got.append({"raw": raw, "h": {k.lower(): v for k, v in self.headers.items()}})
+                outer.got.append({"raw": raw, "h": {k.lower(): v for k, v in self.headers.items()},
+                                  "peer": self.client_address})
                 if json.loads(raw or b"{}").get("stream"):
                     self.send_response(stream_status)
                     self.send_header("content-type", "text/event-stream")
@@ -63,6 +65,8 @@ class _Node:
                     self.send_response(200)
                     self.send_header("content-type", "application/json")
                     self.send_header("content-length", str(len(out)))
+                    for k, v in outer.extra_headers:
+                        self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(out)
 
@@ -124,6 +128,31 @@ def test_a_stream_is_relayed_chunk_for_chunk(wired):
         assert r.status_code == 200
         got = b"".join(r.iter_raw())
     assert got == b"".join(_Node.CHUNKS)
+
+
+def test_a_second_request_to_the_same_target_reuses_the_connection(router, wired):
+    """One pooled client per router: on a relayed link every new connection costs
+    round trips plus slow start before the body arrives, so a warm one is reused."""
+    _, node, _ = wired
+    from fastapi.testclient import TestClient
+    with TestClient(router.app) as client:        # one app lifetime, as in production
+        for _ in range(2):
+            with client.stream("POST", "/v1/chat/completions", json=_body(stream=True)) as r:
+                assert r.status_code == 200 and b"".join(r.iter_raw()) == b"".join(_Node.CHUNKS)
+        client.post("/v1/chat/completions", json=_body())
+    assert len(node.got) == 3
+    assert node.got[0]["peer"] == node.got[1]["peer"] == node.got[2]["peer"]
+
+
+def test_a_hop_by_hop_connection_header_is_not_relayed(router, wired):
+    """An engine's `connection: close` describes its own hop; relayed, it would
+    make the caller drop its keep-alive connection to the router too."""
+    _, node, _ = wired
+    node.extra_headers = [("connection", "close")]
+    from fastapi.testclient import TestClient
+    with TestClient(router.app) as client:
+        r = client.post("/v1/chat/completions", json=_body())
+    assert r.status_code == 200 and "close" not in r.headers.get("connection", "")
 
 
 def test_the_target_sees_the_contract_header_and_never_a_router_credential(wired, monkeypatch):
@@ -258,6 +287,34 @@ def test_embeddings_follow_the_facades_one_space_rule(router, monkeypatch):
         r = TestClient(router.app).post("/v1/embeddings", json={
             "model": "require:class=embed,dim=512", "input": "hi"})
         assert r.status_code == 400 and "not comparable" in r.text
+    finally:
+        sink.close()
+
+
+def test_embeddings_pass_a_dead_node_to_the_next_with_the_same_model(router, monkeypatch):
+    # Same model on two nodes: interchangeable. The nearest does not answer, so the
+    # request lands on the next; callers no longer need a node picker of their own.
+    from fastapi.testclient import TestClient
+
+    def emb(base, model, probe):
+        return {"peer": f"{base}/livestack", "state": "fresh", "ready": True, "kinds": ["embed"],
+                "region": "na", "probe_ms": probe, "units": [{"kind": "embed", "resident": True,
+                                                              "attributes": {"class": "embed", "model": model}}]}
+
+    sink = _Node()
+    try:
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(router, "ROUTES", _Rows())
+        view = {"generated_at": time.time(), "hosts": {
+            "near": {"nodes": [emb("http://127.0.0.1:9", "gemma-2", 1.0)]},
+            "far": {"nodes": [emb(sink.base, "gemma-2", 50.0)]}}}
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+        r = TestClient(router.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": "hi"})
+        assert r.status_code == 200 and len(sink.got) == 1
+        dead = {"generated_at": time.time(), "hosts": {"near": {"nodes": [emb("http://127.0.0.1:9", "gemma-2", 1.0)]}}}
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: dead)
+        r = TestClient(router.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": "hi"})
+        assert r.status_code == 502 and "every embed node failed" in r.text
     finally:
         sink.close()
 
@@ -559,7 +616,7 @@ def _leaky_world(router, monkeypatch, *nodes):
 
 @pytest.mark.parametrize("status,retry_after,expect", [
     (503, "20", "unavailable"), (503, None, "unavailable"), (500, None, "unavailable"),
-    (401, None, "unauthorized"), (429, None, "rate_limited"), (413, None, "too_large"),
+    (401, None, "unauthorized"), (429, None, "rate_limited"), (429, "20", "rate_limited"), (413, None, "too_large"),
     (400, None, "bad_request"), (422, None, "bad_request")])
 def test_no_upstream_failure_text_or_header_reaches_the_client(router, monkeypatch, status, retry_after, expect):
     node = _LeakyNode(status, retry_after)
@@ -573,7 +630,7 @@ def test_no_upstream_failure_text_or_header_reaches_the_client(router, monkeypat
             assert leak not in whole, leak
         assert "server" not in r.headers or "ENGINE" not in r.headers["server"]
         assert not [h for h in r.headers if h.lower().startswith("x-harmony")]
-        assert (expect == "unavailable") == ("retry-after" in r.headers)
+        assert (expect == "unavailable" or retry_after is not None) == ("retry-after" in r.headers)
     finally:
         node.close()
 
@@ -727,3 +784,69 @@ def test_router_answers_on_every_named_address_and_no_other(router):
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+def test_the_wait_header_sets_the_routers_budget_for_a_body_that_cannot_carry_one(router):
+    # 2026-12-04: a multipart transcription sent X-Harmony-Wait-S 900; the node honoured it, the
+    # router cut the request at its default budget.
+    assert router.header_wait_s("900") == 900.0
+    assert router.header_wait_s(None) == 0.0
+    for bad in ("soon", "-1", "3601", "nan"):
+        with pytest.raises(ValueError):
+            router.header_wait_s(bad)
+
+
+def test_models_lists_every_routable_unit_with_its_nodes_architecture(router, monkeypatch):
+    # histo lists /v1/models before choosing a model (architecture.input_modalities for image);
+    # the router 404'd it as "served by specific nodes" (2026-12-04).
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            out = json.dumps({"object": "list", "data": [
+                {"id": "inkling_mini", "object": "model",
+                 "architecture": {"input_modalities": ["text", "image", "video"],
+                                  "output_modalities": ["text"]}}]}).encode()
+            self.send_response(200 if self.path == "/v1/models" else 404)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    view = {"generated_at": time.time(), "hosts": {"h": {"nodes": [
+        {"peer": f"{base}/livestack", "state": "fresh", "units": [
+            {"kind": "inkling_mini", "attributes": {"class": "llm", "vision": True}},
+            {"kind": "flash_next", "attributes": {"class": "llm"}},
+            {"kind": "embed_multi", "attributes": {"class": "embed"}},
+            {"kind": "asr", "attributes": {"class": "speech"}}]},
+        {"peer": "http://stale.invalid/livestack", "state": "stale", "units": [
+            {"kind": "gone", "attributes": {"class": "llm"}}]}]}}}
+    monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+    monkeypatch.setattr(fleet_route, "fleet_view", lambda url, *a, **k: view)
+    from fastapi.testclient import TestClient
+    try:
+        r = TestClient(router.app).get("/v1/models")
+    finally:
+        srv.shutdown()
+    assert r.status_code == 200
+    got = {m["id"]: m for m in r.json()["data"]}
+    assert set(got) == {"inkling_mini", "flash_next", "embed_multi"}     # no speech, no stale node
+    assert got["inkling_mini"]["architecture"]["input_modalities"] == ["text", "image", "video"]
+    assert got["flash_next"]["architecture"]["input_modalities"] == ["text"]          # derived
+    assert got["embed_multi"]["architecture"]["output_modalities"] == ["embedding"]
+    assert got["inkling_mini"]["harmony"]["attributes"]["vision"] is True
+
+
+def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
+    # 2026-12-04: zz-tower2's router waited for keep-alive clients for minutes after a restart
+    # ("Waiting for connections to close") and cut histo's run; the unit allowed 600 s.
+    import re
+    cfg = router.server_config("127.0.0.1")
+    assert cfg.timeout_graceful_shutdown == router.GRACEFUL_S == 15.0
+    for unit in ("router/harmony-router.service", "speech-router/harmony-speech-router.service"):
+        text = (HERE / "systemd" / unit).read_text()
+        stop = float(re.search(r"^TimeoutStopSec=(\d+)", text, re.M).group(1))
+        assert router.GRACEFUL_S < stop <= router.GRACEFUL_S + 15, unit

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
+from engines import Engine
 
 HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
 
@@ -44,7 +45,7 @@ def srv(tmp_path_factory):
     return module
 
 
-class _StubbornEngine:
+class _StubbornEngine(Engine):
     name = "stubborn"
 
     def env(self, spec, base_env):
@@ -59,6 +60,35 @@ class _StubbornEngine:
     def stop(self, proc):
         proc.kill()
         proc.wait(timeout=10)
+
+
+def test_refused_measurement_reaps_the_owned_process(srv, monkeypatch):
+    # A healthy port cannot establish placement. Drive real process cleanup
+    # while forcing the measurement failure that live hardware rarely shows.
+    stopped = []
+
+    class Misplaced(_StubbornEngine):
+        def measure(self, spec, capture, pid, argv):
+            assert pid == srv._procs["llm_title"].pid
+            return {"measured": "unknown"}
+
+        def check_measurement(self, spec, row):
+            raise RuntimeError("placement unverified")
+
+        def stop(self, proc):
+            super().stop(proc)
+            stopped.append(proc.returncode)
+
+    monkeypatch.setattr(srv, "_engine_for", lambda spec: Misplaced())
+    monkeypatch.setattr(srv, "_procs", {})
+    monkeypatch.setattr(srv, "_START_FAILURES", {})
+    monkeypatch.setattr(srv, "_vllm_up", lambda **kw: bool(srv._procs))
+    monkeypatch.setattr(srv, "_tee_engine_output", lambda *args: None)
+    srv._SHUTDOWN.clear()
+    with pytest.raises(RuntimeError, match="placement unverified"):
+        srv._load("llm_title")
+    assert len(stopped) == 1 and stopped[0] is not None
+    assert not srv._procs and srv._START_FAILURES["llm_title"][0] == 1
 
 
 def test_shutdown_during_load_kills_the_engine_and_gives_up(srv, monkeypatch):

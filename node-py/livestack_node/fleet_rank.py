@@ -46,10 +46,12 @@ from __future__ import annotations
 import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
 
+from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS, _specialist_only
 from .preferences import observation, preference_key
-from .requirements import clause_meets
+from .requirements import attrs_meet, clause_meets
 
 from .ledger import distance_band
 
@@ -59,6 +61,13 @@ DEFAULT_TTL_S = 60.0
 # evidence of nearness, and treating it as such is how a fleet sends work across
 # an ocean on the strength of having no reading.
 _BAND_ORDER = {"<50": 0, "<200": 1, "<600": 2, ">=600": 3, "unknown": 4}
+# Kinds whose model loads in seconds, so a near load beats a warm copy an ocean away
+# (see "SPEECH DOES NOT CROSS AN OCEAN" in `rank`).
+_SPEECH_KINDS = {"asr", "polyasr", "polyasr_first_speaker"}
+# Text-to-speech engines serve one request at a time, so their `in_flight` IS a queue.
+_TTS_KINDS = {"polytts", "qwen", "voxcpm", "cosyvoice", "dots"}
+TTS_DEEP_QUEUE = 4
+_NEAR_BANDS, _FAR_BANDS = {"<50", "<200"}, {"<600", ">=600"}
 
 
 @dataclass(frozen=True)
@@ -157,13 +166,43 @@ def _load_tier(load: Optional[Dict[str, Any]]) -> int:
     return 1 if isinstance(n, (int, float)) and n >= BUSY_IN_FLIGHT else 0
 
 
+def _region_median_distance(view: dict, region_name: str, node_host: Optional[str],
+                            local_if_member: bool = False) -> Optional[float]:
+    """Median measured link ms from hosts in `region_name` to `node_host`, or None.
+
+    `links` rows measure OTHER hosts, never self, so a node on a single-host
+    region has no measured self-link. Only when `local_if_member` (a `region:<r>`
+    vantage asking about a target physically IN region `r`, which is local to
+    the region by construction) may a member with no measured pair read as local
+    0 ms. A `host:<id>` vantage never gets a fabricated 0 ms for another host:
+    unmeasured there stays None (explicit uncertainty)."""
+    name = region_name.lower()
+    links: List[float] = []
+    for host_id, host in (view.get("hosts") or {}).items():
+        host = host or {}
+        if _host_region(host) != name:
+            continue
+        ms = (host.get("links") or {}).get(node_host)
+        if isinstance(ms, (int, float)):
+            links.append(float(ms))
+    if not links:
+        own = (view.get("hosts") or {}).get(node_host) or {}
+        if local_if_member and node_host and _host_region(own) == name:
+            return 0.0
+        return None
+    return statistics.median(links)
+
+
 def distance_to(view: dict, node_host: Optional[str], node_row: dict,
                 vantage: str) -> Optional[float]:
     """Measured distance from `vantage` to this node, or None for no opinion.
 
     * `direct` — the fleet broker's own `probe_ms`. Honest but single-vantage.
-    * `host:<id>` — that host's own measured link row. Zero to itself: a node on
-      the asking host is local, and no probe is needed to know that.
+    * `host:<id>` — that host's own measured link row; when that pair has no
+      row, the median of that host's region links (never another region's).
+      `0.0` for `host:<id>` is returned ONLY for the asking host itself; a `region:<r>`
+      vantage treats a target physically in region `r` as region-local.
+      Zero to itself: a node on the asking host is local.
     * `relay:<id>` — the relay's own measured distance to the node's host, when
       the relay reports one.
     * `region:<r>` — the MEDIAN of the measured link rows of the hosts in
@@ -174,7 +213,8 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
       Unmeasured pairs contribute nothing; no row at all means no opinion.
 
     None means UNMEASURED, which sorts last. It never becomes a default: a
-    default distance is a guess wearing a measurement's clothes.
+    default distance is a guess wearing a measurement's clothes. None of these
+    vantages is a region eligibility filter: `allow_regions` is separate.
     """
     if vantage in ("direct", "", None):
         ms = node_row.get("probe_ms")
@@ -187,32 +227,116 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
             return 0.0
         row = (view.get("hosts", {}).get(name, {}) or {}).get("links") or {}
         ms = row.get(node_host)
-        return float(ms) if isinstance(ms, (int, float)) else None
+        if isinstance(ms, (int, float)):
+            return float(ms)
+        own_host = (view.get("hosts") or {}).get(name) or {}
+        own_region = _host_region(own_host)
+        return _region_median_distance(view, own_region, node_host) if own_region else None
     if scope == "relay":
         row = (view.get("relays", {}) or {}).get(name) or {}
         ms = (row.get("links") or {}).get(node_host)
         return float(ms) if isinstance(ms, (int, float)) else None
     if scope == "region":
-        name = name.lower()
-        links: List[float] = []
-        for host_id, host in (view.get("hosts") or {}).items():
-            host = host or {}
-            if _host_region(host) != name:
-                continue
-            ms = (host.get("links") or {}).get(node_host)
-            if isinstance(ms, (int, float)):
-                links.append(float(ms))
-        if not links:
-            # A node on the region's OWN host is in the region: nothing needs
-            # measuring to know that, as with `host:<id>` to itself. (Only when
-            # the region has no measured pair at all; otherwise the median stands.)
-            own = (view.get("hosts") or {}).get(node_host) or {}
-            return 0.0 if node_host and _host_region(own) == name else None
-        # Median (statistics.median): one fast outlier host must not define a
-        # region, and an even member count averages rather than picks the
-        # larger.
-        return statistics.median(links)
+        return _region_median_distance(view, name, node_host, local_if_member=True)
     return None
+
+def _serving_units(node: dict, kind: str) -> List[dict]:
+    """A unit name or class is more specific than the node's service name."""
+    units = [u for u in node.get("units") or [] if isinstance(u, dict)]
+    named = [u for u in units
+             if u.get("kind") == kind or (u.get("attributes") or {}).get("class") == kind]
+    # A facade such as polyasr can name a service none of its units names.
+    return named or (units if kind in (node.get("kinds") or []) else [])
+
+
+def _held_back(unit: dict, require: dict) -> bool:
+    return _specialist_only(SimpleNamespace(attributes=unit.get("attributes") or {}), require)
+
+
+def _matching_units(node: dict, kind: str, require: Optional[dict]) -> List[dict]:
+    units = _serving_units(node, kind)
+    if not require:
+        return units
+    return [u for u in units if not _held_back(u, require)
+            and attrs_meet(u.get("attributes") or {}, require)]
+
+
+def _room(view: dict, node: dict, kind: str,
+          require: Optional[dict] = None) -> Optional[Tuple[float, float, float, str]]:
+    """(free, evictable, need, unit kind) in bytes for loading the unit serving `kind`
+    on the node's device, or None when nothing measured says.
+
+    Uses only what the view measures: the device's free memory (`device_mem`,
+    published by the node) plus the footprints of idle residents on the SAME
+    device whose priority yields to the unit (the planner would evict them).
+    No measurement, or the unit already resident, is no opinion (None): a guess
+    must never remove a candidate.
+    """
+    free = (node.get("device_mem") or {}).get("free")
+    # A process node publishes {"vram_bytes": n}; harmony-llm publishes the byte count
+    # itself (2026-12-04: a dict-only read raised on every LLM route through a router).
+    if isinstance(free, dict):
+        free = free.get("vram_bytes")
+
+    def measured(value):
+        return type(value) in (int, float) and 0 <= value <= 2**64 - 1
+
+    if not measured(free):
+        return None
+    serving = _matching_units(node, kind, require)
+    if not serving or any(u.get("resident") for u in serving):
+        return None
+
+    # A busy tenant or one on another card can never fund this load. Keep
+    # priorities separate: each possible load can reclaim a different set.
+    device = node.get("device_id")
+    idle = []
+    for host in (view.get("hosts") or {}).values():
+        for other in (host or {}).get("nodes") or []:
+            if not device or other.get("device_id") != device:
+                continue
+            for u in other.get("units") or []:
+                if isinstance(u, dict) and u.get("resident") and not u.get("busy"):
+                    size = (u.get("footprint") or {}).get("vram_bytes")
+                    if measured(size):
+                        idle.append((u.get("priority", 100), size))
+
+    # A single eligible unit with free room is enough. An unknown sibling
+    # cannot establish an eviction or a refusal. For a proven shortfall,
+    # report the closest fit, independent of the order of announcements.
+    options = []
+    unknown = False
+    for unit in serving:
+        need = (unit.get("footprint") or {}).get("vram_bytes")
+        if not measured(need) or need == 0:
+            unknown = True
+            continue
+        priority = unit.get("priority", 100)
+        reclaim = sum(size for prio, size in idle if prio > priority)
+        room = (float(free), float(reclaim), float(need), str(unit.get("kind")))
+        key = (need > free, max(0, need - free - reclaim), need, room[3])
+        options.append((key, room))
+    if not options:
+        return None
+    _, best = min(options)
+    return None if unknown and best[2] > free else best
+
+
+def cannot_fit(view: dict, node: dict, kind: str,
+               require: Optional[dict] = None) -> Optional[str]:
+    """Describe a proven shortfall, or leave admission to the host broker."""
+    return _shortfall(_room(view, node, kind, require))
+
+
+def _shortfall(room: Optional[Tuple[float, float, float, str]]) -> Optional[str]:
+    if room is None:
+        return None
+    free, reclaim, need, unit_kind = room
+    if free + reclaim >= need:
+        return None
+    gb = 1e9
+    return (f"free {free / gb:.1f} GB + evictable {reclaim / gb:.1f} GB "
+            f"< {need / gb:.1f} GB for {unit_kind}")
 
 
 def _host_region(host: dict) -> Optional[str]:
@@ -267,21 +391,19 @@ def warm_for(node: dict, kind: str,
     units = node.get("units")
     if not isinstance(units, list) or not units:
         return None
-    classed = [u for u in units
-               if isinstance(u, dict) and (u.get("attributes") or {}).get("class")]
-    if not classed:
-        return None                      # nothing to judge on; today's behaviour
-    # `kind` is a class (`llm`) or a unit's own name (`flash_next`), the same
-    # two vocabularies `_serves` accepts; a unit asked for by name is warm when
-    # that unit is resident.
-    return any(u.get("resident")
-               and ((u.get("attributes") or {}).get("class") == kind or u.get("kind") == kind)
-               and all(_clause_meets(u.get("attributes") or {}, key, want)
-                       for key, want in (require or {}).items())
-               for u in classed)
+    flags = [u.get("resident") for u in units if isinstance(u, dict)]
+    if flags and all(f is False for f in flags):
+        # Every unit says it is NOT resident: the node holds nothing, so it is not
+        # warm for anything, classed or not. Treating this as "unknown, so warm"
+        # ranked a cold, unclassed polyasr facade (zz-joe, Canada) ahead of honest
+        # cold cn nodes for every cn dictation, 2026-12-04.
+        return False
+    if not any(isinstance(u, dict) and (u.get("attributes") or {}).get("class") for u in units):
+        return None                      # nothing to judge on
+    return any(u.get("resident") for u in _matching_units(node, kind, require))
 
 
-def _unit_evidence(node: dict, require: Optional[Dict[str, Any]],
+def _unit_evidence(node: dict, kind: str, require: Optional[Dict[str, Any]],
                    prefer: Optional[List[Dict[str, Any]]], now: float):
     """The inventory `prefer` should read for this node: the BEST unit that can
     serve the request, when the node publishes per-unit evidence.
@@ -295,19 +417,18 @@ def _unit_evidence(node: dict, require: Optional[Dict[str, Any]],
     to the node-level inventory (a node that predates per-unit evidence)."""
     inv = node.get("inventory") if isinstance(node.get("inventory"), dict) else None
     per_unit = (inv or {}).get("units")
-    if not isinstance(per_unit, dict) or not prefer:
+    # Also without a `prefer`: the finish-time rule prices a full warm unit
+    # against a cold one from these per-unit figures (queue, load, decode).
+    if not isinstance(per_unit, dict):
         return inv
     best = None
-    for u in node.get("units") or []:
-        if not isinstance(u, dict):
-            continue
-        attrs = u.get("attributes") or {}
-        if not all(_clause_meets(attrs, key, want) for key, want in (require or {}).items()):
-            continue
+    for u in _matching_units(node, kind, require):
         unit_inv = per_unit.get(u.get("kind"))
         if not isinstance(unit_inv, dict):
             continue
-        key, _ = preference_key(unit_inv, prefer, now)
+        key, _ = preference_key(unit_inv, prefer or [], now)
+        # Equal preference: the resident unit is the one the node would serve.
+        key = (key, 0 if u.get("resident") else 1)
         if best is None or key < best[0]:
             best = (key, unit_inv)
     return best[1] if best else inv
@@ -333,7 +454,7 @@ def _render_clause(key: str, want: Any) -> str:
     return f"{name}{op or '='}{want}"
 
 
-def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
+def _requirement_gap(node: dict, kind: str, require: Dict[str, Any]) -> Optional[str]:
     """The clauses that kept this node out, rendered for a reason line — or
     None when some ONE unit meets every clause.
 
@@ -344,7 +465,16 @@ def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
     first, in stated order) and falls back to naming the whole ask when the
     failure only shows across units.
     """
-    units = [u for u in (node.get("units") or []) if isinstance(u, dict)]
+    units = _serving_units(node, kind)
+    # A specialist unit (`trial`, `ocr`, ...) answers only demand that names its
+    # specialism: the planner's rule, applied here too, or the router forwards
+    # generic demand to a node that refuses it (a trial LLM, 2026-12-19).
+    held = [u for u in units if _held_back(u, require)]
+    if units and len(held) == len(units):
+        names = sorted({a for u in held for a, v in (u.get("attributes") or {}).items()
+                        if a in _SPECIALIST_ATTRS and v not in (None, False, "false", "0", "no")})
+        return f"specialist-only units ({', '.join(names)}) the need does not name"
+    units = [u for u in units if u not in held]
     misses = [{key for key, want in require.items()
                if not _clause_meets(u.get("attributes") or {}, key, want)}
               for u in units] or [set(require)]
@@ -358,12 +488,27 @@ def _requirement_gap(node: dict, require: Dict[str, Any]) -> Optional[str]:
 # Preferences that make a request a question about TIME TO AN ANSWER, the only
 # ones that can justify paying a model load to get a faster unit.
 _SPEED_METRICS = frozenset({"llm.decode_tok_s", "llm.first_token_ms"})
+# Below this measured decode rate a warm unit has collapsed: a healthy one here does 40 to
+# 130 tok/s. 2026-12-23, xc-tower-ubuntu: a 35B model partly in host RAM fell to 1.6 tok/s
+# beside agent builds and, being near with a free slot, kept its requests for 25 minutes
+# each while the same model did 67 tok/s on another host.
+SLOW_DECODE_TOK_S = 10.0
+# An answer finished sooner than this is not worth moving, however slow the unit.
+SLOW_ANSWER_S = 5.0
 
 
 def _measured(inventory: Optional[Dict[str, Any]], metric: str,
               now: float) -> Optional[float]:
     value, _ = observation(inventory, {"metric": metric, "min_samples": 1}, now)
     return value
+
+
+def _saturated(inventory: Optional[Dict[str, Any]]) -> bool:
+    """No free slot: every slot in flight, or anything waiting. Unknown is not full."""
+    q = (inventory or {}).get("queue") or {}
+    cap = q.get("max_concurrent")
+    return bool(q.get("waiting")) or (isinstance(cap, int) and cap > 0
+                                      and (q.get("in_flight") or 0) >= cap)
 
 
 def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool,
@@ -394,13 +539,67 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
             "decode_tok_s": decode}
 
 
+def slow_answer_s(inventory: Optional[Dict[str, Any]], tokens: Optional[int],
+                  now: float) -> Optional[float]:
+    """Seconds a `tokens`-long answer takes on a unit MEASURED to have collapsed
+    (under SLOW_DECODE_TOK_S), or None: healthy, never measured, or an answer so
+    short that the slowness does not show."""
+    decode = _measured(inventory, "llm.decode_tok_s", now)
+    if not decode or decode >= SLOW_DECODE_TOK_S or not tokens:
+        return None
+    seconds = tokens / decode
+    return round(seconds, 1) if seconds > SLOW_ANSWER_S else None
+
+
+def fast_but_unavailable(result: dict, now: float) -> List[str]:
+    """Targets that meet the request and were measured fast, but cannot take it at
+    this moment (no room on the card, a lease, cold). Region, requirement and
+    unreachable rows are not among them: waiting does not change those."""
+    passing = ("filtered: device cannot fit", "filtered: device busy", "filtered: not ready")
+    return [c.target_id for c in result.get("candidates") or []
+            if c.outcome == "filtered" and c.reason.startswith(passing)
+            and (_measured(c.inventory, "llm.decode_tok_s", now) or 0) >= SLOW_DECODE_TOK_S]
+
+
+def _queue_offer(target: RankedTarget) -> dict:
+    """Read the unit's urgency-adjusted queue, after accounting for local sends.
+
+    A full queue may quote zero seconds after a completion. Only observed
+    headroom establishes that a request of this urgency can start now.
+    """
+    q = (target.inventory or {}).get("queue") or {}
+    if not isinstance(q, dict):
+        return {}
+    wait = q.get("estimated_wait_s")
+    cap, used, waiting = (q.get(k) for k in ("max_concurrent", "in_flight", "waiting"))
+    if (type(wait) not in (int, float) or not 0 <= wait <= 2**53
+            or not all(type(n) is int and n >= 0 for n in (cap, used, waiting)) or not cap):
+        return {}
+    return {"estimated_wait_s": wait,
+            "slot_available": used < cap and waiting == 0 and wait == 0}
+
+
+def _prefer_admission(ordered, offers, budget, sampled, now):
+    """Move one immediately usable model first, leaving hard filters intact."""
+    if (len(ordered) < 2 or type(sampled) not in (float, int) or not 0 <= now - sampled <= 10
+            or not all(offers[t.target_id] for t in ordered)
+            or offers[ordered[0].target_id]["estimated_wait_s"] <= budget):
+        return None
+    for i, target in enumerate(ordered[1:], 1):
+        if offers[target.target_id]["slot_available"]:
+            ordered.insert(0, ordered.pop(i))
+            return target.target_id
+    return None
+
+
 def rank(view: dict, kind: str, vantage: str = "direct",
          now: Optional[float] = None, ttl_s: float = DEFAULT_TTL_S,
          prefer: Optional[List[Dict[str, Any]]] = None,
          require: Optional[Dict[str, Any]] = None,
          expected_tokens: Optional[int] = None,
          allow_regions: Optional[List[str]] = None,
-         allow_unknown_region: bool = False) -> dict:
+         allow_unknown_region: bool = False,
+         max_wait_s: Optional[float] = None) -> dict:
     """Order the fleet's nodes for one `(kind, vantage)`.
 
     `allow_regions` is the caller's region policy and is applied HERE, before
@@ -409,6 +608,10 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     empty the list, then a post-filter would find nothing). A filtered row names
     the clause. A node with no declared region is excluded unless
     `allow_unknown_region`; silence is not a match.
+
+    `max_wait_s` is the caller's explicit allowance for the queue alone.
+    It can change first placement only when a fresh, measured warm slot is
+    available and the fastest warm worker's queue would exceed that limit.
 
     `require` is the request's hard clause map (`{"class": "llm",
     "context_len>=": 131072}` — the planner's `Request.requires` language),
@@ -434,6 +637,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Fresh, serving this kind, and holding nothing yet. Used only when no warm
     # node exists: a cold node costs a load, and a load beats "no target".
     cold: List[RankedTarget] = []
+    # Nodes measured to need an eviction before loading `kind`, and to have free room for it.
+    evicting: set = set()
+    roomy: set = set()
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -446,7 +652,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 target_id=target_id, node=peer, host_id=host_id,
                 region=node.get("region"),
                 device_id=node.get("device_id"), state=node.get("state", "mia"),
-                inventory=_unit_evidence(node, require, prefer, now),
+                inventory=_unit_evidence(node, kind, require, prefer, now),
                 ready=bool(node.get("ready")), distance_ms=dist,
                 distance_band=band, load=load,
                 inputs_at=view.get("generated_at"),
@@ -477,7 +683,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             # and it gates the cold path too: a node whose declared units fail
             # the clause can never serve it, however willing a load would be.
             if require:
-                gap = _requirement_gap(node, require)
+                gap = _requirement_gap(node, kind, require)
                 if gap:
                     rows.append(RankedTarget(
                         outcome="filtered",
@@ -500,6 +706,20 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device busy ({str(node['device_busy'])[:120]})",
                     **common))
                 continue
+            room = _room(view, node, kind, require)
+            short = _shortfall(room)
+            if short:
+                # The device cannot hold the unit now, even if every lower-priority
+                # idle resident on it left: a load would be refused, so the node is
+                # not a cold fallback either. 2026-12-04: zz-tower0's card was held
+                # by a training run and every cn dictation was refused there first.
+                rows.append(RankedTarget(
+                    outcome="filtered",
+                    reason=f"filtered: device cannot fit {kind} now ({short})",
+                    **common))
+                continue
+            if room is not None:
+                (roomy if room[0] >= room[2] else evicting).add(target_id)
             if not node.get("ready"):
                 # HELD BACK, NOT DISCARDED. For a node whose model loads on
                 # demand, "no unit resident" means cold, not broken — it will
@@ -540,9 +760,23 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # "faster than something we cannot price" is not a finding. This prices
     # ONE answer: it does not count the requests that follow onto the loaded
     # unit, nor what an eviction there costs its other users.
-    speed = (expected_tokens and expected_tokens > 0
-             and any(isinstance(c, dict) and c.get("metric") in _SPEED_METRICS
-                     for c in (prefer or [])))
+    #
+    # A FULL WARM TARGET IS PRICED TOO (2026-11-25). Without a speed clause the
+    # rule above never ran, so a saturated unit kept every indifferent request
+    # in its queue while the same model sat unloaded elsewhere: node-g's 2
+    # slots held the fleet's whole llm and Jev traffic, one of them a ~60 s
+    # reasoning call, beside a node-h that loads the model in a measured 4 s.
+    # When any warm candidate has no free slot, every target is priced and
+    # ordered by finish time, waits included, so a request goes where it
+    # finishes first. Unpriced still means the old rule.
+    saturated = [t.target_id for t in eligible if _saturated(t.inventory)]
+    # A COLLAPSED WARM TARGET IS PRICED TOO (2026-12-23), free slot or not: near and
+    # idle says nothing about an answer that takes 25 minutes.
+    slow = kind == "llm" and any(slow_answer_s(t.inventory, expected_tokens, now) for t in eligible)
+    speed = bool(expected_tokens and expected_tokens > 0
+                 and (saturated or slow
+                      or any(isinstance(c, dict) and c.get("metric") in _SPEED_METRICS
+                             for c in (prefer or []))))
     finish: Dict[str, Optional[Dict[str, float]]] = {}
     if speed:
         for t in eligible:
@@ -557,8 +791,34 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                  and finish[c.target_id]["finish_s"] < best_warm]
         eligible += beats
         cold = [c for c in cold if c not in beats]
+    # SPEECH DOES NOT CROSS AN OCEAN TO SAVE A SHORT LOAD. When every warm copy is
+    # measured far, a near cold node with measured free room competes, and the distance
+    # band puts it first; the warm ones stay behind it as the fallback. 2026-12-20: a
+    # 2 s clip went to a "warm" engine 955 ms away that had just unloaded and took 45 s;
+    # the near machine it passed over served the next one cold in 1.8 s. Not for other
+    # kinds: a chat model's load is far longer than the distance it would save.
+    near_cold: set = set()
+    if (kind in _SPEECH_KINDS and eligible
+            and all(t.distance_band in _FAR_BANDS for t in eligible)):
+        near = [c for c in cold if c.distance_band in _NEAR_BANDS and c.target_id in roomy]
+        near_cold = {c.target_id for c in near}
+        eligible += near
+        cold = [c for c in cold if c not in near]
     if not eligible and cold:
         eligible = cold
+        cold = []
+    # A BACKED-UP VOICE NAMES ITS COLD COPIES TOO. When every warm copy of a TTS engine
+    # has a deep queue, the cold ones are listed BEHIND the warm ones: the choice does
+    # not change, but a caller with many lines, or one that was refused, has somewhere
+    # to go. 2026-12-23: 2,704 lines queued 8 deep on one 8 GB card while four other
+    # hosts with the same engine were filtered as "not ready". Whether a cold host has
+    # room stays its own broker's call; a proven shortfall was filtered above.
+    spill: set = set()
+    if (kind in _TTS_KINDS and eligible and cold
+            and all(isinstance((t.load or {}).get("in_flight"), (int, float))
+                    and t.load["in_flight"] >= TTS_DEEP_QUEUE for t in eligible)):
+        spill = {c.target_id for c in cold}
+        eligible += cold
         cold = []
     def _held_back(c: RankedTarget) -> str:
         est = finish.get(c.target_id)
@@ -586,7 +846,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Once a cold target is in the running, the order IS the finish time: the
     # preference key compares decode rates and would ignore the load it pays.
     # Unpriced targets sort after priced ones.
-    by_finish = bool(speed and cold_ids)
+    by_finish = bool(speed and (cold_ids or saturated or slow))
 
     def key(t: RankedTarget):
         v = lv[t.target_id]
@@ -599,8 +859,14 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         # SAME band — "roughly equally close" — and never pays an ocean to get
         # it: with it ahead of the band, every Nanjing dictation started on the
         # Vaughan tower, ~1.3 s away, over an idle engine 20 ms away.
+        # Within a band, a cold node with free room before one that must evict for it:
+        # the eviction costs its tenant a reload, and a tenant still in its serve grace
+        # refuses it (2026-12-20: a dictation went first to a card an LLM kept full).
+        # Like a preference it never pays an ocean.
         return ((0, est["finish_s"]) if est else (1, 0.0) if by_finish else (),
+                t.target_id in spill,
                 _BAND_ORDER.get(t.distance_band, 4),
+                t.target_id in cold_ids and t.target_id in evicting,
                 _load_tier(t.load),
                 pref_key,
                 0 if v is not None else 1,      # an opinion outranks silence
@@ -608,6 +874,15 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 t.target_id)
 
     eligible.sort(key=key)
+    offers = {}
+    promoted = None
+    if kind == "llm" and type(max_wait_s) in (int, float) and 0 <= max_wait_s <= 3600:
+        offers = {t.target_id: _queue_offer(t) for t in eligible if t.target_id not in cold_ids}
+        if by_finish and not cold_ids and all(finish.get(t.target_id) for t in eligible):
+            promoted = _prefer_admission(eligible, offers, max_wait_s, view.get("generated_at"), now)
+        for tid, offer in offers.items():
+            if finish.get(tid):
+                offer["estimated_service_s"] = finish[tid]["estimated_service_s"]
     out: List[RankedTarget] = []
     for i, t in enumerate(eligible):
         v = lv[t.target_id]
@@ -628,13 +903,22 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why = (f"cold, and its load pays for itself: finish≈{est['finish_s']}s "
                    f"(load {est['load_s']}s + {expected_tokens} tok at "
                    f"{est['decode_tok_s']} tok/s); {why}"
-                   if est and warm_count else f"cold, and the only {kind}; {why}")
+                   if est and warm_count else
+                   f"cold, and every warm {kind} is far; {why}" if t.target_id in near_cold
+                   else f"cold, and every warm {kind} is queued; {why}" if t.target_id in spill
+                   else f"cold, and the only {kind}; {why}")
         elif by_finish and est:
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
+        if t.target_id in cold_ids and t.target_id in evicting:
+            why += "; must evict to load"
+        if promoted == t.target_id:
+            why += f"; free slot within {max_wait_s:g}s queue budget"
         receipt = preference_receipts.get(t.target_id, [])
         if receipt:
             decisive = next((p for p in receipt if p.get("matched") or p.get("comparable")), None)
-            why = f"preference={decisive or 'no opinion'}; " + why
+            # Appended, not prefixed: a cold target's reason must keep starting
+            # with "cold" — fleet_route.choose reads that to set expect=cold.
+            why += f"; preference={decisive or 'no opinion'}"
         out.append(RankedTarget(**{**t.__dict__, "preferences": receipt,
                                    "finish_s": est["finish_s"] if est else None,
                                    "rank": i + 1,
@@ -656,7 +940,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         "prefer": prefer or [],
         "chosen": chosen,
         "reason": _summary(out, rows, kind, vantage, require),
-        "targets": [t.to_wire() for t in out],
+        "targets": [{**t.to_wire(), **offers.get(t.target_id, {})} for t in out],
         "candidates": all_rows,
     }
 

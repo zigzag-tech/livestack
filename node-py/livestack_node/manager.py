@@ -242,6 +242,10 @@ class ModelManager:
         self._last_ensured: Optional[str] = None
         self._guard = threading.Lock()
         self._log = log
+        # How many times each unit has been evicted. A caller that was admitted
+        # while a unit was resident compares this before loading it again: an
+        # eviction since then (a lease drain, the idle sweep) voids that admission.
+        self.evictions: dict[str, int] = {}
         # The Rust decision core. State (resident set, recover rate-limit) lives in
         # the planner; the host only executes the side-effects it returns.
         self._planner = _Planner([
@@ -272,6 +276,7 @@ class ModelManager:
     def _evict(self, name: str) -> None:
         self.units[name].unload()
         self._planner.commit_evicted(name)
+        self.evictions[name] = self.evictions.get(name, 0) + 1
         self._log(f"[harmony] evicted {name} (resident={self._planner.resident()})")
 
     def _reload(self, name: str) -> object:

@@ -23,14 +23,14 @@ from typing import Callable, Iterable, Mapping, Optional
 from livestack_node.requirements import attrs_meet  # noqa: F401  (re-exported: the one comparator)
 
 def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
-    """Live embed units across broker `/fleet` views: [{base, model, attrs,
+    """Live embed units across broker `/fleet` views: [{base, host, model, attrs,
     probe_ms, node}]. A node counts when it is `fresh`, serves kind `embed`,
     and reports `ready`; a unit with no attributes cannot meet any clause and
     is skipped."""
     out: "list[dict]" = []
     seen: set = set()
     for fleet in fleets:
-        for host in (fleet.get("hosts") or {}).values():
+        for host_id, host in (fleet.get("hosts") or {}).items():
             for n in host.get("nodes") or []:
                 if n.get("state") != "fresh" or "embed" not in (n.get("kinds") or []) or not n.get("ready"):
                     continue
@@ -43,9 +43,57 @@ def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
                     if not attrs.get("model") or (base, attrs["model"]) in seen:
                         continue
                     seen.add((base, attrs["model"]))
-                    out.append({"base": base, "model": attrs["model"], "attrs": dict(attrs),
-                                "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base})
+                    out.append({"base": base, "host": host_id, "model": attrs["model"], "attrs": dict(attrs),
+                                "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base,
+                                "resident": u.get("resident") is not False})
     return out
+
+
+class NetDistance:
+    """How far each embed node is from THIS router, by its own calls.
+
+    The view's `probe_ms` is the BROKER's distance. A router on another
+    continent inherits the wrong order from it: from the Tokyo hub (2026-12-21)
+    zz-whitby had probe_ms 16.5 and a 185 ms connect, xc-mac-studio 556 and
+    37 ms. A query embed is ~0.3 s end to end, so that is half its time. Each
+    call records its network time (round trip less the node's `x-compute-ms`)
+    as an EWMA, and a node with no sample younger than `ttl` is measured by a
+    `/health` ping off the request path, so a new or recovered node gets
+    measured instead of ranked by a guess. Bounded: one entry per node
+    measured within `ttl`."""
+
+    def __init__(self, alpha: float = 0.3, ttl: float = 120.0, clock: Callable[[], float] = time.monotonic):
+        self.alpha, self.ttl, self.clock = alpha, ttl, clock
+        self.samples: "dict[str, tuple[float, float]]" = {}   # base -> (ewma_ms, at)
+
+    def record(self, base: str, round_trip_ms: float, compute_ms) -> None:
+        try:
+            compute = float(compute_ms) if compute_ms is not None else 0.0
+        except (TypeError, ValueError):
+            compute = 0.0
+        sample = max(0.0, round_trip_ms - compute)
+        prev = self.samples.get(base)
+        ewma = sample if prev is None else prev[0] + self.alpha * (sample - prev[0])
+        self.samples[base] = (ewma, self.clock())
+
+    def order(self, nodes: "list[dict]") -> "list[dict]":
+        """Resident before cold, measured (nearest first) before unmeasured
+        (broker order). Measuring a cold node costs a load (12 s seen), and
+        exploring with a real request cost that request 1.5-6 s on 2026-12-21,
+        so unmeasured nodes are measured by `unmeasured()` pings instead and
+        serve only when no measured one answers."""
+        now = self.clock()
+        for base in [b for b, (_, at) in self.samples.items() if now - at > self.ttl]:
+            del self.samples[base]
+        out = []
+        for group in ([n for n in nodes if n.get("resident", True)], [n for n in nodes if not n.get("resident", True)]):
+            out += sorted((n for n in group if n["base"] in self.samples), key=lambda n: self.samples[n["base"]][0])
+            out += [n for n in group if n["base"] not in self.samples]
+        return out
+
+    def unmeasured(self, nodes: "list[dict]") -> "list[str]":
+        """Resident nodes with no live sample: what the caller should ping."""
+        return [n["base"] for n in nodes if n.get("resident", True) and n["base"] not in self.samples]
 
 
 class AmbiguousEmbedder(Exception):
@@ -59,8 +107,9 @@ class AmbiguousEmbedder(Exception):
 
 
 def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
-    """Every node whose unit meets `requires`, nearest first (lowest broker
-    probe; a node that never reported one sorts last, not first).
+    """Every node whose unit meets `requires`, those holding it first (a cold one
+    must load it, and may evict another model to), then nearest first (lowest
+    broker probe; a node that never reported one sorts last, not first).
 
     An embedding space is a data contract: when the satisfying nodes serve
     different models, choosing among them by distance would hand one caller a
@@ -71,7 +120,8 @@ def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
     models = {n["model"] for n in ok}
     if len(models) > 1:
         raise AmbiguousEmbedder(models)
-    return sorted(ok, key=lambda n: (n.get("probe_ms") is None, n.get("probe_ms") or 0.0))
+    return sorted(ok, key=lambda n: (not n.get("resident", True), n.get("probe_ms") is None,
+                                     n.get("probe_ms") or 0.0))
 
 
 def pick(requires: Mapping, nodes: Iterable[Mapping]) -> Optional[dict]:

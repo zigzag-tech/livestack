@@ -546,6 +546,7 @@ class MeshPeer(RestPeer):
     # -- lifecycle -------------------------------------------------------------
 
     def close(self) -> None:
-        """Stop the dial loop. The broker never calls this (RestPeer has no
-        close either and peers live for the process); tests and embedders do."""
+        """Stop the dial loop and release its thread and fds. The broker calls
+        this when it drops the peer (prune, a yielded slot, a refused announce;
+        `HostBroker._close_peer`); RestPeer holds nothing and has no close."""
         self._loop.close()

@@ -1,7 +1,10 @@
 import hashlib
 
-import numpy as np
 import pytest
+
+# Perception/decision extras, not core deps: skip where they are not installed.
+np = pytest.importorskip("numpy")
+pytest.importorskip("cv2")
 
 from livestack_node.perception.contract import PerceptionContractError
 from livestack_node.perception.sam21 import Sam21Adapter
