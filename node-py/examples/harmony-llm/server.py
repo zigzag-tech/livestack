@@ -335,6 +335,9 @@ def _inventory_for(name: str) -> dict:
                 else f"declared:{spec['model']}")
     inventory = _unit_inventory(_attributes_for(spec), fitted, revision=revision)
     inventory["queue"] = _QUEUES.status(name, _max_concurrent(name))
+    duration = _SERVICE_HISTORY.classifier_observation(name, revision)
+    if duration is not None:
+        inventory.setdefault("llm", {})["classifier_service_s"] = duration
     return inventory
 
 
@@ -2063,12 +2066,19 @@ async def classifier(request: Request):
         except AuthError as e:
             raise HTTPException(status_code=e.status, detail=e.detail)
 
+    # Each question is a call inside this placement. Losing the route header
+    # here allowed the inner chat to place the same request a second time.
+    request_id = (request.headers.get("x-request-id") or "").strip() or _new_request_id()
+    route = request.headers.get(_ROUTED_HEADER)
     waited_ms = 0.0
     hosts: "set[str | None]" = set()
 
     async def invoke_chat(body: dict) -> dict:
         nonlocal waited_ms
-        headers = {"content-type": "application/json", "x-harmony-origin": "classifier"}
+        headers = {"content-type": "application/json", "x-harmony-origin": "classifier",
+                   "x-request-id": request_id}
+        if route:
+            headers[_ROUTED_HEADER] = route
         if owner:
             headers["x-harmony-owner"] = owner
         if authorization:
@@ -2114,6 +2124,27 @@ async def classifier(request: Request):
         if hosts and None not in hosts:      # every question's host, or no claim at all
             told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
         return JSONResponse(answer, headers=told)
+    except HTTPException as exc:
+        # Only the original router handles a stale warm offer. A completed
+        # question makes the batch ineligible for a new placement.
+        routed = _parse_routed(route)
+        if exc.status_code == 409 and not hosts and routed:
+            try:
+                conflict = json.loads(exc.detail) if isinstance(exc.detail, str) else None
+            except (ValueError, RecursionError):
+                conflict = None
+            if (isinstance(conflict, dict) and conflict.get("error") == "route_contract"
+                    and conflict.get("router_version") == routed.version
+                    and conflict.get("supported") == _SUPPORTED_CONTRACT):
+                return JSONResponse(status_code=409, content={
+                    "error": "route_contract", "router_version": routed.version,
+                    "supported": _SUPPORTED_CONTRACT})
+            if (isinstance(conflict, dict) and conflict.get("error") == "route_stale"
+                    and routed.expect == "warm" and conflict.get("request_id") == request_id
+                    and conflict.get("reason") in ("unsatisfied", "not_resident", "stepping_aside")):
+                return JSONResponse(status_code=409, content={
+                    "error": "route_stale", "reason": conflict["reason"], "request_id": request_id})
+        raise
     except SimpleJevError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
