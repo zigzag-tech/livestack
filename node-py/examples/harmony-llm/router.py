@@ -854,6 +854,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
     regions, source = _regions(request, body)
     view = _request_view(kind, body, path)
     tokens = _expected_tokens(body, path)
+    single = (path == "classifier" and isinstance(body, dict) and
+              isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
     queue_limit = _explicit_wait(kind, body)
 
     def choose(exclude=()):
@@ -861,7 +863,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
             return _choose_dictation(view, exclude, prefer, expected_tokens=tokens, regions=regions,
                                      max_wait_s=queue_limit)
         return fr.choose(view, requirement, prefer, SELF_BASE, kind=kind, expected_tokens=tokens,
-                         regions=regions, exclude=exclude, max_wait_s=queue_limit)
+                         regions=regions, exclude=exclude, max_wait_s=queue_limit,
+                         single_classifier=single)
 
     target, rec = choose()
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
@@ -884,7 +887,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict):
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     timeout_s = budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300"))
     timeout = httpx.Timeout(timeout_s)
-    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s)
+    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single)
     try:
         send = fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,

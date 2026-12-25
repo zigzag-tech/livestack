@@ -431,8 +431,11 @@ class _Sleepy(BaseHTTPRequestHandler):
         if _Sleepy.first_gate is not None and len(_Sleepy.seen) == 1:
             assert _Sleepy.first_gate.wait(6), "the test did not release request one"
         time.sleep(_Sleepy.delay)            # an engine at work
-        out = json.dumps({"model": body.get("model"),
-                          "choices": [{"message": {"content": "4"}}],
+        choice = {"message": {"content": "4"}}
+        if body.get("logprobs"):
+            choice["logprobs"] = {"content": [{"top_logprobs": [
+                {"token": "A", "logprob": -0.1}, {"token": "B", "logprob": -2.1}]}]}
+        out = json.dumps({"model": body.get("model"), "choices": [choice],
                           "usage": {"prompt_tokens": 3, "completion_tokens": 1}}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -613,6 +616,9 @@ def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, u
         assert price["source"] == "classifier_duration" and price["samples"] == 12
         assert price["decode_s"] == 0.001 and 0.015 <= price["seconds"] <= 5
         assert offer(headers)["request_service_s"] == price["seconds"]
+        evidence = srv._fleet_inventory()["units"][name]["llm"]["classifier_service_s"]
+        assert evidence["value"] == price["seconds"] and evidence["sample_count"] == price["samples"]
+        assert evidence["cohort"] == "single_classifier" and evidence["ttl_s"] <= 900
         assert offer({})["service_price"]["samples"] == 0
         assert offer({})["request_service_s"] == 0.001
         result = client.post("/v1/chat/completions", json=body, headers=headers)
@@ -869,6 +875,64 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
         r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
         assert r.headers.get("x-harmony-served-by") == told
     assert all(row["harmony_urgency"] == "background" for row in sent[-2:])
+
+
+@pytest.mark.parametrize("resident_questions,contract,has_id", [
+    (0, "warm;v=1", True), (1, "warm;v=1", True), (2, "warm;v=1", True),
+    (2, "warm;v=1", False), (0, "warm;v=9876", True)])
+def test_routed_classifier_binds_each_real_chat_to_the_initial_placement(
+        srv, upstream, monkeypatch, resident_questions, contract, has_id):
+    """A disappearing worker cannot launch a new placement inside Simple Jev."""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class Loopback:
+        async def post(self, url, **kwargs):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app)) as client:
+                return await client.post(url, **kwargs)
+
+    async def local_chat():
+        return Loopback()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a warm contract cannot start a new placement")
+
+    monkeypatch.setattr(srv, "_shared_client", local_chat)
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(_Sleepy, "delay", 0.01)
+    monkeypatch.setattr(type(srv.manager), "resident",
+                        property(lambda self: {"llm_serial"} if len(_Sleepy.seen) < resident_questions else set()))
+    monkeypatch.setattr(srv, "admit", forbidden)
+    monkeypatch.setattr(srv, "_fleet_choose", forbidden)
+    reqid = f"classification-{resident_questions}-{contract}"
+    question = {"type": "choice", "instructions": "Choose", "criteria": {"a": "inspect", "b": "measure"}}
+    with TestClient(srv.app) as client:
+        result = client.post("/v1/classifier", headers={
+            **({"x-request-id": reqid} if has_id else {}), "x-harmony-routed": "entry;expect=" + contract}, json={
+            "model": "local", "state": {"message": "Check the timing."},
+            "questions": {"first": question, "second": question},
+            "harmony_urgency": "interactive", "harmony_max_wait_s": 1,
+        })
+    assert len(_Sleepy.seen) == resident_questions
+    if contract.endswith("9876"):
+        assert result.status_code == 409 and result.json()["error"] == "route_contract"
+        assert result.json()["router_version"] == 9876
+    elif resident_questions == 0:
+        assert result.status_code == 409 and result.json()["error"] == "route_stale"
+        assert result.json()["reason"] == "not_resident"
+    elif resident_questions == 1:
+        assert result.status_code == 409 and "error" not in result.json()
+    else:
+        assert result.status_code == 200, result.text
+        assert set(result.json()["answers"]) == {"first", "second"}
+    srv.DEMAND.flush()
+    records = [json.loads(line) for line in Path(srv.DEMAND.path).read_text().splitlines()]
+    if not has_id:
+        reqid = records[-1]["request_id"]
+        assert reqid
+    rows = [row for row in records if row.get("request_id") == reqid]
+    assert [row["http_status"] for row in rows] == [200] * resident_questions + ([409] if resident_questions < 2 else [])
+    assert all(row["routed_by"] == "entry" and row["route"] == "classifier" for row in rows)
 
 
 def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monkeypatch):
