@@ -728,5 +728,21 @@ def route_row(ctx: dict, router_id: str, outcome: str, status: int,
             "cause": (str(cause)[:200] if cause else None), "cause_code": cause_code(cause)}
 
 
+def warm_elsewhere(view: "dict | None", self_base: str) -> "frozenset[str]":
+    """Unit kinds another HOST holds resident on a ready node. Not another node of this
+    host: whatever wants this machine's cards may want that one too. Nor a copy under a drain:
+    two hosts each making room would count on each other and leave no copy."""
+    out: set = set()
+    for host in ((view or {}).get("hosts") or {}).values():
+        nodes = [n for n in (host or {}).get("nodes") or [] if isinstance(n, dict)]
+        if any(_same(str(n.get("peer") or "").removesuffix("/livestack"), self_base) for n in nodes):
+            continue
+        out.update(u["kind"] for n in nodes if n.get("ready") is True
+                   for u in n.get("units") or []
+                   if isinstance(u, dict) and u.get("kind") and u.get("resident") is True
+                   and u.get("fenced") is not True)
+    return frozenset(out)
+
+
 def _same(a: str, b: str) -> bool:
     return a.rstrip("/") == b.rstrip("/")

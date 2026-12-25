@@ -25,7 +25,7 @@ import time
 from typing import Callable, Optional, Tuple
 
 from .planner import (Defer, Device, Evict, Grant, Load, Placement, PlannerPolicy, Plan,
-                      Request, Residency, Unit, WorldState)
+                      Request, Residency, Unit, WorldState, Yield)
 
 
 def _plain(v):
@@ -92,10 +92,11 @@ def world_from_json(payload: dict) -> Tuple[WorldState, Optional[PlannerPolicy]]
 
 def plan_signature(p: Plan) -> list:
     """What the ledger records per action, comparable across a replay: the
-    decision, the unit, the device and (for Grant/Defer) the request."""
+    decision, the unit, the device and (for Grant/Defer/Yield) the request."""
     out = []
     for a in p.actions:
-        name = {Evict: "evict", Load: "load", Grant: "grant", Defer: "defer"}[type(a)]
+        name = {Evict: "evict", Load: "load", Grant: "grant", Defer: "defer",
+                Yield: "yield"}[type(a)]
         out.append((name, getattr(a, "kind", None), getattr(a, "device_id", None),
                     getattr(a, "request_id", None)))
     return sorted(out, key=lambda t: tuple(str(x) for x in t))

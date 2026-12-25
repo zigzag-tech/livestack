@@ -12,7 +12,11 @@ A drain fences new admissions for a SCOPE, lets the ones in progress finish, and
 
 A unit or node drain SURVIVES a broker restart, still fencing: the node it guards may be
 mid-restart when the broker restarts too. It ends when its requester closes it (`done` or
-`cancelled`) or at its deadline (`timeout`; a drain never acts by itself). Records are one
+`cancelled`) or at its deadline (`timeout`; a drain never acts by itself).
+
+A unit drain can also belong to an admission waiting on this broker (`Yields`; the record
+names it as ``waiter``). It lives exactly as long as that request does: a broker restart
+drops the request, and so closes its drains. Records are one
 JSON file, rewritten atomically; the last ``KEEP`` closed drains are kept for reading.
 """
 from __future__ import annotations
@@ -140,6 +144,11 @@ class DrainStore:
                     r["state"] = "done" if r["state"] in ("drained",) + ACTING else "interrupted"
                     r["ended"] = self.clock()
                     closed.append(dict(r))
+                elif r["state"] in OPEN and r.get("waiter"):
+                    r["state"] = "interrupted"
+                    r["why"] = "the broker restarted and the waiting request is gone"
+                    r["ended"] = self.clock()
+                    closed.append(dict(r))
                 elif r["state"] in ACTING:
                     # A node action this broker was carrying out when it went down: its
                     # outcome is unknown, so the fence is lifted and that is said.
@@ -193,6 +202,58 @@ class DrainStore:
             with self._lock:
                 r["refused_owners"].append(owner)
                 self._save()
+
+
+# A yielding unit's fence outlives a broker that dies holding it by at most this long.
+YIELD_LEASE_S = 30.0
+# How long one waiting request may keep a unit from new work. A call that runs longer is
+# left to finish, and the request goes back to waiting for an idle moment.
+YIELD_MAX_S = 300.0
+
+
+class Yields:
+    """The unit drains one waiting admission holds (planner `Yield`).
+
+    `sync` follows every planning pass and is given what that pass asked for: a drain is
+    renewed only while the planner still wants it, and otherwise lapses with its lease.
+    `close` ends them with the wait, however it ends. A unit someone else has drained is
+    left to them, and a drain an operator closed is not reopened."""
+
+    def __init__(self, store: DrainStore, request_id: str, owner: Optional[str]):
+        self.store, self.request_id, self.owner = store, request_id, owner
+        self.held: Dict[str, str] = {}      # kind -> drain id
+        self.first: Dict[str, float] = {}   # kind -> when it was first asked
+
+    def sync(self, asked: Dict[str, str]) -> None:
+        now = self.store.clock()
+        for kind, drain_id in self.held.items():
+            r = self.store.records.get(drain_id)
+            if r is None or r["state"] not in OPEN:
+                continue
+            if now - self.first[kind] >= YIELD_MAX_S or (kind not in asked and now >= r["deadline"]):
+                self._end(drain_id, "timeout")
+            elif kind in asked and r["deadline"] - now < YIELD_LEASE_S / 2:
+                self.store.update(drain_id, deadline=now + YIELD_LEASE_S)
+        for kind, reason in asked.items():
+            r = self.store.records.get(self.held.get(kind, ""))
+            if ((r is not None and r["state"] != "timeout") or self.store.fence_for(kind) is not None
+                    or now - self.first.setdefault(kind, now) >= YIELD_MAX_S):
+                continue
+            rec = self.store.start("unit", kind, [kind], reason, YIELD_LEASE_S, self.owner,
+                                   waiter=self.request_id)
+            self.held[kind] = rec["drain_id"]
+            print(f"[harmony] drain {rec['drain_id']} unit {kind}: yields to {reason} "
+                  f"({self.request_id})", flush=True)
+
+    def close(self, outcome: str) -> None:
+        for drain_id in self.held.values():
+            r = self.store.records.get(drain_id)
+            if r is not None and r["state"] in OPEN:
+                self._end(drain_id, outcome)
+
+    def _end(self, drain_id: str, state: str) -> None:
+        self.store.update(drain_id, state=state)
+        print(f"[harmony] drain {drain_id} {state} ({self.request_id})", flush=True)
 
 
 def notify(event: str, drain: dict, owners: Iterable[str]) -> None:

@@ -85,6 +85,28 @@ def test_every_plan_row_points_at_a_snapshot_that_replays(tmp_path):
     assert out["plans"] == 1 and out["matched"] == 1 and out["mismatched"] == 0
 
 
+def test_a_yield_is_recorded_for_its_request_and_replays(tmp_path):
+    from livestack_node.planner import Request
+    led = JsonlLedger(str(tmp_path / "host.jsonl"))
+    store = SnapshotStore(str(tmp_path / "snaps"))
+
+    class Busy(Peer):
+        def placements(self):
+            return [Placement("llm", self.device_id, loaded_at=0, busy=True, can_yield=True)]
+
+    br = HostBroker([Device("h/gpu0", "h", capacity={"vram_bytes": 24})],
+                    [Busy(Unit("llm", {"vram_bytes": 21}, priority=110)),
+                     Peer(Unit("image", {"vram_bytes": 20}, priority=30))],
+                    clock=lambda: 1000.0, ledger=led, snapshot_store=store)
+    br.plan_and_apply([Request("r1", "image", created_at=500.0, wait_budget_s=900.0)])
+    rows = list(led.read())
+    asked, = [r for r in rows if r["decision"] == "yield"]
+    assert validate(asked) == [] and asked["kind"] == "llm"
+    assert asked["request"]["request_id"] == "r1"
+    out = replay(rows, store)
+    assert out["matched"] == 1 and out["mismatched"] == 0, out
+
+
 def test_a_row_without_a_snapshot_is_counted_not_matched(tmp_path):
     out = replay([{"decision": "load", "kind": "x", "ts": 1.0}], SnapshotStore(str(tmp_path)))
     assert out["rows_without_snapshot"] == 1 and out["matched"] == 0

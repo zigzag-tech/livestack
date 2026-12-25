@@ -504,6 +504,18 @@ request it is for:
   flash_next answered a critic call every 20 s, so its grace never ended and a FLUX
   painting waited behind it for 13 minutes.
 
+- **A unit that is never idle is asked to step aside** (planner `Yield`, openspec
+  `yield-busy-unit-to-waiting-request`). Once its protection has run out and only its room
+  would do, the broker holds a unit drain for the waiting request: new calls go to the copy
+  another host holds warm, admitted ones finish, and the idle unit is evicted. Only a unit
+  that is less important by *declared* priority is asked (waiting never entitles an image
+  job to stop dictation), and only when its node reports `can_yield`. The drain names the
+  request as `waiter`, closes with it, lapses in 30 s once the planner stops asking, and
+  lasts five minutes at most. A copy under a drain is `fenced` in the fleet view, and does not
+  count as another host's warm copy. Whole-device claims keep their own rules. xc-tower-ubuntu 2026-12-24: FLUX waited 25 min for an idle instant of
+  `qwen4_35b` while two evictions lost the race to a new call. A lost race (the node's 409)
+  is now a wait, not a planning fault, and no longer shows as `eviction_not_released`.
+
 Two live fixes from the same run: a load the broker is still committing or sending is not
 dropped as "ended" because its node, not yet asked, reports it not loading (10:31:14, the
 card went back to flash_next mid-commit); and a split's room after evicting an exclusive

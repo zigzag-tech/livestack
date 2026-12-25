@@ -29,7 +29,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .planner import (
     DEFAULT_DEVICE_RESERVE_BYTES, Device, Placement, Request, Unit, WorldState, PlannerPolicy, plan, Residency,
-    Load, Evict, Grant, Defer, Plan, MEASURED_SOURCES,
+    Load, Evict, Grant, Defer, Yield, Plan, MEASURED_SOURCES,
 )
 from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_interval
 from .fleet_probes import FailedProbe, observations, observe_capabilities, observed_capability
@@ -2464,6 +2464,7 @@ class HostBroker:
                         # A split worker sizes itself to its grant on each card: that
                         # is what it reserves until it is resident.
                         self.reservations.reserve(ld.kind, did, ld.budgets[did])
+        sent = []
         try:
             for ev, peer in evicts:
                 if peer is None:
@@ -2472,7 +2473,13 @@ class HostBroker:
                 # A raise still aborts the plan (the loads after it were planned
                 # into the room this evict was to free); if the unit is in fact
                 # still resident, the node's next report says so.
-                peer.evict(ev.kind)
+                try:
+                    peer.evict(ev.kind)
+                except Exception as e:
+                    if not (isinstance(e, transport.HTTPError) and e.code == 409):
+                        raise
+                    return self._evict_refused(p, evicts, loads, sent, ev)
+                sent.append(ev)
                 self._telemetry.increment(ev.kind, "evicted")
         except BaseException:
             # The loads it aborts were never sent: they must not hold their cards.
@@ -2504,6 +2511,32 @@ class HostBroker:
                     self._granted_at[(grant.kind, did)] = now
         self._record_request_grants(p, requested_ids)
         return p
+
+    def _evict_refused(self, p, evicts, loads, sent, refused):
+        """The node kept ``refused``: a request reached the unit after the snapshot. That
+        is an answer, not a fault. Nothing after it happened, so the ledger must not wait
+        for its memory (it was reported `eviction_not_released` 120 s later), the loads
+        planned into that room are dropped, and their requests wait and are planned again."""
+        self._log(f"[hostbroker] evict {refused.kind}@{refused.device_id} refused: "
+                  "it took new work first")
+        for ev, _peer in evicts:
+            if ev not in sent:
+                for did in ev.devices or (ev.device_id,):
+                    self.reservations.unrelease(ev.kind, did)
+        for ld, peer in loads:
+            if peer is not None:
+                for did in ld.devices or (ld.device_id,):
+                    self._in_flight.pop((ld.kind, did), None)
+                    self._span_of.pop((ld.kind, did), None)
+                    self.reservations.unreserve(ld.kind, did)
+        dropped = {ld.kind for ld, _peer in loads}
+        return Plan(tuple(
+            Defer(request_id=a.request_id,
+                  reason=f"{refused.kind} took new work before it could be evicted; "
+                         "the request may ask again")
+            if isinstance(a, Grant) and a.kind in dropped else a
+            for a in p.actions
+            if not isinstance(a, Load) and not (isinstance(a, Evict) and a not in sent)))
 
     def _dispatch_loads(self, loads, world, refused: Dict[str, str]) -> None:
         """Commit and send each load (see `plan_and_apply`); a refused one is named in
@@ -2785,6 +2818,8 @@ class HostBroker:
                  "footprint": dict(u.footprint),
                  "resident": kind in resident,
                  "busy": bool(resident.get(kind)),
+                 # Resident, but under a drain: it takes no new work (drains.serving_fence).
+                 **({"fenced": True} if kind in (rep.get("fenced") or ()) else {}),
                  # WHAT THIS UNIT IS, carried through from the node's own
                  # `/residence`. Without it the view says a node hosts `llm`
                  # and cannot say that the only thing resident on it is an
@@ -3115,7 +3150,7 @@ class HostBroker:
             device_id = getattr(a, "device_id", None)
             kind = getattr(a, "kind", None)
             decision = {"Evict": "evict", "Load": "load",
-                        "Grant": "grant", "Defer": "defer"}[type(a).__name__]
+                        "Grant": "grant", "Defer": "defer", "Yield": "yield"}[type(a).__name__]
             # What the reader needs beside the reason to audit a PLACEMENT
             # (harmony-engine-units design §6): the host-pool arithmetic behind
             # a `ram_bytes` unit, the whole-device claim and the tenants evicted
@@ -3200,7 +3235,7 @@ class HostBroker:
                        + (f"; measured free {free}" if free else ""),
                 outcome=placement or None,
                 # Each action kind names what it knows under its OWN name.
-                # Grant/Defer are answerable to a request: `request_id`.
+                # Grant/Defer/Yield are answerable to a request: `request_id`.
                 # Load/Evict are consequences of one: `caused_by`, the owner
                 # whose request made the room or brought the unit back
                 # ("pressure" for a rule-0 shed). RENAMED 2026-09-20: Grant
@@ -3217,7 +3252,7 @@ class HostBroker:
                 } if isinstance(a, Grant) else {
                     "request_id": a.request_id,
                     **waits.get(a.request_id, {}),
-                } if isinstance(a, Defer) else {
+                } if isinstance(a, (Defer, Yield)) else {
                     "caused_by": getattr(a, "caused_by", None),
                     **({"transport_degradation": transport_degradation}
                        if transport_degradation else {}),
@@ -3392,6 +3427,9 @@ class RestPeer:
                 if not u.get("resident") and u.get("host_held_bytes")}
         if held:
             out["loading_host_bytes"] = held      # `_host_pools` charges only the rest
+        fenced = [u["kind"] for u in s.get("units") or [] if u.get("fenced") is True]
+        if fenced:
+            out["fenced"] = fenced
         return out
 
     def reclaim(self):
@@ -3548,10 +3586,12 @@ class RestPeer:
                 # A split copy: one row per card, each charged its own share.
                 for did in devices:
                     out.append(Placement(u["kind"], did, busy=busy, span=devices,
+                                         can_yield=u.get("can_yield") is True,
                                          share=dict((u.get("shares") or {}).get(did) or {}),
                                          queued=queued))
             else:
                 out.append(Placement(u["kind"], snap["device_id"], busy=busy,
+                                     can_yield=u.get("can_yield") is True,
                                      queued=queued))
         return out
 

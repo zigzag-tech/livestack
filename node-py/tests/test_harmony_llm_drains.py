@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 from livestack_node import drains
-from test_harmony_llm_regional_routing import _Target, node, srv  # noqa: F401
+import fleet_route
+from test_harmony_llm_regional_routing import _Target, _client, _node, _view, node, srv  # noqa: F401
 from test_harmony_reader_disconnect import _listener, _until
 from unit_queue import Queues
 
@@ -120,3 +121,52 @@ def test_bad_snapshot_defers_without_calling_the_engine(bad, srv, node, tmp_path
         path.write_text(json.dumps([]))
         assert drains.serving_fence(srv.SELF_BASE + "/livestack", "llm_title") is None
     asyncio.run(exercise())
+
+
+def test_only_a_ready_copy_on_another_host_counts_as_warm_elsewhere():
+    here, there = _node("this", "na", True), _node("other", "cn", True)
+    also_here = _node("this", "na", True, peer_port=8198)
+    seen = lambda *nodes: fleet_route.warm_elsewhere(_view(*nodes), "http://this:8188")
+    assert seen(here, there) == {"llm_a"}
+    assert seen(here, also_here) == set()
+    assert seen(here, {**there, "ready": False}) == set()
+    assert seen(here, _node("other", "cn", False)) == set()
+    there["units"][0]["fenced"] = True              # it is making room too
+    assert seen(here, there) == set()
+    assert fleet_route.warm_elsewhere(None, "http://this:8188") == set()
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_a_unit_stepping_aside_hands_its_callers_to_the_warm_copy(routed, srv, node, tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    name = "llm_title"
+    reply = {"choices": [{"message": {"content": "from the other host"}}]}
+    here, other = _Target([]), _Target([("200", reply)])
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {name}))
+    monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+    monkeypatch.setattr(srv, "_base_of", lambda unit: here.base)
+    unit = {"kind": name, "resident": True, "attributes": {"class": "llm", "params_b": 27}}
+    row = lambda peer: {"peer": peer + "/livestack", "state": "fresh", "ready": True,
+                        "kinds": ["llm"], "region": "na", "detail": "resident", "units": [unit]}
+    monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
+    monkeypatch.setattr(srv, "_fleet_view", lambda url: {"generated_at": time.time(), "hosts": {
+        "here": {"nodes": [row(srv.SELF_BASE)]}, "other": {"nodes": [row(other.base)]}}})
+    monkeypatch.setattr(srv.DEMAND, "status", dict, raising=False)
+    assert srv._UNITS[name].extra_report()["can_yield"] is False
+    monkeypatch.setattr(srv, "_WARM_ELSEWHERE",
+                        fleet_route.warm_elsewhere(srv._fleet_view(""), srv.SELF_BASE))
+    assert srv._UNITS[name].extra_report()["can_yield"] is True
+
+    drains.Yields(drains.DrainStore(), "flux-1", None).sync({name: "flux"})
+    assert srv._UNITS[name].extra_report()["fenced"] is True
+    with _client(srv) as c:
+        r = c.post("/v1/chat/completions",
+                   headers={"x-harmony-routed": "lappy;expect=warm;v=1"} if routed else {},
+                   json={"model": "require:class=llm", "messages": [{"role": "user", "content": "x"}]})
+    if routed:          # the router that sent it picks the copy that is staying
+        assert r.status_code == 409
+        assert (r.json()["error"], r.json()["reason"]) == ("route_stale", "stepping_aside")
+    else:
+        assert r.status_code == 200 and r.json() == reply
+    assert len(other.got) == (0 if routed else 1)
+    assert not here.got and node["ensure"] == node["admit"] == 0

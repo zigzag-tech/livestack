@@ -56,6 +56,7 @@
         "load",
         "grant",
         "defer",
+        "yield",
         "failover",
         "observe",
         "claim",

@@ -70,7 +70,7 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
                          CallerGone as _CallerGone, while_connected as _while_connected,
                          discard_response as _discard_response, discard_routed as _discard_routed,
-                         fleet_view as _fleet_view, mark_cold as _mark_cold,
+                         fleet_view as _fleet_view, mark_cold as _mark_cold, warm_elsewhere as _warm_elsewhere_in,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
                          send_routed as _send_routed, served_by as _served_by, view_age_s as _view_age_s,
@@ -982,10 +982,32 @@ def _host_held(name: str) -> int:
     return worker_host_memory(p.pid)["resident"] if p is not None and p.poll() is None else 0
 
 
+# Units another host holds warm, by the fleet view, read off the request path: the residence
+# report must not wait for the fleet broker, which itself reads residence reports.
+_WARM_ELSEWHERE: "frozenset[str]" = frozenset()
+WARM_ELSEWHERE_EVERY_S = 10.0
+
+
+def _watch_warm_elsewhere():
+    global _WARM_ELSEWHERE
+    while True:
+        try:
+            _WARM_ELSEWHERE = _warm_elsewhere_in(_fleet_view(FLEET_URL), SELF_BASE)
+        except Exception as e:
+            _WARM_ELSEWHERE = frozenset()       # unknown is not "yes"
+            print(f"[harmony-llm] fleet view unreadable: {type(e).__name__}: {e}", flush=True)
+        time.sleep(WARM_ELSEWHERE_EVERY_S)
+
+
 for _name, _u in _UNITS.items():
     _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
                                         "host_held_bytes": _host_held(n),
                                         "served_count": _SERVED.get(n, 0),
+                                        # A waiting admission may ask it to step aside
+                                        # (planner `Yield`): its callers have a warm copy.
+                                        "can_yield": n in _WARM_ELSEWHERE,
+                                        # So that another host does not count on this copy.
+                                        "fenced": _fenced(n),
                                         "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
                                         # what is in flight and what is waiting,
@@ -1203,6 +1225,20 @@ async def _discard_slot(slot):
     slot.release()
 
 
+def _fenced(name: str) -> bool:
+    try:
+        return _drains.serving_fence(SELF_BASE + "/livestack", name) is not None
+    except _drains.DrainSnapshotError:
+        return True         # `_check_drain` refuses its callers until the ledger is readable
+
+
+def _stepping_aside(name: str) -> bool:
+    """Fenced by a drain while another host holds it warm: its callers belong there, so
+    this node does not offer it. With no warm copy elsewhere a fenced unit is still
+    offered, and `_check_drain` tells the caller when to ask again."""
+    return name in _WARM_ELSEWHERE and _fenced(name)
+
+
 def _check_drain(ctx, name):
     try:
         fence = _drains.serving_fence(SELF_BASE + "/livestack", name)
@@ -1319,7 +1355,8 @@ def _view_with_self(view):
     by distance to an 18 s load on the tower over a 4 s one on node-h."""
     if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
         return view
-    resident = {n for n in getattr(manager, "resident", ()) if n in SPECS and _vllm_up(name=n)}
+    resident = {n for n in getattr(manager, "resident", ()) if n in SPECS and _vllm_up(name=n)
+                and not _stepping_aside(n)}
     hosts = {}
     for hid, host in view["hosts"].items():
         nodes = []
@@ -1551,6 +1588,8 @@ FLEET_URL = (os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
 # How the fleet names THIS node: the announced address (LIVESTACK_NODE_HOST).
 SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip()}"
              f":{NODE_PORT}")
+if FLEET_URL:
+    threading.Thread(target=_watch_warm_elsewhere, name="warm-elsewhere", daemon=True).start()
 # A single-unit node on a single-card box has nothing to arbitrate; going
 # through admission there would only add a round trip. Set this when a node
 # shares its card with other tenants that Harmony may need to shed for it.
@@ -2338,7 +2377,8 @@ def _local_resident(requirement, prefer, unit, regions) -> list:
         return []
     cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
              if requirement is not None else [unit])
-    return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
+    return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)
+            and not _stepping_aside(n)]
 
 
 def _local_ready(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
@@ -2696,7 +2736,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             stale = "unsatisfied"
         elif not up:
             stale = "not_resident"
+        elif all(_stepping_aside(n) for n in up):
+            stale = "stepping_aside"        # the router asks the copy that is staying
         else:
+            up = [n for n in up if not _stepping_aside(n)]
             # A resident offer owns a bounded queue. Saturation is not stale
             # capability and must not trigger a cold replica elsewhere.
             unit = min(up, key=lambda n: _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"])
