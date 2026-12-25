@@ -86,6 +86,26 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.node.process)
         self.assertEqual((await self.node.capability())['resident'], [])
 
+    async def test_cold_refusal_spaces_repeated_immediate_admissions(self):
+        self.node.refusal_delay_s = 5
+        admit = unittest.mock.AsyncMock(return_value={'granted':False, 'reason':'card occupied'})
+        self.node.admit = admit
+        async def refused(unit, **kwargs):
+            with self.assertRaises(Exception) as caught:
+                await self.node.begin(unit, **kwargs)
+            self.assertEqual(caught.exception.status_code, 503)
+            return caught.exception
+        await refused('asr')
+        retry = await refused('asr')
+        self.assertEqual(admit.await_count, 1)
+        self.assertEqual(retry.headers['Retry-After'], '5')
+        await refused('other')
+        await refused('asr', wait_s=1)
+        self.assertEqual(admit.await_count, 3)
+        self.node.refused_until['asr'] = 0
+        await refused('asr')
+        self.assertEqual(admit.await_count, 4)
+
     async def test_denied_or_degraded_admission_never_starts_worker(self):
         import livestack_node.process_node as pn
         pn.GRANT_RETRY_POLL_S = 0.01

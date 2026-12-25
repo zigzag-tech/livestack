@@ -609,6 +609,8 @@ def with_need(row, needed, source='worker-need'):
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
+        self.refusal_delay_s = int(os.environ.get('LIVESTACK_REFUSAL_DELAY_S', '0'))
+        self.refused_until = {}
         self.rows = {row['kind']: copy.deepcopy(row) for row in config['units']}
         lift_env_revisions(self.rows.values(), {**os.environ, **config.get('env', {})})
         if not self.rows or config['default_unit'] not in self.rows:
@@ -1437,6 +1439,14 @@ class ProcessNode:
         # to this listener before acknowledging the grant.
         began = time.monotonic()
         cold = not self._alive()
+        # Separate callers can immediately retry a refused cold model. Keep the
+        # deadline per declared unit. Never short-circuit a lease or a waiting ask.
+        immediate = not wait_s and not device_lease_ids and unit not in self.resident
+        if immediate and self.refused_until.get(unit, 0) > began:
+            import math
+            delay = math.ceil(self.refused_until[unit] - began)
+            raise HTTPException(503, 'Harmony admission cooling down after refusal',
+                                headers={'Retry-After': str(delay)})
         # A grant whose provider then fails to warm (its load ran out of GPU memory
         # because the card filled between plan and load, or the broker granted a
         # worker this facade had reclaimed) is asked for again: this node now
@@ -1484,11 +1494,14 @@ class ProcessNode:
                     # The broker is draining for a restart: it says when to ask again.
                     await asyncio.sleep(min(float(decision['retry_after_s']), 30.0))
                     continue
+                if immediate and self.refusal_delay_s > 0 and unit in self.rows and not decision.get('degraded'):
+                    self.refused_until[unit] = time.monotonic() + self.refusal_delay_s
                 # The planner's own words, so a client (and the journal) can tell
                 # "image job holds the GPU" from "model failed to load".
                 raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else '')
                                     +f' (request {rid})',
                                     headers={'Retry-After':'30'})
+            self.refused_until.pop(unit, None)
             async with self.lock:
                 if self.need_learned_at > asked:
                     # A warm finished while this grant was being answered (the one the broker
