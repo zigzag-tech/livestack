@@ -524,7 +524,7 @@ def _classifier_price(inventory: Optional[dict], now: float, service_s: float):
     if (type(count) is not int or not 12 <= count <= 96 or
             type(measured) not in (int, float) or type(ttl) not in (int, float) or
             not 0 < ttl <= 900 or not now - ttl < measured <= now or
-            timing.get("cohort") != "single_classifier" or
+            timing.get("cohort") != "routed_single_classifier" or
             not isinstance(revision, str) or not revision.strip() or revision != decode.get("model_revision") or
             type(value) not in (int, float) or not 2 * service_s < value <= 5):
         return None
