@@ -980,7 +980,7 @@ def test_only_routed_single_questions_with_usable_answers_price_placement(srv, u
         loop.invalid = False
         assert client.post("/v1/classifier", headers=headers, json=one).status_code == 200
         evidence = placement()
-        assert evidence["sample_count"] == 12 and evidence["cohort"] == "single_classifier"
+        assert evidence["sample_count"] == 12 and evidence["cohort"] == "routed_single_classifier"
         assert 0.012 <= evidence["value"] <= 5 and 0 < evidence["ttl_s"] <= 900
         assert len(_Sleepy.seen) == 16
     srv.DEMAND.flush()

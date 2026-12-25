@@ -88,7 +88,7 @@ class ServiceHistory:
             ttl = min(900, 3600 - (rows[-1][0] - rows[0][0]))
             return {"value": self._classifier_seconds(sorted(s for _, s in rows)),
                     "sample_count": len(rows), "measured_at": (time.time() if wall is None else wall) - age,
-                    "ttl_s": ttl, "cohort": "single_classifier", "model_revision": revision}
+                    "ttl_s": ttl, "cohort": "routed_single_classifier", "model_revision": revision}
 
     def quote(self, unit, body, decode_s, *, classifier=False):
         limit = _limit(body)

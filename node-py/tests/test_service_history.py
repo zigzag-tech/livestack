@@ -134,7 +134,7 @@ def test_worker_publishes_only_a_current_classifier_cohort():
     now += 15
     completed(12)
     current = snapshot()
-    assert current == {"value": 5.0, "cohort": "single_classifier", "model_revision": "measured:test",
+    assert current == {"value": 5.0, "cohort": "routed_single_classifier", "model_revision": "measured:test",
                        "measured_at": 1025, "ttl_s": 900, "sample_count": 12}
     now += 70
     assert snapshot() == current  # Publishing again does not renew the evidence.
