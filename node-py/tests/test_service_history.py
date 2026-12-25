@@ -124,11 +124,15 @@ def test_worker_publishes_only_a_current_classifier_cohort():
     for _ in range(20):
         history.observe("u", {"limit": 1}, 99)
         history.observe("v", {"limit": 1, "classifier": True}, 99)
+    def completed(duration):
+        with history.routed_question(True) as receipt:
+            history.observe("u", {"limit": 1, "classifier": True}, duration, receipt=receipt)
+
     for elapsed in range(1, 12):
-        history.observe("u", {"limit": 1, "classifier": True}, elapsed)
+        completed(elapsed)
     assert snapshot() is None
     now += 15
-    history.observe("u", {"limit": 1, "classifier": True}, 12)
+    completed(12)
     current = snapshot()
     assert current == {"value": 5.0, "cohort": "single_classifier", "model_revision": "measured:test",
                        "measured_at": 1025, "ttl_s": 900, "sample_count": 12}
@@ -137,7 +141,38 @@ def test_worker_publishes_only_a_current_classifier_cohort():
     now += 830
     assert snapshot() is None
     now = 3607
-    history.observe("u", {"limit": 1, "classifier": True}, 2)
+    completed(2)
     assert snapshot()["ttl_s"] == 3
     now += 3
     assert snapshot() is None
+
+
+def test_failed_or_ambiguous_receipts_never_confirm_and_capacity_recovers(caplog):
+    """Deterministic cancellation after slot release and simultaneous receipt saturation."""
+    import asyncio
+    from contextlib import ExitStack
+
+    history = ServiceHistory()
+    price = {"limit": 1, "classifier": True}
+    with ExitStack() as stack:
+        tickets = {stack.enter_context(history.routed_question(True)) for _ in range(64)}
+        assert len(tickets) == 64 and None not in tickets
+        with history.routed_question(True) as refused:
+            assert refused is None and "receipt capacity" in caplog.text
+    for _ in range(12):
+        with pytest.raises(asyncio.CancelledError), history.routed_question(True) as canceled:
+            history.observe("u", price, 1, receipt=canceled)
+            raise asyncio.CancelledError
+        history.observe("u", price, 1, receipt=canceled)
+        with history.routed_question(True) as ambiguous:
+            for _ in range(3):
+                history.observe("u", price, 1, receipt=ambiguous)
+        with history.routed_question(True) as unrelated:
+            history.observe("u", {"limit": 1}, 2, receipt=unrelated)
+    assert history.classifier_observation("u", "m") is None
+    for _ in range(12):
+        with history.routed_question(True) as current:
+            assert current
+            history.observe("u", price, 4, receipt=current)
+    result = history.classifier_observation("u", "m")
+    assert result["sample_count"] == 12 and result["value"] == 4

@@ -427,6 +427,7 @@ class _Sleepy(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
+        assert "x-harmony-slot-receipt" not in self.headers
         _Sleepy.seen.append(body)
         if _Sleepy.first_gate is not None and len(_Sleepy.seen) == 1:
             assert _Sleepy.first_gate.wait(6), "the test did not release request one"
@@ -616,9 +617,9 @@ def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, u
         assert price["source"] == "classifier_duration" and price["samples"] == 12
         assert price["decode_s"] == 0.001 and 0.015 <= price["seconds"] <= 5
         assert offer(headers)["request_service_s"] == price["seconds"]
-        evidence = srv._fleet_inventory()["units"][name]["llm"]["classifier_service_s"]
-        assert evidence["value"] == price["seconds"] and evidence["sample_count"] == price["samples"]
-        assert evidence["cohort"] == "single_classifier" and evidence["ttl_s"] <= 900
+        # Direct classifier traffic still prices this queue but cannot
+        # estimate the much less cacheable single questions sent by a router.
+        assert "classifier_service_s" not in srv._fleet_inventory()["units"][name]["llm"]
         assert offer({})["service_price"]["samples"] == 0
         assert offer({})["request_service_s"] == 0.001
         result = client.post("/v1/chat/completions", json=body, headers=headers)
@@ -933,6 +934,57 @@ def test_routed_classifier_binds_each_real_chat_to_the_initial_placement(
     rows = [row for row in records if row.get("request_id") == reqid]
     assert [row["http_status"] for row in rows] == [200] * resident_questions + ([409] if resident_questions < 2 else [])
     assert all(row["routed_by"] == "entry" and row["route"] == "classifier" for row in rows)
+
+
+def test_only_routed_single_questions_with_usable_answers_price_placement(srv, upstream, monkeypatch):
+    """Use the real classifier, worker and chat. Break a reply after its complete 200 slot."""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    class Loopback:
+        invalid = False
+
+        async def post(self, url, **kwargs):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app)) as client:
+                r = await client.post(url, **kwargs)
+                assert r.status_code == 200, r.text
+                if self.invalid:
+                    return httpx.Response(200, json={"choices": []}, headers=r.headers)
+                return r
+
+    loop = Loopback()
+
+    async def local_chat():
+        return loop
+
+    def placement():
+        return srv._fleet_inventory()["units"]["llm_serial"]["llm"].get("classifier_service_s")
+
+    monkeypatch.setattr(srv, "_shared_client", local_chat)
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(_Sleepy, "delay", 0.012)
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
+    headers = {"x-request-id": "caller-reused", "x-harmony-routed": "entry;expect=warm;v=1"}
+    q = {"type": "choice", "instructions": "Choose", "criteria": {"a": "inspect", "b": "measure"}}
+    one = {"model": "local", "state": {"message": "Check timing."}, "questions": {"a": q}}
+    with TestClient(srv.app) as client:
+        for _ in range(11):
+            assert client.post("/v1/classifier", headers=headers, json=one).status_code == 200
+        many = dict(one, questions={"a": q, "b": q})
+        assert client.post("/v1/classifier", headers=headers, json=many).status_code == 200
+        assert client.post("/v1/classifier", json=one).status_code == 200
+        loop.invalid = True
+        assert client.post("/v1/classifier", headers=headers, json=one).status_code == 422
+        assert len(_Sleepy.seen) == 15
+        assert placement() is None
+        loop.invalid = False
+        assert client.post("/v1/classifier", headers=headers, json=one).status_code == 200
+        evidence = placement()
+        assert evidence["sample_count"] == 12 and evidence["cohort"] == "single_classifier"
+        assert 0.012 <= evidence["value"] <= 5 and 0 < evidence["ttl_s"] <= 900
+        assert len(_Sleepy.seen) == 16
+    srv.DEMAND.flush()
+    assert "x-harmony-slot-receipt" not in Path(srv.DEMAND.path).read_text()
 
 
 def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monkeypatch):

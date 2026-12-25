@@ -1,6 +1,9 @@
 """Service observations behind a local batch queue's short-response estimates."""
 from collections import OrderedDict, deque
+from contextlib import contextmanager
+import logging
 import math
+import secrets
 import threading
 import time
 
@@ -24,6 +27,7 @@ class ServiceHistory:
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._groups = OrderedDict()
+        self._pending = {}
         self._lock = threading.Lock()
 
     def _recent(self, key, now):
@@ -40,11 +44,41 @@ class ServiceHistory:
     def _classifier_seconds(ordered):
         return min(5.0, ordered[(len(ordered) - 1) // 2])
 
+    @contextmanager
+    def routed_question(self, enabled):
+        """Join a validated classifier answer to its one completed local slot.
+
+        The caller can repeat a request ID. Give each loopback call its own
+        receipt, never sent to the engine or retained in demand records.
+        """
+        if not enabled:
+            yield None
+            return
+        ticket = secrets.token_hex(16)
+        with self._lock:
+            admitted = len(self._pending) < 64 and ticket not in self._pending
+            if admitted:
+                self._pending[ticket] = None
+        if not admitted:
+            logging.getLogger(__name__).warning("classifier service observation unavailable: receipt capacity")
+            yield None
+            return
+        valid = False
+        try:
+            yield ticket
+            valid = True
+        finally:
+            with self._lock:
+                sample = self._pending.pop(ticket)
+                if valid and sample:
+                    unit, duration = sample
+                    self._append((unit, 1, "routed"), self._clock(), duration)
+
     def classifier_observation(self, unit, revision, *, wall=None):
         """Export only the completed single-label cohort, never a refreshed sample date."""
         with self._lock:
             now = self._clock()
-            rows = self._recent((unit, 1, True), now)
+            rows = self._recent((unit, 1, "routed"), now)
             if not rows or len(rows) < 12:
                 return None
             age = now - rows[-1][0]
@@ -85,17 +119,23 @@ class ServiceHistory:
             price["classifier"] = True
         return price
 
-    def observe(self, unit, price, duration):
+    def observe(self, unit, price, duration, *, receipt=None):
         limit = price.get("limit")
         if limit is None or not math.isfinite(duration) or duration <= 0:
             return
         key = (unit, limit, price.get("classifier") is True and limit == 1)
         with self._lock:
             now = self._clock()
-            samples = self._recent(key, now)
-            if samples is None:
-                if len(self._groups) >= 64:
-                    self._groups.popitem(last=False)
-                samples = self._groups[key] = deque(maxlen=96)
-            samples.append((now, max(0.001, duration)))
-            self._groups.move_to_end(key)
+            self._append(key, now, duration)
+            if key[2] and receipt in self._pending:
+                # Duplicate slot observations make the measurement ambiguous.
+                self._pending[receipt] = (unit, duration) if self._pending[receipt] is None else ()
+
+    def _append(self, key, now, duration):
+        samples = self._recent(key, now)
+        if samples is None:
+            if len(self._groups) >= 64:
+                self._groups.popitem(last=False)
+            samples = self._groups[key] = deque(maxlen=96)
+        samples.append((now, max(0.001, duration)))
+        self._groups.move_to_end(key)

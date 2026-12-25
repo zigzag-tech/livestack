@@ -1089,6 +1089,7 @@ app.add_middleware(_CountRequests)
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues(reserves={n: s.get("short_slots", 0) for n, s in SPECS.items()})
 _SERVICE_HISTORY = ServiceHistory()
+_SLOT_RECEIPT = "x-harmony-slot-receipt"
 
 
 from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
@@ -2079,6 +2080,8 @@ async def classifier(request: Request):
                    "x-request-id": request_id}
         if route:
             headers[_ROUTED_HEADER] = route
+        if receipt:
+            headers[_SLOT_RECEIPT] = receipt
         if owner:
             headers["x-harmony-owner"] = owner
         if authorization:
@@ -2118,12 +2121,15 @@ async def classifier(request: Request):
         hosts.add(response.headers.get(SERVED_BY_HEADER))
         return response.json()
 
+    questions = payload.get("questions") if isinstance(payload, dict) else None
+    single = bool(_parse_routed(route) and isinstance(questions, dict) and len(questions) == 1)
     try:
-        answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
-        told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
-        if hosts and None not in hosts:      # every question's host, or no claim at all
-            told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
-        return JSONResponse(answer, headers=told)
+        with _SERVICE_HISTORY.routed_question(single) as receipt:
+            answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
+            told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
+            if hosts and None not in hosts:      # every question's host, or no claim at all
+                told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
+            return JSONResponse(answer, headers=told)
     except HTTPException as exc:
         # Only the original router handles a stale warm offer. A completed
         # question makes the batch ineligible for a new placement.
@@ -3390,7 +3396,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         body = _engine_for(SPECS[unit]).prepare_request(SPECS[unit], path, body)
 
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in {"host", "content-length"}}
+               if k.lower() not in {"host", "content-length", _SLOT_RECEIPT}}
     headers["x-request-id"] = ctx["request_id"]
     timeout = httpx.Timeout(_wait_budget(parsed_body) + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     if fleet_target and named_route is not None and isinstance(parsed_body, dict) \
@@ -3659,7 +3665,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             slot, price = ctx.get("queue_slot"), ctx.get("service_price")
             if (slot is not None and price and price["limit"] is not None and
                     resp.status_code == 200 and not fleet_target and not elsewhere):
-                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started)
+                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started,
+                                         receipt=request.headers.get(_SLOT_RECEIPT) if ctx.get("routed_by") else None)
             result = ("ok" if resp.status_code < 400 else "refused", resp.status_code, tail)
         except (asyncio.CancelledError, GeneratorExit):
             result = ("abandoned", 499, None)
