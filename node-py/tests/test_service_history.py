@@ -113,3 +113,31 @@ def test_only_expensive_one_token_classifications_can_raise_a_charge():
     assert quote(2.5)["seconds"] == 2.5  # Apply the cap before checking the ratio.
     now = 3600
     assert quote()["samples"] == 0 and quote()["seconds"] == 0.02
+
+
+def test_worker_publishes_only_a_current_classifier_cohort():
+    now = 10.0
+    history = ServiceHistory(lambda: now)
+    def snapshot():
+        return history.classifier_observation("u", "measured:test", wall=1000 + now)
+
+    for _ in range(20):
+        history.observe("u", {"limit": 1}, 99)
+        history.observe("v", {"limit": 1, "classifier": True}, 99)
+    for elapsed in range(1, 12):
+        history.observe("u", {"limit": 1, "classifier": True}, elapsed)
+    assert snapshot() is None
+    now += 15
+    history.observe("u", {"limit": 1, "classifier": True}, 12)
+    current = snapshot()
+    assert current == {"value": 5.0, "cohort": "single_classifier", "model_revision": "measured:test",
+                       "measured_at": 1025, "ttl_s": 900, "sample_count": 12}
+    now += 70
+    assert snapshot() == current  # Publishing again does not renew the evidence.
+    now += 830
+    assert snapshot() is None
+    now = 3607
+    history.observe("u", {"limit": 1, "classifier": True}, 2)
+    assert snapshot()["ttl_s"] == 3
+    now += 3
+    assert snapshot() is None

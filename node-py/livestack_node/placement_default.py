@@ -39,12 +39,14 @@ def _view_without(view: dict, exclude) -> dict:
 def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional[dict],
                        prefer: list, regions: Optional[List[str]], expected_tokens: Optional[int],
                        exclude=(), now: Optional[float] = None,
-                       max_wait_s: Optional[float] = None) -> "tuple[dict, dict]":
+                       max_wait_s: Optional[float] = None,
+                       single_classifier: bool = False) -> "tuple[dict, dict]":
     """(problem, rank_result). `rank_result` is fleet_rank's own answer, returned
     so a caller can keep its explanatory record exactly as it was."""
     view = _view_without(view, exclude)
     result = rank(view, kind, vantage=vantage, require=require, prefer=prefer, now=now,
-                  expected_tokens=expected_tokens, allow_regions=regions, max_wait_s=max_wait_s)
+                  expected_tokens=expected_tokens, allow_regions=regions, max_wait_s=max_wait_s,
+                  single_classifier=single_classifier)
     nodes = {}
     for hid, h in (view.get("hosts") or {}).items():
         for n in h.get("nodes") or []:
@@ -76,11 +78,12 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
     problem = placement.make_problem(
         kind, {"require": require or {}, "prefer": prefer or [], "regions": list(regions or []),
                "expected_tokens": expected_tokens,
+               **({"single_classifier": True} if single_classifier is True else {}),
                **({"max_wait_s": max_wait_s} if max_wait_s is not None else {})},
         cands,
         {"fleet.vantage": vantage, "fleet.hosts": hosts, "fleet.relays": view.get("relays") or {},
          "fleet.generated_at": view.get("generated_at")},
-        now=now)
+        now=result["generated_at"])  # Reuse the observation boundary for replay.
     return problem, result
 
 
@@ -151,7 +154,8 @@ def default_v1(problem: dict) -> dict:
                   vantage=(problem.get("context") or {}).get("fleet.vantage") or "direct",
                   require=req.get("require") or None, prefer=req.get("prefer") or [],
                   now=problem.get("ts"), expected_tokens=req.get("expected_tokens"),
-                  allow_regions=req.get("regions") or None, max_wait_s=req.get("max_wait_s"))
+                  allow_regions=req.get("regions") or None, max_wait_s=req.get("max_wait_s"),
+                  single_classifier=req.get("single_classifier") is True)
     allowed = set(placement.eligible_ids(problem))
     rows = []
     for t in result["targets"]:
@@ -161,7 +165,9 @@ def default_v1(problem: dict) -> dict:
                                      "distance_band": t.get("distance_band"),
                                      "distance_ms": t.get("distance_ms"),
                                      "load": t.get("load"), "preferences": t.get("preferences"),
-                                     "finish_s": t.get("finish_s")}})
+                                     "finish_s": t.get("finish_s"),
+                                     **({k: t[k] for k in ("classifier_samples", "estimated_service_s")}
+                                        if "classifier_samples" in t else {})}})
     return {"ranking": rows}
 
 

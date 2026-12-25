@@ -467,7 +467,8 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
            vantage: "str | None" = None,
            regions: "list[str] | None" = None,
            exclude: "tuple | list" = (),
-           kind: str = "llm", max_wait_s: "float | None" = None) -> "tuple[Optional[str], dict]":
+           kind: str = "llm", max_wait_s: "float | None" = None,
+           single_classifier: bool = False) -> "tuple[Optional[str], dict]":
     """(base URL to forward to, or None to serve here; the routing record).
 
     The record is the explanation: who won, every ranked target with its
@@ -486,7 +487,8 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
     # configured ranker's, falling back to default-v1 (livestack_node.placement).
     problem, result = problem_from_fleet(view, kind, vantage=vantage, require=require,
                                          prefer=prefer, regions=regions, expected_tokens=tokens,
-                                         exclude=exclude, now=now, max_wait_s=max_wait_s)
+                                         exclude=exclude, now=now, max_wait_s=max_wait_s,
+                                         single_classifier=single_classifier)
     decision = placement.run(problem)
     by_id = {t["target_id"]: t for t in result.get("targets") or []}
     targets = [{**by_id[r["id"]], "rank": i + 1} if r["id"] in by_id else {"target_id": r["id"], "rank": i + 1}
@@ -505,12 +507,13 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
                   if chosen else None,
         "contract_version": ROUTE_CONTRACT,
         "expected_tokens": tokens,
+        **({"single_classifier": True} if single_classifier is True else {}),
         **({"max_wait_s": max_wait_s} if max_wait_s is not None else {}),
         "view_generated_at": view.get("generated_at"),
         "targets": [{**{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
                                                "preferences", "finish_s")},
                      **{k: t[k] for k in ("estimated_wait_s", "estimated_service_s",
-                                          "slot_available") if k in t}} for t in targets],
+                                          "slot_available", "classifier_samples") if k in t}} for t in targets],
         "filtered": [{"target_id": c.target_id, "host_id": c.host_id, "reason": c.reason}
                      for c in result.get("candidates") or []
                      if getattr(c, "outcome", "") == "filtered"

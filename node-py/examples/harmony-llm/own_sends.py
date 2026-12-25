@@ -18,6 +18,7 @@ import heapq
 import threading
 import time
 
+from livestack_node.fleet_rank import finish_estimate
 from unit_queue import occupied_until
 
 # An entry is dropped this long after it was due to end, so a caller that vanished
@@ -36,9 +37,10 @@ class OwnSends:
         self._clock, self._lock = clock, threading.Lock()
         self._rows: "list[dict]" = []
 
-    def begin(self, target: str, tokens: int, timeout_s: float) -> dict:
+    def begin(self, target: str, tokens: int, timeout_s: float, *, single_classifier=False) -> dict:
         now = self._clock()
         row = {"target": _base(target), "tokens": tokens, "start": now, "end": None,
+               "single_classifier": single_classifier and tokens == 1,
                "expires": now + timeout_s + GRACE_S}
         with self._lock:
             self._rows = [r for r in self._rows if (r["end"] is None and now < r["expires"])
@@ -103,7 +105,18 @@ def _corrected(node: dict, delta: int, mine: "list[dict]", now: float) -> dict:
         # the answer's token bound at the unit's decode rate. Another unit for them would
         # make the two incomparable.
         rate = ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value")
-        price = [r["tokens"] / rate if rate else q.get("estimated_service_s") or 0.0 for r in mine]
+        # Only a one-question classification can use that cohort.
+        classifier_s = None
+        if any(r["single_classifier"] for r in mine):
+            estimate = finish_estimate(unit, 1, False, now, single_classifier=True)
+            if estimate and "classifier_samples" in estimate:
+                classifier_s = estimate["estimated_service_s"]
+        price = []
+        for row in mine:
+            if row["single_classifier"] and classifier_s is not None:
+                price.append(classifier_s)
+            else:
+                price.append(row["tokens"] / rate if rate else q.get("estimated_service_s") or 0.0)
         mean = sum(price) / len(price)
         if total < cap:
             wait = 0.0

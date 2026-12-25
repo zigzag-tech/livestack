@@ -511,8 +511,28 @@ def _saturated(inventory: Optional[Dict[str, Any]]) -> bool:
                                       and (q.get("in_flight") or 0) >= cap)
 
 
+def _classifier_price(inventory: Optional[dict], now: float, service_s: float):
+    """Use only this model's measured one-question cohort, with the queue's limits."""
+    llm = (inventory or {}).get("llm")
+    timing = llm.get("classifier_service_s") if isinstance(llm, dict) else None
+    decode = llm.get("decode_tok_s") if isinstance(llm, dict) else None
+    if not isinstance(timing, dict) or not isinstance(decode, dict):
+        return None
+    count, measured, ttl = (timing.get(k) for k in ("sample_count", "measured_at", "ttl_s"))
+    value = timing.get("value")
+    revision = timing.get("model_revision")
+    if (type(count) is not int or not 12 <= count <= 96 or
+            type(measured) not in (int, float) or type(ttl) not in (int, float) or
+            not 0 < ttl <= 900 or not now - ttl < measured <= now or
+            timing.get("cohort") != "single_classifier" or
+            not isinstance(revision, str) or not revision.strip() or revision != decode.get("model_revision") or
+            type(value) not in (int, float) or not 2 * service_s < value <= 5):
+        return None
+    return value, count
+
+
 def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool,
-                    now: float) -> Optional[Dict[str, float]]:
+                    now: float, *, single_classifier: bool = False) -> Optional[Dict[str, float]]:
     """Expected seconds until a `tokens`-long answer is finished here:
     load (cold only) + first token + tokens / decode rate — or None when any
     term this target needs was never measured. Silence never becomes a
@@ -520,7 +540,9 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
 
     First token missing counts as 0 rather than None: it is a fraction of a
     second beside a load and a decode, and a unit that published a decode rate
-    but no first-token figure (an older engine) is still priceable."""
+    but no first-token figure (an older engine) is still priceable. For a
+    single classification, a higher measured service time can replace first
+    token plus decode when prompt processing dominates the cost."""
     decode = _measured(inventory, "llm.decode_tok_s", now)
     if not decode or decode <= 0:
         return None
@@ -533,10 +555,13 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
     queue = (inventory or {}).get("queue") or {}
     wait = max(0.0, float(queue.get("estimated_wait_s") or 0.0))
     service = first + tokens / decode
+    classifier = _classifier_price(inventory, now, service) if single_classifier and tokens == 1 else None
+    if classifier:
+        service = classifier[0]  # Contains the first token and prompt processing.
     total = wait + load + service
     return {"finish_s": round(total, 1), "load_s": round(load, 1),
-            "estimated_wait_s": round(wait, 1), "estimated_service_s": round(service, 1),
-            "decode_tok_s": decode}
+            "estimated_wait_s": round(wait, 1), "estimated_service_s": round(service, 3 if classifier else 1),
+            "decode_tok_s": decode, **({"classifier_samples": classifier[1]} if classifier else {})}
 
 
 def slow_answer_s(inventory: Optional[Dict[str, Any]], tokens: Optional[int],
@@ -599,7 +624,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
          expected_tokens: Optional[int] = None,
          allow_regions: Optional[List[str]] = None,
          allow_unknown_region: bool = False,
-         max_wait_s: Optional[float] = None) -> dict:
+         max_wait_s: Optional[float] = None, single_classifier: bool = False) -> dict:
     """Order the fleet's nodes for one `(kind, vantage)`.
 
     `allow_regions` is the caller's region policy and is applied HERE, before
@@ -779,10 +804,11 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                              for c in (prefer or []))))
     finish: Dict[str, Optional[Dict[str, float]]] = {}
     if speed:
+        pricing = {"single_classifier": kind == "llm" and single_classifier is True}
         for t in eligible:
-            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, False, now)
+            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, False, now, **pricing)
         for t in cold:
-            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, True, now)
+            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, True, now, **pricing)
     warm_count = len(eligible)
     best_warm = None
     if speed and eligible and cold and all(finish[t.target_id] for t in eligible):
@@ -909,6 +935,10 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                    else f"cold, and the only {kind}; {why}")
         elif by_finish and est:
             why = f"finish≈{est['finish_s']}s at {est['decode_tok_s']} tok/s; {why}"
+        if est and "classifier_samples" in est:
+            why += f"; classifier service≈{est['estimated_service_s']}s ({est['classifier_samples']} samples)"
+            offers.setdefault(t.target_id, {}).update(
+                estimated_service_s=est["estimated_service_s"], classifier_samples=est["classifier_samples"])
         if t.target_id in cold_ids and t.target_id in evicting:
             why += "; must evict to load"
         if promoted == t.target_id:

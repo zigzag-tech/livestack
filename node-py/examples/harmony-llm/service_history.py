@@ -36,6 +36,26 @@ class ServiceHistory:
                 return None
         return observed
 
+    @staticmethod
+    def _classifier_seconds(ordered):
+        return min(5.0, ordered[(len(ordered) - 1) // 2])
+
+    def classifier_observation(self, unit, revision, *, wall=None):
+        """Export only the completed single-label cohort, never a refreshed sample date."""
+        with self._lock:
+            now = self._clock()
+            rows = self._recent((unit, 1, True), now)
+            if not rows or len(rows) < 12:
+                return None
+            age = now - rows[-1][0]
+            if age < 0 or age >= 900:
+                return None
+            # A published median expires no later than its oldest input.
+            ttl = min(900, 3600 - (rows[-1][0] - rows[0][0]))
+            return {"value": self._classifier_seconds(sorted(s for _, s in rows)),
+                    "sample_count": len(rows), "measured_at": (time.time() if wall is None else wall) - age,
+                    "ttl_s": ttl, "cohort": "single_classifier", "model_revision": revision}
+
     def quote(self, unit, body, decode_s, *, classifier=False):
         limit = _limit(body)
         single_label = classifier and limit == 1
@@ -56,7 +76,7 @@ class ServiceHistory:
             elif single_label:
                 # Prompt processing can dominate one-token classification.
                 # Bound the impact of head-of-line stalls on the next quote.
-                median = min(5.0, observed[(len(observed) - 1) // 2])
+                median = self._classifier_seconds(observed)
                 if median > 2 * decode_s:
                     seconds, source = median, "classifier_duration"
         price = {"source": source, "samples": len(observed), "limit": limit,
