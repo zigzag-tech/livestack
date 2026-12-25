@@ -2034,6 +2034,10 @@ only (tokens + route hints); no audio or transcript is stored by it or by the ro
   context (tests: `test_the_decision_log_holds_features_and_outcomes_never_...`,
   `test_batch_asr_logs_never_hold_...`; checked on the live host with a grep).
 - **TTS mount (task 3.2):** `POST /tts` and `POST /tts/{path}` place on kind `polytts` (upstream `/tts` and `/tts/<path>`), with `voice_id` narrowed against `inventory["voice"]` before ranking (a node that does not advertise the voice is never a candidate, warm or cold). Speech rules apply: `retry_unavailable`, speech attempt budget, `route_failed` + `Retry-After` on exhaustion. `/tts` is operator-facing (not in the public speech vocabulary unless `HARMONY_ROUTER_PUBLIC_ERRORS=1`), so engine refusal bodies reach operator callers. Tests: `test_tts_mount_*` in `tests/test_harmony_router.py`.
+  HTTP speech (ASR and TTS) forwards `HARMONY_SPEECH_ADMIT_WAIT_S` (default 6 s) as `X-Harmony-Wait-S`
+  when the caller set none, and bounds each upstream try by `HARMONY_ROUTER_SPEECH_TIMEOUT_S` (default
+  300 s) instead of `wait_budget` + LLM proxy timeout, so an admission queue or stalled node fails over
+  within seconds rather than holding a slot for 10 minutes.
 - **Files in the repo:** `node-py/examples/harmony-llm/systemd/speech-router/` holds the unit,
   the env example (HARMONY_ROUTER_REV is the release sha), `apply.sh`, `rollback.sh`, `relay-quiet.sh` and
   `relay_target.py` exactly as installed on node-e (copy the scripts to
