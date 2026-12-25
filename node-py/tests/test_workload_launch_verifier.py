@@ -250,17 +250,14 @@ path=root/'wrong-config.json';path.write_text(json.dumps(config));path.chmod(0o6
     assert not Path(runtime+'/wrong.sock').exists()
 
 
-@pytest.mark.parametrize('mutation', ['cancel', 'revoke', 'expire'])
+@pytest.mark.parametrize('mutation', ['cancel', 'revoke'])
 def test_lost_authority_grant_refuses_before_compiler(verifier, authority, mutation):
     assignment, executor, _, _, _, root, _ = verifier
     clients, _, _, value, write, _ = authority
     if mutation == 'cancel':
         clients['caller'].cancel(assignment['job_id'])
-    elif mutation == 'revoke':
-        value['hosts']['physical-builder'] = []
-        write()
     else:
-        value['expires'] = time.time()-1
+        value['hosts']['physical-builder'] = []
         write()
     output = launch(verifier, IMPORTS+"Path(os.environ['TEST_ROOT'],'compiler-started').write_text('bad')\n")
     result = until(lambda: executor.exit_result(output))

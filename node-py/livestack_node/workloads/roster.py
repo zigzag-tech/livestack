@@ -354,28 +354,26 @@ def _warnings(entries, queue, queue_bound=None):
 
 
 def _policy_warnings(policy, entries):
-    """Fleet-level: the compilation policy is about to expire, or already refuses every decision.
+    """Fleet-level: the compilation policy is due for review, or refuses every decision.
 
-    Not tied to one worker (`worker` is None). `expiring` starts EXPIRY_WARN_SECONDS ahead so an
-    operator renews it before the 403s start; once it is unusable the warning names the refused workers."""
+    Not tied to one worker (`worker` is None). The review reminder starts EXPIRY_WARN_SECONDS ahead and
+    stays until the policy is renewed; builds go on. An unusable policy names the refused workers."""
     if not policy or policy['state'] == 'ok':
         return []
     refused = sorted(e['id'] for e in entries if e.get('policy_refusal') and not e['connected'])
     where = f"{policy['path']} revision {policy['revision']}"
-    if policy['state'] == 'expiring':
+    if policy['state'] in ('expiring', 'expired'):
         hours = policy['expires_in_s'] / 3600
+        when = f"is due for review in {hours:.1f}h" if hours > 0 else f"was due for review {-hours:.1f}h ago"
         return [dict(kind='compilation_policy_expiring', worker=None, host=None, expires=policy['expires'],
                      expires_in_s=policy['expires_in_s'],
-                     detail=f"{where} expires in {hours:.1f}h; at expiry every worker/report on a compilation host "
-                            "is refused 403 compilation_policy_expired. Renew it (livestack HARMONY.md, "
+                     detail=f"{where} {when}; builds go on. Check its hosts, then Renew it (livestack HARMONY.md, "
                             "\"Compilation policy\")")]
-    state = 'compilation_policy_expired' if policy['state'] == 'expired' else policy['state']
-    since = (f" {-policy['expires_in_s'] / 3600:.1f}h ago" if policy['state'] == 'expired' else '')
     return [dict(kind='compilation_policy_unusable', worker=None, host=None, state=policy['state'],
                  refused_workers=refused,
-                 detail=f"{where}: {state}{since}; every compilation decision and every worker/report on a "
+                 detail=f"{where}: {policy['state']}; every compilation decision and every worker/report on a "
                         f"compilation host is refused ({len(refused)} worker(s) refused: {', '.join(refused[:8]) or 'none yet'}"
-                        f"{' ...' if len(refused) > 8 else ''}). Renew it (livestack HARMONY.md, \"Compilation policy\")")]
+                        f"{' ...' if len(refused) > 8 else ''}). Repair it (livestack HARMONY.md, \"Compilation policy\")")]
 
 
 def build(store, principals):

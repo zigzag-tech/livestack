@@ -6,10 +6,10 @@ bind enrollment host identity, preventing a caller from supplying it in JSON.
 
 ## Decisions
 
-The authority owns a versioned operator policy with a revision and expiry,
+The authority owns a versioned operator policy with a revision and review date,
 bounded handler-to-class mappings and host enrollment-to-physical-id mappings.
 Multiple aliases for one physical identity share a single class policy and
-resource budget. Missing/expired mappings cannot grant a compilation class.
+resource budget. Missing mappings cannot grant a compilation class.
 No client may supply these policy rows through a workload submission.
 
 Authority grants bind physical host, policy revision, handler-required classes,

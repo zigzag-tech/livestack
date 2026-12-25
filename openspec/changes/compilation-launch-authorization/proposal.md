@@ -10,7 +10,7 @@ physical-host policy or authenticate a compiler launch's process containment.
 - Versioned, bounded operator policy maps authenticated host enrollment aliases
   to physical identities and permits specific compilation classes per identity.
 - Placement intersects installed handlers and resource admission with policy;
-  renewal and worker-local verification fail closed on revocation/expiry.
+  renewal and worker-local verification fail closed on revocation.
 - Worker-local Unix socket verification checks peer process containment and live
   fenced attempt identity, rather than trusting environment metadata.
 - Owned native/compiler and rootless Docker children retain existing supervision.

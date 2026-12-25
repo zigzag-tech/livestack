@@ -26,8 +26,9 @@ replacing a worker. Re-enabling claims SHALL preserve enrollment and boot.
 
 The authority SHALL intersect installed handlers, hard capabilities and resource
 admission with current operator policy for every compilation class. Enrollment
-aliases SHALL resolve to one physical host policy and budget. Missing, expired
-or unsupported policy SHALL NOT grant compilation.
+aliases SHALL resolve to one physical host policy and budget. Missing or
+unsupported policy SHALL NOT grant compilation. Passing the policy's review date
+(`expires`) SHALL warn until the policy is renewed and SHALL NOT refuse work.
 
 #### Scenario: UI-only host reports installed compilers
 - **WHEN** a worker or alias on an excluded physical host reports build tools
