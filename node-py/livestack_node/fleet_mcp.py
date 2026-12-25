@@ -16,8 +16,8 @@ machine already reaches, so it serves all three. That makes the update path
 central: the runbook ships in this package (runbooks/*.md) and is served from
 whatever revision the broker runs, so one broker redeploy updates every agent.
 
-Everything here is a READ over `broker.fleet_view()`: nothing is reserved,
-loaded, evicted or written. The change itself still lands as reviewed host
+The planner reads the fleet view and the requested host's device leases.
+It reserves, loads, evicts and writes nothing. The change itself still lands as reviewed host
 config (see the runbook); a "deploy" tool would bring back the hand edits the
 drift alarm exists to catch.
 
@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from types import SimpleNamespace
 
+from . import fleet_fit_leases
 from .planner import DEFAULT_DEVICE_RESERVE_BYTES, _SPECIALIST_ONLY_ATTRS, _specialist_only
 from .requirements import attrs_meet, split_key
 
@@ -301,6 +302,7 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
     if host and not host_units:
         warnings.append(f"the broker sees no live node on `{host}`: no fit data. A new host is fine; "
                         "its first node announces itself on start (see the runbook).")
+    leases = fleet_fit_leases.for_host(view, host) if isinstance(host, str) else None
     fit = []
     for dev in sorted({u["device_id"] for u in host_units if u["device_id"]}):
         if device_id and dev != device_id:
@@ -308,6 +310,14 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         tenants = [u for u in host_units if u["device_id"] == dev]
         cap = min((u["device_capacity"] for u in tenants if u["device_capacity"]), default=None)
         free = min((u["device_free"] for u in tenants if u["device_free"] is not None), default=None)
+        alone = min(DEFAULT_DEVICE_RESERVE_BYTES, max(vram, 0))
+        if (vram > 0 or not cpu_only) and (cap is None or vram + alone <= cap):
+            if leases is None or _host_of(dev) != host or dev in leases:
+                state = leases.get(dev) if leases is not None else None
+                fit.append({"device_id": dev, "verdict": "blocked_by_lease" if state else "unknown",
+                            "lease": state or "unverified",
+                            "why": f"host device lease is {state}" if state else "host lease evidence unavailable"})
+                continue
         if cap is None:
             fit.append({"device_id": dev, "verdict": "unknown", "why": "node reports no device memory"})
             continue
@@ -316,7 +326,6 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         # The view reports physical bytes. Declarations still owe the host
         # reserve. _World.reserve caps it at declared demand on an empty card.
         # Peers do not report each resident's effective reserve or overrides.
-        alone = min(DEFAULT_DEVICE_RESERVE_BYTES, max(vram, 0))
         reserve = DEFAULT_DEVICE_RESERVE_BYTES if resident and vram > 0 else alone
         if vram + alone > cap:
             verdict, why = "never_fits", f"needs {vram + alone} bytes including reserve, card has {cap}"
@@ -345,6 +354,11 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
         errors.append("it fits no card on this host: pick another host or a smaller quantization")
     elif fit and all(r["verdict"] in ("never_fits", "blocked_by_pins", "insufficient_room") for r in fit):
         errors.append("no card has enough eligible space right now. Check again after active work finishes")
+    elif fit and not any(r["verdict"] in ("fits_now", "fits_after_eviction") for r in fit):
+        if any(r["verdict"] == "blocked_by_lease" for r in fit):
+            errors.append("an active device lease prevents placement and no other card has verified room")
+        elif any(r.get("lease") == "unverified" for r in fit):
+            errors.append("no card has verified lease availability")
     if ram:
         warnings.append(f"declares ram_bytes {ram / GIB:.1f} GiB of host RAM: check the host's free RAM "
                         "(the broker plans it against the host pool)")
@@ -559,13 +573,25 @@ class MergedView:
         return view
 
 
-def mount(app, view_fn: Callable[[], Mapping]) -> None:
+def mount(app, view_fn: Callable[[], Mapping], *, lease_peers=None) -> None:
     """POST /mcp (MCP, streamable HTTP, JSON responses) and the same reads as plain HTTP."""
+    import asyncio
     from fastapi import Body, HTTPException, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, Response
     rev = revision()
     urls = [u.strip() for u in os.environ.get("HARMONY_MCP_VIEWS", "").split(",") if u.strip()]
     view_fn = MergedView(view_fn, urls) if urls else view_fn
+
+    async def plan_view(proposals):
+        view = await asyncio.to_thread(view_fn)
+        known = view.get("hosts") or {}
+        targets = set()
+        for proposal in proposals:
+            device = proposal.get("device_id")
+            host = proposal.get("host") or (_host_of(device) if isinstance(device, str) else None)
+            if isinstance(host, str) and host in known and host != view.get("vantage_host"):
+                targets.add(host)
+        return await fleet_fit_leases.with_owner_reads(view, targets, lease_peers)
 
     @app.post("/mcp")
     async def mcp(request: Request):
@@ -574,10 +600,22 @@ def mount(app, view_fn: Callable[[], Mapping]) -> None:
         except Exception:
             return JSONResponse({"jsonrpc": "2.0", "id": None,
                                  "error": {"code": -32700, "message": "parse error"}}, status_code=400)
+        calls = msg if isinstance(msg, list) else [msg]
+        proposals = []
+        for message in calls:
+            params = message.get("params") or {}
+            if (message.get("id") is not None and message.get("method") == "tools/call"
+                    and params.get("name") == "harmony_plan_unit"):
+                proposals.append(params.get("arguments") or {})
+        snapshot = await plan_view(proposals) if proposals else None
+
+        def current():
+            return snapshot if snapshot is not None else view_fn()
+
         if isinstance(msg, list):  # batches (2025-03-26) — answer each
-            out = [r for r in (handle_rpc(view_fn, m, revision=rev) for m in msg) if r]
+            out = [r for r in (handle_rpc(current, m, revision=rev) for m in msg) if r]
             return JSONResponse(out) if out else Response(status_code=202)
-        r = handle_rpc(view_fn, msg, revision=rev)
+        r = handle_rpc(current, msg, revision=rev)
         return JSONResponse(r) if r else Response(status_code=202)
 
     @app.get("/mcp")
@@ -590,8 +628,8 @@ def mount(app, view_fn: Callable[[], Mapping]) -> None:
         return vocabulary(view_fn())
 
     @app.post("/fleet/units/plan")
-    def http_plan(payload: dict = Body(...)):
-        return plan_unit(view_fn(), payload)
+    async def http_plan(payload: dict = Body(...)):
+        return plan_unit(await plan_view([payload]), payload)
 
     @app.post("/fleet/units/match")
     def http_match(payload: dict = Body(...)):

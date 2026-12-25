@@ -370,7 +370,7 @@ def build_app(broker: HostBroker):
     # Adding a model: the runbook, the vocabulary and a fit/match check, as MCP
     # (POST /mcp) and plain HTTP. All reads over the fleet view; see fleet_mcp.py.
     from . import fleet_mcp
-    fleet_mcp.mount(app, lambda: broker.fleet_view())
+    fleet_mcp.mount(app, lambda: broker.fleet_view(), lease_peers=lambda: broker.link_peers)
 
     # ---- DRAIN (openspec harmony-fleet-units-measured-footprints-drain, capability
     # harmony-drain-restart, scope "broker"). A restart used to drop every admission

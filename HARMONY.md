@@ -2804,6 +2804,14 @@ reads are plain HTTP: `GET /runbooks/add-model`, `GET /fleet/units/vocabulary`,
 change itself lands as tracked host config. The runbook is
 `node-py/livestack_node/runbooks/add-model.md`, served from the broker's own
 revision, so editing it and redeploying the broker updates every agent.
+For a targeted GPU plan the owner broker's active lease set controls
+whether a card can be recommended. An observer resolves the configured
+named link for the requested host and reads `/harmony/device-leases` once
+per host per batch. It reads at most four hosts, four concurrent replies
+per process and 128 KiB per reply, with a four-second deadline. It uses
+no redirects, caller addresses or proxies. A missing answer means
+unverified availability. Only admission can grant access.
+
 `HARMONY_MCP_VIEWS` merges other brokers' `/fleet` (the cn broker seeds only
 LLM/embed nodes; image, OCR and speech nodes announce to na). Code:
 `node-py/livestack_node/fleet_mcp.py`.
