@@ -9,8 +9,9 @@ per distinct state, content-addressed, and every action row of that plan points
 at it.
 
 Bound (benchday rule 10): the store deletes oldest-first past a byte cap, and
-past an age window when one is set, on every write. Identical states dedupe to
-one file, so a 5-second reconcile loop that sees nothing change adds nothing.
+past a count or configured age limit. The broker coalesces retention work off
+its planning thread. Identical states share one file, so a 5-second reconcile
+loop that sees nothing change adds nothing.
 Stdlib only (gzip), like the rest of the package.
 """
 from __future__ import annotations
@@ -21,7 +22,11 @@ import gzip
 import hashlib
 import json
 import os
+import stat
+import tempfile
+import threading
 import time
+import weakref
 from typing import Callable, Optional, Tuple
 
 from .planner import (Defer, Device, Evict, Grant, Load, Placement, PlannerPolicy, Plan,
@@ -103,69 +108,119 @@ def plan_signature(p: Plan) -> list:
 
 
 class SnapshotStore:
-    # The store is pruned at most this often, never on every write: a prune lists and
-    # stats every file, and it runs inside the plan an /admit waits on. zz-joe
-    # (2026-12-04): 345,971 snapshots after a month of uptime, under the byte cap
-    # (small files), and every admit spent over two minutes in `_prune`.
     PRUNE_EVERY_S = 60.0
 
     def __init__(self, root: str, *, max_bytes: int = 512 * 1024 * 1024,
                  max_age_s: Optional[float] = None,
                  max_files: int = 20000,
                  clock: Callable[[], float] = time.time,
-                 log: Callable[[str], None] = lambda *_: None) -> None:
+                 log: Callable[[str], None] = lambda *_: None,
+                 defer_plan_pruning: bool = False) -> None:
         self.root = root
         self.max_bytes = max_bytes
         self.max_age_s = max_age_s
-        # Bounded by count as well as bytes: the files are small, so a byte cap
-        # alone let them pile up without limit (and slowed every prune).
         self.max_files = max_files
-        self._pruned_at: Optional[float] = None
         self._clock = clock
         self._log = log
         self.failed = 0
+        self.prune_failed = 0
+        self._defer_plan_pruning = defer_plan_pruning
+        self._pruned_at: Optional[float] = None
+        # No directory or file operations under this lock. Only callers
+        # touching the same snapshot serialize with its final removal.
+        self._state = threading.Lock()
+        self._paths = weakref.WeakValueDictionary()
+        self._worker: Optional[threading.Thread] = None
+        self._scan_complete = False
+        self._dirty = False
+        # Since the last completed scan. A stalled or failed worker cannot
+        # grow the directory by more than one additional retention window.
+        self._new_files = self._new_bytes = 0
+        self._writing = self._writing_bytes = 0
         os.makedirs(root, exist_ok=True)
 
     def _path(self, h: str) -> str:
         return os.path.join(self.root, h.split(":", 1)[1] + ".json.gz")
 
-    def put(self, world: WorldState, policy: Optional[PlannerPolicy] = None) -> Optional[str]:
-        """Store (or re-touch) this state; return its hash, or None if it could
-        not be written. A snapshot is evidence, never worth failing a plan for,
-        but a failure is counted and logged rather than hidden."""
-        try:
-            payload = world_to_json(world, policy)
-            h = snapshot_hash(payload)
-            path = self._path(h)
-            if os.path.exists(path):
-                os.utime(path)          # age counts from last use, not first
-                return h
-            tmp = path + ".tmp"
-            with gzip.open(tmp, "wb") as fh:
-                fh.write(canonical(payload))
+    def _path_lock(self, path: str):
+        with self._state:
+            return self._paths.setdefault(path, threading.Lock())
+
+    @staticmethod
+    def _bytes(st) -> int:
+        # A small compressed snapshot can occupy a whole filesystem block.
+        return getattr(st, "st_blocks", 0) * 512 or st.st_size
+
+    def _publish(self, tmp: str, path: str, deferred: bool) -> None:
+        if not deferred:
             os.replace(tmp, path)
+            return
+        size = self._bytes(os.stat(tmp))
+        with self._state:
+            if (self._new_files + self._writing >= self.max_files or
+                    self._new_bytes + self._writing_bytes + size > self.max_bytes):
+                raise OSError("snapshot_retention_saturated")
+            self._writing += 1
+            self._writing_bytes += size
+        written = False
+        try:
+            os.replace(tmp, path)
+            written = True
+        finally:
+            with self._state:
+                self._writing -= 1
+                self._writing_bytes -= size
+                if written:
+                    self._new_files += 1
+                    self._new_bytes += size
+                    self._dirty = True
+
+    def _store(self, payload: dict, deferred: bool) -> str:
+        h = snapshot_hash(payload)
+        path = self._path(h)
+        with self._path_lock(path):
+            try:
+                info = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                # Create exclusively on the same filesystem. Never truncate
+                # an old staging name, a link or another writer's partial file.
+                stage = tempfile.NamedTemporaryFile(dir=self.root, suffix=".tmp", delete=False)
+                try:
+                    with stage, gzip.GzipFile(filename="", fileobj=stage, mode="wb") as fh:
+                        fh.write(canonical(payload))
+                    self._publish(stage.name, path, deferred)
+                except BaseException:
+                    try:
+                        os.unlink(stage.name)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            else:
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError("snapshot_path_not_regular")
+                os.utime(path, follow_symlinks=False)
+                return h
+        if not deferred:
             self._maybe_prune()
-            return h
+        return h
+
+    def put(self, world: WorldState, policy: Optional[PlannerPolicy] = None) -> Optional[str]:
+        """Publish evidence before the action row, even during a slow sweep."""
+        try:
+            return self._store(world_to_json(world, policy), self._defer_plan_pruning)
         except Exception as exc:
             self.failed += 1
             self._log(f"[snapshots] could not store plan state: {type(exc).__name__}: {exc}")
             return None
+        finally:
+            # Even a rejected write can restart maintenance after a fault.
+            if self._defer_plan_pruning:
+                self._request_prune()
 
     def put_payload(self, payload: dict) -> Optional[str]:
-        """Store any canonical-JSON input a decision was made on (a composition
-        run stores the node facts it read). Same hash, dedupe and bound."""
+        """The standalone composition writer finishes its own retention."""
         try:
-            h = snapshot_hash(payload)
-            path = self._path(h)
-            if os.path.exists(path):
-                os.utime(path)
-                return h
-            tmp = path + ".tmp"
-            with gzip.open(tmp, "wb") as fh:
-                fh.write(canonical(payload))
-            os.replace(tmp, path)
-            self._maybe_prune()
-            return h
+            return self._store(payload, False)
         except Exception as exc:
             self.failed += 1
             self._log(f"[snapshots] could not store decision input: {type(exc).__name__}: {exc}")
@@ -176,15 +231,66 @@ class SnapshotStore:
             return json.loads(fh.read())
 
     def load(self, h: str) -> Tuple[WorldState, Optional[PlannerPolicy]]:
-        with gzip.open(self._path(h), "rb") as fh:
-            return world_from_json(json.loads(fh.read()))
+        return world_from_json(self.load_payload(h))
+
+    def _prune_error(self, exc: Exception) -> None:
+        self.prune_failed += 1
+        self._log(f"[snapshots] retention failed: {type(exc).__name__}: {exc}")
+
+    def _request_prune(self) -> None:
+        # One worker owns all sweeps. Never queue worlds, writes or hashes.
+        try:
+            with self._state:
+                if self._worker is not None:
+                    return
+                # A hot, unchanged state needs no more scans after startup
+                # unless a time limit applies or a failed scan left work.
+                if (not self._dirty and self._scan_complete and
+                        not self._new_files and self.max_age_s is None):
+                    return
+                self._dirty = True
+                worker = threading.Thread(target=self._maintain, name="snapshot-retention", daemon=True)
+                worker.start()
+                self._worker = worker
+        except Exception as exc:
+            self._prune_error(exc)
+
+    def _maintain(self) -> None:
+        while True:
+            with self._state:
+                if not self._dirty:
+                    self._worker = None
+                    return
+                last = self._pruned_at
+            if last is not None:
+                remaining = self.PRUNE_EVERY_S - (time.monotonic() - last)
+                if remaining > 0:
+                    time.sleep(remaining)
+            with self._state:
+                self._dirty = False
+                self._scan_complete = False
+                self._pruned_at = time.monotonic()
+                files, size = self._new_files, self._new_bytes
+            try:
+                self._prune()
+            except Exception as exc:
+                self._prune_error(exc)
+            else:
+                # Only retire writes known to have preceded the scan.
+                with self._state:
+                    self._scan_complete = True
+                    self._new_files -= files
+                    self._new_bytes -= size
 
     def _maybe_prune(self) -> None:
         now = time.monotonic()
         if self._pruned_at is not None and now - self._pruned_at < self.PRUNE_EVERY_S:
             return
         self._pruned_at = now
-        self._prune()
+        try:
+            self._prune()
+        except Exception as exc:
+            self._prune_error(exc)
 
     def _prune(self) -> None:
         entries = []
@@ -193,26 +299,30 @@ class SnapshotStore:
                 continue
             p = os.path.join(self.root, name)
             try:
-                st = os.stat(p)
-            except OSError:
+                st = os.stat(p, follow_symlinks=False)
+            except FileNotFoundError:
                 continue
-            # What the file takes on disk (blocks), not its length: small files
-            # cost a whole block each.
-            entries.append((st.st_mtime, getattr(st, "st_blocks", 0) * 512 or st.st_size, p))
+            if stat.S_ISREG(st.st_mode):
+                entries.append((st.st_mtime_ns, self._bytes(st), p, st.st_ino, st.st_ctime_ns))
         entries.sort()
         now = self._clock()
         total = sum(e[1] for e in entries)
         count = len(entries)
-        for mtime, size, p in entries:
-            too_old = self.max_age_s is not None and now - mtime > self.max_age_s
+        for mtime, size, p, ino, ctime in entries:
+            too_old = self.max_age_s is not None and now - mtime / 1e9 > self.max_age_s
             if not too_old and total <= self.max_bytes and count <= self.max_files:
                 break
-            try:
-                os.remove(p)
-                total -= size
-                count -= 1
-            except OSError:
-                pass
+            with self._path_lock(p):
+                try:
+                    current = os.stat(p, follow_symlinks=False)
+                    if (current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (ino, mtime, ctime):
+                        continue
+                    os.remove(p)
+                except FileNotFoundError:
+                    # A different maintenance owner already removed this file.
+                    pass
+            total -= size
+            count -= 1
 
 
 def snapshot_store_from_env(name: str, log: Callable[[str], None] = lambda *_: None
@@ -231,4 +341,5 @@ def snapshot_store_from_env(name: str, log: Callable[[str], None] = lambda *_: N
         max_age_s=float(age) * 86400 if age else None,
         max_files=int(os.environ.get("LIVESTACK_SNAPSHOT_MAX_FILES", "20000")),
         log=log,
+        defer_plan_pruning=True,
     )
