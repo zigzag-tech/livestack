@@ -632,6 +632,80 @@ def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, u
         assert offer(headers)["service_price"]["samples"] == 13
 
 
+def test_short_background_checks_can_wait_for_observed_capacity(srv, upstream, monkeypatch):
+    """The route estimate, actual admission, HTTP send and audit log can disagree."""
+    from fastapi.testclient import TestClient
+
+    name = "llm_serial"
+    monkeypatch.setattr(srv, "_QUEUES", Queues())
+    monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 3)
+    monkeypatch.setattr(srv, "_service_estimate", lambda unit, body: 80 if body["max_tokens"] == 4096 else 3)
+    monkeypatch.setattr(_Sleepy, "delay", 0.24)
+    job = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 4096}
+    short = {**job, "max_tokens": 200, "harmony_urgency": "background", "harmony_max_wait_s": 2}
+
+    with TestClient(srv.app) as client:
+        def send(body):
+            return client.post("/v1/chat/completions", json=body)
+
+        def block():
+            return [srv._QUEUES.acquire(name, 3, service_s=80) for _ in range(2)]
+
+        for _ in range(19):
+            assert send(job).status_code == 200
+        held = block()
+        try:
+            early = send(short)
+            assert early.status_code == 429 and early.json()["detail"]["error"] == "wait_budget_exceeded"
+            assert len(_Sleepy.seen) == 19
+        finally:
+            for slot in held:
+                slot.release()
+        assert send(job).status_code == 200
+
+        held = block()
+        try:
+            # A bounded output without the input contract has no special admission.
+            assert send({**short, "max_tokens": 513}).status_code == 429
+            assert len(_Sleepy.seen) == 20
+        finally:
+            for slot in held:
+                slot.release()
+        held = block()
+        observed = threading.Event()
+
+        def open_capacity():
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if srv._QUEUES.status(name, 3)["waiting"] == 1:
+                    observed.set()
+                    held[0].release()
+                    return
+                time.sleep(0.002)
+
+        worker = threading.Thread(target=open_capacity)
+        worker.start()
+        try:
+            response = send(short)
+            assert response.status_code == 200, response.text
+            assert observed.is_set()
+            assert len(_Sleepy.seen) == 21
+        finally:
+            for slot in held:
+                slot.release()
+            worker.join(2)
+        assert not worker.is_alive()
+    srv.DEMAND.flush()
+    rows = [json.loads(line) for line in Path(srv.DEMAND.path).read_text().splitlines()][-4:]
+    assert [r["http_status"] for r in rows] == [429, 200, 429, 200]
+    assert "background_wait" not in rows[2]["service_price"]
+    early, success = (rows[i]["service_price"]["background_wait"] for i in (0, 3))
+    assert early["used"] is False and early["observed_s"] is None
+    assert success["used"] and success["samples"] == 20
+    assert success["estimate_s"] > 2 and 0 < success["observed_s"] <= 1.75
+    assert rows[3]["queue_ms"] is not None and srv._QUEUES.status(name, 3)["waiting"] == 0
+
+
 def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
     from fastapi.testclient import TestClient
     results, told = {}, []

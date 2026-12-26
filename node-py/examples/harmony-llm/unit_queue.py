@@ -115,9 +115,44 @@ class QueueFull(Exception):
         self.detail = detail or {"error": "queue_full", "message": message}
 
 
+class _ServiceTimes:
+    """Per-unit successful slot times. All access under the queue condition."""
+
+    def __init__(self):
+        self._samples = {k: deque(maxlen=96) for k in (5, 6, 7)}
+
+    def _recent(self, price, now):
+        if price is None or not 32 <= price < 256:
+            return None
+        bucket = self._samples[5 if price < 64 else 6 if price < 128 else 7]
+        while bucket and bucket[0][0] <= now - 3600:
+            bucket.popleft()
+        return bucket
+
+    def observe(self, price, elapsed, now):
+        bucket = self._recent(price, now)
+        if bucket is not None and math.isfinite(elapsed) and elapsed > 0:
+            bucket.append((now, elapsed))
+
+    def remaining(self, price, age, now):
+        bucket = self._recent(price, now)
+        if not bucket or not 0 <= age < price:
+            return None
+        # A response that already outlasted a prior job cannot finish in
+        # that job's time. Condition the percentile on still being busy.
+        durations = sorted(length for _, length in bucket if length > age)
+        if len(durations) < 20:
+            return None
+        duration = durations[math.ceil(0.75 * len(durations)) - 1]
+        if 2 * duration > price:
+            return None
+        return duration - age, len(durations)
+
+
 class _Ticket:
     def __init__(self, duration: float, urgency: str, now: float, deadline: float, detail: dict,
-                 short: bool = False):
+                 short: bool = False, price: float | None = None):
+        self.price = price
         self.short = short
         self.deadline, self.detail = deadline, detail
         self.wake: Callable[[], None] | None = None
@@ -151,6 +186,17 @@ class Slot:
         self.started = time.monotonic()
         self.expected_end = self.started + service_s
         self._released = False
+        self.price: float | None = None
+        self._observed = False
+
+    def observe_local_success(self):
+        """Called only on complete local responses, before the slot is freed."""
+        with self._queue._cv:
+            if self._released or self._observed or self.short:
+                return
+            self._observed = True
+            now = time.monotonic()
+            self._queue._service_times.observe(self.price, now - self.started, now)
 
     def release(self) -> None:
         with self._queue._cv:
@@ -177,6 +223,7 @@ class UnitQueue:
         self._cv = threading.Condition()
         self._active: list[Slot] = []
         self._tickets: list[_Ticket] = []          # in arrival order
+        self._service_times = _ServiceTimes()
         self._service_s = 60.0
         self._samples = 0
 
@@ -269,19 +316,49 @@ class UnitQueue:
         with self._cv:
             return self._can_enter(rank, short, time.monotonic())
 
-    def _slot(self, started: float, duration: float, short: bool = False) -> Slot:
+    def _background_wait(self, now, estimate, allowance, evidence):
+        # The normal estimate would refuse this request. With no tickets
+        # ahead, two free slots suffice and preserve interactive headroom.
+        # A queue with separate general slots needs a different calculation.
+        vacancies = [0.0] * (self.max_concurrent - len(self._active))
+        support = []
+        for slot in self._active:
+            if slot.price is None:
+                return estimate
+            remaining = None if slot.short else self._service_times.remaining(
+                slot.price, now - slot.started, now)
+            if remaining is None:
+                vacancies.append(occupied_until(now, slot.started, slot.expected_end) - now)
+            else:
+                seconds, count = remaining
+                vacancies.append(seconds)
+                support.append(count)
+        measured = heapq.nsmallest(2, vacancies)[1] if support else None
+        use = measured is not None and measured <= allowance * 7 / 8
+        if evidence is not None:
+            evidence["background_wait"] = {
+                "estimate_s": round(estimate, 3),
+                "observed_s": round(measured, 3) if measured is not None else None,
+                "samples": min(support) if support else None,
+                "used": use,
+            }
+        return measured if use else estimate
+
+    def _slot(self, started: float, duration: float, short: bool = False,
+              price: float | None = None) -> Slot:
         slot = Slot(self, (time.monotonic() - started) * 1000, duration, short)
+        slot.price = price
         self._active.append(slot)
         return slot
 
     def _enter(self, started: float, service_s: float | None, max_wait_s: float,
-               urgency: str, short: bool = False) -> Slot | _Ticket:
+               urgency: str, short: bool = False, evidence: dict | None = None) -> Slot | _Ticket:
         """Caller holds _cv. Sync and async admission share every bound."""
         duration = self._service_s if service_s is None else max(0.001, service_s)
         rank = URGENCIES[urgency]
         now = time.monotonic()
         if self._can_enter(rank, short, now):
-            return self._slot(started, duration, short)
+            return self._slot(started, duration, short, service_s)
         estimate = self._estimate(now, rank, short)
         detail = {"unit": self.name, "estimated_wait_s": round(estimate, 3),
                   "estimated_service_s": round(duration, 3), "max_wait_s": max_wait_s,
@@ -291,10 +368,13 @@ class UnitQueue:
                 urgency == "background" and waiting >= max(1, self.max_waiting // 2)):
             raise QueueFull(f"{self.name}: queue is full ({len(self._tickets)} waiting, "
                             f"max_concurrent {self.max_concurrent})", {**detail, "error": "queue_full"})
+        if (short and urgency == "background" and 0 < max_wait_s <= 10 and estimate > max_wait_s
+                and not self._tickets and not self.short_slots and self.max_concurrent > 1):
+            estimate = self._background_wait(now, estimate, max_wait_s, evidence)
         if estimate > max_wait_s or max_wait_s == 0:
             raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
                             {**detail, "error": "wait_budget_exceeded"})
-        ticket = _Ticket(duration, urgency, started, started + max_wait_s, detail, short)
+        ticket = _Ticket(duration, urgency, started, started + max_wait_s, detail, short, service_s)
         self._tickets.append(ticket)
         return ticket
 
@@ -320,7 +400,7 @@ class UnitQueue:
             raise QueueFull(f"{self.name}: queue deadline exceeded",
                             {**ticket.detail, "error": "queue_deadline_exceeded"})
         if self._first(now) is ticket:
-            slot = self._slot(ticket.since, ticket.duration, ticket.short)
+            slot = self._slot(ticket.since, ticket.duration, ticket.short, ticket.price)
             self._withdraw(ticket)
             return slot
         if ticket.rank(now) == URGENCIES["background"]:
@@ -351,13 +431,14 @@ class UnitQueue:
 
     async def acquire_async(self, service_s: float | None = None,
                             max_wait_s: float = DEFAULT_MAX_WAIT_S,
-                            urgency: str = "normal", *, short: bool = False) -> Slot:
+                            urgency: str = "normal", *, short: bool = False,
+                            evidence: dict | None = None) -> Slot:
         # Submit directly to the bounded queue. Waiting in asyncio.to_thread
         # first gave executor saturation an invisible, unbounded second queue.
         started = time.monotonic()
         loop = asyncio.get_running_loop()
         with self._cv:
-            ticket = self._enter(started, service_s, max_wait_s, urgency, short)
+            ticket = self._enter(started, service_s, max_wait_s, urgency, short, evidence)
             if isinstance(ticket, Slot):
                 return ticket
             ready = asyncio.Event()
