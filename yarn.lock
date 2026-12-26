@@ -2975,19 +2975,6 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@livestack/fleetd@workspace:fleetd":
-  version: 0.0.0-use.local
-  resolution: "@livestack/fleetd@workspace:fleetd"
-  dependencies:
-    "@types/node": "npm:^24"
-    tsx: "npm:^4.23.15"
-    typescript: "npm:6.0.3"
-  peerDependencies:
-    jingway-framework: "*"
-    zod: ^4
-  languageName: unknown
-  linkType: soft
-
 "@livestack/gateway@npm:*, @livestack/gateway@npm:^0.0.32, @livestack/gateway@workspace:gateway":
   version: 0.0.0-use.local
   resolution: "@livestack/gateway@workspace:gateway"
