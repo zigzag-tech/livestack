@@ -740,7 +740,7 @@ class WorkloadWorker:
             if not self._sync_handler_registry(response.get('handler_sync')):
                 break
         else:
-            raise WorkloadError('handler_registry_changed_during_worker_sync', 503)
+            logging.warning('handler_registry_sync_still_changing: using last accepted worker report')
         instructions = response.get('environment_cleanup', [])
         if not isinstance(instructions, list) or len(instructions) > 64:
             raise WorkloadError('authority returned invalid environment cleanup instructions', 502)
@@ -842,14 +842,17 @@ class WorkloadWorker:
             digest = defaults.pop(key)
             defaults[key.split('@', 1)[0]] = digest
         self._record_handler_platform_skips(sync['generation'], skipped)
-        if current['generation'] != sync['generation']:
-            changed = True
-        if not changed:
+        if not changed and defaults == current['defaults']:
+            if current['generation'] != sync['generation']:
+                self.handler_packages.commit_pointer(sync['generation'], defaults)
+                current = {'generation': sync['generation'], 'defaults': defaults}
             self.handler_registry_state = current
             pruned = self._prune_handler_packages(sync)
             if pruned:
                 self.handler_inventory = self.handler_packages.inventory(sync['generation'], current['defaults'])
-            return pruned
+                return True
+            self.handler_inventory = dict(self.handler_inventory, generation=sync['generation'])
+            return False
         # Validate every selected package before replacing the durable pointer.
         installed_handlers = dict(self.handlers)
         for handler, digest in defaults.items():
