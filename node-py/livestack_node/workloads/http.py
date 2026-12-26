@@ -302,11 +302,18 @@ class Handler(BaseHTTPRequestHandler):
         # at the connection bound; parse_request marks it busy again.
         if getattr(self, '_served', False):
             self.server.mark_idle(self.request)
+            if self.server.close_if_evicted(self.request):
+                self.close_connection = True
+                return
         self._served = True
         super().handle_one_request()
 
     def parse_request(self):
-        self.server.mark_busy(self.request)
+        if self.server.mark_busy(self.request):
+            # Claimed for eviction at the connection bound while idle: close from
+            # this handler thread without reading or executing the new request.
+            self.close_connection = True
+            return False
         # A request may leave its connection open only once its body has been
         # read in full (body()); until then unread bytes could be taken for the
         # next request line.

@@ -17,6 +17,7 @@ class BoundedRequests:
         self._slots = Condition()
         self._open = 0
         self._idle = {}  # kept-alive socket -> monotonic time it went idle
+        self._evicted = set()  # server sockets flagged for close, cleared on release
 
     def connection_bound(self):
         return self.max_connections
@@ -30,6 +31,13 @@ class BoundedRequests:
     def mark_busy(self, request):
         with self._slots:
             self._idle.pop(request, None)
+            return request in self._evicted
+
+    def close_if_evicted(self, request):
+        # Never execute a request on a socket the authority already claimed for
+        # eviction at the connection bound. The handler thread closes its own socket.
+        with self._slots:
+            return request in self._evicted
 
     def _admit(self):
         """Take a slot. At the bound, close the longest-idle kept-alive
@@ -44,6 +52,10 @@ class BoundedRequests:
                 del self._idle[victim]
                 logging.info('workload_idle_connection_evicted_at_bound: max_connections=%d',
                              self.connection_bound())
+                # Record eviction under _slots before shutdown: a thread that finished
+                # readline just before the shutdown must refuse the request in parse_request
+                # instead of running it on a connection the authority already evicted.
+                self._evicted.add(victim)
                 try:
                     victim.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -72,6 +84,7 @@ class BoundedRequests:
         with self._slots:
             self._open -= 1
             self._idle.pop(request, None)
+            self._evicted.discard(request)
             self._slots.notify_all()
 
     def process_request_thread(self, request, client_address):

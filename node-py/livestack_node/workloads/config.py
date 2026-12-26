@@ -61,8 +61,9 @@ class ResourceFloor(BaseModel):
 
 class ReloadableConfig(BaseModel):
     """What SIGHUP re-reads (docs/authority-principal-reload.md): principals, the installed
-    handler ids (add-only), handler release policy and environment-handler policy. The rest
-    of the file is the startup gate's business, so it is not re-judged."""
+    handler ids (add-only), handler release policy, environment-handler policy and optional
+    max_connections base slot share. The rest of the file is the startup gate's business,
+    so it is not re-judged."""
     model_config = ConfigDict(extra='ignore', strict=True)
     principals: list[dict[str, Any]]
     handlers: list[StrictStr]
@@ -71,6 +72,9 @@ class ReloadableConfig(BaseModel):
     storage_bounds: Optional[dict[str, Any]] = None
     retention_tiers: Optional[dict[str, Any]] = None
     resource_floor: Optional[ResourceFloor] = None
+    # Extra short-request socket slots on top of 2 per worker principal (max_connections in
+    # network.py's connection_bound). Live-reloadable via SIGHUP; paired with systemd TasksMax.
+    max_connections: Optional[StrictInt] = Field(default=None, ge=4, le=512)
 
     @field_validator('storage_bounds')
     @classmethod
@@ -109,6 +113,7 @@ class AuthorityConfig(BaseModel):
     storage_bounds: Optional[dict[str, Any]] = None
     retention_tiers: Optional[dict[str, Any]] = None
     resource_floor: Optional[ResourceFloor] = None
+    max_connections: Optional[StrictInt] = Field(default=None, ge=4, le=512)
 
     @field_validator('storage_bounds')
     @classmethod
