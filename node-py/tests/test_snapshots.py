@@ -185,3 +185,266 @@ def test_pruning_runs_at_most_once_a_minute_not_on_every_write(tmp_path, monkeyp
     for w in _worlds(5):
         s.put(w)
     assert len(listed) == 1
+
+
+def test_two_real_admissions_replay_while_retention_is_blocked(tmp_path, monkeypatch):
+    # A timing benchmark cannot reliably put an entire directory scan behind
+    # the first caller. Block only the actual store's retention step.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from livestack_node.planner import Request
+    from livestack_node.snapshots import snapshot_store_from_env
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LIVESTACK_LEDGER", "1")
+    store = snapshot_store_from_env("decisions-fixture")
+    store.PRUNE_EVERY_S = 0
+    ledger = JsonlLedger(str(tmp_path / "grants.jsonl"))
+    peer = Peer(Unit("embed", {"vram_bytes": 4}, priority=50), resident=True)
+    broker = HostBroker([Device("h/gpu0", "h", capacity={"vram_bytes": 24})], [peer],
+                        ledger=ledger, snapshot_store=store)
+    entered, resume = threading.Event(), threading.Event()
+    scans = []
+    prune = store._prune
+
+    def hold():
+        scans.append(threading.get_ident())
+        entered.set()
+        if not resume.wait(12):
+            raise TimeoutError("retention control timed out")
+        prune()
+
+    monkeypatch.setattr(store, "_prune", hold)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        first = callers.submit(broker.plan_and_apply, [Request("first", "embed")])
+        try:
+            assert entered.wait(5), "a genuine plan must request retention"
+            second = callers.submit(broker.plan_and_apply, [Request("next", "embed")])
+            first.result(timeout=2)
+            second.result(timeout=2)
+            rows = list(ledger.read())
+            assert [r["request"]["request_id"] for r in rows if r["decision"] == "grant"] == ["first", "next"]
+            assert all(validate(r) == [] for r in rows)
+            assert replay(rows, store)["matched"] == 2
+            assert len(scans) == 1
+        finally:
+            worker = getattr(store, '_worker', None)
+            resume.set()
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(scans) == 2
+    assert store.failed == store.prune_failed == 0
+
+
+def _finish_maintenance(store):
+    worker = store._worker
+    if worker is not None:
+        worker.join(timeout=6)
+        assert not worker.is_alive()
+    assert store._worker is None
+
+
+def test_a_retouch_during_a_scan_keeps_the_refreshed_evidence(tmp_path):
+    import threading
+    import time
+    from pathlib import Path
+
+    # The store reads the clock after listing, just before eviction.
+    listed, release = threading.Event(), threading.Event()
+
+    def clock():
+        listed.set()
+        if not release.wait(10):
+            raise TimeoutError("age control timed out")
+        return time.time()
+
+    seed = SnapshotStore(str(tmp_path))
+    old, other, current = _worlds(3)
+    rescue, expired = seed.put(old), seed.put(other)
+    for i, h in enumerate([rescue, expired]):
+        os.utime(seed._path(h), (100 + i, 100 + i))
+    outside = tmp_path.parent / (tmp_path.name + "-other")
+    outside.write_bytes(b"unrelated")
+    link = tmp_path / "link.json.gz"
+    link.symlink_to(outside)
+    store = SnapshotStore(str(tmp_path), max_age_s=3600, max_files=2,
+                          defer_plan_pruning=True, clock=clock)
+    store.PRUNE_EVERY_S = 0
+    latest = store.put(current)
+    try:
+        assert listed.wait(5)
+        assert store.put(old) == rescue
+    finally:
+        release.set()
+        _finish_maintenance(store)
+    assert not Path(store._path(expired)).exists()
+    assert store.load(latest)[0] == current
+    assert store.load(rescue)[0] == old
+    assert link.is_symlink() and outside.read_bytes() == b"unrelated"
+    assert store.failed == store.prune_failed == 0
+    assert len(store._paths) == 0
+
+
+def test_stalled_cleanup_limits_additions_and_recovers(tmp_path, monkeypatch):
+    import threading
+
+    cost = SnapshotStore(str(tmp_path / "sample"))
+    a, b, c = _worlds(3)
+    block = cost._bytes(os.stat(cost._path(cost.put(a))))
+    for limit in ["count", "blocks"]:
+        root, log = tmp_path / limit, []
+        options = dict(max_files=1) if limit == "count" else dict(max_bytes=block)
+        store = SnapshotStore(str(root), defer_plan_pruning=True, log=log.append, **options)
+        store.PRUNE_EVERY_S = 0
+        started, resume = threading.Event(), threading.Event()
+        scan = store._prune
+
+        def paused():
+            started.set()
+            if not resume.wait(10):
+                raise TimeoutError("capacity control timed out")
+            scan()
+
+        monkeypatch.setattr(store, "_prune", paused)
+        first = store.put(a)
+        try:
+            assert started.wait(5)
+            assert store.put(b) is None
+            assert store.failed == 1 and "snapshot_retention_saturated" in log[-1]
+            assert store.put(a) == first
+            assert os.listdir(root) == [os.path.basename(store._path(first))]
+        finally:
+            resume.set()
+            _finish_maintenance(store)
+        os.utime(store._path(first), (100, 100))
+        second = store.put(c)
+        _finish_maintenance(store)
+        assert store.load(second)[0] == c
+        assert len(os.listdir(root)) == 1
+        assert store.prune_failed == 0 and store._new_files == store._new_bytes == 0
+
+
+def test_maintenance_faults_do_not_erase_successful_writes(tmp_path, monkeypatch):
+    import threading
+
+    log = []
+    store = SnapshotStore(str(tmp_path), defer_plan_pruning=True, log=log.append)
+    store.PRUNE_EVERY_S = 0
+    a, b, c = _worlds(3)
+
+    def broken(*args):
+        raise OSError("injected failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(threading.Thread, "start", broken)
+        first = store.put(a)
+        assert store._worker is None
+        assert store.load(first)[0] == a
+    with monkeypatch.context() as m:
+        m.setattr(store, "_prune", broken)
+        second = store.put(b)
+        _finish_maintenance(store)
+        assert store.load(second)[0] == b
+    assert store.prune_failed == 2 and store.failed == 0
+    assert all("retention failed: OSError" in line for line in log) and len(log) == 2
+    assert store._new_files == 2
+    last = store.put(c)
+    _finish_maintenance(store)
+    assert store.load(last)[0] == c and store._new_files == 0
+
+
+def test_short_lived_composition_retains_synchronously(tmp_path, monkeypatch):
+    from livestack_node.snapshots import snapshot_store_from_env
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LIVESTACK_LEDGER", "1")
+    monkeypatch.setenv("LIVESTACK_SNAPSHOT_MAX_FILES", "1")
+    store = snapshot_store_from_env("compose")
+    store.PRUNE_EVERY_S = 0
+    first = store.put_payload({"input": "first"})
+    os.utime(store._path(first), (100, 100))
+    last = store.put_payload({"input": "second"})
+    assert not os.path.exists(store._path(first))
+    assert store.load_payload(last) == {"input": "second"}
+    assert store._worker is None
+
+
+def test_repeated_hits_coalesce_and_first_hit_after_restart_scans(tmp_path, monkeypatch):
+    value, = _worlds(1)
+    identity = SnapshotStore(str(tmp_path)).put(value)
+    calls = []
+    store = SnapshotStore(str(tmp_path), defer_plan_pruning=True)
+    store.PRUNE_EVERY_S = 0
+    scan = store._prune
+
+    def observe():
+        calls.append(True)
+        scan()
+
+    monkeypatch.setattr(store, "_prune", observe)
+    for _ in range(5):
+        assert store.put(value) == identity
+        _finish_maintenance(store)
+    assert calls == [True]
+    assert store.load(identity)[0] == value
+
+
+def test_a_failed_publication_releases_capacity_and_leaves_no_partial_evidence(tmp_path, monkeypatch):
+    first, second = _worlds(2)
+    root = tmp_path / "snapshots"
+    log = []
+    store = SnapshotStore(str(root), defer_plan_pruning=True, max_files=1, log=log.append)
+    store.PRUNE_EVERY_S = 0
+
+    def refuse(*args):
+        raise OSError("publication failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", refuse)
+        assert store.put(first) is None
+        _finish_maintenance(store)
+    assert "publication failed" in log[-1]
+    assert not list(root.iterdir())
+    assert store._writing == store._writing_bytes == 0
+    identity = store.put(second)
+    _finish_maintenance(store)
+    assert store.load(identity)[0] == second
+    assert store.prune_failed == 0 and store.failed == 1
+
+
+def test_a_link_at_a_legacy_staging_name_cannot_change_another_file(tmp_path):
+    world, = _worlds(1)
+    store = SnapshotStore(str(tmp_path), defer_plan_pruning=True)
+    expected = snapshot_hash(world_to_json(world))
+    other = tmp_path / "other"
+    other.write_bytes(b"keep")
+    os.symlink(other, store._path(expected) + ".tmp")
+    assert store.put(world) == expected
+    _finish_maintenance(store)
+    assert other.read_bytes() == b"keep"
+    assert store.load(expected)[0] == world
+
+
+def test_startup_scan_failure_is_retried_on_a_hit(tmp_path, monkeypatch):
+    value, = _worlds(1)
+    identity = SnapshotStore(str(tmp_path)).put(value)
+    writes = []
+    store = SnapshotStore(str(tmp_path), defer_plan_pruning=True, log=writes.append)
+    store.PRUNE_EVERY_S = 0
+    real_scan = store._prune
+    scans = []
+
+    def scan():
+        scans.append(1)
+        if len(scans) == 1:
+            raise PermissionError("scan refused")
+        real_scan()
+
+    monkeypatch.setattr(store, "_prune", scan)
+    for _ in range(3):
+        assert store.put(value) == identity
+        _finish_maintenance(store)
+    assert len(scans) == 2
+    assert store.prune_failed == len(writes) == 1 and "scan refused" in writes[0]
+    assert store.load(identity)[0] == value
