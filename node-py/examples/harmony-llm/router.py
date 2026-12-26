@@ -51,12 +51,13 @@ import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
 from livestack_node.decisions.simple_jev import MAX_QUESTIONS  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
-from fleet_embed import AmbiguousEmbedder, NetDistance, embed_nodes, pick_all as pick_embed_all  # noqa: E402
+from fleet_embed import (AmbiguousEmbedder, NetDistance, embed_nodes,  # noqa: E402
+                         seed_embed_nodes, pick_all as pick_embed_all)
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
 from livestack_node.fleet_auth import (AuthError, bearer_token, effective_regions,  # noqa: E402
-                                       principal_for, principals_from_env)
+                                       principal_for, principals_from_env, resolve_owner)
 from livestack_node.client import satisfies as inventory_satisfies  # noqa: E402
 from livestack_node.preferences import (PreferenceError, parse_preference_list)  # noqa: E402
 
@@ -370,6 +371,21 @@ def _principal(request: Request):
         return principal_for(_PRINCIPALS, token) if _PRINCIPALS and token else None
     except Exception:
         return None
+
+
+def _embed_owner(request: Request) -> "str | None":
+    """The owner an embeddings request runs as, decided by its credential only.
+
+    Anonymous callers (auth off or no bearer token) have no owner: nodes carrying
+    a `scope` grant are not for them. A principal token never lets a caller widen
+    its owner by asserting one in headers it is not allowed to name."""
+    p = _principal(request)
+    if p is None:
+        return None
+    try:
+        return resolve_owner(p, request.headers.get("x-harmony-owner"))
+    except AuthError as e:
+        raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
 
 
 def _plan(path: str, body):
@@ -780,13 +796,18 @@ _EMBED_PINGS: "set[str]" = set()   # bases being pinged now; bounded by the view
 
 
 async def _ping_embed_node(base: str) -> None:
-    started = time.monotonic()
+    # Standard livestack_node facades mount under /livestack and answer 404 on
+    # bare /health; without the second path a background ping never measured them.
     try:
-        resp = await _upstream().get(f"{base}/health", timeout=5.0)
-        if resp.status_code < 400:
-            EMBED_DISTANCE.record(base, (time.monotonic() - started) * 1000, None)
-    except Exception:
-        pass   # a node that does not answer stays unmeasured, so it stays last
+        for path in ("/health", "/livestack/health"):
+            started = time.monotonic()
+            try:
+                resp = await _upstream().get(f"{base}{path}", timeout=5.0)
+            except Exception:
+                return   # a node that does not answer stays unmeasured, so it stays last
+            if resp.status_code < 400:
+                EMBED_DISTANCE.record(base, (time.monotonic() - started) * 1000, None)
+                return
     finally:
         _EMBED_PINGS.discard(base)
 
@@ -809,10 +830,26 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     or answers 5xx, passes the request to the next nearest one. Before this the router
     tried only the nearest, and callers (the Benchday hub) kept their own node picker
     to step around a dead one instead of stating the need here. The order is this
-    router's own measured distance (fleet_embed.NetDistance), not the broker's."""
-    view = _view()
+    router's own measured distance (fleet_embed.NetDistance), not the broker's.
+
+    HARMONY_EMBED_SEED_PEERS adds this router's own unregistered seed nodes (read
+    from their own `/livestack` endpoints, never from a shared broker); when any
+    seed is live the fleet view is optional, so a private loopback embedder still
+    serves while the fleet broker is unreachable. Node `scope` grants are enforced
+    against the request credential's resolved owner (`_embed_owner`)."""
+    owner = _embed_owner(request)
+    seeds = await asyncio.to_thread(seed_embed_nodes)
+    if seeds:
+        try:
+            fleet_nodes = embed_nodes([_view()])
+        except HTTPException:
+            fleet_nodes = []
+        bases = {n["base"] for n in seeds}
+        merged = list(seeds) + [n for n in fleet_nodes if n["base"] not in bases]
+    else:
+        merged = embed_nodes([_view()])
     try:
-        nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, embed_nodes([view])))
+        nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, merged, owner=owner))
         _measure_embed_nodes(nodes)
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")
