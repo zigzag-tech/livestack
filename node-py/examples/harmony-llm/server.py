@@ -1283,7 +1283,7 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["bounded_text"] = short
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
                                             service_s=price["seconds"], urgency=urgency,
-                                            short=short)
+                                            short=short, evidence=price)
         slot = await _while_connected(request, acquisition, _discard_slot)
     except _CallerGone as e:
         ctx["unit"] = name
@@ -3663,6 +3663,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # Only a complete, local reply can teach the queue. This point is
             # never reached if the stream was cut or its reader went away.
             slot, price = ctx.get("queue_slot"), ctx.get("service_price")
+            if (slot is not None and price and price["source"] == "decode_bound" and
+                    resp.status_code == 200 and not fleet_target and not elsewhere):
+                slot.observe_local_success()
             if (slot is not None and price and price["limit"] is not None and
                     resp.status_code == 200 and not fleet_target and not elsewhere):
                 _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started,
