@@ -1,5 +1,5 @@
 # MESHLINK.lock — pins the meshlink commit this repo's integration is built
-# and tested against (github.com:zigzag-tech/meshlink, DR-5).
+# and tested against (github.com:zigzag-tech/koihop, DR-5).
 #
 # The pin covers BOTH halves livestack consumes from one meshlink commit:
 #   * the pyo3 mesh-route crate behind node-py's transport seam, and
@@ -9,4 +9,4 @@
 # never saw, so one lock covers both. Benchday owns its own separate pin
 # (packages/MESHLINK.lock); the two pins may differ and neither governs the
 # other. scripts/check-meshlink-pin.mjs fails CI on drift.
-MESHLINK_REV=b7d9cb6948689956d208a9c6ba51e13a5f939d21
+MESHLINK_REV=9a533c54dae9fcd045d15a95dc4784f77f1fe8f0
