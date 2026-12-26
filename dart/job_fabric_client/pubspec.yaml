@@ -1,0 +1,17 @@
+name: job_fabric_client
+description: >-
+  Pure-Dart client for the compute job fabric (socket.io).
+  Lets Flutter/Dart apps submit jobs to a fabric gateway and await results /
+  stream progress. The Dart Socket.IO client counterpart to the job-fabric adapters.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.8.0
+
+dependencies:
+  socket_io_client: ^3.0.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
