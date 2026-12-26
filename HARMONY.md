@@ -1035,6 +1035,32 @@ the gateway -- never an address, never Ollama / TEI / a cloud provider:
   (`llm-utils/src/harmony-embedding.ts`) does all of the above, cached on disk
   under `.embedding-cache/embeddinggemma-2-512`.
 
+### Private local seed embed nodes on a router (`HARMONY_EMBED_SEED_PEERS`)
+
+A machine that runs its own embedder locally and wants it **private to itself**
+(other machines can use the fleet, never this machine's local model) runs the
+node on loopback without broker registration:
+
+- Node: `serve_gemma` (or any `livestack_node` `attach(..., kind="embed")` server)
+  bound to `127.0.0.1` with `LIVESTACK_REGISTER=0`. Because it never announces to
+  a broker, it never appears in any shared `/fleet` view.
+- Router: `HARMONY_EMBED_SEED_PEERS=http://127.0.0.1:18230` (comma-separated base
+  URLs). The router reads each seed's real unit `attributes` from its own
+  `/livestack/residence` and fitness from `/livestack/capability` (cached
+  `HARMONY_EMBED_SEED_TTL_S`, default 5 s), never hardcoded attributes, and
+  combines them with the broker `/fleet` embed nodes. Seeds still serve while
+  the fleet broker view is unreachable; candidate order and failover across
+  same-model nodes use `NetDistance` as usual. Other machines' routers neither
+  know the seed's address nor can dial a `127.0.0.1`-bound node on this host.
+- `scope` grants on embeddings: a broker node row carrying a `scope` owner grant
+  (`LIVESTACK_NODE_SCOPE`) is only offered by `pick`/`pick_all` to callers whose
+  resolved owner `_scope_admits` (`owner` or `owner:...` namespace). The router
+  derives that owner from the caller's bearer principal via `resolve_owner`;
+  anonymous callers never match a scoped node, and a fixed-owner token cannot
+  assert another owner via `x-harmony-owner`. Background `NetDistance` pings fall
+  back to `/livestack/health` when bare `/health` answers 404 (standard facades
+  mount under `/livestack`).
+
 Vectors of any other model or dimension are a different space: a store holding
 them is dropped and re-embedded, not mixed.
 

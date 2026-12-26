@@ -20,7 +20,10 @@ import os
 import time
 from typing import Callable, Iterable, Mapping, Optional
 
+import httpx
+
 from livestack_node.requirements import attrs_meet  # noqa: F401  (re-exported: the one comparator)
+from livestack_node.announce import _scope_admits
 
 def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
     """Live embed units across broker `/fleet` views: [{base, host, model, attrs,
@@ -45,8 +48,88 @@ def embed_nodes(fleets: Iterable[Mapping]) -> "list[dict]":
                     seen.add((base, attrs["model"]))
                     out.append({"base": base, "host": host_id, "model": attrs["model"], "attrs": dict(attrs),
                                 "probe_ms": n.get("probe_ms"), "node": u.get("kind") or base,
-                                "resident": u.get("resident") is not False})
+                                "resident": u.get("resident") is not False, "scope": n.get("scope")})
     return out
+
+
+def _scope_allows(scope, owner: Optional[str]) -> bool:
+    """A node row carrying a `scope` grant (`{"kind": ..., "id": ...}`) serves only
+    callers whose resolved owner it admits. An anonymous caller (`owner=None`)
+    never matches a scoped node."""
+    if not isinstance(scope, dict) or not str(scope.get("id") or "").strip():
+        return True
+    if not owner:
+        return False
+    return _scope_admits(scope, owner)
+
+
+def fetch_seed_nodes(seeds: Iterable[str], get: Callable = None, timeout: float = 2.0) -> "list[dict]":
+    """Embed units of explicit seed nodes, read from the nodes themselves.
+
+    Unlike `embed_nodes` (which reads broker `/fleet` rows and therefore only
+    ever sees nodes that registered with a shared broker), seed nodes are named
+    by the router itself (`HARMONY_EMBED_SEED_PEERS`). A private loopback node
+    running with `LIVESTACK_REGISTER=0` never appears in any shared broker view,
+    yet its local router can still serve it to its own callers -- and no other
+    machine's router can. Unit `attributes` come from each node's own
+    `/livestack/residence` and fitness from `/livestack/capability`, never from
+    hardcoded assumptions; a seed that does not answer or reports not-ready is
+    omitted so fleet candidates can take over.
+    """
+    get = get or httpx.get
+    out: "list[dict]" = []
+    seen: set = set()
+    for raw in seeds:
+        base = str(raw or "").strip().rstrip("/")
+        if not base:
+            continue
+        try:
+            cap_r = get(f"{base}/livestack/capability", timeout=timeout)
+            if getattr(cap_r, "status_code", 200) != 200:
+                continue
+            cap = cap_r.json()
+            if cap.get("ready") is False:
+                continue
+            res_r = get(f"{base}/livestack/residence", timeout=timeout)
+            if getattr(res_r, "status_code", 200) != 200:
+                continue
+            res = res_r.json()
+        except Exception:
+            continue
+        for u in res.get("units") or []:
+            attrs = u.get("attributes") or {}
+            if not attrs.get("model") or attrs.get("class", "embed") != "embed":
+                continue
+            if (base, attrs["model"]) in seen:
+                continue
+            seen.add((base, attrs["model"]))
+            out.append({"base": base, "host": cap.get("host_id") or base, "model": attrs["model"],
+                        "attrs": dict(attrs), "probe_ms": 0.0, "node": u.get("kind") or base,
+                        "resident": u.get("resident") is not False,
+                        "scope": cap.get("scope") or None, "seed": True})
+    return out
+
+
+_SEED_CACHE: dict = {}
+
+
+def seed_embed_nodes(ttl: float = None) -> "list[dict]":
+    """Cached `fetch_seed_nodes` for `HARMONY_EMBED_SEED_PEERS` (comma-separated base URLs).
+
+    Empty list when unset: callers that configure no seeds are untouched."""
+    raw = os.environ.get("HARMONY_EMBED_SEED_PEERS", "")
+    bases = tuple(s.strip() for s in raw.split(",") if s.strip())
+    if not bases:
+        return []
+    if ttl is None:
+        ttl = float(os.environ.get("HARMONY_EMBED_SEED_TTL_S", "5"))
+    now = time.monotonic()
+    hit = _SEED_CACHE.get(bases)
+    if hit and now - hit[0] < ttl:
+        return list(hit[1])
+    nodes = fetch_seed_nodes(bases)
+    _SEED_CACHE[bases] = (now, nodes)
+    return list(nodes)
 
 
 class NetDistance:
@@ -106,17 +189,18 @@ class AmbiguousEmbedder(Exception):
             "vectors from different models are not comparable, so name one with `model=<id>`")
 
 
-def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
-    """Every node whose unit meets `requires`, those holding it first (a cold one
-    must load it, and may evict another model to), then nearest first (lowest
-    broker probe; a node that never reported one sorts last, not first).
+def pick_all(requires: Mapping, nodes: Iterable[Mapping], owner: Optional[str] = None) -> "list[dict]":
+    """Every node whose unit meets `requires` and admits `owner` (a node's `scope`
+    grant), those holding it first (a cold one must load it, and may evict another
+    model to), then nearest first (lowest broker probe; a node that never
+    reported one sorts last, not first).
 
     An embedding space is a data contract: when the satisfying nodes serve
     different models, choosing among them by distance would hand one caller a
     different space on different days. That is `AmbiguousEmbedder`, not a pick.
     Several nodes serving the SAME model are interchangeable, so a caller may
     fall through the list when the nearest one is busy."""
-    ok = [n for n in nodes if attrs_meet(n["attrs"], requires)]
+    ok = [n for n in nodes if attrs_meet(n["attrs"], requires) and _scope_allows(n.get("scope"), owner)]
     models = {n["model"] for n in ok}
     if len(models) > 1:
         raise AmbiguousEmbedder(models)
@@ -124,9 +208,9 @@ def pick_all(requires: Mapping, nodes: Iterable[Mapping]) -> "list[dict]":
                                      n.get("probe_ms") or 0.0))
 
 
-def pick(requires: Mapping, nodes: Iterable[Mapping]) -> Optional[dict]:
-    """The nearest node whose unit meets `requires`, or None."""
-    return next(iter(pick_all(requires, nodes)), None)
+def pick(requires: Mapping, nodes: Iterable[Mapping], owner: Optional[str] = None) -> Optional[dict]:
+    """The nearest node whose unit meets `requires` and admits `owner`, or None."""
+    return next(iter(pick_all(requires, nodes, owner=owner)), None)
 
 
 # One `/fleet` may take 3-15 s on a many-node mesh; see fleet_route.FLEET_FETCH_TIMEOUT_S.
