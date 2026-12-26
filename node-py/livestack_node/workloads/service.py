@@ -52,7 +52,7 @@ def load_reloadable(path):
     check_principals(principals)
     environment_handlers = config.get('environment_handlers', _UNCHANGED)
     return (principals, config['handlers'], config.get('handler_release_policy'), environment_handlers,
-            config.get('resource_floor'))
+            config.get('resource_floor'), config.get('max_connections'))
 
 
 def load_principals(path):
@@ -70,7 +70,7 @@ def reload_principals(server, path, attempts=3, pause=.2):
     for attempt in range(attempts):
         digest = file_hash(path)  # taken before the read: a later edit shows as not in sync, never as applied
         try:
-            new, handlers, policy, environment_handlers, resource_floor = load_reloadable(path)
+            new, handlers, policy, environment_handlers, resource_floor, max_connections = load_reloadable(path)
             break
         except ValueError as exc:
             # JSONDecodeError is a ValueError: a torn write lands here.
@@ -104,6 +104,8 @@ def reload_principals(server, path, attempts=3, pause=.2):
     if environment_handlers is not _UNCHANGED:
         store.environment_handlers = parsed_environment_handlers
     store.set_resource_floor(resource_floor)  # absent section = floor off
+    if max_connections is not None:
+        server.max_connections = max_connections
     ids = {p.id for p in new}
     environment_count = ('unchanged' if environment_handlers is _UNCHANGED
                          else len(parsed_environment_handlers))
@@ -181,6 +183,8 @@ def main():
                                 handler_release_policy=config.get('handler_release_policy'),
                                 public_base_url=config.get('public_base_url'),
                                 identity_authority_id=config.get('identity_authority_id'))
+        if config.get('max_connections') is not None:
+            server.max_connections = config['max_connections']
         server.blobs.recover()
         apply_storage_policy(server, config)
         server.claims.sync_file(principals)

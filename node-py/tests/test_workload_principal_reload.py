@@ -508,3 +508,21 @@ def test_one_worker_serves_jobs_of_two_owners_without_leaking_either(authority):
         with pytest.raises(WorkloadError) as error:
             authority.client(owner).get(foreign['id'])
         assert error.value.status == 404
+
+
+def test_max_connections_reload_applies_on_valid_and_keeps_previous_on_invalid(tmp_path):
+    principals = [caller('c', A), worker('w1', W)]
+    authority = Authority(tmp_path, principals)
+    try:
+        body = json.loads(authority.config.read_text())
+        body['max_connections'] = 96
+        authority.config.write_text(json.dumps(body))
+        assert authority.reload() is True
+        assert authority.server.max_connections == 96
+        body['max_connections'] = 1  # below schema floor: reload refuses whole config
+        authority.config.write_text(json.dumps(body))
+        assert authority.reload() is False
+        assert authority.server.max_connections == 96
+    finally:
+        authority.server.shutdown()
+        authority.server.server_close()
