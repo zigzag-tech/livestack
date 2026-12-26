@@ -46,6 +46,10 @@ class Limits:
     # 2026-09-30: three attempts on a starved worker cost 41-99 minutes of wall
     # for nothing; a second look is worth it, a third rarely is.
     attempts: int = 2
+    # Times a job survives its worker going dark without spending `attempts`: a machine going away says nothing
+    # about the job. Any worker may go dark, so all are treated alike. Bounded, because a job that takes its
+    # host down with it looks the same from here.
+    worker_losses: int = 4
     record_bytes: int = 65536
     fresh_seconds: float = 60
     lease_seconds: float = 120
@@ -173,6 +177,8 @@ class Limits:
                 raise ValueError(f"{name} must be positive and finite")
         if self.attempts > 3:
             raise ValueError("attempts cannot exceed three")
+        if type(self.worker_losses) is not int or not 0 <= self.worker_losses <= 32:
+            raise ValueError("worker_losses must be an integer in [0, 32]")
         if self.terminal_seconds is not None and (
                 not math.isfinite(self.terminal_seconds) or self.terminal_seconds <= 0):
             raise ValueError("terminal_seconds must be positive or None (deletion disabled)")

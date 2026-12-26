@@ -333,7 +333,7 @@ def _policy_cause(policy, now):
     if policy is None:
         return ''
     status = policy.status(now)
-    if status['state'] in ('ok', 'expiring'):
+    if status['state'] in ('ok', 'expiring', 'expired'):
         return ''
     return (f"; compilation policy {status['path']} is {status['state']} (revision {status['revision']}): "
             "workers on compilation hosts are refused at report")

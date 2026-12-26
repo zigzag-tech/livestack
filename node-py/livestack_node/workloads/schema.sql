@@ -115,6 +115,17 @@ CREATE TABLE IF NOT EXISTS worker_claims(
   file_value INTEGER,
   updated_at REAL NOT NULL
 );
+-- A forgotten worker registration (claims.forget): hidden from the roster at once; the `workers`
+-- row itself goes on the retention pass once no attempt references it (attempts.worker is a foreign
+-- key). `seen` is the row's last report at forget time: a later report un-forgets it. One row per
+-- worker at most, removed with the worker row, so bounded by the worker count.
+CREATE TABLE IF NOT EXISTS forgotten_workers(
+  worker TEXT PRIMARY KEY,
+  seen REAL NOT NULL,
+  owner TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  at REAL NOT NULL
+);
 -- Durable host health (host_health.py): a physical host held out of NEW placements until its
 -- owner releases it. No expiry by design; register/boot/capacity changes never touch it.
 CREATE TABLE IF NOT EXISTS host_health(
