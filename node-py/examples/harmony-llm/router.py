@@ -1312,6 +1312,27 @@ def _target_cold(view: dict, target: str) -> bool:
     return False
 
 
+def _target_cold_load_ms(view: dict, target: str) -> "int | None":
+    """Measured cold-load estimate (ms) for a speech target's ASR unit kind from
+    fleet `load.cold_start_s` telemetry, or None when unmeasured. A hint for
+    `expectedMs` on a router `warming` frame, never a deadline."""
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            peer = str(node.get("peer") or "")
+            if (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/") != target.rstrip("/"):
+                continue
+            kinds = sorted({u.get("kind") for u in (node.get("units") or [])
+                            if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")})
+            measured = (node.get("load") or {}).get("cold_start_s") or {}
+            for kind in kinds:
+                sample = measured.get(kind) or {}
+                val = sample.get("value") if isinstance(sample, dict) else None
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    return int(max(1000, min(val * 1000, 120000)))
+            return None
+    return None
+
+
 def _warming_frame(session_id, t0: float, expected_ms=None) -> dict:
     """The router's own `warming` frame: the same shape a node sends (see
     _WS_CLIENT_FIELDS), sent as soon as the router knows the session may wait for
@@ -1390,7 +1411,8 @@ async def ws_transcribe(ws: WebSocket):
                           "request_id": ctx["request_id"], "why": why, "n": warned,
                           "after_ms": round((time.time() - t0) * 1000, 1)}), flush=True)
         try:
-            await ws.send_json(_warming_frame(_session_id_of(sent[0]) if sent else None, t0))
+            await ws.send_json(_warming_frame(_session_id_of(sent[0]) if sent else None, t0,
+                                              expected_ms=_target_cold_load_ms(view, target)))
         except Exception:
             pass
 
@@ -1616,10 +1638,24 @@ async def ws_transcribe(ws: WebSocket):
                         t_up = asyncio.create_task(up.recv())
                     if refused is None and not got_final:
                         now_u = time.time()
+                        warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
                         stop_budget = (SPEECH_STOP_FINAL_TIMEOUT_S if got_partial
                                        else min(SPEECH_STOP_FINAL_TIMEOUT_S, SPEECH_NO_PARTIAL_STOP_TIMEOUT_S))
-                        if stop_sent_at is not None and now_u - stop_sent_at > stop_budget:
-                            report_target_failure(target, session_id)
+                        # A warming heartbeat is progress, not post-stop silence: measure
+                        # from the last heartbeat and never cut off an active load inside
+                        # the cold ceiling. Once heartbeats cease, one full stop budget of
+                        # silence applies from the last heartbeat.
+                        stop_since = stop_sent_at
+                        if stop_since is not None and not got_partial and last_warming_at:
+                            stop_since = max(stop_since, last_warming_at)
+                        warming_load_active = (warming_active and not got_partial
+                                               and now_u - attempt_t0 <= SPEECH_COLD_ADMISSION_TIMEOUT_S)
+                        if (stop_since is not None and now_u - stop_since > stop_budget
+                                and not warming_load_active):
+                            # A slow cold load is not an unhealthy target: only cool a
+                            # target that stalled without ever reporting load progress.
+                            if not last_warming_at:
+                                report_target_failure(target, session_id)
                             if not committed and replayable and (max_attempts is None or n < max_attempts):
                                 refused = "upstream_final_timeout"
                                 break
@@ -1637,7 +1673,6 @@ async def ws_transcribe(ws: WebSocket):
                                 pass
                             return
                         if not got_partial:
-                            warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
                             cold_ceiling = now_u - attempt_t0 > SPEECH_COLD_ADMISSION_TIMEOUT_S
                             idle_stall = (audio_frames_up > 0
                                           and now_u - last_signal_at > SPEECH_PRE_PARTIAL_TIMEOUT_S)
