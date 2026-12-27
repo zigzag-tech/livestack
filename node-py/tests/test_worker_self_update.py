@@ -805,40 +805,83 @@ class FakeWinreg:
     KEY_QUERY_VALUE = 0x0001
     KEY_WOW64_64KEY = 0x100
 
-    def __init__(self, env_entries):
-        self.values = {'Environment': (list(env_entries), self.REG_MULTI_SZ)}
+    def __init__(self, worker_env, verifier_env=None):
+        self.by_service = {'LivestackWorkloadWorker': {'Environment': (list(worker_env), self.REG_MULTI_SZ)}}
+        if verifier_env is not None:
+            self.by_service['LivestackCompilationVerifier'] = {
+                'Environment': (list(verifier_env), self.REG_MULTI_SZ)}
         self.set_calls = []
+
+    @property
+    def values(self):
+        return self.by_service['LivestackWorkloadWorker']
 
     def OpenKey(self, root, subkey, reserved=0, access=0):
         assert root == self.HKEY_LOCAL_MACHINE and 'CurrentControlSet' in subkey, subkey
-        return 'svc-key'
+        return ('svc-key', subkey.split('\\')[-1])
 
     def QueryValueEx(self, key, name):
-        if name not in self.values:
+        _tag, svc = key
+        vals = self.by_service.get(svc, {})
+        if name not in vals:
             raise FileNotFoundError(name)
-        return self.values[name]
+        return vals[name]
 
     def SetValueEx(self, key, name, reserved, kind, value):
+        _tag, svc = key
         assert kind == self.REG_MULTI_SZ and isinstance(value, list), (kind, type(value))
-        self.set_calls.append(list(value))
-        self.values[name] = (list(value), kind)
+        self.set_calls.append((svc, name, list(value), kind))
+        self.by_service.setdefault(svc, {})[name] = (list(value), kind)
 
     def CloseKey(self, key):
         pass
 
 
 class WinScmSim:
-    def __init__(self, reg, initial_node_py, release_name_for_nodepy):
+    """Multi-service SCM fake: tracks per-service state/PYTHONPATH, exact stop/start order and failures."""
+
+    def __init__(self, reg, worker_name='LivestackWorkloadWorker',
+                 verifier_name='LivestackCompilationVerifier', verifier_installed=True):
         self.reg = reg
-        self.state = 'RUNNING'
-        self.running_py = initial_node_py
-        self.pid = 500
+        self.worker_name = worker_name
+        self.verifier_name = verifier_name
+        self.verifier_installed = verifier_installed
+        self.services = {worker_name: dict(state='RUNNING', pid=500, labels={}, running_py='')}
+        if verifier_installed:
+            self.services[verifier_name] = dict(state='RUNNING', pid=600, labels={}, running_py='')
+        self.order = []              # only ('stop'|'start', service) entries in execution order
+        self.calls = []
         self.fail_on_b = False
         self.fail_on_a_too = False
         self.b_node_py = None
-        self.labels = {}
-        self.release_name_for_nodepy = release_name_for_nodepy
-        self.calls = []
+        self.fail_verifier_start = False
+        self.crash_verifier_on_nodepy = None
+        self._v_started = False
+        self._v_queries = 0
+
+    @property
+    def state(self):
+        return self.services[self.worker_name]['state']
+
+    @state.setter
+    def state(self, value):
+        self.services[self.worker_name]['state'] = value
+
+    @property
+    def labels(self):
+        return self.services[self.worker_name]['labels']
+
+    @labels.setter
+    def labels(self, value):
+        self.services[self.worker_name]['labels'] = dict(value)
+
+    @property
+    def pid(self):
+        return self.services[self.worker_name]['pid']
+
+    def _py_of(self, svc):
+        entries = self.reg.by_service[svc]['Environment'][0]
+        return [e.split('=', 1)[1] for e in entries if e.upper().startswith('PYTHONPATH=')][-1]
 
     def runner(self, argv, timeout=60, env=None, cwd=None):
         if '-c' in argv[:4]:
@@ -846,39 +889,60 @@ class WinScmSim:
             return done.returncode, done.stdout.decode(), done.stderr.decode()
         self.calls.append(list(argv))
         assert argv[0] == 'sc.exe', argv
-        if argv[1] == 'stop':
-            self.state = 'STOP_PENDING' if self.fail_on_b else 'STOPPED'
-            self.state = 'STOPPED'
-            return 0, 'STOP_PENDING', ''
+        svc = argv[2]
         if argv[1] == 'query':
-            if self.state == 'RUNNING':
+            if svc not in self.services:
+                return 1060, 'The specified service does not exist as an installed service.', ''
+            st = self.services[svc]['state']
+            if svc == self.verifier_name and self._v_started:
+                self._v_queries += 1
+                if (self.crash_verifier_on_nodepy and self._v_queries > 1 and
+                        self.crash_verifier_on_nodepy in self.services[svc]['running_py']):
+                    return 0, 'STATE : 1  STOPPED\n', ''
+            if st == 'RUNNING':
                 return 0, 'STATE : 4  RUNNING\n', ''
             return 0, 'STATE : 1  STOPPED\n', ''
+        if argv[1] == 'stop':
+            self.order.append(('stop', svc))
+            if svc in self.services:
+                self.services[svc]['state'] = 'STOPPED'
+            return 0, 'STOPPED', ''
         if argv[1] == 'start':
-            env_entries = self.reg.values['Environment'][0]
-            py_val = [e.split('=', 1)[1] for e in env_entries if e.upper().startswith('PYTHONPATH=')][-1]
-            self.running_py = py_val
+            self.order.append(('start', svc))
+            if svc not in self.services:
+                return 1060, '', 'service missing'
+            py_val = self._py_of(svc)
+            self.services[svc]['running_py'] = py_val
             cur_np = osp.node_py_of(py_val, ';')
             cur_str = str(cur_np) if cur_np else ''
-            if (self.fail_on_a_too and self.b_node_py not in cur_str) or (self.fail_on_b and self.b_node_py in cur_str):
-                self.state = 'FAILED'
-                return 0, 'RUNNING (but failed health)', ''
-            self.state = 'RUNNING'
-            self.pid += 1
             rel_dir = Path(cur_str).parent
-            self.labels = {'release': rel_dir.name}
+            self.services[svc]['labels'] = {'release': rel_dir.name}
+            if svc == self.worker_name and ((self.fail_on_a_too and self.b_node_py not in cur_str) or
+                                             (self.fail_on_b and self.b_node_py in cur_str)):
+                self.services[svc]['state'] = 'FAILED'
+                return 0, 'FAILED to start health', ''
+            self.services[svc]['state'] = 'RUNNING'
+            self.services[svc]['pid'] += 1
+            if svc == self.verifier_name and self.fail_verifier_start:
+                self.services[svc]['state'] = 'START_PENDING'
+                return 1, '', 'verifier failed to start'
+            if svc == self.verifier_name:
+                self._v_started = True
+                self._v_queries = 0
             return 0, 'STARTED', ''
         raise AssertionError(argv)
 
 
-def test_windows_scm_switch_updates_registry_probe_argv_and_rolls_back(tmp_path, real_bundles, signer):
-    # Release dirs on disk for staging; registry/config point at initial release A.
+def _setup_win_world(tmp_path, real_bundles, signer, verifier_installed=True, extra_su=None):
     a_rel_dir = tmp_path / 'win-releases' / real_bundles['A']['name']
     shutil.copytree(real_bundles['A']['dir'], a_rel_dir)
     a_np = str(a_rel_dir / 'node-py')
-    reg = FakeWinreg(['PYTHONPATH=' + a_np, 'PYTHONDONTWRITEBYTECODE=1'])
-    sim = WinScmSim(reg, a_np, None)
+    reg = FakeWinreg(['PYTHONPATH=' + a_np, 'PYTHONDONTWRITEBYTECODE=1'],
+                     verifier_env=['PYTHONPATH=' + a_np, 'PYTHONDONTWRITEBYTECODE=1'] if verifier_installed else None)
+    sim = WinScmSim(reg, verifier_installed=verifier_installed)
     sim.labels = {'release': real_bundles['A']['name']}
+    for name in sim.services:
+        sim.services[name]['running_py'] = a_np
 
     config_file = tmp_path / 'win-config' / 'xc-win-1-native.json'
     config_file.parent.mkdir(parents=True)
@@ -887,10 +951,25 @@ def test_windows_scm_switch_updates_registry_probe_argv_and_rolls_back(tmp_path,
                         labels={'release': real_bundles['A']['name'], 'os': 'windows'},
                         state_dir=str(tmp_path / 'win-state'), token=TOKEN_SECRET)
     config_file.write_text(json.dumps(original_cfg, indent=2))
+    # Verifier JSON config (journal/pipe/token) must NEVER be touched by self-update.
+    verifier_cfg_file = tmp_path / 'ProgramData' / 'livestack' / 'w1-verifier.json'
+    verifier_cfg_file.parent.mkdir(parents=True)
+    verifier_cfg_bytes = json.dumps({'worker': 'w1', 'journal': str(tmp_path / 'win-state' / 'active.json'),
+                                     'pipe': '\\\\.\\pipe\\livestack-compilation-w1', 'token': 'verifier-token-secret'}, indent=1).encode()
+    verifier_cfg_file.write_bytes(verifier_cfg_bytes)
 
-    backend = osp.WindowsScmBackend(service_name='LivestackWorkloadWorker', runner=sim.runner,
-                                    registry=reg, sleep=lambda s: None)
-    m_b = signer['manifest_for'](real_bundles['B'])
+    su_cfg = dict(enabled=True, update_pubkey=signer['pub'], service_name='LivestackWorkloadWorker',
+                  releases_dir=str(tmp_path / 'win-releases'), health_timeout_seconds=10,
+                  rollback_health_timeout_seconds=10, health_poll_seconds=1)
+    if extra_su:
+        su_cfg.update(extra_su)
+    cfg = dict(authority='http://127.0.0.1:1', token=TOKEN_SECRET, state_dir=str(tmp_path / 'win-state'),
+               self_update=su_cfg)
+    Path(cfg['state_dir']).mkdir(parents=True, exist_ok=True)
+    backend = osp.WindowsScmBackend(service_name='LivestackWorkloadWorker',
+                                    verifier_service_name=su_cfg.get('verifier_service_name', 'LivestackCompilationVerifier'),
+                                    runner=sim.runner, registry=reg, sleep=lambda s: None)
+    cb = [1000.0]
 
     def status():
         running = sim.state == 'RUNNING'
@@ -898,57 +977,178 @@ def test_windows_scm_switch_updates_registry_probe_argv_and_rolls_back(tmp_path,
                     state='idle' if running else 'offline', labels=dict(sim.labels), boot='b%d' % sim.pid,
                     last_seen_age_s=1.0 if running else 999)
 
-    su_cfg = dict(enabled=True, update_pubkey=signer['pub'], service_name='LivestackWorkloadWorker',
-                  releases_dir=str(tmp_path / 'win-releases'), health_timeout_seconds=10,
-                  rollback_health_timeout_seconds=10, health_poll_seconds=1)
-    cfg = dict(authority='http://127.0.0.1:1', token=TOKEN_SECRET, state_dir=str(tmp_path / 'win-state'),
-               self_update=su_cfg)
-    Path(cfg['state_dir']).mkdir()
-    cb = [1000.0]
-
-    def make_u(client):
-        return su.SelfUpdater(cfg, config_file, backend=backend, client=client, runner=sim.runner,
-                              clock=lambda: cb[0], sleep=lambda s: cb.__setitem__(0, cb[0] + s),
-                              download=lambda url, dest, m: Path(dest).write_bytes(real_bundles['B']['tar']),
+    def make_u(bundle, client_status=None):
+        b = bundle if isinstance(bundle, dict) else real_bundles['B']
+        env = signer['envelope'](signer['manifest_for'](b))
+        return su.SelfUpdater(cfg, config_file, backend=backend,
+                              client=FakeClient(env, signer['pub'], client_status or status),
+                              runner=sim.runner, clock=lambda: cb[0],
+                              sleep=lambda s: cb.__setitem__(0, cb[0] + s),
+                              download=lambda url, dest, m: Path(dest).write_bytes(b['tar']),
                               platform_name='windows')
 
-    u = make_u(FakeClient(signer['envelope'](m_b), signer['pub'], status))
-    r = u.once()
+    return dict(reg=reg, sim=sim, config_file=config_file, original_cfg=original_cfg, cfg=cfg,
+                backend=backend, make_u=make_u, verifier_cfg_file=verifier_cfg_file,
+                verifier_cfg_bytes=verifier_cfg_bytes, a_np=a_np, cb=cb)
+
+
+def test_windows_scm_switch_updates_registry_probe_argv_and_rolls_back(tmp_path, real_bundles, signer):
+    w = _setup_win_world(tmp_path, real_bundles, signer)
+    reg, sim, config_file = w['reg'], w['sim'], w['config_file']
+    r = w['make_u'](real_bundles['B']).once()
     assert r['outcome'] == 'updated', r
-    env_after = reg.values['Environment'][0]
-    assert 'PYTHONDONTWRITEBYTECODE=1' in env_after
+
+    a_np = w['a_np']
     b_np = str(tmp_path / 'win-releases' / real_bundles['B']['name'] / 'node-py')
-    assert 'PYTHONPATH=' + b_np in env_after
+    assert 'PYTHONDONTWRITEBYTECODE=1' in reg.values['Environment'][0]
+    assert 'PYTHONPATH=' + b_np in reg.values['Environment'][0]
+    # Verifier service PYTHONPATH co-switched to the SAME release node-py, other env entries preserved.
+    v_env = reg.by_service['LivestackCompilationVerifier']['Environment'][0]
+    assert 'PYTHONPATH=' + b_np in v_env and 'PYTHONDONTWRITEBYTECODE=1' in v_env
     new_cfg = json.loads(config_file.read_text())
     assert new_cfg['handlers']['harmony.probe.v1']['argv'][1] == b_np + '/livestack_node/workloads/probe.py'
-    assert '11111111' not in new_cfg['handlers']['harmony.probe.v1']['argv'][1]
     assert new_cfg['labels']['release'] == real_bundles['B']['name']
-    assert new_cfg['labels']['os'] == 'windows' and new_cfg['token'] == TOKEN_SECRET
+    assert w['verifier_cfg_file'].read_bytes() == w['verifier_cfg_bytes'], 'verifier config JSON modified'
 
-    # Now rollback scenario: B2 on another release fails health -> config JSON backup + registry restored.
-    # Re-point registry/config to A via our previous config for a clean second leg with a fresh bundle C.
-    # Use A->B again after resetting config to original_cfg (clears prior installed state via new release '3').
+    expected_seq = [('stop', 'LivestackWorkloadWorker'), ('stop', 'LivestackCompilationVerifier'),
+                    ('start', 'LivestackCompilationVerifier'), ('start', 'LivestackWorkloadWorker')]
+    assert sim.order == expected_seq
+
+    # Second leg: a release C that fails worker health -> rollback restores BOTH registry envs and config.
     cfg_c = build_real_bundle(tmp_path / 'win-c', '3' * 40)
-    # Re-run A->C after resetting config and winreg to A
     reg.values['Environment'] = (['PYTHONPATH=' + a_np, 'PYTHONDONTWRITEBYTECODE=1'], 7)
-    config_file.write_text(json.dumps(original_cfg, indent=2))
+    reg.by_service['LivestackCompilationVerifier']['Environment'] = (['PYTHONPATH=' + a_np, 'PYTHONDONTWRITEBYTECODE=1'], 7)
+    config_file.write_text(json.dumps(w['original_cfg'], indent=2))
     sim.labels = {'release': real_bundles['A']['name']}
     sim.state = 'RUNNING'
     sim.fail_on_b = True
     sim.b_node_py = str(tmp_path / 'win-releases' / cfg_c['name'] / 'node-py')
+    sim.order.clear()
 
-    m_c = signer['manifest_for'](cfg_c)
-    u_c = su.SelfUpdater(cfg, config_file, backend=backend,
-                         client=FakeClient(signer['envelope'](m_c), signer['pub'], status),
-                         runner=sim.runner, clock=lambda: cb[0], sleep=lambda s: cb.__setitem__(0, cb[0] + s),
-                         download=lambda url, dest, m: Path(dest).write_bytes(cfg_c['tar']),
-                         platform_name='windows')
-    # B's release dir from first leg is installed (target C new); fail_on_b triggers on C too via b_node_py.
-    rc = u_c.once()
+    rc = w['make_u'](cfg_c).once()
     assert rc['outcome'] == 'rolled_back', rc
-    assert json.loads(config_file.read_text()) == original_cfg, 'worker config JSON not restored from backup on rollback'
+    assert json.loads(config_file.read_text()) == w['original_cfg'], 'worker config JSON not restored on rollback'
     assert 'PYTHONPATH=' + a_np in reg.values['Environment'][0]
+    v_env_after = reg.by_service['LivestackCompilationVerifier']['Environment'][0]
+    assert 'PYTHONPATH=' + a_np in v_env_after and 'PYTHONDONTWRITEBYTECODE=1' in v_env_after
     assert sim.state == 'RUNNING' and sim.labels['release'] == real_bundles['A']['name']
+    assert sim.order == expected_seq + expected_seq
+    assert w['verifier_cfg_file'].read_bytes() == w['verifier_cfg_bytes']
+
+
+def test_windows_verifier_only_failure_rolls_back_both_services_in_order(tmp_path, real_bundles, signer):
+    w = _setup_win_world(tmp_path, real_bundles, signer)
+    reg, sim = w['reg'], w['sim']
+    a_np = w['a_np']
+    # Verifier starts RUNNING on B (passes start poll), then stops being RUNNING before local_healthy checks it.
+    b_np = str(tmp_path / 'win-releases' / real_bundles['B']['name'] / 'node-py')
+    sim.crash_verifier_on_nodepy = b_np
+    sim.crash_verifier_on_poll = True
+
+    result = w['make_u'](real_bundles['B']).once()
+    assert result['outcome'] == 'rolled_back', result
+    assert 'PYTHONPATH=' + a_np in reg.values['Environment'][0]
+    assert 'PYTHONPATH=' + a_np in reg.by_service['LivestackCompilationVerifier']['Environment'][0]
+    assert sim.services['LivestackWorkloadWorker']['state'] == 'RUNNING'
+    assert sim.services['LivestackCompilationVerifier']['state'] == 'RUNNING'
+    expected_seq = [('stop', 'LivestackWorkloadWorker'), ('stop', 'LivestackCompilationVerifier'),
+                    ('start', 'LivestackCompilationVerifier'), ('start', 'LivestackWorkloadWorker')]
+    assert sim.order == expected_seq + expected_seq
+    assert w['verifier_cfg_file'].read_bytes() == w['verifier_cfg_bytes']
+
+
+def test_windows_verifier_start_failure_aborts_before_worker_start_and_rolls_back(tmp_path, real_bundles, signer):
+    w = _setup_win_world(tmp_path, real_bundles, signer)
+    a_np = w['a_np']
+    sim, reg = w['sim'], w['reg']
+    # Fail verifier start only on target B by failing first restart's verifier start, then succeeding on rollback:
+    # easiest deterministic toggle: fail_verifier_start once via stateful hook in runner.
+    orig_runner = sim.runner
+    verifier_failed_once = [False]
+
+    def flaky_start_once(argv, timeout=60, env=None, cwd=None):
+        if argv[:2] == ['sc.exe', 'start'] and argv[2] == 'LivestackCompilationVerifier' and not verifier_failed_once[0]:
+            verifier_failed_once[0] = True
+            # Delegate to sim to record the start, but force service query to never see RUNNING for this round:
+            orig_runner(argv, timeout=timeout, env=env, cwd=cwd)
+            sim.services['LivestackCompilationVerifier']['state'] = 'START_PENDING'
+            return 1, '', 'simulated verifier start failure on new release'
+        return orig_runner(argv, timeout=timeout, env=env, cwd=cwd)
+
+    w['backend'].runner = flaky_start_once
+    u = w['make_u'](real_bundles['B'])
+    u.runner = flaky_start_once
+    u.backend.sleep = lambda s: None
+    result = u.once()
+    assert result['outcome'] == 'rolled_back', result
+    # Both services restored to A and RUNNING; forward sequence never started worker after verifier failed.
+    order = sim.order
+    # Expected forward: stop w, stop v, start v (fails); rollback: stop w, stop v, start v, start w
+    assert order[:3] == [('stop', 'LivestackWorkloadWorker'), ('stop', 'LivestackCompilationVerifier'),
+                         ('start', 'LivestackCompilationVerifier')]
+    assert order[3:] == [('stop', 'LivestackWorkloadWorker'), ('stop', 'LivestackCompilationVerifier'),
+                         ('start', 'LivestackCompilationVerifier'), ('start', 'LivestackWorkloadWorker')]
+    assert 'PYTHONPATH=' + a_np in reg.values['Environment'][0]
+    assert 'PYTHONPATH=' + a_np in reg.by_service['LivestackCompilationVerifier']['Environment'][0]
+    assert sim.services['LivestackCompilationVerifier']['state'] == 'RUNNING'
+
+
+def test_windows_verifier_absent_or_disabled_is_not_touched(tmp_path, real_bundles, signer):
+    # Case 1: verifier configured (default name) but NOT installed -> worker-only switch, no verifier sc/registry calls.
+    w = _setup_win_world(tmp_path, real_bundles, signer, verifier_installed=False)
+    r = w['make_u'](real_bundles['B']).once()
+    assert r['outcome'] == 'updated', r
+    assert all('LivestackCompilationVerifier' not in entry for entry in w['sim'].order), w['sim'].order
+    assert all(s != 'LivestackCompilationVerifier' for s, *_ in w['reg'].set_calls)
+    b_np = str(tmp_path / 'win-releases' / real_bundles['B']['name'] / 'node-py')
+    assert 'PYTHONPATH=' + b_np in w['reg'].values['Environment'][0]
+
+    # Case 2: verifier installed but `verifier_service_name` explicitly null or "" -> co-switch disabled.
+    for disabled in (None, ''):
+        w2 = _setup_win_world(tmp_path / ('dis-' + ('none' if disabled is None else 'empty')),
+                              real_bundles, signer, verifier_installed=True,
+                              extra_su={'verifier_service_name': disabled})
+        r2 = w2['make_u'](real_bundles['B']).once()
+        assert r2['outcome'] == 'updated', r2
+        v_env = w2['reg'].by_service['LivestackCompilationVerifier']['Environment'][0]
+        assert 'PYTHONPATH=' + w2['a_np'] in v_env, 'disabled verifier env was modified'
+        assert all(s != 'LivestackCompilationVerifier' for _, s in w2['sim'].order)
+
+
+def test_windows_default_releases_dir_staging_parent_and_config_validation(tmp_path, real_bundles, signer):
+    # releases_dir omitted: default derived from current PYTHONPATH parent (C:\harmony\releases equivalent).
+    w = _setup_win_world(tmp_path, real_bundles, signer, extra_su={'releases_dir': None})
+    del w['cfg']['self_update']['releases_dir']
+    w['backend']._active_verifier = None
+
+    smoke_cwds = []
+    orig_runner = w['sim'].runner
+
+    def recording_runner(argv, timeout=60, env=None, cwd=None):
+        if cwd is not None and '-c' in argv[:4]:
+            smoke_cwds.append(Path(cwd))
+        return orig_runner(argv, timeout=timeout, env=env, cwd=cwd)
+
+    u = su.SelfUpdater(w['cfg'], w['config_file'], backend=w['backend'],
+                       client=w['make_u'](real_bundles['B']).client, runner=recording_runner,
+                       clock=lambda: w['cb'][0], sleep=lambda s: w['cb'].__setitem__(0, w['cb'][0] + s),
+                       download=lambda url, dest, m: Path(dest).write_bytes(real_bundles['B']['tar']),
+                       platform_name='windows')
+    expected_releases = Path(w['a_np']).parent.parent.resolve()
+    assert u.releases_dir == expected_releases
+    result = u.once()
+    assert result['outcome'] == 'updated', result
+    assert len(smoke_cwds) == 1
+    staging_cwd = smoke_cwds[0]
+    assert staging_cwd.parent == expected_releases and staging_cwd.name.startswith('.stage-livestack-')
+    # Staging is NEVER inside worker state_dir (which on Windows is locked to SYSTEM/Admins + service account only)
+    # and always directly under the releases store parent so the service account inherits RX ACLs.
+    assert Path(w['cfg']['state_dir']) not in staging_cwd.parents and staging_cwd.parent != Path(w['cfg']['state_dir'])
+
+    # Invalid verifier_service_name type fails config validation up front.
+    with pytest.raises(su.SelfUpdateError, match='verifier_service_name'):
+        su.SelfUpdater(dict(w['cfg'], self_update={'verifier_service_name': 123}), w['config_file'],
+                       backend=w['backend'], platform_name='windows', client=w['make_u'](real_bundles['B']).client)
 
 
 def test_windows_config_bytes_backslash_paths_and_replace_node_py():

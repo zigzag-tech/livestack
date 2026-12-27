@@ -105,6 +105,7 @@ Self-update is **opt-in per worker**: absent or `"enabled": false` is a clean `{
 | `unit` | `livestack-workload-worker.service` (or `systemd_unit` / `LIVESTACK_WORKER_UNIT`) | Linux systemd user unit name (`unit_dir` overrides `~/.config/systemd/user`). |
 | `launchd_label`, `plist` | plist defaults to `~/Library/LaunchAgents/<label>.plist` | macOS LaunchAgent label and plist path. |
 | `service_name` | `LivestackWorkloadWorker` | Windows SCM service name. |
+| `verifier_service_name` | `LivestackCompilationVerifier` | Windows ONLY: SCM service name of the compilation verifier sharing the worker's release `PYTHONPATH`. Co-switched when installed; `null` or `""` disables co-switch. Non-1060 `sc.exe query` errors fail closed (never silently skip an unqueriable verifier). |
 | `releases_dir` | parent of current release dir (or `~/.local/share/livestack-workload-releases` / `C:\harmony\releases`) | Where new immutable `livestack-<sha8>` dirs and `.stage-*` dirs live (always same filesystem). |
 | `override_reconciler` | `false` | Linux: if `<unit>.service.d/~rollout-release.conf` exists, self-update defers `reconciler_managed` unless true. |
 | `health_timeout_seconds` | `180` (5..3600) | Post-switch health budget before automatic rollback. |
@@ -198,7 +199,7 @@ semantics. `worker.lock` is NOT used as a busy signal because the worker holds i
 |---|---|---|---|
 | Linux user systemd | `<unit>.service.d/~self-update-release.conf` with `Environment=PYTHONPATH=<new>/node-py[:other existing non-node-py entries]` | `systemctl --user daemon-reload` + `systemctl --user restart <unit>` | Runs from separate `livestack-worker-self-update.service` timer unit, not the worker unit. |
 | macOS launchd | `EnvironmentVariables.PYTHONPATH` in worker plist via `plistlib` (plist backed up first, mode kept) | `launchctl bootout gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> <plist>` (never `kickstart`, which reuses cached plist) | Runs from separate `io.livestack.worker-self-update` LaunchAgent. |
-| Windows SCM | `HKLM\SYSTEM\CurrentControlSet\Services\<service>\Environment` `REG_MULTI_SZ` `PYTHONPATH=...` via `winreg` (preserves `PYTHONDONTWRITEBYTECODE=1` etc.) + config JSON `harmony.probe.v1` argv release prefix and `labels.release` (config backed up first, mode kept) | `sc.exe stop` -> poll `sc.exe query` until `STOPPED` -> `sc.exe start` | Runs from separate Scheduled Task as `SYSTEM` (`install-windows-task.ps1`), outside the SCM service process. |
+| Windows SCM | BOTH the worker service and (when installed and enabled) `LivestackCompilationVerifier`: `HKLM\SYSTEM\CurrentControlSet\Services\<service>\Environment` `REG_MULTI_SZ` `PYTHONPATH=...` via `winreg` (preserves `PYTHONDONTWRITEBYTECODE=1` etc.) + worker config JSON `harmony.probe.v1` argv release prefix and `labels.release` (config backed up first, mode kept). Verifier JSON config (journal/pipe/token) is NEVER read or modified. | Ordered: `sc.exe stop` worker (poll until `STOPPED`) -> stop verifier (poll until `STOPPED`) -> `start` verifier (poll until `RUNNING`) -> `start` worker (poll until `RUNNING`). A non-1062/timeout stop failure raises rather than starting over a running worker. | Runs from separate Scheduled Task as `SYSTEM` (`install-windows-task.ps1`), outside the SCM service process. |
 
 #### Linux drop-in naming and reconciler interaction
 
@@ -214,6 +215,56 @@ To avoid fighting reconciler-managed fleets:
 - When handing a worker BACK to the reconciler, set `self_update.enabled: false` AND delete
   `~self-update-release.conf` (then `systemctl --user daemon-reload`) — otherwise self-update's higher-sorting
   drop-in would keep pointing at the last self-update release while the reconciler writes `~rollout-release.conf`.
+
+### Windows verifier co-switch, launch-contract match, and ACLs
+
+`LivestackWorkloadWorker` and `LivestackCompilationVerifier` BOTH run code from `PYTHONPATH`. If the
+worker moved to a new release while the verifier stayed on an old release, their launch-contract modules
+(`launch_contract`, `launch_verifier`, `launch_guard`, `compilation_policy`, `windows_proc`) can differ and
+refuse compilation launches. When `verifier_service_name` (default `LivestackCompilationVerifier`) names an
+installed service, self-update therefore:
+
+1. Stages both services' `Environment` `REG_MULTI_SZ` `PYTHONPATH` changes (preserving other entries such as
+   `PYTHONDONTWRITEBYTECODE=1`) and backs up BOTH services' previous `Environment` lists to disk before restart.
+   Verifier JSON config (journal, pipe, tokens) is untouched. If any registry/config write fails mid-prepare,
+   all three previous states (worker env, verifier env, worker config) are restored before raising.
+2. Restarts in strict order **stop worker -> stop verifier -> start verifier -> start worker** (and the same
+   order on rollback restart). `local_healthy` requires BOTH services `RUNNING` AND both registry `PYTHONPATH`
+   values matching the target `node-py`, so a verifier-only failure times out health and triggers rollback
+   (restoring BOTH `PYTHONPATH` values and the worker config backup and restarting both). Rollback health also
+   checks both services.
+3. Verifier co-switch is skipped only when `verifier_service_name` is `null`/`""` or `sc.exe query` reports the
+   service is not installed (exit `1060` / `does not exist`). A non-1060 query failure raises `PlatformError`
+   and aborts the switch rather than silently leaving a verifier on a mismatched release.
+
+**Windows staging ACLs:** both the `.stage-livestack-<sha8>-<pid>` directory and the final
+`livestack-<sha8>` directory are direct children of `releases_dir` — which defaults to the parent of the
+current release's `node-py` (`C:\harmony\releases`) — never inside worker `state_dir` or `C:\ProgramData\livestack`.
+They therefore inherit the release store's DACL (`install-worker.ps1` grants the worker service account
+`(OI)(CI)RX` on that parent directory, and Python's `os.chmod` on Windows only touches the read-only bit, not
+DACLs). Staging is renamed on the same filesystem inside `releases_dir`, so the service account inherits RX
+read access. If a custom `releases_dir` is configured it MUST likewise grant the worker service account RX.
+As a final guard, post-restart health requires the worker `ready` on the authority: an unreadable release
+fails health and rolls back to the previous release.
+
+**`<state_dir>/handler-releases` ACL and Windows directory fsync (fixed root causes):**
+- On Windows `os.open(directory, ...)` fails with `PermissionError` (EACCES) regardless of ACL. A previous
+  unguarded `os.open(self.root, os.O_RDONLY)` in `HandlerPackageStore.commit_pointer` failed every handler
+  registry sync on `xc-win-1-native` until `SustainedWorkerFault` killed the worker (604 s restart loop).
+  All worker directory-fsync sites now call `fsutil.fsync_dir(path)` (`workloads/fsutil.py`), which is a
+  no-op when `os.name == 'nt'` (NTFS journals the rename — same rule as `input_cache` and `WorkerJournal`).
+- `HandlerPackageStore`'s privacy check (`_private_directory`) only rejects ACEs of UNTRUSTED SIDs, so a
+  `handler-releases` DACL granting rights ONLY to `SYSTEM` and `Administrators` (no ACE for `harmony-worker`,
+  created by an admin pre-creation with non-inherited ACL) passed privacy validation and then failed every
+  write. `HandlerPackageStore.__init__` now ALSO runs an effective read/write probe (list directory entries +
+  create/remove a `.store-access-probe-<pid>` file) and refuses startup with a named
+  `WorkloadError('handler_registry_directory_not_writable_by_service_account: <path>')` instead of looping
+  `SustainedWorkerFault` mid-job. `install-worker.ps1` now explicitly creates and `Lock`s `handler-releases`
+  with `'M'` (`SYSTEM`/`Administrators` Full, service account `Modify`, `(OI)(CI)` inheritance) and runs
+  `icacls /reset /t /c` so stale non-inherited child package ACLs re-inherit.
+- Operator fix on an already-affected Windows host (or re-run `install-worker.ps1`, which now sets it):
+  `icacls "C:\harmony\state\<worker>\handler-releases" /reset /t /c` (re-inherits the parent `state` DACL that
+  grants the service account `Modify`), then `sc.exe start LivestackWorkloadWorker`.
 
 Self-update replaces only the `<release>/node-py` entry and preserves other `PYTHONPATH` components outside it
 (such as a standalone vendored deps path). It does NOT copy `node-py/_deps` from an old release: releases after

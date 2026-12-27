@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from .workloads.fsutil import fsync_dir
 import re
 import stat
 import subprocess
@@ -57,11 +58,7 @@ def atomic(path, raw, mode=0o600, uid=None, gid=None):
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_dir(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
