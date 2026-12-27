@@ -8,6 +8,7 @@ restore code on any OS against temp dirs and a fake registry.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -302,18 +303,50 @@ class DarwinLaunchdBackend:
         return False
 
 
+_UNSET = object()
+
+
+def _env_with_pythonpath(entries, pythonpath):
+    """REG_MULTI_SZ Environment entries with PYTHONPATH set to `pythonpath`, other entries kept in order."""
+    out = []
+    replaced = False
+    for entry in entries:
+        if entry.upper().startswith('PYTHONPATH='):
+            if not replaced:
+                out.append('PYTHONPATH=' + pythonpath)
+                replaced = True
+        else:
+            out.append(entry)
+    if not replaced:
+        out.insert(0, 'PYTHONPATH=' + pythonpath)
+    return out
+
+
 class WindowsScmBackend:
-    """Native Windows SCM service. Release pointer is REG_MULTI_SZ `Environment` (`PYTHONPATH=...`)
-    under HKLM\\SYSTEM\\CurrentControlSet\\Services\\<service>. Also rewrites worker config JSON
-    `harmony.probe.v1` argv paths and `labels.release` into the new release (config backed up first).
-    Runs from a separate Scheduled Task so stopping/starting the service never kills the updater."""
+    """Native Windows SCM worker + compilation verifier services.
+
+    Release pointer for each service is REG_MULTI_SZ `Environment` (`PYTHONPATH=...`) under
+    HKLM\\SYSTEM\\CurrentControlSet\\Services\\<service>. Also rewrites worker config JSON
+    `harmony.probe.v1` argv paths and `labels.release` (config backed up first). The verifier's
+    own JSON config (journal, pipe, tokens) is NEVER read or modified.
+
+    When a `verifier_service_name` is configured (default `LivestackCompilationVerifier`; None or
+    empty disables) AND that service is installed, switch co-switches BOTH services to the same
+    release PYTHONPATH, restarts in order stop worker -> stop verifier -> start verifier -> start
+    worker, checks BOTH RUNNING on the target PYTHONPATH in `local_healthy`, and rollback restores
+    and restarts BOTH the same way. Updater runs from a separate Scheduled Task (SYSTEM)."""
 
     kind = 'windows'
 
-    def __init__(self, service_name='LivestackWorkloadWorker', runner=None, registry=None, sleep=None):
+    def __init__(self, service_name='LivestackWorkloadWorker',
+                 verifier_service_name='LivestackCompilationVerifier',
+                 runner=None, registry=None, sleep=None, stop_timeout_seconds=45):
         self.runner = runner or default_runner
         self.service_name = service_name or 'LivestackWorkloadWorker'
+        self.verifier_service_name = verifier_service_name if verifier_service_name else None
+        self._active_verifier = _UNSET
         self.sleep = sleep or time.sleep
+        self.stop_timeout_seconds = max(1, int(stop_timeout_seconds))
         if registry is None:
             if os.name != 'nt':
                 raise PlatformError('winreg registry adapter is required for Windows self-update')
@@ -325,7 +358,9 @@ class WindowsScmBackend:
         self.KEY_READ = getattr(registry, 'KEY_READ', 0x20019)
         self.KEY_WRITE = getattr(registry, 'KEY_SET_VALUE', 0x0002) | getattr(registry, 'KEY_QUERY_VALUE', 0x0001)
         self.KEY_64 = getattr(registry, 'KEY_WOW64_64KEY', 0x100)
-        self.key_subpath = r'SYSTEM\CurrentControlSet\Services\%s' % self.service_name
+
+    def _subpath(self, service):
+        return r'SYSTEM\CurrentControlSet\Services\%s' % service
 
     def reconciler_managed(self):
         return False
@@ -333,8 +368,9 @@ class WindowsScmBackend:
     def host_fence_blocker(self):
         return None
 
-    def _read_env(self):
-        key = self.registry.OpenKey(self.HKLM, self.key_subpath, 0, self.KEY_READ | self.KEY_64)
+    def _read_env(self, service=None):
+        key = self.registry.OpenKey(self.HKLM, self._subpath(service or self.service_name), 0,
+                                    self.KEY_READ | self.KEY_64)
         try:
             value, _kind = self.registry.QueryValueEx(key, 'Environment')
         except FileNotFoundError:
@@ -343,8 +379,9 @@ class WindowsScmBackend:
             self.registry.CloseKey(key)
         return [str(v) for v in value] if isinstance(value, (list, tuple)) else [str(value)]
 
-    def _write_env(self, entries):
-        key = self.registry.OpenKey(self.HKLM, self.key_subpath, 0, self.KEY_WRITE | self.KEY_64)
+    def _write_env(self, entries, service=None):
+        key = self.registry.OpenKey(self.HKLM, self._subpath(service or self.service_name), 0,
+                                    self.KEY_WRITE | self.KEY_64)
         try:
             self.registry.SetValueEx(key, 'Environment', 0, self.REG_MULTI_SZ, list(entries))
         finally:
@@ -359,6 +396,28 @@ class WindowsScmBackend:
 
     def current_node_py(self):
         return node_py_of(self.current_pythonpath(), ';')
+
+    def _service_exists(self, name):
+        code, out, err = self.runner(['sc.exe', 'query', name], timeout=15)
+        if code == 0:
+            return True
+        combined = (out + err).lower()
+        if code == 1060 or '1060' in str(code) or '1060' in combined or 'does not exist' in combined:
+            return False
+        raise PlatformError('service_query_failed:%s (exit %s)' % (name, code))
+
+    def _verifier_target(self):
+        """Active verifier service name to co-switch, or None (disabled or not installed)."""
+        if self._active_verifier is not _UNSET:
+            return self._active_verifier
+        name = self.verifier_service_name
+        if name and self._service_exists(name):
+            self._active_verifier = name
+        else:
+            if name:
+                logging.info('self_update: verifier service %s is not installed; worker-only switch', name)
+            self._active_verifier = None
+        return self._active_verifier
 
     @staticmethod
     def _update_config_bytes(raw, old_node_py, new_node_py, release_name):
@@ -389,9 +448,11 @@ class WindowsScmBackend:
         return (json.dumps(body, indent=1, sort_keys=True) + '\n').encode('utf-8')
 
     def prepare(self, new_node_py, config_path, backup_dir):
+        if str(new_node_py).replace('\\', '/').rstrip('/').split('/')[-1].lower() != 'node-py':
+            raise PlatformError('windows self-update target must be a node-py directory')
         backup_dir = Path(backup_dir)
         backup_dir.mkdir(parents=True, exist_ok=True)
-        old_env = self._read_env()
+        old_env = self._read_env(self.service_name)
         env_backup = backup_dir / 'previous-service-env.json'
         env_backup.write_text(json.dumps(old_env), encoding='utf-8')
         config_path = Path(config_path)
@@ -402,60 +463,104 @@ class WindowsScmBackend:
         old_py = self._pythonpath_from_env(old_env)
         old_np = node_py_of(old_py, ';')
         new_py = replace_node_py(old_py, new_node_py, ';')
-        new_env = []
-        replaced = False
-        for entry in old_env:
-            if entry.upper().startswith('PYTHONPATH='):
-                if not replaced:
-                    new_env.append('PYTHONPATH=' + new_py)
-                    replaced = True
-            else:
-                new_env.append(entry)
-        if not replaced:
-            new_env.insert(0, 'PYTHONPATH=' + new_py)
+        new_env = _env_with_pythonpath(old_env, new_py)
         release_name = Path(str(new_node_py)).parent.name
+
+        verifier = self._verifier_target()   # sets self._active_verifier for restart/local_healthy/restore
+        old_v_env = None
+        v_env_backup = None
+        new_v_env = None
+        if verifier is not None:
+            old_v_env = self._read_env(verifier)
+            v_env_backup = backup_dir / 'previous-verifier-env.json'
+            v_env_backup.write_text(json.dumps(old_v_env), encoding='utf-8')
+            v_old_py = self._pythonpath_from_env(old_v_env)
+            new_v_env = _env_with_pythonpath(old_v_env, replace_node_py(v_old_py, new_node_py, ';'))
+
         try:
-            self._write_env(new_env)
+            self._write_env(new_env, self.service_name)
+            if verifier is not None:
+                self._write_env(new_v_env, verifier)
             updated_config = self._update_config_bytes(old_config_bytes, old_np, str(new_node_py), release_name)
             _atomic_write(config_path, updated_config, config_mode)
-        except Exception:
+        except Exception as exc:
             try:
-                self._write_env(old_env)
+                self._write_env(old_env, self.service_name)
+                if verifier is not None and old_v_env is not None:
+                    self._write_env(old_v_env, verifier)
                 _atomic_write(config_path, old_config_bytes, config_mode)
             except Exception as restore_error:
                 raise PlatformError('prepare failed and restore failed: ' + type(restore_error).__name__)
-            raise
+            raise exc
+        # Staging and final release dirs are direct children of releases_dir (parent of <release>/node-py):
+        # both inherit the release store's ACL (e.g. C:\harmony\releases Users/service RX), never a SYSTEM-only dir.
+        logging.info('self_update windows: staged release under %s; worker services switched: %s',
+                     Path(str(new_node_py)).parent.parent,
+                     [s for s in (self.service_name, verifier) if s])
         return dict(kind=self.kind, previous_env_backup=str(env_backup),
                     previous_config_backup=str(config_backup), config_path=str(config_path), config_mode=config_mode,
+                    verifier_service_name=verifier,
+                    previous_verifier_env_backup=str(v_env_backup) if v_env_backup else None,
                     previous_pythonpath=old_py, previous_node_py_path=str(old_np) if old_np else '', old_pid=None)
 
     def restore(self, receipt):
+        self._active_verifier = receipt.get('verifier_service_name')
         old_env = json.loads(Path(receipt['previous_env_backup']).read_text(encoding='utf-8'))
-        self._write_env(old_env)
+        self._write_env(old_env, self.service_name)
+        verifier = receipt.get('verifier_service_name')
+        if verifier and receipt.get('previous_verifier_env_backup'):
+            old_v_env = json.loads(Path(receipt['previous_verifier_env_backup']).read_text(encoding='utf-8'))
+            self._write_env(old_v_env, verifier)
         config_backup = Path(receipt['previous_config_backup'])
         mode = receipt.get('config_mode', 0o600)
         _atomic_write(receipt['config_path'], config_backup.read_bytes(), mode)
 
-    def restart(self):
-        code, out, err = self.runner(['sc.exe', 'stop', self.service_name], timeout=60)
-        # 1062 = service not started; other non-zero stop results are tolerated only if query reaches STOPPED.
-        for _ in range(45):
-            qcode, qout, _qerr = self.runner(['sc.exe', 'query', self.service_name], timeout=15)
-            if 'STOPPED' in qout or '1062' in qout:
-                break
+    def _stop_service(self, name):
+        self.runner(['sc.exe', 'stop', name], timeout=60)
+        # Poll up to stop_timeout_seconds for STOPPED (1062 = already not running). Never proceed to
+        # start while an old service process may still be running.
+        for _ in range(self.stop_timeout_seconds):
+            qcode, qout, _qerr = self.runner(['sc.exe', 'query', name], timeout=15)
+            if 'STOPPED' in qout or '1062' in qout or qcode == 1062:
+                return
             self.sleep(1)
-        code, out, err = self.runner(['sc.exe', 'start', self.service_name], timeout=60)
-        if code != 0:
-            raise PlatformError('service start failed: ' + (err or out)[-160:])
+        raise PlatformError('service_stop_timeout:' + name)
 
-    def local_healthy(self, expected_node_py, old_pid=None):
-        got = node_py_of(self.current_pythonpath(), ';')
+    def _start_service(self, name):
+        code, out, err = self.runner(['sc.exe', 'start', name], timeout=60)
+        for _ in range(30):
+            qcode, qout, _qerr = self.runner(['sc.exe', 'query', name], timeout=15)
+            if qcode == 0 and 'RUNNING' in qout:
+                return
+            self.sleep(1)
+        raise PlatformError('service_start_failed:%s:%s' % (name, (err or out)[-120:]))
+
+    def restart(self):
+        """Stop worker -> stop verifier -> start verifier -> start worker."""
+        verifier = self._verifier_target()
+        self._stop_service(self.service_name)
+        if verifier is not None:
+            self._stop_service(verifier)
+        if verifier is not None:
+            self._start_service(verifier)
+        self._start_service(self.service_name)
+
+    def _service_on_pythonpath(self, service, expected_node_py):
+        got = node_py_of(self._pythonpath_from_env(self._read_env(service)), ';')
         if got is None:
             return False
         if os.path.normpath(str(got)).replace('/', '\\').lower() != os.path.normpath(str(expected_node_py)).replace('/', '\\').lower():
             return False
-        code, out, _err = self.runner(['sc.exe', 'query', self.service_name], timeout=15)
+        code, out, _err = self.runner(['sc.exe', 'query', service], timeout=15)
         return code == 0 and 'RUNNING' in out
+
+    def local_healthy(self, expected_node_py, old_pid=None):
+        if not self._service_on_pythonpath(self.service_name, expected_node_py):
+            return False
+        verifier = self._verifier_target()
+        if verifier is not None and not self._service_on_pythonpath(verifier, expected_node_py):
+            return False
+        return True
 
 
 def make_backend(platform_name, su_cfg, cfg, runner=None, sleep=None, unit_dir=None, proc_root=None, registry=None):
@@ -469,5 +574,6 @@ def make_backend(platform_name, su_cfg, cfg, runner=None, sleep=None, unit_dir=N
                                     runner=runner, uid=su_cfg.get('uid'), home=home)
     if platform_name == 'windows':
         return WindowsScmBackend(service_name=su_cfg.get('service_name', 'LivestackWorkloadWorker'),
+                                 verifier_service_name=su_cfg.get('verifier_service_name', 'LivestackCompilationVerifier'),
                                  runner=runner, registry=registry, sleep=sleep)
     raise PlatformError('unsupported self-update platform: ' + str(platform_name))

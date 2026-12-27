@@ -17,6 +17,7 @@ import sys
 import time
 
 from .model import WorkloadError, encode
+from .fsutil import fsync_dir
 from . import docker_runtime
 from .control_plane import HostCommandFailed
 if sys.platform == 'win32':
@@ -68,14 +69,7 @@ class WorkerJournal:
         self._sync()
 
     def _sync(self):
-        if sys.platform == 'win32':
-            # No directory handles through os.open; NTFS journals the rename.
-            return
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        fsync_dir(self.root)
 
     def close(self):
         self.lock.close()

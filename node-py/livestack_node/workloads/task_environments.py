@@ -26,6 +26,7 @@ import time
 from .archive import MANIFEST, file_digest, relative_path
 from .environment_receipts import REUSE_REASONS
 from .model import WorkloadError, encode, name
+from .fsutil import fsync_dir
 
 MAX_REPLICA_BYTES = 32 * 1024**3
 MAX_OWNER_BYTES = 128 * 1024**3
@@ -168,11 +169,7 @@ def _atomic_json(path, value, limit=MAX_METADATA_BYTES):
     finally:
         os.close(fd)
     os.replace(temporary, path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(path.parent)
 
 
 def _read_marker(directory):

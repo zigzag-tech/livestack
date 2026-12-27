@@ -39,8 +39,12 @@ platform (macOS/Windows) and task-environment code the deployed release lacks.
 Workers can pull the authority's signed desired release on their own timer instead of being pushed over SSH:
 see `worker-self-update.md` (`livestack_node.workloads.self_update`, Ed25519-pinned manifest, safe extraction,
 stock-interpreter smoke before switch, idle deferral, `~self-update-release.conf` on Linux / plist PYTHONPATH on
-launchd / SCM registry `Environment` on Windows, post-restart health check and automatic rollback). Self-update
-publishes plain `livestack-<sha8>` releases; releases after `70a11344` need no `_deps` on macOS Python 3.9.
+launchd / SCM registry `Environment` on Windows, post-restart health check and automatic rollback). On Windows it
+also co-switches an installed `LivestackCompilationVerifier` service's `PYTHONPATH` in the same release so the
+worker and verifier never drift launch-contract modules. Self-update publishes plain `livestack-<sha8>` releases;
+releases after `70a11344` need no `_deps` on macOS Python 3.9. On Windows `handler-releases` must be writable by the
+worker service account (`HandlerPackageStore` verifies effective read/write at startup and fails by name; see
+`worker-self-update.md`).
 
 A worker running from a release dir now reports `labels.release` (`livestack-<sha8>`) and `labels.release_commit`
 (first 12 hex of commit) in its ordinary `labels` map from `node-py/RELEASE.json` (`worker.release_labels`; an

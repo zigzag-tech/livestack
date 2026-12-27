@@ -15,6 +15,7 @@ import time
 
 from .handler_release import MAX_PACKAGE_BYTES, validate_manifest
 from .model import WorkloadError, encode
+from .fsutil import fsync_dir
 
 MAX_INSTALLED_BYTES = 16 * 1024**3
 MAX_INSTALLED_PACKAGES = 256
@@ -61,6 +62,29 @@ def _private_directory(root):
                                          trusted=trusted) is None
 
 
+def _writable_directory(root):
+    """Effective access check: listing directory entries and creating/removing one probe file.
+
+    ACL owner/SID inspection alone misses the case where only SYSTEM and Administrators hold ACEs
+    while the worker runs as a third service account (`_private_directory` trusts the absence of
+    untrusted rights, which a DACL granting no rights to the worker also satisfies).
+    """
+    try:
+        os.listdir(root)
+        probe = root / ('.store-access-probe-%d' % os.getpid())
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(probe)
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
 class HandlerPackageStore:
     def __init__(self, root, runtimes, base_handlers, *, platform_name=None, architecture=None):
         requested_root = Path(root).expanduser()
@@ -70,6 +94,8 @@ class HandlerPackageStore:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not _private_directory(self.root):
             raise WorkloadError('handler_registry_directory_permissions_invalid', 503)
+        if not _writable_directory(self.root):
+            raise WorkloadError('handler_registry_directory_not_writable_by_service_account: ' + str(self.root), 503)
         if not isinstance(runtimes, dict) or len(runtimes) > 16:
             raise WorkloadError('handler_runtime_configuration_invalid')
         self._recover_transient_entries()
@@ -289,11 +315,7 @@ class HandlerPackageStore:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.pointer)
-        directory = os.open(self.root, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_dir(self.root)
 
     def inventory(self, generation, defaults=None, *, verify=False):
         releases = []

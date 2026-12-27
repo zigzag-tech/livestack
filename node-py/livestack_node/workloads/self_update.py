@@ -68,7 +68,7 @@ SU_KEYS = {
     'service_name', 'releases_dir', 'unit_dir', 'override_reconciler', 'health_timeout_seconds',
     'rollback_health_timeout_seconds', 'retry_after_seconds', 'health_poll_seconds', 'interval_seconds',
     'smoke_timeout_seconds', 'download_timeout_seconds', 'http_timeout_seconds', 'kill_file',
-    'lock_ownerless_stale_seconds', 'python', 'home', 'uid', 'respect_device_fences',
+    'lock_ownerless_stale_seconds', 'python', 'home', 'uid', 'respect_device_fences', 'verifier_service_name',
 }
 
 
@@ -399,6 +399,8 @@ class SelfUpdater:
         self.su_cfg = cfg.get('self_update') or {}
         if not isinstance(self.su_cfg, dict) or set(self.su_cfg) - SU_KEYS:
             raise SelfUpdateError('unknown self_update config keys: ' + ','.join(sorted(set(self.su_cfg) - SU_KEYS)))
+        if 'verifier_service_name' in self.su_cfg and self.su_cfg['verifier_service_name'] is not None and type(self.su_cfg['verifier_service_name']) is not str:
+            raise SelfUpdateError('self_update.verifier_service_name must be a string or null')
         for flag in ('enabled', 'trust_on_first_use', 'override_reconciler', 'respect_device_fences'):
             if flag in self.su_cfg and type(self.su_cfg[flag]) is not bool:
                 raise SelfUpdateError('self_update.' + flag + ' must be boolean')
