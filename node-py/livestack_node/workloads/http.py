@@ -14,7 +14,7 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 from .model import WorkloadError, encode, name
-from . import claims, host_health, reload_status, rollout, roster, rollout_routes, provenance
+from . import claims, host_health, reload_status, rollout, roster, rollout_routes, provenance, worker_release_routes
 from .blobs import BlobStore
 from .job_changes import job_changes
 from .handler_registry import HandlerReleaseRegistry
@@ -152,7 +152,7 @@ class WorkloadServer(BoundedRequests, ThreadingHTTPServer):
 
     def __init__(self, address, store, principals, *, blobs=None, artifact_mirror=None, github_remote=None,
                  handler_release_policy=None, public_base_url=None,
-                 identity_authority_id=None):
+                 identity_authority_id=None, worker_releases_max_bundles=None):
         check_principals(principals)
         self.configure_connections()
         self.store = store
@@ -161,6 +161,7 @@ class WorkloadServer(BoundedRequests, ThreadingHTTPServer):
         store.handler_registry = self.handler_registry
         self.upload_grants = UploadGrants(self.blobs)
         self.public_base_url = public_base_url
+        self.worker_releases_max_bundles = worker_releases_max_bundles
         self.artifact_mirror = artifact_mirror
         self.identity_publisher = (
             IdentitySnapshotPublisher("livestack", identity_authority_id)
@@ -412,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, grant_result)
                 return
             if route_object(self, principal, method, parts[2:]):
+                return
+            if worker_release_routes.route(self, principal, method, parts[2:]):
                 return
             body = self.body() if method == 'POST' else {}
             result = self.route(principal, method, parts[2:], body)

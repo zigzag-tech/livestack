@@ -102,6 +102,27 @@ def transfer_byte_limit(config):
     return value
 
 
+def release_labels(livestack_pkg=None):
+    """Labels naming the immutable release a worker runs from, read from `<release>/node-py/RELEASE.json`.
+
+    Uses ordinary `labels` (never a new top-level report key) so even an authority from before
+    self-update accepts the report. Returns {} for checkout-based workers with no RELEASE.json.
+    """
+    pkg = Path(livestack_pkg) if livestack_pkg is not None else Path(__file__).resolve().parent.parent
+    release_json = pkg.parent / 'RELEASE.json'
+    try:
+        meta = json.loads(release_json.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    commit = meta.get('commit') if isinstance(meta, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        return {}
+    name = release_json.parent.parent.name
+    if not name or len(name) > 200:
+        return {}
+    return {'release': name, 'release_commit': commit[:12]}
+
+
 # Stall-watchdog limits (stall_watchdog.py): how long the main thread may stay in a
 # phase without announcing the next one. Each exceeds the longest bounded work the phase
 # does (the download budget is 3600 s), so only a wedge reaches them.
@@ -684,8 +705,12 @@ class WorkloadWorker:
             available['disk_bytes'] = max(0, min(available['disk_bytes'], headroom))
         available['cpu'] = self._available_cpu(capacity)
         unavailable = self._disk_unavailable(capacity, filesystem_free)
+        tags = probed_labels.merged(self.config.get('labels', {}), self.probed_labels.labels())
+        for key, value in release_labels().items():
+            if key in tags or len(tags) < 64:
+                tags.setdefault(key, value)
         report = dict(capacity=capacity, available=available,
-                      labels=probed_labels.merged(self.config.get('labels', {}), self.probed_labels.labels()),
+                      labels=tags,
                       handlers=list(self.handlers), ready=not self.config.get('observe_only', False))
         if getattr(self, 'local_artifacts', None) is not None:
             self.local_artifacts.sweep()
