@@ -1,0 +1,14 @@
+[Unit]
+Description=Harmony shared credit policy
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/harmony-credits/node-py
+ExecStart=%h/.local/share/harmony-router/venv/bin/python -m uvicorn credits:create_app --factory --app-dir examples/harmony-llm --host 100.64.0.7 --port 8189 --limit-concurrency 16 --no-access-log
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

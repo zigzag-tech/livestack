@@ -610,3 +610,42 @@ the reload prefers the last good table. Unit-file note: hosts using a copy of
 drop-in works); the process itself needs the new code once, i.e. one restart.
 Scope: only the classifier table. `LIVESTACK_NODE_TOKENS*` (lease/model levers)
 still needs a restart. Test: `node-py/tests/test_classifier_principals_reload.py`.
+
+### Shared credit policy
+
+An opted-in caller sends its usual Harmony capability requirement to the
+mesh-only chat endpoint. The credential identifies the client. The gateway
+uses the same requirement parser and attribute matcher before any GPU lease.
+This is an external route, so it does not advertise fictitious GPU units.
+Without a matching provider it returns 503. A request with a local-only
+constraint never goes to a provider.
+
+The model profiles in `credits.py` use Artificial Analysis v5.1.1 scores
+for the actual effort. The local catalog above has a separate vintage.
+Luna high scores 19, xhigh 21 and max 24. Haiku high scores 26.
+Luna Chat Completions disallows high-effort tool calls, so requests with
+tools use Haiku. Responses are buffered until successful, then emitted
+as JSON or chat SSE. Failure before emission can try the other eligible
+provider. Auth and billing refusals pause that provider for one hour.
+
+Install a pinned Livestack archive under `~/.local/share/harmony-credits`
+on the mesh host in `systemd/harmony-credits.service`. Use the existing
+Harmony router virtualenv. Only that host needs the provider keys.
+Keep `~/.config/harmony-credits` mode 0700, files 0600. It holds
+`openai-key`, `claude-key`, `usage.sqlite` and `policy.json`. The latter
+contains `clients` mapping app IDs to distinct random bearer tokens of at
+least 32 characters and `openai_cents` and `anthropic_cents` limits.
+Each limit is either an integer in US cents per UTC calendar month
+(0 disables the provider) or the explicit string `provider` to rely on
+provider billing cutoff, which can spend purchased credit or incur debt.
+The aggregate ledger covers only calls made here. It reserves full context
+at double price before dispatch and retains ambiguous charges. Only the
+current month's two counters survive the next reservation. Preserve this
+database across deployments. Restart the service to reload policy.
+
+Provision each opted-in app with its own file under the same config directory,
+`attune.json` or `overlord.json`, containing `baseUrl` set to
+`http://100.64.0.7:8189/v1` and `token` set to its client token. Never
+copy policy.json or a provider key to a client. Verify two credentials
+with synthetic chat requests and an unauthorized 401 before enabling
+production traffic. Remove the client file and restart the app to opt out.
