@@ -793,8 +793,11 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
         out.pop("harmony_regions", None)
         started = time.monotonic()
         try:
-            resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
-                                          timeout=timeout)
+            resp = await fr.post_embedding(request, _upstream(), f"{node['base']}/v1/embeddings",
+                                           json=out, headers=headers, timeout=timeout)
+        except fr.CallerGone as exc:
+            # The outer handler records a single abandoned route.
+            raise HTTPException(status_code=499, detail="caller left during embedding") from exc
         except Exception as e:
             failures.append(f"{node['base']}: {type(e).__name__}: {e or '(no message)'}")
             ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "failed", 502))
