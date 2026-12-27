@@ -253,11 +253,29 @@ Never touched, enforced in code: a target group with `"requires_approval": true`
 worker in `never_workers` (the Mac, `node-f-e2e-5`) is a configuration error that stops the run before any call. Those
 keep the operator approval file / manual path. The tool uses the reconciler's `rollout` principal and never prints it.
 
+Target groups do NOT have to share one declared unit. `unit_autobuild` groups `groups` by their spec set's
+declared unit into cohorts (`declared_cohorts`, preserving group order): each cohort builds against its own
+declared unit's manifest as template (`handlers`/`verifier`/`capture`/`min_authority`), and rate-limit / failed-
+candidate retry gates and `last_built` state are kept per declared unit in `state.units[unit_id]` (never shared
+across cohorts; legacy top-level `last_built` seeds a new entry once on migration). Per-cohort proposal applies
+`rollout/units` -> `rollout/spec` -> `write_config_units` for that cohort's sets and groups ONLY; from the second
+cohort onward it re-reads `GET rollout` before `rollout/spec` so `if_generation` matches the fresh spec generation
+and a later cohort never overwrites an earlier cohort's spec set or config group. One cohort failing its gate,
+probe or registration leaves that cohort's unit/config/spec untouched (one failure notification per cohort unit +
+candidate commit), while other healthy cohorts still propose in the same run. At most `max_builds_per_run` cohorts
+(default 3, int >= 1) run gate+build work per invocation — remaining would-build cohorts defer quietly at stage
+`cohort_budget` and are picked up on later ticks. Candidate-global gates (`min_commit_age_minutes`,
+`authority_lag_limit`, `config` safety checks including any `requires_approval` or `never_workers` group, `kill_file`)
+still stop or defer the whole run before changes. With one cohort the JSON result has the exact legacy shape; with
+multiple cohorts the result is `{outcome: proposed|up_to_date|deferred|partial|failed, proposed_count, failed_count,
+cohorts: [{..., declared_unit}]}` (`partial` or `failed` exits non-zero from `main`).
+
 Config (`~/.config/livestack-workloads/unit-autobuild.json`, no secrets; example in xc-setup
 `config/machines/node-a/unit-autobuild/unit-autobuild.json`): `enabled`, `kill_file`, `repo`,
 `reconciler_config`, `state`, `release_source`, `groups` (reconciler enforce group names), `never_workers`,
-`min_commit_age_minutes`, `min_interval_hours`, `retry_after_hours`, `authority_lag_limit`, `gate{python,tests,exclude,timeout_seconds}`,
-`probe{python,extra_path}`, `notify_cmd`. State: `unit-autobuild.json` (bounded history and failures).
+`min_commit_age_minutes`, `min_interval_hours`, `retry_after_hours`, `max_builds_per_run` (default 3), `authority_lag_limit`, `gate{python,tests,exclude,timeout_seconds}`,
+`probe{python,extra_path}`, `notify_cmd`. State: `unit-autobuild.json` (bounded history, `failed` and per-unit
+`units` — at most 64 tracked units, each failure map trimmed to 20).
 
 Kill switch: `systemctl --user disable --now livestack-unit-autobuild.timer`, `touch` the `kill_file`, or `"enabled": false`.
 Tests: `tests/test_workload_unit_autobuild.py` (real throwaway git repo, the real build script and probe).
