@@ -187,7 +187,16 @@ semantics. `worker.lock` is NOT used as a busy signal because the worker holds i
    supported) authority `worker-status` (`registered`, `ready`, `connected`, `last_seen_age_s <= 90`, and
    `labels.release` matching target when reported). Workers built from this change report `labels.release` and
    `labels.release_commit` from `RELEASE.json` automatically (`worker.release_labels`, ordinary `labels` field —
-   accepted by older authorities too; never overrides an operator's static label).
+   accepted by older authorities too; never overrides an operator's static label). Once health passes, `pending: None`
+   and the success outcome are **persisted to `state.json` BEFORE any cleanup**. Pruning is strictly best-effort
+   and non-fatal: read-only release dirs (`chmod -R a-w`, e.g. `0555` dirs / `0444` files) get a Python 3.9 `onerror`
+   handler that chmods the parent directory (`0755`) and entry (`0755` dir / `0644` file) and retries once; stubborn
+   dirs or `OSError` during removal log a bounded `logging.warning` naming the path and continue with remaining
+   candidates within `MAX_PRUNE_PER_RUN` (result `pruned` lists only dirs actually removed). A failed prune never
+   leaves `pending` set or causes a successful update to re-enter `_finish_pending` or fail. On the CLI, uncaught
+   update/CLI exceptions write the full stack trace to **stderr** (each line capped at 200 chars; 3-arg
+   `traceback.format_exception`) before printing compact single-line JSON on stdout, so operators see the exact
+   failing frame instead of only a short error string.
 8. **Rollback**: on failed health, restore previous pointer (drop-in bytes/absence, plist backup, registry
    `Environment` + config JSON backup), restart again, verify rollback service health within
    `rollback_health_timeout_seconds`, record `last_outcome: "rolled_back"` (or `"rollback_failed"` +
