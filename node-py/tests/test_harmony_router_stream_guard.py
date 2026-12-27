@@ -78,6 +78,30 @@ class FakeNode:
                                                       "stopId": d.get("stopId") or "st"}))
                         elif typ == "stop" and self.mode == "stall_final":
                             continue  # accept stop and never finalize
+                        elif typ == "stop" and self.mode in ("warm_past_stop_then_final", "warm_then_stall_after_stop"):
+                            async def finish_after_warm(d=d):
+                                sid_v = d.get("sessionId") or "s"
+                                st_id = d.get("stopId") or "st"
+                                fcs = d.get("finalCapturedSeq") or 1
+                                try:
+                                    if self.mode == "warm_past_stop_then_final":
+                                        for k in range(12):
+                                            await asyncio.sleep(0.12)
+                                            await ws.send(json.dumps({"type": "warming", "sessionId": sid_v,
+                                                                      "elapsedMs": (k + 1) * 120, "expectedMs": 1500}))
+                                        await ws.send(json.dumps({"type": "final", "sessionId": sid_v,
+                                                                  "stopId": st_id, "text": "warmed-final",
+                                                                  "recognizedThroughSeq": fcs}))
+                                        await ws.send(json.dumps({"type": "done", "sessionId": sid_v,
+                                                                  "stopId": st_id}))
+                                    else:
+                                        for k in range(2):
+                                            await asyncio.sleep(0.1)
+                                            await ws.send(json.dumps({"type": "warming", "sessionId": sid_v,
+                                                                      "elapsedMs": (k + 1) * 100}))
+                                except Exception:
+                                    pass
+                            asyncio.create_task(finish_after_warm())
                         elif typ == "stop" and self.mode == "slow_final_after_partial":
                             await asyncio.sleep(5.3)
                             sid_v = d.get("sessionId") or "s"
@@ -477,3 +501,119 @@ def test_unproven_final_on_v2_client_is_not_recorded_or_learned_as_ok(world, rou
         time.sleep(0.05)
     assert routes and routes[-1]["outcome"] != "ok", routes
     assert not any(kw.get("success") for _a, kw in placements), placements
+
+
+def test_warming_heartbeats_past_stop_budget_serve_final_without_cooldown(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", 0.4, raising=False)
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 5.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_MAX_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 10.0, raising=False)
+    posts = []
+
+    async def fake_post(url, payload):
+        posts.append((url, payload))
+
+    monkeypatch.setattr(router, "_post_cooldown_peer", fake_post, raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_URLS", ["http://peer-spy:8189"], raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_TOKEN", "", raising=False)
+    routes, placements = _spy_outcomes(router, monkeypatch)
+    url, (cold,) = world(("warm_past_stop_then_final", 0))
+
+    async def go():
+        t_stop = None
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-warm-stop"}))
+            await ws.send(b"\x00" * 64)
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                if m.get("type") == "started":
+                    break
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-warm-stop",
+                                      "stopId": "st-w", "finalCapturedSeq": 1}))
+            t_stop = time.monotonic()
+            while time.monotonic() - t_stop < 5.0:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                if m.get("type") == "final":
+                    return m.get("text"), time.monotonic() - t_stop
+                if m.get("type") == "error":
+                    return "ERR:" + str(m.get("error")), time.monotonic() - t_stop
+            return None, time.monotonic() - t_stop
+
+    text, dt = Loop().run(go())
+    assert text == "warmed-final", (text, dt)
+    assert dt > 1.0, f"load supposedly finished before its warming heartbeats: {dt:.2f}s"
+    assert cold.starts == 1, "session was re-placed mid-warm"
+    assert cold.target not in router._TARGET_COOLDOWNS
+    assert not (router._SESSION_FAILURES.get("s-warm-stop") or {}), router._SESSION_FAILURES
+    assert posts == [], f"warming load gossiped cooldown to peers: {posts}"
+    for _ in range(40):
+        if routes:
+            break
+        time.sleep(0.05)
+    assert routes and routes[-1]["outcome"] == "ok" and routes[-1]["cause"] is None, routes
+    assert any(kw.get("success") for _a, kw in placements), placements
+
+
+def test_warm_heartbeats_cease_then_timeout_measures_from_last_beat_and_no_cooldown(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", 0.4, raising=False)
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_MAX_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 20.0, raising=False)
+    posts = []
+
+    async def fake_post(url, payload):
+        posts.append((url, payload))
+
+    monkeypatch.setattr(router, "_post_cooldown_peer", fake_post, raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_URLS", ["http://peer-spy:8189"], raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_TOKEN", "", raising=False)
+    url, (cold,) = world(("warm_then_stall_after_stop", 0))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-warm-cease"}))
+            await ws.send(b"\x00" * 64)
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                if m.get("type") == "started":
+                    break
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-warm-cease",
+                                      "stopId": "st-c", "finalCapturedSeq": 1}))
+            t_stop = time.monotonic()
+            saw_warming = 0
+            try:
+                while time.monotonic() - t_stop < 5.0:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                    if m.get("type") == "warming":
+                        saw_warming += 1
+                    elif m.get("type") == "error":
+                        return "error", time.monotonic() - t_stop, saw_warming
+            except ConnectionClosed as closed:
+                return f"closed:{closed.rcvd.code if closed.rcvd else '?'}", time.monotonic() - t_stop, saw_warming
+        return "timeout-test", time.monotonic() - t_stop, saw_warming
+
+    outcome, dt, saw_warming = Loop().run(go())
+    assert outcome in ("error", "closed:1013", "closed:1011"), (outcome, dt, saw_warming)
+    # Last upstream heartbeat was ~0.2s after stop; a 0.4s budget from stop_sent_at
+    # would have expired at 0.4s, before last-heartbeat silence reached 0.4s (~0.6s).
+    assert dt >= 0.5, f"router expired on stale stop clock at {dt:.3f}s after stop"
+    assert cold.starts == 1
+    assert cold.target not in router._TARGET_COOLDOWNS
+    assert not (router._SESSION_FAILURES.get("s-warm-cease") or {}), router._SESSION_FAILURES
+    assert posts == [], posts
+
+
+def test_target_cold_load_ms_reads_measured_kind_telemetry_or_none(router):
+    target = "http://10.0.0.9:8767"
+    view = {"hosts": {"h": {"nodes": [{
+        "peer": target + "/livestack",
+        "units": [{"kind": "asr_first_speaker", "resident": False}],
+        "load": {"cold_start_s": {"asr_first_speaker": {"value": 19.16, "sample_count": 16}}},
+    }]}}}
+    assert router._target_cold_load_ms(view, target) == 19160
+    assert router._target_cold_load_ms({"hosts": {"h": {"nodes": [{
+        "peer": target + "/livestack",
+        "units": [{"kind": "asr", "resident": False}],
+        "load": {"cold_start_s": {}},
+    }]}}}, target) is None
+    assert router._target_cold_load_ms({"hosts": {}}, target) is None
