@@ -1371,3 +1371,189 @@ def test_linux_exclusive_device_fence_defers_and_never_switches(tmp_path, real_b
     monkeypatch.setattr(host_release, 'device_fences',
                         lambda url=None, timeout=3: dict(state='no_broker', leases=[]))
     assert u.once()['outcome'] == 'updated'
+
+
+# ---- best-effort prune of read-only release dirs & durable pending=None before prune ----------------
+
+def _make_readonly_release_dir(releases, name, mtime):
+    """Real POSIX read-only tree (dirs 0555, files 0444), like operator-built `chmod -R a-w` releases."""
+    rel = Path(releases) / name
+    sub = rel / 'node-py' / 'livestack_node'
+    sub.mkdir(parents=True)
+    f = sub / '__init__.py'
+    f.write_text('# readonly\n')
+    os.chmod(str(f), 0o444)
+    os.chmod(str(sub), 0o555)
+    os.chmod(str(rel / 'node-py'), 0o555)
+    os.chmod(str(rel), 0o555)
+    os.utime(str(rel), (mtime, mtime))
+    return rel
+
+
+def _restore_modes(path):
+    p = Path(path)
+    if not p.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(p):
+        os.chmod(dirpath, 0o755)
+        for name in filenames:
+            os.chmod(Path(dirpath) / name, 0o644)
+    os.chmod(p, 0o755)
+
+
+def test_prune_releases_removes_real_readonly_0555_dirs_and_only_returns_pruned(tmp_path):
+    releases = tmp_path / 'releases'
+    releases.mkdir()
+    active = releases / ('livestack-' + '2' * 8)
+    prev = releases / ('livestack-' + '1' * 8)
+    for d in (active, prev):
+        (d / 'node-py').mkdir(parents=True)
+    os.utime(str(active), (5000, 5000))
+    os.utime(str(prev), (4000, 4000))
+    stale1 = _make_readonly_release_dir(releases, 'livestack-0000000a', 1000)
+    keep_extra = _make_readonly_release_dir(releases, 'livestack-0000000b', 3000)
+    try:
+        u = su.SelfUpdater.__new__(su.SelfUpdater)
+        u.releases_dir = releases
+        u.clock = __import__('time').time
+
+        class _B:
+            def current_node_py(self):
+                return active / 'node-py'
+        u.backend = _B()
+        pruned = u._prune_releases(active, prev)
+        assert pruned == [stale1.name], pruned
+        assert not stale1.exists()
+        assert active.exists() and prev.exists() and keep_extra.exists()
+    finally:
+        _restore_modes(stale1)
+        _restore_modes(keep_extra)
+
+
+def test_finish_pending_persists_pending_none_before_prune_and_survives_stubborn_rmtree(tmp_path, signer, monkeypatch):
+    state_dir = tmp_path / 'state'
+    state_dir.mkdir()
+    releases = tmp_path / 'releases'
+    b_name, a_name = 'livestack-' + '2' * 8, 'livestack-' + '1' * 8
+    for name in (b_name, a_name):
+        (releases / name / 'node-py').mkdir(parents=True)
+    b_commit, a_commit = '2' * 40, '1' * 40
+    for name, commit in ((b_name, b_commit), (a_name, a_commit)):
+        (releases / name / 'node-py' / 'RELEASE.json').write_text(
+            json.dumps(dict(commit=commit, content_hash='c' * 64)))
+
+    m_b = dict(version=1, release=b_name, commit=b_commit, content_hash='c' * 64, bundle_sha256='b' * 64,
+               bundle_size=1234, bundle_url=wr.BUNDLE_ROUTE_PREFIX + 'b' * 64, published_at=1000)
+    env = signer['envelope'](m_b)
+    cfg = dict(authority='http://127.0.0.1:1', token=TOKEN_SECRET, state_dir=str(state_dir),
+               self_update=dict(enabled=True, update_pubkey=signer['pub'], releases_dir=str(releases)))
+    config_path = state_dir / 'worker.json'
+    config_path.write_text(json.dumps(cfg))
+
+    class _Backend:
+        def current_node_py(self):
+            return releases / b_name / 'node-py'
+
+        def reconciler_managed(self):
+            return False
+
+        def host_fence_blocker(self):
+            return None
+
+        def local_healthy(self, node_py, old_pid=None):
+            return True
+
+    u = su.SelfUpdater(cfg, config_path, backend=_Backend(),
+                       client=FakeClient(env, signer['pub'], lambda: dict(
+                           worker='w1', registered=True, ready=True, connected=True, running=0, labels={'release': b_name}, last_seen_age_s=1.0)),
+                       download=lambda *a: None, platform_name='linux')
+    pending = dict(release=b_name, commit=b_commit, node_py=str(releases / b_name / 'node-py'),
+                   previous_release=a_name, previous_node_py=str(releases / a_name / 'node-py'),
+                   bundle_sha256='b' * 64, receipt={'kind': 'test'})
+    u.state.save(dict(pending=pending, history=[], rejected={}, current_release=b_name))
+
+    # Make EVERY rmtree raise OSError even on retry: cleanup must still be best-effort and non-fatal.
+    def stubborn_rmtree(*args, **kwargs):
+        raise OSError('simulated stubborn rmtree failure')
+    monkeypatch.setattr(su.shutil, 'rmtree', stubborn_rmtree)
+
+    observed_pending_at_prune = []
+    real_prune = u._prune_releases
+
+    def spy_prune(*args, **kwargs):
+        on_disk = json.loads((state_dir / 'self-update-state.json').read_text())
+        observed_pending_at_prune.append(on_disk['pending'])
+        return real_prune(*args, **kwargs)
+    u._prune_releases = spy_prune
+
+    poll_calls = []
+    u._poll_health = lambda *a, **kw: poll_calls.append(1) or True
+
+    result = u.once()
+    assert result['outcome'] == 'updated' and result['recovered_pending'] is True
+    assert observed_pending_at_prune == [None], 'pending=None was not saved to disk before prune ran'
+    assert len(poll_calls) == 1
+    assert json.loads((state_dir / 'self-update-state.json').read_text())['pending'] is None
+
+    # Next tick must NOT re-run _finish_pending; worker is up to date -> outcome up_to_date.
+    result2 = u.once()
+    assert result2['outcome'] == 'up_to_date'
+    assert len(poll_calls) == 1, '_finish_pending re-ran after a completed update'
+
+
+def test_normal_success_saves_pending_none_before_prune_and_survives_rmtree_errors(tmp_path, real_bundles, signer, monkeypatch):
+    world = LinuxWorld(tmp_path, real_bundles, signer['pub'])
+    m_b = signer['manifest_for'](real_bundles['B'])
+    client = FakeClient(signer['envelope'](m_b), signer['pub'], world.status)
+    u = make_updater(world, client, {real_bundles['B']['sha']: real_bundles['B']['tar']})
+
+    def boom_rmtree(*args, **kwargs):
+        raise OSError('simulated rmtree always failing')
+    monkeypatch.setattr(su.shutil, 'rmtree', boom_rmtree)
+
+    seen_at_prune = []
+    real_prune = u._prune_releases
+
+    def spy_prune(*args, **kwargs):
+        state_file = Path(u.state_dir) / 'self-update-state.json'
+        seen_at_prune.append(json.loads(state_file.read_text())['pending'])
+        return real_prune(*args, **kwargs)
+    u._prune_releases = spy_prune
+
+    result = u.once()
+    assert result['outcome'] == 'updated', result
+    assert seen_at_prune == [None]
+    assert u.once()['outcome'] == 'up_to_date'
+
+
+def test_main_logs_full_traceback_to_stderr_and_compact_bounded_json(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / 'w.json'
+    cfg_path.write_text(json.dumps(dict(authority='http://127.0.0.1:1', token='t' * 40,
+                                        state_dir=str(tmp_path / 's'), self_update={'enabled': True})))
+
+    class BoomUpdater:
+        def __init__(self, *a, **kw):
+            pass
+
+        def once(self, force=False):
+            raise RuntimeError('boom-' + 'z' * 600)
+
+    monkeypatch.setattr(su, 'SelfUpdater', BoomUpdater)
+    rc = su.main(['--config', str(cfg_path), '--once'])
+    cap = capsys.readouterr()
+    assert rc == 1
+    assert 'Traceback (most recent call last):' in cap.err
+    assert 'RuntimeError:' in cap.err
+    assert 'z' * 201 not in cap.err, 'traceback lines not truncated to <=200 chars'
+    lines = cap.out.strip().splitlines()
+    assert len(lines) == 1 and 'Traceback' not in cap.out and 't' * 40 not in cap.out and 't' * 40 not in cap.err
+    parsed = json.loads(lines[0])
+    assert parsed['outcome'] == 'failed' and len(parsed['reason']) <= 220
+
+    # Outer constructor failure also logs traceback and returns 2.
+    def bad_ctor(*a, **kw):
+        raise RuntimeError('ctor-boom')
+    monkeypatch.setattr(su, 'SelfUpdater', bad_ctor)
+    rc2 = su.main(['--config', str(cfg_path), '--once'])
+    cap2 = capsys.readouterr()
+    assert rc2 == 2 and 'Traceback (most recent call last):' in cap2.err and json.loads(cap2.out)['outcome'] == 'failed'

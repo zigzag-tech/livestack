@@ -34,6 +34,7 @@ import re
 import shutil
 import sys
 import time
+import traceback
 import urllib.error
 
 from livestack_node import transport
@@ -74,6 +75,73 @@ SU_KEYS = {
 
 class SelfUpdateError(Exception):
     pass
+
+
+def _rmtree_onerror(func, path, exc_info):
+    """`shutil.rmtree(..., onerror=...)` callback (Python 3.9-compatible, NOT 3.12 `onexc`).
+
+    Read-only operator release dirs (`chmod -R a-w`, e.g. dir 0555 + file 0444) fail `os.unlink` with
+    EACCES until the parent directory's write bit is restored. Chmod parent + entry and retry once.
+    Never raises out of onerror; logs a bounded warning naming path and error when still failing.
+    """
+    err = exc_info[1] if exc_info and len(exc_info) > 1 else OSError('rmtree member failed')
+    retried = False
+    try:
+        target = Path(path)
+        parent = target.parent
+        if parent.is_dir() and not parent.is_symlink():
+            os.chmod(str(parent), 0o755)
+        if target.is_dir() and not target.is_symlink():
+            os.chmod(str(target), 0o755)
+        else:
+            os.chmod(str(target), 0o644)
+        if func in (os.unlink, os.rmdir):
+            func(path)
+            retried = True
+    except OSError as retry_error:
+        err = retry_error
+    if not retried:
+        logging.warning('self-update cleanup could not remove %s (%s: %s) after chmod retry',
+                        str(path)[:200], getattr(func, '__name__', str(func))[:40], str(err)[:160])
+
+
+def _rmtree_best_effort(path):
+    """Remove a tree best-effort, never raising. Returns True only when the directory is gone."""
+    target = Path(path)
+    try:
+        if target.is_symlink():
+            target.unlink()
+        else:
+            shutil.rmtree(str(target), onerror=_rmtree_onerror)
+    except Exception as exc:
+        logging.warning('self-update cleanup failed for %s: %s: %s',
+                        str(path)[:200], type(exc).__name__, str(exc)[:160])
+        return False
+    try:
+        still_there = target.exists() or target.is_symlink()
+    except OSError:
+        still_there = True
+    if still_there:
+        logging.warning('self-update cleanup left stubborn directory at %s', str(path)[:200])
+        return False
+    return True
+
+
+def _log_exception(exc, label='self-update exception'):
+    """Write full traceback to stderr with each line capped at 200 chars (never dump tokens/config)."""
+    raw = traceback.format_exception(type(exc), exc, exc.__traceback__)  # 3-arg form: Python 3.9
+    lines = []
+    for block in raw:
+        for line in block.splitlines():
+            lines.append(line[:200])
+    text = label + ':\n' + '\n'.join(lines) + '\n'
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 
 
 def _is_int(value):
@@ -494,51 +562,76 @@ class SelfUpdater:
             raise SelfUpdateError('smoke_failed:' + tail[:200])
 
     def _prune_releases(self, active_dir, previous_dir=None):
-        """Keep active + previous (rollback) + at most 1 more `livestack-*` release dirs; never delete active."""
+        """Keep active + previous (rollback) + at most 1 more `livestack-*` release dirs; never delete active.
+
+        Strictly best-effort: a stubborn dir logs a warning and never fails a successful update.
+        """
         root = Path(self.releases_dir)
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                return []
+            protected = set()
+            for d in (active_dir, previous_dir):
+                if d:
+                    p = Path(d)
+                    if p.is_dir():
+                        protected.add(p.resolve())
+            cur = self.backend.current_node_py()
+            if cur is not None and Path(cur).parent.is_dir():
+                protected.add(Path(cur).parent.resolve())
+            candidates = [p for p in root.iterdir()
+                          if p.is_dir() and not p.is_symlink() and RELEASE_NAME_RE.fullmatch(p.name)]
+            unprotected = [p for p in candidates if p.resolve() not in protected]
+            unprotected.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+            extra = max(0, MAX_LOCAL_RELEASES - len([p for p in candidates if p.resolve() in protected]))
+            keep = set(protected) | {p.resolve() for p in unprotected[:extra]}
+        except OSError as exc:
+            logging.warning('self-update release prune scan failed: %s', str(exc)[:160])
             return []
-        protected = set()
-        for d in (active_dir, previous_dir):
-            if d:
-                p = Path(d)
-                if p.is_dir():
-                    protected.add(p.resolve())
-        cur = self.backend.current_node_py()
-        if cur is not None and Path(cur).parent.is_dir():
-            protected.add(Path(cur).parent.resolve())
-        candidates = [p for p in root.iterdir()
-                      if p.is_dir() and not p.is_symlink() and RELEASE_NAME_RE.fullmatch(p.name)]
-        unprotected = [p for p in candidates if p.resolve() not in protected]
-        unprotected.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
-        extra = max(0, MAX_LOCAL_RELEASES - len([p for p in candidates if p.resolve() in protected]))
-        keep = set(protected) | {p.resolve() for p in unprotected[:extra]}
         pruned = []
+        attempted = 0
         for path in unprotected:
-            if path.resolve() in keep:
-                continue
-            if len(pruned) >= MAX_PRUNE_PER_RUN:
-                break
-            shutil.rmtree(str(path))
-            pruned.append(path.name)
+            try:
+                if path.resolve() in keep:
+                    continue
+                if attempted >= MAX_PRUNE_PER_RUN:
+                    break
+                attempted += 1
+                if _rmtree_best_effort(path):
+                    pruned.append(path.name)
+            except OSError as exc:
+                logging.warning('self-update prune candidate %s failed: %s', str(path)[:200], str(exc)[:160])
         # Clean stale staging directories left by a crashed updater (only when we hold the lock).
-        cutoff = self.clock() - 86400
-        removed_stage = 0
-        for path in root.iterdir():
-            if path.name.startswith('.stage-livestack-') and path.is_dir() and not path.is_symlink():
-                if path.stat().st_mtime < cutoff and removed_stage < MAX_PRUNE_PER_RUN:
-                    shutil.rmtree(str(path), ignore_errors=True)
-                    removed_stage += 1
+        try:
+            cutoff = self.clock() - 86400
+            removed_stage = 0
+            for path in root.iterdir():
+                try:
+                    if path.name.startswith('.stage-livestack-') and path.is_dir() and not path.is_symlink():
+                        if path.stat().st_mtime < cutoff and removed_stage < MAX_PRUNE_PER_RUN:
+                            removed_stage += 1
+                            _rmtree_best_effort(path)
+                except OSError as exc:
+                    logging.warning('self-update stale staging cleanup failed for %s: %s', str(path)[:200], str(exc)[:160])
+        except OSError as exc:
+            logging.warning('self-update stale staging scan failed: %s', str(exc)[:160])
         return pruned
 
     def _prune_backups(self):
-        root = self.state_dir / 'self-update-backups'
-        if not root.is_dir():
+        try:
+            root = self.state_dir / 'self-update-backups'
+            if not root.is_dir():
+                return
+            dirs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith('sw-')]
+            dirs.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        except OSError as exc:
+            logging.warning('self-update backup prune scan failed: %s', str(exc)[:160])
             return
-        dirs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith('sw-')]
-        dirs.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
-        for path in dirs[KEEP_BACKUPS:]:
-            shutil.rmtree(str(path), ignore_errors=True)
+        for path in dirs[KEEP_BACKUPS:KEEP_BACKUPS + MAX_PRUNE_PER_RUN]:
+            try:
+                _rmtree_best_effort(path)
+            except OSError as exc:
+                logging.warning('self-update backup removal failed for %s: %s', str(path)[:200], str(exc)[:160])
 
     # ---- health --------------------------------------------------------------------------
 
@@ -721,7 +814,7 @@ class SelfUpdater:
         final = self.releases_dir / manifest['release']
         try:
             if staging.exists():
-                shutil.rmtree(str(staging))
+                _rmtree_best_effort(staging)
             staging.mkdir(parents=True)
             extract_release_tarball(str(tar_path), str(staging), expected_commit=commit,
                                     expected_content_hash=manifest['content_hash'])
@@ -732,11 +825,11 @@ class SelfUpdater:
                 meta = _release_meta(final / 'node-py')
                 if meta.get('commit') != commit or meta.get('content_hash') != manifest['content_hash']:
                     raise SelfUpdateError('release_dir_exists_with_other_content:' + manifest['release'])
-                shutil.rmtree(str(staging))
+                _rmtree_best_effort(staging)
             else:
                 os.rename(str(staging), str(final))
         except (WorkloadError, SelfUpdateError, OSError) as exc:
-            shutil.rmtree(str(staging), ignore_errors=True)
+            _rmtree_best_effort(staging)
             self._note_failure(state, 'smoke_or_extract', str(exc), commit)
             logging.error('worker self-update refused before switch (%s); running release untouched', str(exc)[:200])
             raise SelfUpdateError(str(exc)[:200])
@@ -773,6 +866,7 @@ class SelfUpdater:
         try:
             receipt = self.backend.prepare(final_node_py, self.config_path, backup_dir)
         except Exception as exc:
+            _log_exception(exc, 'self-update prepare_switch failed')
             self._note_failure(state, 'prepare_switch', '%s: %s' % (type(exc).__name__, str(exc)[:200]), commit)
             raise SelfUpdateError('prepare_switch_failed:' + type(exc).__name__)
 
@@ -800,9 +894,9 @@ class SelfUpdater:
             (state.get('rejected') or {}).pop(commit, None)
             state['history'] = (state.get('history') or []) + [
                 dict(at=self.clock(), outcome='updated', release=manifest['release'], commit=commit)]
+            self.state.save(state)   # persist pending=None and success BEFORE best-effort cleanup
             pruned = self._prune_releases(final, Path(prev_np).parent if prev_np else None)
             self._prune_backups()
-            self.state.save(state)
             logging.info('worker self-update: switched to %s (previous %s)', manifest['release'], prev_release)
             return dict(outcome='updated', release=manifest['release'], commit=commit,
                         previous_release=prev_release, pruned=pruned)
@@ -831,11 +925,11 @@ class SelfUpdater:
             state['recovered_pending'] = True
             if pending.get('bundle_sha256'):
                 state['installed_bundle_sha256'] = pending['bundle_sha256']
+            self.state.save(state)   # clear pending durably BEFORE best-effort cleanup
             prev_dir = Path(pending['previous_node_py']).parent if pending.get('previous_node_py') else None
-            self._prune_releases(Path(pending['node_py']).parent, prev_dir)
+            pruned = self._prune_releases(Path(pending['node_py']).parent, prev_dir)
             self._prune_backups()
-            self.state.save(state)
-            return dict(outcome='updated', release=pending['release'], recovered_pending=True)
+            return dict(outcome='updated', release=pending['release'], recovered_pending=True, pruned=pruned)
         return self._rollback(state, pending, 'pending_verify_failed_after_restart')
 
     def _rollback(self, state, pending, reason):
@@ -852,6 +946,7 @@ class SelfUpdater:
             else:
                 rollback_ok = self.backend.local_healthy(Path(restored_node_py), old_pid=None) if restored_node_py else False
         except Exception as exc:
+            _log_exception(exc, 'self-update rollback error')
             logging.critical('self-update rollback error: %s: %s', type(exc).__name__, str(exc)[:200])
             rollback_ok = False
         state['pending'] = None
@@ -902,6 +997,7 @@ def daemon_loop(updater, sleep=time.sleep, max_ticks=None):
         try:
             result = updater.once()
         except Exception as exc:  # one failed tick must never kill a long-running daemon loop
+            _log_exception(exc, 'self-update daemon tick failed')
             result = dict(outcome='failed', reason='%s: %s' % (type(exc).__name__, str(exc)[:160]))
         logging.info('worker self-update tick: %s', json.dumps(result, sort_keys=True))
         ticks += 1
@@ -940,10 +1036,12 @@ def main(argv=None):
         try:
             result = updater.once(force=args.force)
         except Exception as exc:
+            _log_exception(exc, 'self-update --once failed')
             result = dict(outcome='failed', reason='%s: %s' % (type(exc).__name__, str(exc)[:200]))
         print(json.dumps(result, sort_keys=True))
         return _exit_code(result)
     except Exception as exc:  # CLI boundary: named failure on stdout, non-zero exit, never echo config/token
+        _log_exception(exc, 'self-update CLI failed')
         print(json.dumps(dict(outcome='failed', reason='%s: %s' % (type(exc).__name__, str(exc)[:200])), sort_keys=True))
         return 2
 
