@@ -49,7 +49,7 @@ if _HERE not in sys.path:
 
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
-from livestack_node.decisions.simple_jev import MAX_QUESTIONS  # noqa: E402
+from livestack_node.decisions.simple_jev import MAX_QUESTIONS, branch_chat  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, NetDistance, embed_nodes,  # noqa: E402
                          seed_embed_nodes, pick_all as pick_embed_all)
@@ -466,7 +466,35 @@ def _explicit_wait(kind, body):
     return None
 
 
-def _request_view(kind, body, path="chat/completions"):
+# Bound work on the router before expanding a prompt. The engine queue
+# independently applies its text byte limit to the rendered chat.
+_CLASSIFIER_PREVIEW_BYTES = 16 * 1024
+_SIMPLE_FIELDS = frozenset({"model", "state", "questions", "harmony_urgency", "harmony_max_wait_s",
+                            "harmony_prefer", "harmony_requires", "harmony_regions"})
+
+
+def _short_classifier(body, wire_bytes):
+    """Only an ordinary one-branch state request can use the chat offer."""
+    if not (0 < wire_bytes <= _CLASSIFIER_PREVIEW_BYTES and isinstance(body, dict)
+            and "state" in body and body.keys() <= _SIMPLE_FIELDS):
+        return False
+    questions = body.get("questions")
+    if not isinstance(questions, dict) or len(questions) != 1:
+        return False
+    state = body["state"]
+    evidence = state.get("evidence") if isinstance(state, dict) else None
+    if isinstance(evidence, list) and any(isinstance(item, dict) and "image" in item for item in evidence):
+        return False
+    try:
+        chat, _ = branch_chat(body, next(iter(questions)))
+    except (ValueError, RecursionError):
+        # An invalid request cannot establish eligibility. The serving
+        # classifier owns the public validation response, as before.
+        return False
+    return bounded_text(chat)
+
+
+def _request_view(kind, body, path="chat/completions", *, wire_bytes=0):
     if kind != "llm":
         return _view()
     try:
@@ -474,7 +502,8 @@ def _request_view(kind, body, path="chat/completions"):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     # Price sends newer than the sample against the slots this caller can use.
-    short = path == "chat/completions" and bounded_text(body)
+    short = ((path == "chat/completions" and bounded_text(body)) or
+             (path == "classifier" and _short_classifier(body, wire_bytes)))
     return OWN.correct(view_for_urgency(_view(), urgency, short))
 
 
@@ -933,7 +962,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    view = _request_view(kind, body, path)
+    view = _request_view(kind, body, path, wire_bytes=len(raw))
     if is_tts:
         voice_id = str(body.get("voice_id") or "").strip() if isinstance(body, dict) else ""
         view = _tts_view(view, voice_id)
