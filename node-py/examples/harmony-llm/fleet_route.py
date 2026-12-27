@@ -78,6 +78,24 @@ async def discard_response(response):
     await response.aclose()
 
 
+async def post_embedding(request, client, url, **options):
+    """Both gateways buffer the full embedding response before sending it.
+
+    The caller can leave during discovery, during a busy delay, while the
+    process node awaits admission or even as the HTTP response arrives.
+    Only the request socket belongs to this call. The route client's other
+    connections must remain available to live callers.
+    """
+    gone = getattr(request, "is_disconnected", None)
+    if gone and await gone():
+        raise CallerGone()
+    response = await while_connected(request, client.post(url, **options), discard_response)
+    if gone and await gone():
+        await response.aclose()
+        raise CallerGone()
+    return response
+
+
 async def discard_routed(result):
     # The router owns the shared client. Close just this HTTP stream.
     await result[0].aclose()

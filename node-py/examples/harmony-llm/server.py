@@ -69,6 +69,7 @@ from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _a
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
                          CallerGone as _CallerGone, while_connected as _while_connected,
+                         post_embedding as _post_embedding,
                          discard_response as _discard_response, discard_routed as _discard_routed,
                          fleet_view as _fleet_view, mark_cold as _mark_cold, warm_elsewhere as _warm_elsewhere_in,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
@@ -2332,8 +2333,10 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
                 print(f"[harmony-llm] {requirement} -> {node['model']} @ {node['base']} (fleet embed node)",
                       flush=True)
                 try:
-                    resp = await client.post(f"{node['base']}/v1/embeddings", json=out,
-                                             headers={"content-type": "application/json"})
+                    resp = await _post_embedding(request, client, f"{node['base']}/v1/embeddings",
+                                                 json=out, headers={"content-type": "application/json"})
+                except _CallerGone as exc:
+                    raise HTTPException(status_code=499, detail="caller left during embedding") from exc
                 except Exception as e:
                     dead = HTTPException(status_code=502, detail=(
                         f"embed node {node['base']} failed: {type(e).__name__}: {e or '(no message)'}"))
