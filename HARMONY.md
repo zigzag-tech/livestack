@@ -2797,6 +2797,15 @@ On a three-slot unit with two active requests, a background caller with a
 10 s budget can therefore be refused immediately while interactive work
 starts at once. Local route offers report the effective capacity and wait.
 
+For a single default Simple Jev question with state, the requester router
+checks the exact compiled one-token chat against the same short-text rule as
+the serving queue. It considers requests up to 16 KiB on the wire. Rendered
+messages, including the repeated rubric and question, must fit 8,192 UTF-8
+bytes. The router leaves multiple questions, images, message arrays,
+decision heads, non-default templates and unknown request fields on the
+ordinary offer. The serving queue always checks its own chat independently.
+The request, urgency, deadline and reserve for interactive work are unchanged.
+
 Asynchronous callers enter the same bounded priority queue directly. The
 deadline includes all time waiting for a slot. A waiter uses a wake-up event
 and a timer for its deadline or promotion, leaving executor threads available

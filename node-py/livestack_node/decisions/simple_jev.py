@@ -79,7 +79,8 @@ def validate_request(payload: Mapping[str, Any]) -> dict:
             raise SimpleJevError("every question needs a non-empty string id and object definition")
         qtype = raw.get("type")
         instructions = raw.get("instructions")
-        if qtype not in {"choice", "score", "noul"} or not isinstance(instructions, str) or not instructions:
+        if (not isinstance(qtype, str) or qtype not in {"choice", "score", "noul"}
+                or not isinstance(instructions, str) or not instructions):
             raise SimpleJevError(f"question {qid!r} has invalid type or instructions")
         criteria = raw.get("criteria")
         if qtype == "choice":
@@ -231,6 +232,24 @@ def _with_head(head: Mapping[str, Any], plan: Mapping[str, Any], alternatives: l
     return [{"token": label, "logprob": logits.get(label, floor) + delta} for label, delta in zip(labels, extra)]
 
 
+def branch_chat(request: Mapping[str, Any], qid: str, *, head_name: str | None = None) -> tuple[dict, dict]:
+    """The exact one-token chat used both to price and to score a Simple Jev branch."""
+    messages, plan = compile_branch(request, qid)
+    model = request.get("model", "local")
+    return {
+        "model": _head_model(model, head_name) if head_name is not None else model,
+        "messages": messages,
+        "continue_final_message": True, "add_generation_prompt": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0, "max_tokens": 1, "logprobs": True,
+        "top_logprobs": MAX_OPTIONS,
+        # Unrestricted top-k can omit low-probability Noul digits, making
+        # a conditional distribution over the allowed labels impossible.
+        "structured_outputs": {"choice": plan["labels"]},
+        **({"strata_hidden": True} if head_name is not None else {}),
+    }, plan
+
+
 async def classify(payload: Mapping[str, Any], invoke_chat: Callable[[dict], Awaitable[dict]],
                    heads: Mapping[str, str] | None = None) -> dict:
     """`heads`: the decision heads this node registers, name -> file (label_head.py); options.head picks one."""
@@ -243,20 +262,8 @@ async def classify(payload: Mapping[str, Any], invoke_chat: Callable[[dict], Awa
     input_tokens = 0
     served_model = None
     for qid in request["questions"]:
-        messages, plan = compile_branch(request, qid)
-        response = await invoke_chat({
-            "model": _head_model(request.get("model", "local"), options["head"]) if head is not None
-            else request.get("model", "local"), "messages": messages,
-            "continue_final_message": True, "add_generation_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "temperature": 0, "max_tokens": 1, "logprobs": True,
-            "top_logprobs": MAX_OPTIONS,
-            # Force every permitted one-token label into the returned support.
-            # Unrestricted top-k can omit low-probability Noul digits, making a
-            # conditional distribution impossible to compute.
-            "structured_outputs": {"choice": plan["labels"]},
-            **({"strata_hidden": True} if head is not None else {}),
-        })
+        chat, plan = branch_chat(request, qid, head_name=options["head"] if head is not None else None)
+        response = await invoke_chat(chat)
         try:
             token = response["choices"][0]["logprobs"]["content"][0]
             alternatives = token["top_logprobs"]

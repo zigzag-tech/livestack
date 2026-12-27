@@ -248,6 +248,106 @@ def test_held_general_tickets_do_not_hide_real_protected_capacity(router, monkey
     asyncio.run(exercise())
 
 
+def test_classifier_uses_the_same_short_offer_as_its_one_token_chat(router, monkeypatch):  # noqa: F811
+    """A short ranking can start while neither queue admits another general background job."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from bounded_text import bounded_text
+    from livestack_node.decisions.simple_jev import classify
+
+    protected, general = _SlowNode(), _SlowNode()
+    protected.hold.set()
+    general.hold.set()
+    a, b = UnitQueue("u", 5, short_slots=2), UnitQueue("u", 3)
+    held = [q.acquire(service_s=duration) for q, duration in ((a, 110), (a, 110), (b, 18), (b, 18))]
+    try:
+        rows = [_row(peer.base, at=time.time(), in_flight=2) for peer in (protected, general)]
+        for row, q in zip(rows, (a, b)):
+            unit = row["inventory"]["units"]["u"]
+            unit["queue"] = q.status()
+            unit["llm"]["decode_tok_s"]["model_revision"] = "measured:test"
+            assert unit["queue"]["estimated_background_wait_s"] > 10
+        snapshot = _view(*rows)
+        original = copy.deepcopy(snapshot)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *args, **kw: snapshot)
+        monkeypatch.setattr(router, "ROUTES", _Rows())
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", OwnSends())
+        q = {"type": "choice", "instructions": "Pick the most useful next action.",
+             "criteria": {"inspect": "Inspect parser", "review": "Review the parser test"}}
+        body = {"model": "require:class=llm", "state": {"answer": "Parser test paused."},
+                "questions": {"chips": q}, "harmony_urgency": "background", "harmony_max_wait_s": 10}
+        chats = []
+
+        async def invoke(chat):
+            chats.append(chat)
+            return {"model": "test", "choices": [{"logprobs": {"content": [{"top_logprobs": [
+                {"token": "A", "logprob": -0.1}, {"token": "B", "logprob": -2.1}
+            ]}]}}]}
+
+        asyncio.run(classify(body, invoke))
+        assert len(chats) == 1 and bounded_text(chats[0])
+        assert not a.has_capacity("background") and a.has_capacity("background", short=True)
+        assert not b.has_capacity("background", short=True)
+        with TestClient(router.app) as client:
+            res = client.post("/v1/classifier", json=body)
+            assert res.status_code == 200, res.text
+            assert (protected.got, general.got) == (1, 0)
+            decision = router.ROUTES.rows[-1]["fleet_route"]
+            assert decision["expected_tokens"] == 1
+            assert decision["targets"][0]["slot_available"]
+            assert decision["targets"][0]["estimated_wait_s"] == 0
+        assert snapshot == original
+    finally:
+        for slot in held:
+            slot.release()
+        for peer in (protected, general):
+            peer.srv.shutdown()
+            peer.srv.server_close()
+
+
+def test_classifier_price_checks_the_rendered_utf8_and_shape(router, monkeypatch):  # noqa: F811
+    # Direct pricing checks observe malformed input before public validation
+    # and prove that oversize or out-of-scope requests never invoke the renderer.
+    from livestack_node.decisions.simple_jev import branch_chat
+    q = {"type": "choice", "criteria": {"a": "Inspect", "b": "Leave"},
+         "instructions": "Choose an action."}
+    base = {"model": "require:class=llm", "questions": {"chips": q}, "state": {"answer": ""}}
+
+    def short(body):
+        wire = json.dumps(body, ensure_ascii=False).encode()
+        return router._short_classifier(body, len(wire))
+
+    chat, _ = branch_chat(base, "chips")
+    spare = 8192 - sum(len(m["content"].encode()) for m in chat["messages"])
+    full = "看" * (spare // 3) + "x" * (spare % 3)
+    assert short({**base, "state": {"answer": full}})
+    assert not short({**base, "state": {"answer": full + "x"}})
+    assert not short({**base, "questions": {"chips": {**q, "instructions": "x" * 3000}}})
+    assert not short({**base, "questions": {"chips": {**q, "type": "invalid"}}})
+    assert not short({**base, "questions": {"chips": {**q, "type": []}}})
+    assert not short({**base, "questions": {"chips": {**q, "criteria": {}}}})
+    assert not short({**base, "questions": {"chips": {**q, "criteria": {"a": "ok"}}}})
+    assert not router._short_classifier({**base, "state": chr(0xD800)}, 512)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the router compiled an unverified branch")
+
+    monkeypatch.setattr(router, "branch_chat", unexpected)
+    assert not router._short_classifier(base, 16_385)
+    assert not router._short_classifier(base, 0)
+    assert not short({**base, "questions": {"first": q, "second": q}})
+    assert not short({**base, "questions": None})
+    assert not short({**base, "options": {"head": "specialist"}})
+    assert not short({**base, "options": {"template": "jemm"}})
+    assert not short({**base, "unrecognized": True})
+    assert not short({**base, "state": {"evidence": [{"image": {"media_type": "image/png",
+                                                                 "b64_json": "QQ=="}}]}})
+    assert not short({**base, "state": {"evidence": [{"image": {"media_type": []}}]}})
+    assert not short({"questions": {"chips": q}, "messages": [{"role": "user", "content": "review"}]})
+
+
 def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(router, monkeypatch):  # noqa: F811
     from fastapi.testclient import TestClient
 
