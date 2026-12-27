@@ -643,8 +643,8 @@ provider before local admission. Local streams are relayed as they arrive.
 #### Deployment
 
 Install a pinned Livestack archive (directories `node-py/livestack_node` and
-`node-py/examples/harmony-llm`) under `~/.local/share/harmony-credits` on
-the host in `systemd/harmony-credits.service`. The user service runs one
+`node-py/examples/harmony-llm`) under `~/.local/share/harmony-credit-policy` on
+the host in `systemd/harmony-credit-policy.service`. The user service runs one
 process with the Harmony router virtualenv. Bind only to the mesh interface.
 Keep `~/.config/harmony-credits` mode 0700 and files mode 0600. Only this
 host holds `openai-key`, `claude-key`, `usage.sqlite` and `policy.json`.
@@ -688,7 +688,7 @@ provider for one minute, authentication failures for one hour. An unavailable
 ledger prevents cloud dispatch. Keep rates aligned with the model pricing.
 
 The app receives only its own private JSON file containing `baseUrl` set
-to `http://100.64.0.7:8189/v1` and `token` set to its scoped client token.
+to `http://100.64.0.7:8191/v1` and `token` set to its scoped client token.
 Use `attune.json` for the Attune server, `overlord.json` for a dedicated
 Overlord host, and `overlord.<account_id>.json` for an authorized hub account.
 Verify both clients with synthetic requests and an unauthorized 401 before
