@@ -8,11 +8,44 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from contextlib import contextmanager
+from threading import Event
 
 import httpx
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as FastAPITestClient
 
 from livestack_node.process_node import ProcessNode, create_app
+
+
+class SessionClient(FastAPITestClient):
+    """Deliver the disconnect before TestClient cancels a running handler.
+
+    A final frame or even a server close is visible before the handler has
+    joined its backend tasks. Cancelling during that cleanup can raise a
+    CancelledError in TestClient.__exit__ or hide a leaked admission.
+    Each fixture uses one session at a time, including the resume case.
+    """
+
+    def __init__(self, app):
+        self.finished = Event()
+
+        async def tracked(scope, receive, send):
+            try:
+                await app(scope, receive, send)
+            finally:
+                if scope["type"] == "websocket":
+                    self.finished.set()
+
+        super().__init__(tracked)
+
+    @contextmanager
+    def websocket_connect(self, *args, **kwargs):
+        self.finished.clear()
+        with super().websocket_connect(*args, **kwargs) as ws:
+            yield ws
+            ws.close()
+            if not self.finished.wait(5):
+                raise AssertionError("websocket handler did not finish after disconnect")
 
 
 WORKER = r'''
@@ -396,7 +429,7 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.node.config['admit_on']='first_audio'
         # The real synchronous client runs off the asyncio fixture thread.
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'private-session'})
                     self.assertEqual(ws.receive_json(),{'type':'started','protocol':1,
@@ -465,7 +498,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
                 while True:
                     m=ws.receive_json()
                     if m['type']!='warming':return m
-            with TestClient(create_app(self.node))as c:
+            with SessionClient(create_app(self.node))as c:
                 with c.websocket_connect('/ws/transcribe')as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'replay','context':'private context'})
                     self.assertEqual(ws.receive_json()['type'],'started')
@@ -511,7 +544,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
             return {'granted':True,'device_id':self.cfg['device_id']}
         self.node.admit=admit
         def request():
-            with TestClient(create_app(self.node))as c:
+            with SessionClient(create_app(self.node))as c:
                 with c.websocket_connect('/ws/transcribe')as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'clean-end'})
                     m=ws.receive_json()
@@ -570,7 +603,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         got={'acks':[],'final':None,'ack_times':[]}
         def request():
             import time as _t
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'cold','control':2})
                     self.assertEqual(ws.receive_json()['type'],'started')
@@ -596,17 +629,13 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         self.node.admit=admit
         frame=b'BASR'+bytes([1,1,0,0])+(0).to_bytes(8,'big')+b'audio'
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'gone'})
                     ws.receive_json()
                     ws.send_bytes(frame)
                     self.assertEqual(ws.receive_json()['ackSeq'],0)
-                    # Close from the client side and let the handler see it:
-                    # TestClient (unlike uvicorn) cancels a handler still running
-                    # when the context exits, which would hide the path under test.
-                    ws.close()
-                    import time as _t;_t.sleep(.5)
+                    # Leaving the session sends a disconnect during admission.
         await asyncio.to_thread(request)
         await asyncio.sleep(1.2)
         self.assertEqual(self.node.active,0,'a socket that left during the load must not pin the device')
@@ -622,7 +651,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         self.node.config['warm_expected_s']=20
         seen=[]
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'warm-session'})
                     seen.append(ws.receive_json())
@@ -642,7 +671,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         from starlette.websockets import WebSocketDisconnect
         got={}
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'refused'})
                     ws.receive_json()
@@ -662,7 +691,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
             return {'granted':True,'device_id':self.cfg['device_id']}
         self.node.admit=admit
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'abandoned'})
                     ws.receive_json()

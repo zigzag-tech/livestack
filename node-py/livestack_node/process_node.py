@@ -1580,7 +1580,70 @@ class ProcessNode:
         self.holds[token] = asyncio.current_task()
         return token
 
-    def finish(self, token, used=True):
+    async def _embedding_result(self, request, start, discard, stage):
+        """Watch the connection after consuming the request body, before streaming.
+
+        Uvicorn reports a lost socket via receive without cancelling the
+        handler. A result won during cancellation still belongs to this call.
+        """
+        if await request.is_disconnected():
+            raise HTTPException(499, f'caller left before embedding {stage}')
+        task = asyncio.create_task(start())
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=0.25)
+                if await request.is_disconnected():
+                    raise HTTPException(499, f'caller left during embedding {stage}')
+                if done:
+                    return task.result()
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelled() and task.exception() is None:
+                await discard(task.result())
+            raise
+
+    async def begin_embedding(self, request, unit, **kwargs):
+        # The grant belongs to the request handler through dispatch, never
+        # to the short-lived acquisition task.
+        owner = asyncio.current_task()
+
+        async def release(token):
+            self.finish(token, abandoned=True)
+
+        return await self._embedding_result(
+            request, lambda: self.begin(unit, owner=owner, **kwargs), release, 'admission')
+
+    async def send_embedding(self, request, req):
+        return await self._embedding_result(
+            request, lambda: self.http.send(req, stream=True),
+            lambda response: response.aclose(), 'dispatch')
+
+    def embedding_response(self, hold, response):
+        # The ASGI call owns the grant even if the generator never starts or
+        # the peer disconnects while Starlette is sending a partial response.
+        finish = self.finish
+
+        class EmbeddingResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send):
+                complete = False
+
+                async def observe(message):
+                    nonlocal complete
+                    await send(message)
+                    if message['type'] == 'http.response.body' and not message.get('more_body', False):
+                        complete = True
+
+                try:
+                    await super().__call__(scope, receive, observe)
+                finally:
+                    finish(hold, abandoned=not complete)
+                    await response.aclose()
+
+        return EmbeddingResponse(response.aiter_raw(), status_code=response.status_code,
+            headers={k: v for k, v in response.headers.items() if k.lower() not in HOP_HEADERS})
+
+    def finish(self, token, used=True, *, abandoned=False):
         # Synchronous on purpose: it runs in `finally` blocks that may already
         # be cancelled, where an await (it once took self.lock, which the 2 s
         # sweep holds while it polls the worker) is cancelled before it returns.
@@ -1588,6 +1651,9 @@ class ProcessNode:
         # an idle unit resident.
         ask = self.asks.pop(token, None)
         if self.holds.pop(token, None) is not None and used:
+            if abandoned:
+                self._log_ask(ask, 'gave_up')
+                return
             self._log_ask(ask, 'served')
             now = time.monotonic()
             if ask is not None and ask['purpose'] == 'probe':
@@ -1986,12 +2052,17 @@ def create_app(node):
             request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
         hold=node.attach() if read_only else None
         used=hold is None
+        embedding = request.method == 'POST' and path.rstrip('/') == 'v1/embeddings'
         if used and node.config.get('worker_admits'):
             # The worker asks the broker for what it runs here; the facade only keeps it running.
             hold=await node.start_without_admission()
         elif used:
-            hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
-                                  device_lease_ids=device_leases(request),purpose=purpose(request.headers))
+            options = dict(wait_s=patience(body, request.headers.get('content-type',''), request.headers),
+                           device_lease_ids=device_leases(request), purpose=purpose(request.headers))
+            if embedding:
+                hold = await node.begin_embedding(request, unit, **options)
+            else:
+                hold = await node.begin(unit, **options)
         sending=None
         try:
             headers={k:v for k,v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -2001,21 +2072,28 @@ def create_app(node):
             # worker too, so the worker sees its client go and stops its GPU work.
             # The facade used to wait on regardless: on node-a, 2026-11-07, a
             # FLUX.2 job ran 12-15 min for a gateway that had already left.
-            sending=asyncio.ensure_future(node.http.send(req,stream=True))
-            while not (await asyncio.wait({sending},timeout=1.0))[0]:
-                if await request.is_disconnected():
-                    sending.cancel()
-                    await asyncio.gather(sending,return_exceptions=True)
-                    raise HTTPException(503,'caller went away; worker call cut')
-            response=sending.result()
+            if embedding:
+                response = await node.send_embedding(request, req)
+                return node.embedding_response(hold, response)
+            else:
+                sending=asyncio.ensure_future(node.http.send(req,stream=True))
+                while not (await asyncio.wait({sending},timeout=1.0))[0]:
+                    if await request.is_disconnected():
+                        sending.cancel()
+                        await asyncio.gather(sending,return_exceptions=True)
+                        raise HTTPException(503,'caller went away; worker call cut')
+                response=sending.result()
         except httpx.TimeoutException as e:
             # Named, so a caller can tell a slow worker from a crashed facade: unnamed it was a
             # bare 500 (xc-tower 2026-12-02 12:33; the c1761ed3-proxy-timeout facade named it).
             node.finish(hold,used)
             raise HTTPException(504,f'worker did not answer within proxy_timeout_s ({type(e).__name__})') from None
-        except BaseException:
+        except BaseException as exc:
             if sending is not None:sending.cancel()
-            node.finish(hold,used);raise
+            abandoned = embedding and (isinstance(exc, asyncio.CancelledError)
+                                       or isinstance(exc, HTTPException) and exc.status_code == 499)
+            node.finish(hold, used, abandoned=abandoned)
+            raise
         async def stream():
             try:
                 async for data in response.aiter_raw():yield data
