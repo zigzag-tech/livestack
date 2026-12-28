@@ -494,6 +494,11 @@ def _short_classifier(body, wire_bytes):
     return bounded_text(chat)
 
 
+def _single_classifier(path, body):
+    return (path == "classifier" and isinstance(body, dict) and
+            isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
+
+
 def _request_view(kind, body, path="chat/completions", *, wire_bytes=0):
     if kind != "llm":
         return _view()
@@ -504,7 +509,10 @@ def _request_view(kind, body, path="chat/completions", *, wire_bytes=0):
     # Price sends newer than the sample against the slots this caller can use.
     short = ((path == "chat/completions" and bounded_text(body)) or
              (path == "classifier" and _short_classifier(body, wire_bytes)))
-    return OWN.correct(view_for_urgency(_view(), urgency, short))
+    view = view_for_urgency(_view(), urgency, short)
+    if _single_classifier(path, body):
+        return OWN.correct(view, single_classifier=True)
+    return OWN.correct(view)
 
 
 @app.post("/harmony/route")
@@ -967,8 +975,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         voice_id = str(body.get("voice_id") or "").strip() if isinstance(body, dict) else ""
         view = _tts_view(view, voice_id)
     tokens = _expected_tokens(body, path)
-    single = (path == "classifier" and isinstance(body, dict) and
-              isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
+    single = _single_classifier(path, body)
     queue_limit = _explicit_wait(kind, body)
 
     def choose(exclude=()):
@@ -1003,7 +1010,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     timeout_s = (float(os.environ.get("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "300")) if speech
                  else budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     timeout = httpx.Timeout(timeout_s)
-    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single)
+    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single,
+                    warm_view=view if single and rec.get("expect") == "warm" else None, attempts=attempts)
     try:
         send = fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,
