@@ -18,16 +18,19 @@ def host(available, total, services=None):
                 attempts={}, services=services or {})
 
 
-def register(store, worker, hostname, view, handlers=(E2E,)):
-    capacity = dict(cpu=32, memory_bytes=view['memory_total_bytes'], disk_bytes=200*GIB)
-    report = dict(capacity=capacity, available=dict(capacity), labels={'os': 'linux'}, handlers=list(handlers),
+def register(store, worker, hostname, view, handlers=(E2E,), labels=None, cpu=32):
+    capacity = dict(cpu=cpu, memory_bytes=view['memory_total_bytes'], disk_bytes=200*GIB)
+    report = dict(capacity=capacity, available=dict(capacity), labels=labels or {'os': 'linux'}, handlers=list(handlers),
                   ready=True, host=view)
     store.register(worker, hostname, 's1', report)
 
 
-def job(store, key):
-    return store.submit('owner', dict(version=1, key=key, handler=E2E, input_digest='a'*64,
-                                      need=dict(cpu=2, memory_bytes=10*GIB, disk_bytes=GIB)))
+def job(store, key, selector=None, need=None):
+    spec = dict(version=1, key=key, handler=E2E, input_digest='a'*64,
+                need=need or dict(cpu=2, memory_bytes=10*GIB, disk_bytes=GIB))
+    if selector is not None:
+        spec['selector'] = selector
+    return store.submit('owner', spec)
 
 
 def fleet(tmp_path, clock):
@@ -103,3 +106,57 @@ def test_handler_with_no_declared_need_counts_idle_eligible_seats(tmp_path):
     assert answer['ready_workers'] == 1 and answer['admissible'] == 1
     assert 'no declared need' in answer['basis']
     assert answer['charge'] == dict(admit={}, memory_claim_bytes=None)
+
+
+def test_narrow_latest_job_does_not_hide_wider_selector_capacity(tmp_path):
+    """2026-12-28 fleet bug: latest job's native_performance selector hid idle zz-whitby seats."""
+    clock = [1000.0]
+    store = WorkloadStore(tmp_path/'authority.db', handlers={E2E}, clock=lambda: clock[0])
+    for i in range(2):
+        register(store, f'joe-{i}', 'zz-joe', host(60*GIB, 64*GIB),
+                 labels={'os': 'linux', 'native_performance': 'true'}, cpu=16)
+    for i in range(7):
+        register(store, f'whitby-{i}', 'zz-whitby', host(50*GIB, 64*GIB), cpu=16)
+    need = dict(cpu=5, memory_bytes=4*GIB, disk_bytes=16*GIB)
+    for i in range(10):
+        job(store, f'wide-{i}', selector={'os': 'linux'}, need=need)
+    job(store, 'narrow-latest', selector={'native_performance': 'true', 'os': 'linux'}, need=need)
+
+    answer = store.handler_capacity(E2E)
+    assert answer['ready_workers'] == 9
+    hosts = by_host(answer)
+    assert hosts['zz-whitby']['admissible_now'] > 0
+    assert 'capability_absent' not in hosts['zz-whitby']['refused'], 'simulated seats are not reported as capability_absent'
+    assert len(answer['shapes']) == 2
+    assert answer['admissible_now'] > 0 and answer['admissible'] == answer['admissible_now']
+    assert 'round-robin' in answer['basis']
+
+    # Positive control: real placement starts exactly `admissible` of these jobs.
+    workers = [f'joe-{i}' for i in range(2)] + [f'whitby-{i}' for i in range(7)]
+    started = 0
+    unclaimed = set(workers)
+    while unclaimed:
+        claimed_now = 0
+        for w in sorted(unclaimed):
+            if store.claim(w, 's1'):
+                unclaimed.remove(w)
+                claimed_now += 1
+        started += claimed_now
+        if claimed_now == 0:
+            break
+    assert started == answer['admissible']
+
+
+def test_shapes_are_bounded_and_share_host_budget(tmp_path):
+    from livestack_node.workloads.capacity import MAX_SHAPES, SHAPE_WINDOW_JOBS
+    clock = [1000.0]
+    store = WorkloadStore(tmp_path/'authority.db', handlers={E2E}, clock=lambda: clock[0])
+    for i in range(4):
+        register(store, f'seat-{i}', 'node-shared', host(100*GIB, 128*GIB), cpu=32)
+    for i in range(SHAPE_WINDOW_JOBS + 30):
+        job(store, f'diverse-{i}', selector={'os': 'linux', 'label': f'g{i}'})
+    answer = store.handler_capacity(E2E)
+    assert len(answer['shapes']) <= MAX_SHAPES
+    assert sum(s['weight'] for s in answer['shapes']) <= SHAPE_WINDOW_JOBS
+    assert answer['admissible_now'] <= answer['ready_workers'] - sum(h['running'] for h in answer['hosts'])
+    assert answer['admissible'] <= answer['ready_workers']
