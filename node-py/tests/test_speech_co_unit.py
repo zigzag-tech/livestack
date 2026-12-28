@@ -26,7 +26,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed
 
-from livestack_node.process_node import ProcessNode, create_app
+from livestack_node.process_node import ProcessNode, create_app, probe_units
 
 ROOT = Path(__file__).resolve().parents[1]
 HERE = ROOT / "examples" / "harmony-llm"
@@ -131,6 +131,9 @@ def build_worker_app(state):
                         return
             except Exception:
                 return
+        if "badsetup=1" in query:
+            await w.send_json({"type": "error", "error": "worker setup refused"})
+            return
         await w.send_json({"type": "started", "sessionId": data.get("sessionId"),
                            "unit_seen": data.get("unit")})
         try:
@@ -224,6 +227,13 @@ async def _facade_stack(state):
     node = state["node"]
     server, task, base = await _start_uvicorn(create_app(node))
     return server, task, base
+
+
+async def _wait_worker_partial(ws):
+    while True:
+        m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        if m.get("type") in ("partial", "error", "final"):
+            return m
 
 
 def _unit_rows(res):
@@ -435,6 +445,199 @@ def test_per_unit_busy_tracks_holds_leases_and_not_last_error(facade_env):
         rows = _unit_rows(await node.residence())
         assert rows["asr_first_speaker"]["busy"] is True and rows["asr"]["busy"] is False
         await node.http.aclose()
+    asyncio.run(go())
+
+
+def test_ws_same_worker_resume_sends_resume_and_pid_change_sends_start(facade_env):
+    state = facade_env
+    node = state["node"]
+
+    async def go():
+        server, task, base = await _facade_stack(state)
+        ws_base = base.replace("http://", "ws://", 1)
+        try:
+            starts = lambda: [e["data"] for e in state["events"] if e["ev"] == "ws_start"]
+            async with ws_connect(ws_base + "/ws/transcribe") as ws:
+                await ws.send(json.dumps({"type": "start", "protocol": 1,
+                                          "sessionId": "s-re", "unit": "asr_first_speaker",
+                                          "context": "ctx-1"}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "started"
+                await ws.send(b"\x00" * 8)
+                assert (await _wait_worker_partial(ws))["type"] == "partial"
+            deadline = time.monotonic() + 3
+            while node.holds and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            session = node.sessions["s-re"]
+            assert session["worker_pid"] == node.process.pid
+            n0 = len(starts())
+
+            # Same worker pid: worker receives the incoming `resume` frame (with unit).
+            async with ws_connect(ws_base + "/ws/transcribe") as ws:
+                await ws.send(json.dumps({"type": "resume", "protocol": 1,
+                                          "sessionId": "s-re", "recognizedThroughSeq": 3}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "resumed"
+                await ws.send(b"\x00" * 8)
+                assert (await _wait_worker_partial(ws))["type"] == "partial"
+            deadline = time.monotonic() + 3
+            while len(starts()) == n0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            same = starts()[-1]
+            assert same["type"] == "resume", same
+            assert same["unit"] == "asr_first_speaker" and same["sessionId"] == "s-re"
+            assert same.get("recognizedThroughSeq") == 3
+            assert len(starts()) == n0 + 1
+
+            # Worker restarted (worker_pid differs): worker receives stored `start` with unit.
+            session["worker_pid"] = int(node.process.pid) - 1
+            n1 = len(starts())
+            async with ws_connect(ws_base + "/ws/transcribe") as ws:
+                await ws.send(json.dumps({"type": "resume", "protocol": 1, "sessionId": "s-re"}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "resumed"
+                await ws.send(b"\x00" * 8)
+                assert (await _wait_worker_partial(ws))["type"] == "partial"
+            deadline = time.monotonic() + 3
+            while len(starts()) == n1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            restarted = starts()[-1]
+            assert restarted["type"] == "start", restarted
+            assert restarted["unit"] == "asr_first_speaker"
+            assert restarted["context"] == "ctx-1" and restarted["sessionId"] == "s-re"
+            assert len(starts()) == n1 + 1
+        finally:
+            await _stop_uvicorn(server, task)
+            await node.http.aclose()
+    asyncio.run(go())
+
+
+def test_probe_units_auto_adds_declared_footprint_and_off_control(tmp_path):
+    footprint = {"vram_bytes": 3456789012, "ram_bytes": 123456}
+    probe_payload = ["asr", {"kind": "asr_first_speaker",
+                             "attributes": {"first_speaker": True, "task": "fs-asr"},
+                             "footprint": footprint}]
+    probe_script = "import sys; print(sys.argv[1])"
+    base_cfg = dict(host_id="h", node_id="h:asr", kind="polyasr", device_id="h/gpu0",
+                    port=0, worker_port=1, argv=[sys.executable, "unused.py"], env={},
+                    units=[{"kind": "asr", "footprint": {"vram_bytes": 100}}],
+                    default_unit="asr", idle_seconds=60, start_timeout=5, stop_timeout=2,
+                    footprints_file=str(tmp_path / "fp.jsonl"), device_busy_check=False)
+
+    cfg = {**base_cfg, "units_probe": [sys.executable, "-c", probe_script, json.dumps(probe_payload)]}
+    probed = probe_units(cfg)
+    kinds = {u["kind"] for u in probed["units"]}
+    assert kinds == {"asr", "asr_first_speaker"}
+    node = ProcessNode(probed)
+    try:
+        row = node.rows["asr_first_speaker"]
+        assert row["footprint"] == footprint
+        assert row["attributes"]["first_speaker"] is True and row["attributes"]["task"] == "fs-asr"
+        assert row["footprint_source"] == "declared"
+        assert node.config["default_unit"] == "asr"
+    finally:
+        asyncio.run(node.http.aclose())
+
+    # Control: probe does not emit the unit (coload off) -> nothing added, default unchanged.
+    off_script = "import sys; print(sys.argv[1])"
+    off_probe = [sys.executable, "-c", off_script, json.dumps(["asr"])]
+    off = probe_units({**base_cfg, "units_probe": off_probe})
+    node_off = ProcessNode(off)
+    try:
+        assert list(node_off.rows) == ["asr"] and node_off.config["default_unit"] == "asr"
+    finally:
+        asyncio.run(node_off.http.aclose())
+
+
+def test_non_start_first_frame_unit_and_pending_cleanup_without_task_warnings(facade_env):
+    state = facade_env
+    node = state["node"]
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        old_handler = loop.get_exception_handler()
+        task_issues = []
+
+        def capture(loop, context):
+            msg = str(context.get("message") or "")
+            if "Task exception was never retrieved" in msg or "Task was destroyed" in msg:
+                task_issues.append(context)
+            if old_handler is not None:
+                old_handler(loop, context)
+            else:
+                loop.default_exception_handler(context)
+
+        loop.set_exception_handler(capture)
+        server, task, base = await _facade_stack(state)
+        ws_base = base.replace("http://", "ws://", 1)
+        try:
+            # Unknown header/query unit on a non-start first frame -> 1008 before admission.
+            begin_count = len(state["asks"])
+            async with ws_connect(ws_base + "/ws/transcribe",
+                                  additional_headers={"X-Harmony-Unit": "bogus"}) as ws:
+                await ws.send(b"\x00" * 8)
+                got_err = None
+                with pytest.raises(ConnectionClosed) as caught:
+                    for _ in range(5):
+                        m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                        if m.get("type") == "error":
+                            got_err = m
+                assert caught.value.rcvd.code == 1008
+                assert got_err and got_err["reason"] == "unknown_unit"
+            assert len(state["asks"]) == begin_count
+            assert not node.holds
+
+            # Unknown query unit on non-start first frame -> also 1008 before begin.
+            async with ws_connect(ws_base + "/ws/transcribe?unit=bogus") as ws:
+                await ws.send(b"\x00" * 8)
+                with pytest.raises(ConnectionClosed) as caught:
+                    while True:
+                        await asyncio.wait_for(ws.recv(), 3)
+                assert caught.value.rcvd.code == 1008
+            assert len(state["asks"]) == begin_count
+
+            # Valid header unit on non-start first frame -> admits that unit.
+            ws = await ws_connect(ws_base + "/ws/transcribe",
+                                  additional_headers={"X-Harmony-Unit": "asr_first_speaker"})
+            await ws.send(b"\x00" * 8)
+            deadline = time.monotonic() + 3
+            while (not state["asks"] or state["asks"][-1] != "asr_first_speaker") and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert state["asks"] and state["asks"][-1] == "asr_first_speaker"
+            await ws.close()
+            deadline = time.monotonic() + 3
+            while node.holds and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert not node.holds
+
+            # Non-`started` backend setup reply: returns before upstream/downstream own `pending`.
+            async with ws_connect(ws_base + "/ws/transcribe?badsetup=1") as ws:
+                await ws.send(json.dumps({"type": "start", "protocol": 1,
+                                          "sessionId": "s-badsetup", "unit": "asr_first_speaker"}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "started"
+                await ws.send(b"\x00" * 8)
+                with pytest.raises(ConnectionClosed):
+                    while True:
+                        await asyncio.wait_for(ws.recv(), 3)
+            deadline = time.monotonic() + 3
+            while node.holds and time.monotonic() < deadline:
+                await asyncio.sleep(0.03)
+            assert not node.holds and node.active == 0
+
+            # Timeout during setup also leaves no running `ws.receive()` task behind.
+            node.config["backend_setup_timeout_s"] = 0.2
+            async with ws_connect(ws_base + "/ws/transcribe?stall=1") as ws:
+                await ws.send(json.dumps({"type": "start", "protocol": 1,
+                                          "sessionId": "s-tmo-clean", "unit": "asr_first_speaker"}))
+                assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "started"
+                await ws.send(b"\x00" * 8)
+                with pytest.raises(ConnectionClosed):
+                    while True:
+                        await asyncio.wait_for(ws.recv(), 3)
+            await asyncio.sleep(0.3)
+            assert not node.holds and node.active == 0
+            assert task_issues == [], task_issues
+        finally:
+            loop.set_exception_handler(old_handler)
+            await _stop_uvicorn(server, task)
+            await node.http.aclose()
     asyncio.run(go())
 
 

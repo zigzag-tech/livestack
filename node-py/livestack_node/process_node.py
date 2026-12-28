@@ -250,6 +250,7 @@ def probe_units(config):
         if k['kind'] not in listed and isinstance(k.get('footprint'), dict) and k.get('attributes'):
             kept.append({'kind': k['kind'], 'footprint': dict(k['footprint']),
                          'attributes': dict(k['attributes']), 'footprint_source': 'declared'})
+            listed.add(k['kind'])
             log.warning('unit %s offered: the provider declares it and the config does not list it',
                         k['kind'])
     for row in config['units']:
@@ -2171,9 +2172,10 @@ def create_app(node):
         hold=None
         owner=asyncio.current_task()
         send_lock=asyncio.Lock()
-        unit=node.config['default_unit']
+        pending=None
         header_unit=ws.headers.get('x-harmony-unit')
         query_unit=dict(parse_qsl(ws.url.query,keep_blank_values=True)).get('unit')
+        unit=header_unit or query_unit or node.config['default_unit']
 
         async def send_json(payload):
             async with send_lock:await ws.send_json(payload)
@@ -2285,6 +2287,10 @@ def create_app(node):
                         if admission is None and node.config.get('admit_on','start')=='start':
                             admission=asyncio.create_task(admit_and_report(unit))
                         continue
+                if unit not in node.rows:
+                    await reject_unit({'type':'error','error':'bad_request','reason':'unknown_unit',
+                                      'unit':unit})
+                    return
                 first=message
             if admission is None:
                 admission=asyncio.create_task(admit_and_report(unit))
@@ -2299,7 +2305,6 @@ def create_app(node):
             # forwarded in order once the worker is attached.
             held=[]
             acked=-1
-            pending=None
 
             async def take(message):
                 nonlocal acked
@@ -2332,9 +2337,7 @@ def create_app(node):
                         return
                     await take(message)
             await admission
-            if not hold:
-                if pending is not None:pending.cancel()
-                return
+            if not hold:return
             try:
                 backend_url=node.worker_url.replace('http://','ws://')+'/'+path
                 query_pairs=[(k,v) for k,v in parse_qsl(ws.url.query,keep_blank_values=True) if k!='unit']
@@ -2347,8 +2350,11 @@ def create_app(node):
                 if header_kw:connect_kw[header_kw]={'X-Harmony-Unit':unit}
                 async with websockets.connect(backend_url,**connect_kw) as backend:
                     if start:
-                        forward=dict(session['start']) if session is not None and session.get('start') else json.loads(start)
-                        forward['unit']=unit
+                        if session is not None and session['worker_pid']!=node.process.pid and session.get('start') is not None:
+                            forward={**session['start'],'type':'start','unit':unit}
+                        else:
+                            parsed=json.loads(start)
+                            forward={**(parsed if isinstance(parsed,dict) else {}),'unit':unit}
                         start=json.dumps(forward)
                         await backend.send(start)
                         setup_timeout=max(0.05,float(node.config.get('backend_setup_timeout_s',15)))
@@ -2443,6 +2449,10 @@ def create_app(node):
             if admission is not None and not admission.done():
                 admission.cancel()
                 await asyncio.gather(admission,return_exceptions=True)
+            if pending is not None:
+                if not pending.done():pending.cancel()
+                await asyncio.gather(pending,return_exceptions=True)
+                pending=None
             await release()
 
     return app
