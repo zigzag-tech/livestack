@@ -264,7 +264,8 @@ def create_app(directory=None):
                 choice = reply["choices"][0]
                 if choice["finish_reason"] not in ("stop", "tool_calls") or not (
                         choice["message"].get("content") or choice["message"].get("tool_calls")):
-                    LOG.warning("incomplete response from %s", model)
+                    LOG.warning("incomplete response from %s output=%d limit=%d",
+                                model, reply["usage"]["completion_tokens"], limit)
                     continue
                 headers = {"x-harmony-route": "credit", "x-harmony-model": model}
                 if body.get("stream"):

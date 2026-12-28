@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/harmony-llm"))
 import credits
 from credits import HAIKU, LUNA, Ledger, candidates, create_app, provider_payload
-from credit_ledger import Grant, price, window
+from credit_ledger import Grant, Rolling, price, window
 from credit_grant import set_grant
 
 CHAT = {"model": "require:class=llm,aa_index>=20", "messages": [{"role": "user", "content": "test"}]}
@@ -66,6 +66,38 @@ class CreditsTest(unittest.TestCase):
         grant = Grant(remaining_cents=120, expires_at=now + timedelta(days=2))
         self.assertEqual(window(grant, now), window(grant, now + timedelta(days=1)))
         self.assertEqual(window(grant, grant.expires_at)[1], 0)
+
+    def test_rolling_allowance_spans_month_end_and_releases_completed_hours_only(self):
+        budget = Rolling(rolling_31d_cents=1)
+        start = datetime(2026, 12, 31, 23, 50, tzinfo=timezone.utc)
+
+        def period(delta):
+            return window(budget, start + delta)[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "usage.sqlite")
+            first = period(timedelta())
+            self.assertTrue(ledger.reserve(first, LUNA, 90_000, 1))
+            jan = period(timedelta(minutes=12))
+            self.assertFalse(ledger.reserve(jan, LUNA, 10_001, 1))
+            ledger.settle(first, LUNA, 90_000, dict(prompt_tokens=75_000, completion_tokens=1_000))
+            self.assertTrue(ledger.reserve(jan, LUNA, 20_000, 1))
+            self.assertFalse(ledger.reserve(period(timedelta(days=31)), LUNA, 1, 1))
+            later = period(timedelta(days=31, minutes=11))
+            self.assertFalse(ledger.reserve(later, LUNA, 80_001, 1))
+            self.assertTrue(ledger.reserve(later, LUNA, 80_000, 1))
+            self.assertTrue(ledger.reserve(later, HAIKU, 100_000, 1))
+            ledger.settle(later, HAIKU, 100_000, dict(prompt_tokens=0, completion_tokens=0), exhausted=True)
+            self.assertFalse(ledger.reserve(period(timedelta(days=31, hours=8)), HAIKU, 1, 1))
+            self.assertTrue(ledger.reserve(period(timedelta(days=32, hours=2)), HAIKU, 1, 1))
+
+    def test_rolling_budget_is_atomic_even_if_two_hours_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "usage.sqlite")
+            with ThreadPoolExecutor(4) as pool:
+                hours = ["rolling:2026-12-31T23", "rolling:2027-01-01T00"] * 4
+                results = list(pool.map(lambda hour: ledger.reserve(hour, LUNA, 100_000, 1), hours))
+            self.assertEqual(sum(results), 1)
 
     def test_concurrent_reservations_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,6 +230,22 @@ class TransportTest(unittest.TestCase):
             set_grant(self.root, "anthropic", 0, None)
             self.assertEqual(json.loads(config.read_bytes()), json.loads(original))
 
+    def test_rolling_policy_carries_the_initial_grant_spend_into_admission(self):
+        grant = {"remaining_cents": 50, "expires_at": "2100-01-16T00:00:00Z"}
+        with self.client(grant) as client:
+            period = window(Grant.model_validate_json(json.dumps(grant)), datetime.now(timezone.utc))[0]
+            ledger = Ledger(self.root / "usage.sqlite")
+            self.assertTrue(ledger.reserve(period, LUNA, 3_000_000, 50))
+            set_grant(self.root, "openai", 50, "rolling-31d")
+            for name in self.tokens:
+                status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens[name]})
+                luna = status.json()["providers"][LUNA]
+                self.assertEqual(luna["budget_type"], "rolling_31d")
+                self.assertEqual(luna["budget_usd"], 0.5)
+                self.assertEqual(luna["estimated_remaining_usd"], 0.2)
+                self.assertEqual(self.post(client, name).headers["x-harmony-route"], "local")
+            self.assertEqual([p for p, _, _ in self.calls], ["/router", "/router"])
+
     def test_rate_limit_uses_other_provider_then_skips_cooling_provider(self):
         self.responses["/luna"] = (429, {"error": {"code": "rate_limit_exceeded"}})
         self.responses["/haiku"] = (200, dict(id="chat", model=HAIKU, created=1,
@@ -212,6 +260,20 @@ class TransportTest(unittest.TestCase):
             self.assertFalse(luna["exhausted"])
             self.assertEqual(luna["estimated_remaining_usd"], 1)
         self.assertEqual([p for p, _, _ in self.calls], ["/luna", "/haiku", "/haiku"])
+
+    def test_incomplete_output_is_charged_once_and_logs_only_token_counts(self):
+        self.responses["/luna"] = (200, dict(id="r", created_at=1, model=LUNA, status="incomplete",
+            usage=dict(input_tokens=25, output_tokens=30, total_tokens=55), output=[
+                dict(type="message", content=[dict(type="output_text", text="private unfinished reply")])]))
+        with self.client(100) as client:
+            with self.assertLogs("harmony.credits", "WARNING") as logs:
+                reply = self.post(client, "attune", dict(CHAT, max_tokens=30))
+            self.assertNotIn("private", "\n".join(logs.output))
+            self.assertIn("output=30 limit=30", logs.output[0])
+            self.assertEqual(reply.headers["x-harmony-route"], "local")
+            status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens["overlord"]})
+            self.assertEqual(status.json()["providers"][LUNA]["spent_or_reserved_usd"], 0.0000175)
+        self.assertEqual([p for p, _, _ in self.calls], ["/luna", "/router"])
 
     def test_uncertain_charge_is_reserved_across_restarts(self):
         self.responses["/luna"] = (503, {"error": "lost response"})

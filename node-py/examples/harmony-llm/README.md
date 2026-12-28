@@ -656,7 +656,7 @@ Provision a distinct random bearer token of at least 32 ASCII characters per
 client. The policy's `clients` object maps service names to these tokens.
 The two other required fields, `openai_cents` and `anthropic_cents`, each
 accept an integer US-cent cap per UTC calendar month (zero disables calls)
-or a grant for a specific expiry, for example
+or an allocation with a known expiry, for example
 
 ```json
 {"remaining_cents": 1000, "expires_at": "2027-01-15T00:00:00Z"}
@@ -670,22 +670,32 @@ Keep a single window per provider and update it only when the grant renews.
 Admission stops two minutes before expiry. Do not use an automatic monthly
 reset for a grant renewing on a different schedule.
 
+When renewal dates are unknown, use `{"rolling_31d_cents": 1000}` for a
+$10 limit over any 31 consecutive days. There is no calendar reset. SQLite
+keeps the current UTC hour and up to 744 previous hours per model. An old
+charge stops counting at the end of its hour plus 31 days. Switching into
+rolling mode carries all prior spend and reservations into the first hour.
+Switching back to a dated or calendar allocation starts a new window, so
+confirm a fresh grant before doing that. A provider billing refusal stops
+rolling requests to that provider until the next UTC day.
+
 Run `credit_grant.py` as the policy service user to inspect the estimate,
 install a verified grant or disable a provider. It preserves all credentials
-and the other provider's budget. Enter an ISO 8601 expiry with a timezone.
-Repeat the grant command when a new allowance appears on the billing page.
+and the other provider's budget. Use `rolling-31d` for a recurring allowance
+or an ISO 8601 expiry with timezone for a dated grant. Update a dated grant
+when the next allowance appears on the billing page.
 
 ```sh
 cd ~/.local/share/harmony-credit-policy/node-py
 harmony_credit_grant() { PYTHONPATH=. ~/.local/share/harmony-router/venv/bin/python examples/harmony-llm/credit_grant.py "$@"; }
 harmony_credit_grant show
-harmony_credit_grant openai "$OPENAI_CENTS" "$OPENAI_EXPIRY"
-harmony_credit_grant anthropic "$CLAUDE_CENTS" "$CLAUDE_EXPIRY"
+harmony_credit_grant openai "$OPENAI_CENTS" rolling-31d
+harmony_credit_grant anthropic "$CLAUDE_CENTS" rolling-31d
 ```
 
 Use `harmony_credit_grant openai 0` or `harmony_credit_grant anthropic 0` to stop new provider calls.
-The estimate reflects existing reservations and any billing refusal for the
-same expiry. Disabling and restoring a grant preserves that accounting.
+The estimate reflects existing reservations and any billing refusal.
+Disabling and restoring the same grant preserves that accounting.
 
 The [OpenAI](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)
 and [Claude](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
@@ -699,8 +709,9 @@ to the provider account are invisible to this ledger.
 Before a network write, SQLite reserves a full context at long-context prices
 and the requested output budget. Observed input and output usage, including
 reasoning, replaces the reservation. Cached inputs count at full price.
-Ambiguous charges stay reserved. A billing refusal blocks the model for
-the window across clients and restarts. Ordinary throttling pauses the
+Ambiguous charges stay reserved. For dated or calendar limits, a billing
+refusal blocks the model for the window across clients and restarts.
+Ordinary throttling pauses the
 provider for one minute, authentication failures for one hour. An unavailable
 ledger prevents cloud dispatch. Keep rates aligned with the model pricing.
 

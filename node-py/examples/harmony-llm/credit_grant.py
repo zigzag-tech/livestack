@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from credit_ledger import Grant, Ledger, window
+from credit_ledger import Grant, Ledger, Rolling, window
 from credits import read_policy
 
 PROVIDERS = ("openai", "anthropic")
@@ -19,6 +19,8 @@ def set_grant(root, provider, cents, expiry):
         raise ValueError("unknown provider")
     if cents == 0 and expiry is None:
         limit = 0
+    elif expiry == "rolling-31d":
+        limit = Rolling(rolling_31d_cents=cents).model_dump()
     else:
         if cents is None or cents <= 0 or not expiry:
             raise ValueError("provide a positive grant in cents and an expiry, or 0 to disable")
@@ -49,7 +51,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("provider", choices=PROVIDERS + ("show",))
     parser.add_argument("cents", nargs="?", type=int, help="total allocation in US cents, 0 disables")
-    parser.add_argument("expiry", nargs="?", help="ISO 8601 timestamp with timezone")
+    parser.add_argument("expiry", nargs="?", help="ISO 8601 expiry with timezone or rolling-31d")
     args = parser.parse_args()
     root = Path.home() / ".config/harmony-credits"
     try:
