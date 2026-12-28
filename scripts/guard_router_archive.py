@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -27,6 +28,8 @@ PORT = 8188
 SERVICE = "harmony-router.service"
 ROUTER = Path("node-py/examples/harmony-llm")
 UNIT = ROUTER / "systemd/router" / SERVICE
+HANDOFF = ROUTER / "requester_listener.py"
+PROTOCOL = "exec-v1"
 
 
 def require(ok, message):
@@ -89,7 +92,7 @@ def installed(src):
     return signature(files)
 
 
-def reader_busy(pid, port=None):
+def reader_state(pid, port=None):
     """Inspect both the listen backlog and accepted connections, including
     an inactive stream. An empty or ambiguous listener is an error."""
     if port is None:
@@ -115,14 +118,18 @@ def reader_busy(pid, port=None):
     for fd in (proc / "fd").iterdir():
         try:
             if os.readlink(fd) == listener:
-                return busy
+                return busy, listener
         except FileNotFoundError:
             # A different descriptor may have closed during the scan.
             continue
     raise RuntimeError("listener owner changed")
 
 
-def await_quiet(pid, verify, wait_s, *, port=PORT, quiet_s=2.0):
+def reader_busy(pid, port=None):
+    return reader_state(pid, port)[0]
+
+
+def await_quiet(pid, verify, wait_s, *, port=None, quiet_s=2.0):
     """Keep the final check on this host, after transfer and validation."""
     deadline = time.monotonic() + wait_s
     since = None
@@ -158,13 +165,15 @@ def active_pid():
     return int(fields["MainPID"])
 
 
-def health(rev, name, fleet, region):
+def health(rev, name, fleet, region, *, previous=None):
     with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=4) as response:
         h = json.loads(response.read(8192))
     require(h.get("status") == "ok" and h.get("role") == "router" and h.get("units") == {}
             and h.get("router_id") == "router-" + name and h.get("contract") == 1
-            and h.get("revision") == rev and h.get("fleet_url") == fleet
-            and (h.get("region") or "") == region, "requester identity or contract mismatch")
+            and (h.get("revision") == rev or previous is not None and h.get("revision") == previous)
+            and h.get("fleet_url") == fleet and (h.get("region") or "") == region,
+            "requester identity or contract mismatch")
+    return h
 
 
 def settings(name, fleet, region, rev):
@@ -193,6 +202,7 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
         require(path.resolve(strict=True) == path and path.stat().st_uid == os.getuid(),
                 "refusing unmanaged installation")
     lock = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    handle = None
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(not retained.exists() and not retained.is_symlink(), "prior recovery pending")
@@ -209,8 +219,11 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
                     "routing settings or launcher changed")
             verify_tree(src, current, digest)
         verify()
-        reader_busy(pid)
-        health(current, name, fleet, region)
+        _, listener = reader_state(pid)
+        state = health(current, name, fleet, region)
+        preserve = (src / HANDOFF).is_file()
+        require(state.get("listener_handoff") == (PROTOCOL if preserve else None),
+                "unexpected requester handoff capability")
         if current == rev:
             print("CHANGED: no changes")
             return
@@ -223,10 +236,22 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
                     "guarded updates cannot change the service")
             verify_tree(candidate, rev, new_sig)
             python = base / "venv/bin/python"
-            subprocess.run([str(python), "-B", "-c", "import router,sys; sys.exit(0 if router.fr.ROUTE_CONTRACT == 1 else 1)"],
+            supports = (candidate / HANDOFF).is_file()
+            require(not preserve or supports, "candidate cannot preserve requester listener")
+            if preserve:
+                require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                        "requester handoff requires a PID descriptor")
+                handle = os.pidfd_open(pid)
+                verify()
+            probe = "import router,sys; ok = router.fr.ROUTE_CONTRACT == 1"
+            if supports:
+                probe += f"; ok = ok and router.requester_listener.PROTOCOL == {PROTOCOL!r}"
+            subprocess.run([str(python), "-B", "-c", probe + "; sys.exit(0 if ok else 1)"],
                            env={**os.environ, "PYTHONPATH": str(candidate / "node-py")},
                            cwd=candidate / ROUTER, check=True, timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print("Guard mode: " + ("retain loopback listener" if preserve else
+                                    "legacy restart, brief connection gap possible"), flush=True)
             if check:
                 print("Guard preflight passed, active service unchanged")
                 return
@@ -235,6 +260,7 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
             new_env.chmod(env.stat().st_mode & 0o777)
             print("Guard preflight passed, awaiting a quiet requester", flush=True)
             await_quiet(pid, verify, 420)
+            require(reader_state(pid) == (False, listener), "listener busy or changed at activation")
             exchange(src, candidate)
             try:
                 exchange(env, new_env)
@@ -242,19 +268,32 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
                 exchange(src, candidate)
                 raise
             try:
-                subprocess.run(["systemctl", "--user", "restart", SERVICE], check=True, timeout=60)
+                if preserve:
+                    signal.pidfd_send_signal(handle, signal.SIGUSR2)
+                else:
+                    subprocess.run(["systemctl", "--user", "restart", SERVICE], check=True, timeout=60)
                 deadline = time.monotonic() + 45
                 while True:
                     try:
-                        health(rev, name, fleet, region)
-                        break
+                        new = health(rev, name, fleet, region, previous=current if preserve else None)
+                        if new["revision"] == rev:
+                            break
                     except OSError:
                         if time.monotonic() >= deadline:
                             raise
-                        time.sleep(0.5)
+                    require(time.monotonic() < deadline, "requester failed to activate before deadline")
+                    time.sleep(0.5)
+                require(new.get("listener_handoff") == (PROTOCOL if supports else None),
+                        "new requester lacks expected listener capability")
                 new_pid = active_pid()
-                require(pid != new_pid, "requester process did not change")
-                reader_busy(new_pid)
+                _, current_listener = reader_state(new_pid)
+                if preserve:
+                    require(pid == new_pid and listener == current_listener,
+                            "requester process or listener changed during handoff")
+                else:
+                    require(pid != new_pid, "requester process did not change")
+                require((Path("/proc") / str(new_pid) / "cwd").resolve() == src / ROUTER,
+                        "wrong requester working directory")
                 verify_tree(src, rev, new_sig)
             except BaseException:
                 # Keep one exact source and settings pair for diagnosis.
@@ -263,6 +302,8 @@ def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=Fa
                 raise
             print("CHANGED: guarded archive rev=" + rev)
     finally:
+        if handle is not None:
+            os.close(handle)
         os.close(lock)
 
 
