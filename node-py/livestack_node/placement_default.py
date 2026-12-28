@@ -107,7 +107,10 @@ def _residents(host: dict, devices: set, kind: str) -> dict:
                   **({"reload_s": back} if (back := _reload_s(n, u)) is not None else {})}
                  for u in n.get("units") or [] if isinstance(u, dict) and u.get("resident")]
         if units:
-            rows.append({"device_id": n["device_id"], "units": units})
+            # The cold classifier comparison ignores stale tenants. Compact
+            # records historically omitted the membership state for fresh rows.
+            rows.append({"device_id": n["device_id"], "units": units,
+                         **({"state": n["state"]} if "state" in n and n["state"] != "fresh" else {})})
     return {"residents": rows} if rows else {}
 
 

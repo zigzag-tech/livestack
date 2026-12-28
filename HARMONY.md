@@ -1904,9 +1904,18 @@ priced at all. Every held-back cold row says why (`finish≈14.6s with its 12.0s
 load, not sooner than warm 7.3s`). Worked numbers: a 4,096-token answer is
 ~47 s on a cold node_g (12 s load, 116 tok/s) against ~100 s on a warm tower
 (41 tok/s), so it goes to node_g; a 300-token answer is 14.6 s against 7.3 s,
-so it stays on the tower. What it does not price yet: the requests that follow
-onto a unit once it is loaded (one answer only), what an eviction on the cold
-host costs that unit's users, and a warm target's queue wait.
+so it stays on the tower. The estimate includes measured queue wait. It covers
+one answer and leaves the cost to other users of any displacement unpriced.
+
+**Single-question classifications on shared cards.** An eight-second cold
+start assumes the new model can start loading. Free memory, readiness and
+residency come from different samples. If one different resident on that
+device plus the smallest compatible load exceeds the card's capacity, the
+placement receipt names the competing resident and leaves the finish time
+unpriced. A warm option keeps precedence. When all candidates are cold, a
+worker with measured free room and no such conflict comes first. A sole
+candidate can still ask its host broker for admission. The rule changes no
+queue limit or attempt count. Missing sizes give no evidence of conflict.
 
 **Dry run.** `POST /harmony/route` on any harmony-llm node takes the chat body
 you would send and returns the resolved requirement, this node's units with
