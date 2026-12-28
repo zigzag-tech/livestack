@@ -33,6 +33,7 @@ import copy
 import json
 import os
 import re
+import sys
 import threading
 import time
 from typing import Callable, NamedTuple, Optional
@@ -131,6 +132,17 @@ DEFAULT_EXPECTED_TOKENS = 512
 _lock = threading.Lock()
 _cache: "dict[str, tuple[float, dict]]" = {}
 _refreshed: "dict[str, int]" = {}  # lifetimes can overlap while the old fetch unwinds
+
+
+_output_lock = threading.Lock()
+
+
+def log_line(text: str) -> None:
+    # The fleet refresher and request loop share stdout. Keep the terminator
+    # with its record even when the writer yields, independent of the view lock.
+    with _output_lock:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
 
 
 class Routed(NamedTuple):
@@ -341,7 +353,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
                     _cache[url] = (now, view)
             except Exception as exc:
                 # A malformed row or a broken connection must not kill refresh.
-                print(json.dumps({"event": "fleet_refresh_failed", "error": type(exc).__name__}), flush=True)
+                log_line(json.dumps({"event": "fleet_refresh_failed", "error": type(exc).__name__}))
             else:
                 if notify is not None:
                     notify()
