@@ -40,13 +40,13 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
                        prefer: list, regions: Optional[List[str]], expected_tokens: Optional[int],
                        exclude=(), now: Optional[float] = None,
                        max_wait_s: Optional[float] = None,
-                       single_classifier: bool = False) -> "tuple[dict, dict]":
+                       single_classifier: bool = False, bounded_generation: bool = False) -> "tuple[dict, dict]":
     """(problem, rank_result). `rank_result` is fleet_rank's own answer, returned
     so a caller can keep its explanatory record exactly as it was."""
     view = _view_without(view, exclude)
     result = rank(view, kind, vantage=vantage, require=require, prefer=prefer, now=now,
                   expected_tokens=expected_tokens, allow_regions=regions, max_wait_s=max_wait_s,
-                  single_classifier=single_classifier)
+                  single_classifier=single_classifier, bounded_generation=bounded_generation)
     nodes = {}
     for hid, h in (view.get("hosts") or {}).items():
         for n in h.get("nodes") or []:
@@ -79,6 +79,7 @@ def problem_from_fleet(view: dict, kind: str, *, vantage: str, require: Optional
         kind, {"require": require or {}, "prefer": prefer or [], "regions": list(regions or []),
                "expected_tokens": expected_tokens,
                **({"single_classifier": True} if single_classifier is True else {}),
+               **({"bounded_generation": True} if bounded_generation is True else {}),
                **({"max_wait_s": max_wait_s} if max_wait_s is not None else {})},
         cands,
         {"fleet.vantage": vantage, "fleet.hosts": hosts, "fleet.relays": view.get("relays") or {},
@@ -158,7 +159,8 @@ def default_v1(problem: dict) -> dict:
                   require=req.get("require") or None, prefer=req.get("prefer") or [],
                   now=problem.get("ts"), expected_tokens=req.get("expected_tokens"),
                   allow_regions=req.get("regions") or None, max_wait_s=req.get("max_wait_s"),
-                  single_classifier=req.get("single_classifier") is True)
+                  single_classifier=req.get("single_classifier") is True,
+                  bounded_generation=req.get("bounded_generation") is True)
     allowed = set(placement.eligible_ids(problem))
     rows = []
     for t in result["targets"]:
@@ -170,7 +172,7 @@ def default_v1(problem: dict) -> dict:
                                      "load": t.get("load"), "preferences": t.get("preferences"),
                                      "finish_s": t.get("finish_s"),
                                      **{k: t[k] for k in ("classifier_samples", "estimated_service_s",
-                                                           "classifier_overlap_s") if k in t}}})
+                                                           "classifier_overlap_s", "generation_samples") if k in t}}})
     return {"ranking": rows}
 
 

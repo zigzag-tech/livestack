@@ -323,6 +323,11 @@ def _prefer_key(name: str, prefer):
     return ((key, _selection_rank(name)), receipt)
 
 
+def _model_revision(name: str) -> str:
+    return (f"measured:{_COMPOSITION[name][:19]}" if _COMPOSITION.get(name)
+            else f"declared:{SPECS[name]['model']}")
+
+
 def _inventory_for(name: str) -> dict:
     """One unit's `prefer` inventory. Speed measured on live requests wins over
     an offline-fitted cost row: it is newer and its sample count is real."""
@@ -332,13 +337,15 @@ def _inventory_for(name: str) -> dict:
     fitted.update(LOADS.summary(name))
     if spec.get("reload_cost") is not None:
         fitted.setdefault("reload_cost", spec["reload_cost"])
-    revision = (f"measured:{_COMPOSITION[name][:19]}" if _COMPOSITION.get(name)
-                else f"declared:{spec['model']}")
+    revision = _model_revision(name)
     inventory = _unit_inventory(_attributes_for(spec), fitted, revision=revision)
     inventory["queue"] = _QUEUES.status(name, _max_concurrent(name))
     duration = _SERVICE_HISTORY.classifier_observation(name, revision)
     if duration is not None:
         inventory.setdefault("llm", {})["classifier_service_s"] = duration
+    generation = _SERVICE_HISTORY.generation_observation(name, revision)
+    if generation is not None:
+        inventory.setdefault("llm", {})["bounded_generation_s"] = generation
     return inventory
 
 
@@ -1438,7 +1445,8 @@ async def route_explain(request: Request):
             out["fleet"] = {"decision": "no fleet view", "fleet": FLEET_URL}
         else:
             rec = _fleet_choose(view, requirement, prefer, SELF_BASE,
-                                expected_tokens=_expected_tokens(body), regions=regions)[1]
+                                expected_tokens=_expected_tokens(body), regions=regions,
+                                bounded_generation=short and body["max_tokens"] == 200)[1]
             age = _view_age_s(FLEET_URL)
             rec.update(trigger=trigger, regions_source=regions_source, view_age_s=age,
                        view_stale=bool(age is not None and age > 10.0))
@@ -2191,6 +2199,7 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
         service_price=ctx.get("service_price"), bounded_text=ctx.get("bounded_text"),
+        **({"bounded_generation_sample": True} if ctx.get("bounded_generation_sample") else {}),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
@@ -2791,6 +2800,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
         except Exception:
             ctx["in_flight"] = None
+        if ctx.get("bounded_text") and ctx["service_price"]["limit"] == 200:
+            ctx["generation_revision"] = _model_revision(unit)
         ctx["shortcut"] = "warm-routed"
         already_here = True
     # A SPEED PREFERENCE IS A FLEET QUESTION (fleet_route.py). Everything below
@@ -2827,6 +2838,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         _say_slow()
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
+    if short and parsed_body["max_tokens"] == 200:
+        route_kind["bounded_generation"] = True
     if trigger:
         view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
         if view is None:
@@ -3671,8 +3684,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 slot.observe_local_success()
             if (slot is not None and price and price["limit"] is not None and
                     resp.status_code == 200 and not fleet_target and not elsewhere):
-                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started,
-                                         receipt=request.headers.get(_SLOT_RECEIPT) if ctx.get("routed_by") else None)
+                revision = ctx.get("generation_revision")
+                usage = tail.completed_chat_tokens() if revision else None
+                ctx["bounded_generation_sample"] = _SERVICE_HISTORY.observe(
+                    ctx["unit"], price, time.monotonic() - slot.started,
+                    receipt=request.headers.get(_SLOT_RECEIPT) if ctx.get("routed_by") else None,
+                    warm_bounded_tokens=usage, revision=revision)
             result = ("ok" if resp.status_code < 400 else "refused", resp.status_code, tail)
         except (asyncio.CancelledError, GeneratorExit):
             result = ("abandoned", 499, None)

@@ -76,6 +76,7 @@ class UsageTail:
     def __init__(self, limit: int = _TAIL_BYTES) -> None:
         self._buf = b""
         self._limit = limit
+        self._truncated = False
         self.streamed: Optional[bool] = None
         self.first_text_at: Optional[float] = None
         self.last_at: Optional[float] = None
@@ -87,7 +88,30 @@ class UsageTail:
         if self.first_text_at is None and self.streamed and _FIRST_TEXT.search(chunk):
             self.first_text_at = now
         self.last_at = now
+        if len(self._buf) + len(chunk) > self._limit:
+            self._truncated = True
         self._buf = (self._buf + chunk)[-self._limit:]
+
+    def completed_chat_tokens(self) -> Optional[int]:
+        """Validate the usage field of a whole, small, non-streaming chat reply.
+
+        The ordinary tail counters also see usage in streams and partial
+        objects. Those counters alone cannot establish a completed chat.
+        """
+        if self._truncated or self.streamed:
+            return None
+        try:
+            body = json.loads(self._buf)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(body, dict) or body.get("error"):
+            return None
+        choices, usage = body.get("choices"), body.get("usage")
+        if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                or not isinstance(choices[0].get("message"), dict) or not isinstance(usage, dict)):
+            return None
+        count = usage.get("completion_tokens")
+        return count if type(count) is int and count > 0 else None
 
     def tokens(self):
         def last(pat):

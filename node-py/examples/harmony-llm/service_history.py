@@ -75,20 +75,28 @@ class ServiceHistory:
                     self._append((unit, 1, "routed"), self._clock(), duration)
 
     def classifier_observation(self, unit, revision, *, wall=None):
-        """Export only the completed single-label cohort, never a refreshed sample date."""
+        return self._observation((unit, 1, "routed"), revision, wall,
+                                 "routed_single_classifier", self._classifier_seconds)
+
+    def generation_observation(self, unit, revision, *, wall=None):
+        return self._observation((unit, 200, "warm_bounded", revision), revision, wall,
+                                 "routed_bounded_200", lambda rows: rows[math.ceil(.9 * len(rows)) - 1])
+
+    def _observation(self, key, revision, wall, cohort, estimate):
+        """A new inventory read cannot renew old samples."""
         with self._lock:
             now = self._clock()
-            rows = self._recent((unit, 1, "routed"), now)
+            rows = self._recent(key, now)
             if not rows or len(rows) < 12:
                 return None
             age = now - rows[-1][0]
             if age < 0 or age >= 900:
                 return None
-            # A published median expires no later than its oldest input.
+            # A published observation expires no later than its oldest input.
             ttl = min(900, 3600 - (rows[-1][0] - rows[0][0]))
-            return {"value": self._classifier_seconds(sorted(s for _, s in rows)),
+            return {"value": estimate(sorted(s for _, s in rows)),
                     "sample_count": len(rows), "measured_at": (time.time() if wall is None else wall) - age,
-                    "ttl_s": ttl, "cohort": "routed_single_classifier", "model_revision": revision}
+                    "ttl_s": ttl, "cohort": cohort, "model_revision": revision}
 
     def quote(self, unit, body, decode_s, *, classifier=False):
         limit = _limit(body)
@@ -119,10 +127,11 @@ class ServiceHistory:
             price["classifier"] = True
         return price
 
-    def observe(self, unit, price, duration, *, receipt=None):
+    def observe(self, unit, price, duration, *, receipt=None, warm_bounded_tokens=None, revision=None):
+        """Record a local completion. Return whether it entered the warm text cohort."""
         limit = price.get("limit")
         if limit is None or not math.isfinite(duration) or duration <= 0:
-            return
+            return False
         key = (unit, limit, price.get("classifier") is True and limit == 1)
         with self._lock:
             now = self._clock()
@@ -130,6 +139,11 @@ class ServiceHistory:
             if key[2] and receipt in self._pending:
                 # Duplicate slot observations make the measurement ambiguous.
                 self._pending[receipt] = (unit, duration) if self._pending[receipt] is None else ()
+            if (type(limit) is int and limit == 200 and type(warm_bounded_tokens) is int
+                    and 0 < warm_bounded_tokens <= limit and isinstance(revision, str) and revision.strip()):
+                self._append((unit, limit, "warm_bounded", revision), now, duration)
+                return True
+            return False
 
     def _append(self, key, now, duration):
         samples = self._recent(key, now)
