@@ -77,23 +77,33 @@ ACTIVE_FLEET_URL = (_fleet_urls() or [""])[0]
 _fleet_state = {"active": None, "lost": ()}
 
 
+VIEW_STICK_MAX_S = float(os.environ.get("HARMONY_ROUTER_VIEW_STICK_MAX_S", "30") or 30)
+
+
 def _active_view():
-    """(url, view) from the freshest fleet source with a usable view, or (None, None).
-    A change of source, or a source lost or regained, is logged once as a named
-    `router_fleet_source` event, never silently."""
+    """(url, view) from the first fresh fleet source in configured order, or (None, None).
+    Two brokers in different regions mark cross-ocean probes `suspect` differently:
+    switching to whichever cached view is 0.2s newer flips node eligibility on every
+    refresh and logs `router_fleet_source` each time. Stick to configured order while
+    that source's view age is <= VIEW_STICK_MAX_S; only then pick the freshest fallback.
+    A change of source or lost set is logged once as `router_fleet_source`, never silently."""
     global ACTIVE_FLEET_URL
     urls = _fleet_urls()
     pairs = [(url, fr.fleet_view(url)) for url in urls]
     lost = [url for url, v in pairs if v is None]
     usable = [(url, v) for url, v in pairs if v is not None]
     ages = {url: fr.view_age_s(url) for url, _ in usable}
-    if usable:
+    fresh = [(url, v) for url, v in usable if ages[url] is not None and ages[url] <= VIEW_STICK_MAX_S]
+    if fresh:
+        chosen, view = fresh[0]
+        age = ages[chosen]
+    elif usable:
         chosen, view = min(usable, key=lambda p: (
             ages[p[0]] if ages[p[0]] is not None else float("inf"), urls.index(p[0])))
         age = ages[chosen]
     else:
         chosen, view, age = None, None, None
-    stale = bool(age is not None and age > 30.0)
+    stale = bool(age is None or age > VIEW_STICK_MAX_S)
     state = (chosen, tuple(lost), stale)
     if state != (_fleet_state["active"], _fleet_state["lost"], _fleet_state.get("stale")):
         _fleet_state.update(active=chosen, lost=tuple(lost), stale=stale)
@@ -1552,6 +1562,7 @@ async def ws_transcribe(ws: WebSocket):
         view = _view()
         max_attempts = SPEECH_ATTEMPTS if SPEECH_ATTEMPTS > 0 else None
         unit_sel = _dictation_unit()
+        last_refusal_detail = ""
         n = 0
         while True:
             target, rec = _choose_speech_target(view, regions, session_id, tried)
@@ -1561,7 +1572,8 @@ async def ws_transcribe(ws: WebSocket):
                 ctx["fleet_route"] = rec
                 rec["attempts"] = attempts
             if not target:
-                reason = (attempts[-1]["result"] if attempts else f"no {DICTATION_KIND} target: {rec.get('reason')}")
+                reason = (f"{last_refusal_detail} | no further fresh target after {len(tried)} tried: "
+                          f"{rec.get('reason')}" if attempts else f"no {DICTATION_KIND} target: {rec.get('reason')}")
                 break
             n += 1
             tried.append(target)
@@ -1823,6 +1835,7 @@ async def ws_transcribe(ws: WebSocket):
                              "attempt_is_cold": attempt_is_cold,
                              "result": f"refused: {str(refused)[:160]}"})
             reason = str(refused)
+            last_refusal_detail = f"refused: {reason}"
             if any(w in reason.lower() for w in ("did not grant", "busy", "held")):
                 fr.mark_busy(ACTIVE_FLEET_URL, target)
             if committed and not replayable:
