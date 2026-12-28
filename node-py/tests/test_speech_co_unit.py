@@ -687,16 +687,36 @@ def test_fleet_rank_first_speaker_unit_selection(router):
 def test_active_view_picks_freshest_and_mark_busy_overlay_expires(router, monkeypatch):
     views = {"http://u1": {"hosts": {}, "tag": 1}, "http://u2": {"hosts": {}, "tag": 2}}
     ages = {"http://u1": 290.0, "http://u2": 5.0}
+    logs = []
     monkeypatch.setattr(router, "FLEET_URL", "http://u1, http://u2")
+    monkeypatch.setattr(router, "VIEW_STICK_MAX_S", 30.0)
     monkeypatch.setattr(router, "_fleet_state", {"active": None, "lost": ()})
     monkeypatch.setattr(fr, "fleet_view", lambda url, *a, **k: views.get(url))
     monkeypatch.setattr(fr, "view_age_s", lambda url: ages.get(url))
+    monkeypatch.setattr(fr, "log_line", lambda line: logs.append(line))
     chosen, view = router._active_view()
     assert chosen == "http://u2" and view["tag"] == 2
+
+    # Primary fresh again -> returns to configured order and stops switching while both fresh.
+    ages["http://u1"] = 4.0
+    ages["http://u2"] = 1.0
+    assert router._active_view()[0] == "http://u1"
+    n_logs = len(logs)
+    for _ in range(5):
+        assert router._active_view()[0] == "http://u1"
+    assert len(logs) == n_logs
+
+    # Primary stales past stick horizon -> falls over to fresh secondary, logs once.
+    ages["http://u1"] = 45.0
+    assert router._active_view()[0] == "http://u2"
+    n_logs = len(logs)
+    assert router._active_view()[0] == "http://u2"
+    assert len(logs) == n_logs
 
     monkeypatch.setattr(fr, "fleet_view", _real_fleet_view)
     monkeypatch.setattr(fr, "mark_busy", _real_mark_busy)
     monkeypatch.setattr(fr, "view_age_s", _real_view_age_s)
+    monkeypatch.setattr(fr, "log_line", lambda *a, **k: None)
     # Overlay on real cache.
     url = "http://fleet-overlay-test"
     target_id = "http://node-overlay:8766"
