@@ -13,7 +13,7 @@
   node-py/tests/test_workload_principal_reload.py -q`.
 - [x] 3. Update `node-py/docs/host-health-and-live-capacity.md` to describe shape-mix replay, the new
   `admissible_now` and `shapes` fields, and the bounded `MAX_SHAPES` / `SHAPE_WINDOW_JOBS` limits.
-- [ ] 4. Validate OpenSpec (`openspec validate handler-capacity-shape-mix --strict`), merge to `main`,
+- [x] 4. Validate OpenSpec (`openspec validate handler-capacity-shape-mix --strict`), merge to `main`,
   roll the tower authority to a release built from merged `origin/main`, and verify live
   `GET /v1/workloads/handlers/benchday.e2e.full.v1/capacity` includes wide-selector `admissible_now`
   on idle hosts and ZZOPS `dispatch-capacity` limit rises so queued branch gates dispatch.
