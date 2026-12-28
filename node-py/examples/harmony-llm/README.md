@@ -670,6 +670,23 @@ Keep a single window per provider and update it only when the grant renews.
 Admission stops two minutes before expiry. Do not use an automatic monthly
 reset for a grant renewing on a different schedule.
 
+Run `credit_grant.py` as the policy service user to inspect the estimate,
+install a verified grant or disable a provider. It preserves all credentials
+and the other provider's budget. Enter an ISO 8601 expiry with a timezone.
+Repeat the grant command when a new allowance appears on the billing page.
+
+```sh
+cd ~/.local/share/harmony-credit-policy/node-py
+harmony_credit_grant() { PYTHONPATH=. ~/.local/share/harmony-router/venv/bin/python examples/harmony-llm/credit_grant.py "$@"; }
+harmony_credit_grant show
+harmony_credit_grant openai "$OPENAI_CENTS" "$OPENAI_EXPIRY"
+harmony_credit_grant anthropic "$CLAUDE_CENTS" "$CLAUDE_EXPIRY"
+```
+
+Use `harmony_credit_grant openai 0` or `harmony_credit_grant anthropic 0` to stop new provider calls.
+The estimate reflects existing reservations and any billing refusal for the
+same expiry. Disabling and restoring a grant preserves that accounting.
+
 The [OpenAI](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)
 and [Claude](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
 billing pages show promotional credits. Turning off auto-recharge still

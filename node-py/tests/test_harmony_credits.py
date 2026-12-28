@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/harmony-l
 import credits
 from credits import HAIKU, LUNA, Ledger, candidates, create_app, provider_payload
 from credit_ledger import Grant, price, window
+from credit_grant import set_grant
 
 CHAT = {"model": "require:class=llm,aa_index>=20", "messages": [{"role": "user", "content": "test"}]}
 PING = {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}
@@ -161,10 +162,8 @@ class TransportTest(unittest.TestCase):
         config = self.root / "policy.json"
         with self.client() as client:
             self.assertEqual(self.post(client, "attune").headers["x-harmony-route"], "local")
-            grant = {"remaining_cents": 100, "expires_at": "2100-01-16T00:00:00Z"}
-            staged = config.with_suffix(".new")
-            staged.write_text(json.dumps(dict(clients=self.tokens, openai_cents=grant, anthropic_cents=0)))
-            staged.replace(config)
+            set_grant(self.root, "openai", 100, "2100-01-16T00:00:00Z")
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             data = client.get("/harmony/credits", headers=headers).json()
             self.assertEqual(data["source"], "harmony_ledger")
             luna = data["providers"][LUNA]
@@ -175,11 +174,29 @@ class TransportTest(unittest.TestCase):
             self.assertGreater(luna["minimum_reservation_usd"], 0)
             self.post(client, "overlord")
             self.assertTrue(client.get("/harmony/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
+            set_grant(self.root, "openai", 0, None)
+            set_grant(self.root, "openai", 100, "2100-01-16T08:00:00+08:00")
+            self.assertTrue(client.get("/harmony/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
             config.write_text(json.dumps(dict(clients=self.tokens, openai_cents="provider", anthropic_cents=0)))
             error = self.post(client, "attune")
             self.assertEqual(error.status_code, 503)
             self.assertNotIn(self.tokens["attune"], error.text)
         self.assertEqual([p for p, _, _ in self.calls], ["/router", "/luna", "/router"])
+
+    def test_grant_update_keeps_other_grants_and_never_prints_a_secret(self):
+        config = self.root / "policy.json"
+        with self.client(openai=300):
+            original = config.read_bytes()
+            for cents, expiry in ((-1, None), (100, None), (200, "tomorrow"),
+                                  (300, "2001-01-01T00:00:00Z"), (300, "2099-12-22T17:54:05")):
+                with self.assertRaises(ValueError) as error:
+                    set_grant(self.root, "anthropic", cents, expiry)
+                self.assertNotIn(self.tokens["attune"], str(error.exception))
+                self.assertEqual(config.read_bytes(), original)
+            set_grant(self.root, "anthropic", 250, "2100-01-16T00:00:00+08:00")
+            self.assertEqual(credits.read_policy(self.root)[1][HAIKU].remaining_cents, 250)
+            set_grant(self.root, "anthropic", 0, None)
+            self.assertEqual(json.loads(config.read_bytes()), json.loads(original))
 
     def test_rate_limit_uses_other_provider_then_skips_cooling_provider(self):
         self.responses["/luna"] = (429, {"error": {"code": "rate_limit_exceeded"}})
