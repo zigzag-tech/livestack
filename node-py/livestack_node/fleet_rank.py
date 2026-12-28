@@ -322,6 +322,52 @@ def _room(view: dict, node: dict, kind: str,
     return None if unknown and best[2] > free else best
 
 
+def _classifier_displacement(host: dict, node: dict, require: Optional[dict]) -> Optional[str]:
+    """A nominal cold load cannot price the wait for a conflicting resident.
+
+    Readiness, free bytes and resident flags are sampled independently. Even
+    when a cold node's old snapshot claims this unit is resident, one other
+    tenant can make a clean start impossible. Never add reports across facades
+    or treat the evidence as an admission refusal. The host owns that decision.
+    """
+    device = node.get("device_id")
+    memory = node.get("device_mem")
+    if not isinstance(device, str) or not device or not isinstance(memory, dict):
+        return None
+
+    def positive(value):
+        return type(value) in (int, float) and 0 < value <= 2**64 - 1
+
+    def size(unit):
+        footprint = unit.get("footprint")
+        return footprint.get("vram_bytes") if isinstance(footprint, dict) else None
+
+    capacity = memory.get("capacity")
+    if isinstance(capacity, dict):
+        capacity = capacity.get("vram_bytes")
+    serving = _matching_units(node, "llm", require)
+    if not positive(capacity) or not serving or not all(positive(size(u)) for u in serving):
+        return None
+    need = min(size(u) for u in serving)
+    own = {u.get("kind") for u in serving}
+    # A single conflicting resident suffices. Names can repeat in reports.
+    largest = 0
+    for peer in host.get("nodes") or []:
+        if peer.get("device_id") != device or peer.get("state", "fresh") != "fresh":
+            continue
+        for unit in peer.get("units") or []:
+            if (not isinstance(unit, dict) or unit.get("resident") is not True
+                    or not unit.get("kind") or unit["kind"] in own):
+                continue
+            held = size(unit)
+            if positive(held):
+                largest = max(largest, held)
+    if largest and largest + need > capacity:
+        return (f"competing resident ({largest} bytes) and eligible load "
+                f"({need} bytes) exceed device capacity ({capacity} bytes)")
+    return None
+
+
 def cannot_fit(view: dict, node: dict, kind: str,
                require: Optional[dict] = None) -> Optional[str]:
     """Describe a proven shortfall, or leave admission to the host broker."""
@@ -665,6 +711,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # Nodes measured to need an eviction before loading `kind`, and to have free room for it.
     evicting: set = set()
     roomy: set = set()
+    displacement: Dict[str, str] = {}
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -745,7 +792,13 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 continue
             if room is not None:
                 (roomy if room[0] >= room[2] else evicting).add(target_id)
-            if not node.get("ready"):
+            ready = node.get("ready")
+            cold_unit = not ready or warm_for(node, kind, require) is False
+            if cold_unit and kind == "llm" and single_classifier is True and expected_tokens == 1:
+                conflict = _classifier_displacement(host, node, require)
+                if conflict:
+                    displacement[target_id] = conflict
+            if not ready:
                 # HELD BACK, NOT DISCARDED. For a node whose model loads on
                 # demand, "no unit resident" means cold, not broken — it will
                 # load when asked. Dropping it outright made the first request
@@ -762,7 +815,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             # embedding model is cold for `llm` however ready it reports, and
             # the existing "warm first, always" rule below then keeps it out of
             # the running whenever a genuinely warm node exists.
-            if warm_for(node, kind, require) is False:
+            if cold_unit:
                 held = ", ".join(sorted(
                     u.get("kind", "?") for u in (node.get("units") or [])
                     if isinstance(u, dict) and u.get("resident"))) or "nothing"
@@ -808,12 +861,13 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         for t in eligible:
             finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, False, now, **pricing)
         for t in cold:
-            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, True, now, **pricing)
+            if t.target_id not in displacement:
+                finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, True, now, **pricing)
     warm_count = len(eligible)
     best_warm = None
     if speed and eligible and cold and all(finish[t.target_id] for t in eligible):
         best_warm = min(finish[t.target_id]["finish_s"] for t in eligible)
-        beats = [c for c in cold if finish[c.target_id]
+        beats = [c for c in cold if finish.get(c.target_id)
                  and finish[c.target_id]["finish_s"] < best_warm]
         eligible += beats
         cold = [c for c in cold if c not in beats]
@@ -848,6 +902,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         cold = []
     def _held_back(c: RankedTarget) -> str:
         est = finish.get(c.target_id)
+        if c.target_id in displacement:
+            return f"filtered: not ready ({c.reason}); finish unpriced: {displacement[c.target_id]}"
         if best_warm is None:
             return f"filtered: not ready ({c.reason})"
         if not est:
@@ -873,6 +929,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     # preference key compares decode rates and would ignore the load it pays.
     # Unpriced targets sort after priced ones.
     by_finish = bool(speed and (cold_ids or saturated or slow))
+    # All cold: prefer a measured free fit to a displacement across bands.
+    # Missing evidence by itself cannot establish a competing load.
+    clear_fit = bool((cold_ids & roomy) - displacement.keys())
 
     def key(t: RankedTarget):
         v = lv[t.target_id]
@@ -889,7 +948,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
         # the eviction costs its tenant a reload, and a tenant still in its serve grace
         # refuses it (2026-12-20: a dictation went first to a card an LLM kept full).
         # Like a preference it never pays an ocean.
-        return ((0, est["finish_s"]) if est else (1, 0.0) if by_finish else (),
+        return (clear_fit and t.target_id in displacement,
+                (0, est["finish_s"]) if est else (1, 0.0) if by_finish else (),
                 t.target_id in spill,
                 _BAND_ORDER.get(t.distance_band, 4),
                 t.target_id in cold_ids and t.target_id in evicting,
@@ -939,6 +999,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why += f"; classifier service≈{est['estimated_service_s']}s ({est['classifier_samples']} samples)"
             offers.setdefault(t.target_id, {}).update(
                 estimated_service_s=est["estimated_service_s"], classifier_samples=est["classifier_samples"])
+        if t.target_id in displacement:
+            why += f"; finish unpriced: {displacement[t.target_id]}"
         if t.target_id in cold_ids and t.target_id in evicting:
             why += "; must evict to load"
         if promoted == t.target_id:
