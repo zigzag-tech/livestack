@@ -11,6 +11,14 @@ The request language SHALL accept `decode_tok_s>=N` and `decode_tok_s>N` and rej
 - **WHEN** a unit has no decode measurement from the last 10 minutes
 - **THEN** the floor does not reject it
 
+#### Scenario: an unmeasured copy of a slow model
+- **WHEN** a unit has no recent measurement and another unit of the same model on its node was measured below the floor
+- **THEN** both are rejected
+
+#### Scenario: the planner is asked for room
+- **WHEN** a node must admit a request and one of its units is below the floor
+- **THEN** it asks for a unit that meets the floor by name, or refuses when it has none
+
 ### Requirement: Prices use present speed
 Finish estimates SHALL use the median decode rate of the last 10 minutes when it has at least 3 samples, else the solo rate.
 

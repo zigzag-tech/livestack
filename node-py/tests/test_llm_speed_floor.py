@@ -230,3 +230,83 @@ def test_the_spare_is_loaded_with_a_free_slot_and_not_yet_tried():
         {"target_id": "d", "reason": "band<600", "slot_available": True}]}
     assert fr.spare_target(rec, ["a"]) == "d"
     assert fr.spare_target(rec, ["a", "d"]) is None
+
+
+# --- two units of one model on one node (zz-leaky, 2026-12-28: `decode_tok_s>=1000` was served) ---
+
+def _with_long_sibling(node, model="M", long_model="M"):
+    unit = node["units"][0]
+    unit["attributes"]["model"] = model
+    node["units"].append({"kind": "q_long", "resident": False, "priority": 100,
+                          "attributes": {**unit["attributes"], "model": long_model}})
+    node["inventory"]["units"]["q_long"] = {"llm": {}, "queue": {"in_flight": 0, "max_concurrent": 2, "waiting": 0}}
+    return node
+
+
+def test_an_unmeasured_unit_is_held_to_its_siblings_speed_when_the_model_is_the_same():
+    floor = {"class": "llm", "decode_tok_s>=": 20}
+    r = _rank(_with_long_sibling(_node("a", solo=22, recent=4)), require=floor)
+    assert r["chosen"] is None and "too slow" in _why(r, "a") and "4 tok/s" in _why(r, "a")
+    # another model, or a sibling measured too long ago, says nothing about it
+    assert _rank(_with_long_sibling(_node("a", solo=22, recent=4), long_model="N"), require=floor)["chosen"]
+    assert _rank(_with_long_sibling(_node("a", solo=22, recent=4, age=700)), require=floor)["chosen"]
+
+
+@pytest.fixture(scope="module")
+def srv(tmp_path_factory):
+    import importlib.util
+    units = tmp_path_factory.mktemp("units") / "units.json"
+    attrs = {"class": "llm", "params_b": 35}
+    units.write_text(json.dumps([
+        {"name": "q", "model": "m", "port": 8197, "footprint_gb": 1, "attributes": {**attrs, "model": "M"}},
+        {"name": "q_long", "model": "m", "port": 8198, "footprint_gb": 1, "attributes": {**attrs, "model": "M"}},
+        {"name": "other", "model": "n", "port": 8199, "footprint_gb": 1, "attributes": {**attrs, "model": "N"}}]))
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("HARMONY_LLM_UNITS_FILE", str(units))
+        path = os.path.join(os.path.dirname(__file__), "..", "examples", "harmony-llm", "server.py")
+        spec = importlib.util.spec_from_file_location("harmony_llm_server_floor", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["harmony_llm_server_floor"] = module
+        spec.loader.exec_module(module)
+        yield module
+
+
+def _post(srv, monkeypatch, speeds, floor):
+    """The planner's calls and the answer for a floor, where `speeds` is what each unit measured."""
+    import time
+
+    from fastapi.testclient import TestClient
+    calls = []
+    now = time.time()
+
+    def summary(name, now=now):
+        v = speeds.get(name)
+        return {} if v is None else {"cohort": "solo", "measured_at": now, "decode_tok_s": v, "decode_tok_s_samples": 9}
+
+    def admit(kind="", **kw):
+        calls.append((kind, kw.get("requires")))
+        return {"granted": False, "defer_reason": "stub"}
+
+    monkeypatch.setattr(srv.SPEED, "summary", summary)
+    monkeypatch.setattr(srv, "admit", admit)
+    monkeypatch.setattr(srv, "MULTI_NODE", True)
+    r = TestClient(srv.app).post("/v1/chat/completions", json={
+        "model": f"require:class=llm,decode_tok_s>={floor}", "max_tokens": 5, "harmony_max_wait_s": 0,
+        "messages": [{"role": "user", "content": "hi"}]})
+    return calls, r
+
+
+def test_a_node_whose_units_are_all_too_slow_refuses_without_asking_the_planner(srv, monkeypatch):
+    calls, r = _post(srv, monkeypatch, {"q": 17.0, "other": 9.0}, 1000)
+    assert r.status_code == 503 and "too slow" in r.text and "17 tok/s" in r.text
+    assert calls == []
+
+
+def test_the_planner_is_asked_for_a_unit_that_meets_the_floor_not_for_any_unit(srv, monkeypatch):
+    calls, _ = _post(srv, monkeypatch, {"q": 17.0, "other": 90.0}, 50)
+    assert calls and all(c == ("other", None) for c in calls)
+
+
+def test_with_nothing_too_slow_the_planner_still_chooses(srv, monkeypatch):
+    calls, _ = _post(srv, monkeypatch, {"q": 60.0, "other": 90.0}, 50)
+    assert calls and all(c == ("", {"class": "llm"}) for c in calls)

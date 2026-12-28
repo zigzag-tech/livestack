@@ -1969,7 +1969,10 @@ served slowly. Only `>=` and `>` are accepted. It is a MEASURED clause
 (`declared_only`) and `fleet_rank.below_floor` decides. The figure is the unit's recent rate
 (below), else its solo rate. **No evidence from the last 10 minutes rejects nobody**: a
 rejected unit gets no traffic, so without that rule one slow spell would shut it out until its
-evidence aged out a day later. The first request after the silence re-measures it.
+evidence aged out a day later. The first request after the silence re-measures it. A unit with
+no evidence of its own is held to that of a unit of the same model on the same node, so a floor
+never loads the long-context copy of a model just measured too slow. A node asks its planner
+for a unit that meets the floor by name, since the planner knows only what units declare.
 `HARMONY_ROUTER_MIN_DECODE_TOK_S` is the router's floor for requests that state none
 (0, the default, is off; `harmony_urgency: background` is exempt; a caller opts out with
 `decode_tok_s>=0`).

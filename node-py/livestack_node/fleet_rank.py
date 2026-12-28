@@ -47,7 +47,7 @@ import statistics
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS, _specialist_only
 from .preferences import observation, preference_key
@@ -584,40 +584,55 @@ def _current_first_token_ms(inventory: Optional[Dict[str, Any]], now: float) -> 
 FLOOR_EVIDENCE_S = 600.0
 
 
-def below_floor(inventory: Optional[Dict[str, Any]], require: Optional[Dict[str, Any]],
-                now: float) -> Optional[str]:
-    """Why a unit misses the caller's `decode_tok_s>=` floor, or None.
-
-    Never measured, or not lately, is None: unknown is not slow."""
-    floors = [(k, w) for k, w in (require or {}).items() if split_key(k)[0] in MEASURED]
-    if not floors:
-        return None
+def _floor_evidence(inventory: Optional[Dict[str, Any]], now: float) -> Optional[float]:
+    """The unit's measured tokens/s if it is recent enough to reject by."""
     llm = (inventory or {}).get("llm") or {}
     for metric in ("decode_recent_tok_s", "decode_tok_s"):
         have = _measured(inventory, f"llm.{metric}", now)
-        if have is None or now - llm[metric]["measured_at"] > FLOOR_EVIDENCE_S:
-            continue
-        for key, want in floors:
-            if have < want or (split_key(key)[1] == ">" and have == want):
-                return f"{_render_clause(key, want)}: measured {have:g} tok/s"
-        return None
+        if have is not None and now - llm[metric]["measured_at"] <= FLOOR_EVIDENCE_S:
+            return have
     return None
+
+
+def below_floor(units: Iterable[dict], inventories: Dict[str, Any], require: Optional[Dict[str, Any]],
+                now: float) -> Dict[str, str]:
+    """{unit kind: why} for ONE node's units that miss the caller's `decode_tok_s>=` floor.
+
+    Never measured, or not lately, is not slow. But a unit without evidence is held to that
+    of a unit of the SAME model beside it: the long-context copy of a model just measured too
+    slow is no faster, and loading it evicts the one that is warm."""
+    floors = [(k, w) for k, w in (require or {}).items() if split_key(k)[0] in MEASURED]
+    if not floors:
+        return {}
+    units = list(units)
+    model = {u.get("kind"): (u.get("attributes") or {}).get("model") for u in units}
+    own = {kind: _floor_evidence(inventories.get(kind), now) for kind in model}
+    out = {}
+    for kind, have in own.items():
+        beside = "" if have is not None else " by the same model beside it"
+        if have is None and model[kind]:
+            have = max((v for k, v in own.items() if v is not None and model[k] == model[kind]), default=None)
+        for key, want in floors if have is not None else ():
+            if have < want or (split_key(key)[1] == ">" and have == want):
+                out[kind] = f"{_render_clause(key, want)}: measured {have:g} tok/s{beside}"
+                break
+    return out
 
 
 def _drop_slow_units(node: dict, kind: str, require: Optional[Dict[str, Any]],
                      now: float) -> "tuple[dict, Optional[str]]":
     """The node without its units under the floor, and why when none is left to serve."""
     per_unit = (node.get("inventory") or {}).get("units") if isinstance(node.get("inventory"), dict) else None
-    if not isinstance(per_unit, dict) or not any(split_key(k)[0] in MEASURED for k in require or {}):
+    if not isinstance(per_unit, dict):
         return node, None
-    serving = _matching_units(node, kind, require)
-    slow = [(u, why) for u in serving if (why := below_floor(per_unit.get(u.get("kind")), require, now))]
-    if not slow:
+    slow = below_floor(node.get("units") or [], per_unit, require, now)
+    serving = [u.get("kind") for u in _matching_units(node, kind, require)]
+    why = next((slow[k] for k in serving if k in slow), None)
+    if why is None:
         return node, None
-    if len(slow) == len(serving):
-        return node, slow[0][1]
-    dropped = [id(u) for u, _ in slow]
-    return {**node, "units": [u for u in node.get("units") or [] if id(u) not in dropped]}, None
+    if all(k in slow for k in serving):
+        return node, why
+    return {**node, "units": [u for u in node.get("units") or [] if u.get("kind") not in slow]}, None
 
 
 def _saturated(inventory: Optional[Dict[str, Any]]) -> bool:

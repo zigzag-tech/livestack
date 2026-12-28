@@ -1808,10 +1808,15 @@ def _local_satisfies(name: str, requires: dict) -> bool:
         if val is True or (isinstance(val, str)
                            and val.strip().lower() in ("true", "1", "yes")):
             return False
-    if not attrs_meet(attrs, requires):
-        return False
-    return _declared_only(requires) == requires or not _below_floor(
-        _inventory_for(name), requires, time.time())
+    return attrs_meet(attrs, requires) and name not in _too_slow(requires)
+
+
+def _too_slow(requires: dict) -> "dict[str, str]":
+    """{unit: why} for this node's units measured under the caller's speed floor."""
+    if _declared_only(requires) == requires:
+        return {}
+    return _below_floor([{"kind": n, "attributes": _attributes_for(SPECS[n])} for n in SPECS],
+                        {n: _inventory_for(n) for n in SPECS}, requires, time.time())
 
 
 from request_language import (derived_requirements as _derived_requirements,  # noqa: E402
@@ -3034,6 +3039,16 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # A requirement does not yet name a unit. A node drain still
         # covers it, including time spent waiting for a cold placement.
         _check_drain(ctx, unit if requirement is None else "")
+        # The planner knows what units declare, not how fast they are: asked by need alone it
+        # grants the very unit the floor ruled out. Name one that meets it, or refuse here.
+        ask_kind, ask_requires = (unit, None) if requirement is None else ("", _declared_only(requirement))
+        slow = _too_slow(requirement or {})
+        slow = {n: why for n, why in slow.items() if _local_satisfies(n, ask_requires or {})}
+        if slow:
+            ask_kind = next((n for n in _ordered(prefer) if _local_satisfies(n, requirement)), "")
+            if not ask_kind:
+                raise HTTPException(status_code=503, detail=f"too slow: {next(iter(slow.values()))}")
+            ask_requires = None
         asserted = (request.headers.get("x-harmony-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
@@ -3084,8 +3099,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         wait_s = admit_wait if first_attempt else max(0.0, retry_until - time.monotonic())
                         first_attempt = False
                         res = await _admit_while_connected(
-                            queue_reader, unit if requirement is None else "",
-                            requires=None if requirement is None else _declared_only(requirement),
+                            queue_reader, ask_kind, requires=ask_requires,
                             owner_id=asserted or f"harmony-llm:{HOST_ID}",
                             owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                             queue_wait_s=wait_s)
