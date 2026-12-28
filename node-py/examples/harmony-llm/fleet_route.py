@@ -620,17 +620,31 @@ class RouteFailed(Exception):
         super().__init__(json.dumps({"error": "route_failed", "attempts": attempts}))
 
 
+# A queue that refuses at once has cost the caller nothing. One that refuses after this
+# long spent the caller's wait, and its answer is final.
+PROMPT_REFUSAL_S = 2.0
+
+
+def spare_target(record: dict, tried: "list | tuple") -> "str | None":
+    """The best-ranked target not yet tried that is LOADED and shows a free slot."""
+    return next((t["target_id"] for t in record.get("targets") or []
+                 if t.get("slot_available") and t["target_id"] not in tried
+                 and not str(t.get("reason") or "").startswith("cold")), None)
+
+
 async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], tuple[Optional[str], str]]",
                       router_id: str, request_id: str, method: str, path: str, body: bytes,
                       headers: dict, params: dict, timeout, attempts: list,
                       on_stale: "Callable[[str], None] | None" = None,
                       max_attempts: int = 2, retry_unavailable: bool = False,
                       on_busy: "Callable[[str], None] | None" = None,
+                      spare: "Callable[[list], Optional[str]] | None" = None,
                       client: "httpx.AsyncClient | None" = None,
                       url_prefix: str = "/v1"):
     """Forward to `first = (target base, expect)`. A stale route or a connection
     failure before the response can ask `rechoose(excluded targets)` once.
-    A queue refusal (429) is final and consumes no further attempts.
+    A prompt queue refusal (429) is tried once more on `spare(tried)`, a loaded target
+    with a free slot; without one, or after a wait, it is final and never loads a model.
     Returns `(response, client)` of the attempt that answered,
     still unread, for the caller to stream. Raises RouteFailed with every attempt
     when nothing answered. A refusal is only ever acted on BEFORE the first body
@@ -659,8 +673,10 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
     tried: list = []
     retry_after_s: "float | None" = None
     target, expect = first
+    full = None         # the first queue refusal, the answer if the spare does no better
     for attempt in range(max_attempts):
         tried.append(target)
+        asked_at = time.monotonic()
         hdrs = {**headers, ROUTED_HEADER: format_routed(router_id, expect),
                 "x-request-id": request_id}
         if owned:
@@ -670,8 +686,19 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
             req = client.build_request(method, f"{target}{rel_path}", content=body,
                                        headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
-            # Queue admission refusal is final: do not turn a caller deadline
-            # into a retry or a new model load on another host.
+            # Do not turn a caller deadline into a retry, nor a full queue into a new
+            # model load on another host: only a prompt refusal, once, to a free slot.
+            if (resp.status_code == 429 and spare and full is None and attempt < max_attempts - 1
+                    and time.monotonic() - asked_at < PROMPT_REFUSAL_S):
+                other = spare(list(tried))
+                if other:
+                    full = _Replay(429, resp.headers, await resp.aread())
+                    await resp.aclose()
+                    if owned:
+                        await client.aclose()
+                    attempts.append({"target": target, "expect": expect, "result": "429"})
+                    target, expect = other, "warm"
+                    continue
             if resp.status_code == 409:
                 raw = await resp.aread()
                 try:
@@ -710,6 +737,8 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         if owned:
             await client.aclose()
         attempts.append({"target": target, "expect": expect, "result": refused})
+        if full is not None:
+            return full, client
         if attempt == max_attempts - 1:
             break
         nxt, nxt_expect = rechoose(list(tried))

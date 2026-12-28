@@ -489,7 +489,7 @@ def test_unobserved_classifier_sends_cost_their_measured_service_only():
 
 # Only a direct price can cover corrupt or exactly expiring observations.
 @pytest.mark.parametrize("change", [{"sample_count": 11}, {"sample_count": "12"}, {"sample_count": 97},
-                                     {"value": True}, {"value": 5.1}, {"value": float("inf")},
+                                     {"value": True}, {"value": float("inf")},
                                      {"measured_at": 1001}, {"measured_at": 100}, {"ttl_s": 901},
                                      {"model_revision": "other"}, {"cohort": "stream"},
                                      {"cohort": "single_classifier"}, {"cohort": None}])

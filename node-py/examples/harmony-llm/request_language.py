@@ -10,9 +10,12 @@ router and another at the target.
 """
 from __future__ import annotations
 
+import math
 import re
 
 from fastapi import HTTPException
+
+from livestack_node.requirements import MEASURED, split_key
 
 
 #
@@ -168,6 +171,15 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
             raise HTTPException(
                 status_code=400,
                 detail=f"harmony: bad requirement {key!r}: {e}")
+    for key, val in out.items():
+        name, op = split_key(key)
+        # Nothing measured can equal a figure, and nobody needs a slow unit: a
+        # measured clause is a floor or it is a mistake.
+        if name in MEASURED and (op not in (">=", ">") or type(val) not in (int, float)
+                                 or not 0 <= val < math.inf):
+            raise HTTPException(
+                status_code=400,
+                detail=f"harmony: {name} takes a floor, as in {name}>=20, not {key}{'' if op else '='}{val}")
     if not out:
         raise HTTPException(
             status_code=400,

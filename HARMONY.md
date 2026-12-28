@@ -1954,8 +1954,36 @@ and its engine stopped decoding (node-g: a 3-way burst lost ~5 s on its two
 running requests, 12.4 s → 7.6 s once fixed). They run on a worker thread now
 (`_off_loop`); `tests/test_harmony_llm_loop_blocking.py` reproduces it.
 
-**Not done yet** (honest list): a hard speed floor (`require llm.decode_tok_s
->= 60`, evidence-gated, with a rule for "no evidence"); cold-start priors from
+**A floor: `decode_tok_s>=20` (2026-12-28).** A caller that has no use for a slow answer
+says so in its requirement, in either spelling:
+
+```jsonc
+{"model": "require:class=llm,aa_index>=20,decode_tok_s>=20", ...}
+{"harmony_requires": {"class": "llm", "decode_tok_s>=": 20}, ...}
+```
+
+A unit measured below it is filtered (`filtered: too slow (decode_tok_s>=20: measured 4.1
+tok/s)`), warm or cold; when none is left the request is refused with that reason, not
+served slowly. Only `>=` and `>` are accepted. It is a MEASURED clause
+(`requirements.MEASURED`): no unit declares it, so the planner is never sent it
+(`declared_only`) and `fleet_rank.below_floor` decides. The figure is the unit's recent rate
+(below), else its solo rate. **No evidence from the last 10 minutes rejects nobody**: a
+rejected unit gets no traffic, so without that rule one slow spell would shut it out until its
+evidence aged out a day later. The first request after the silence re-measures it.
+`HARMONY_ROUTER_MIN_DECODE_TOK_S` is the router's floor for requests that state none
+(0, the default, is off; `harmony_urgency: background` is exempt; a caller opts out with
+`decode_tok_s>=0`).
+
+**What a unit does NOW (2026-12-28).** Beside the solo median, a unit publishes the median of
+its last 10 minutes, batched or not: `llm.decode_recent_tok_s` and `llm.first_token_recent_ms`.
+Finish estimates, the collapsed-unit rule and the router's own-send prices read it once it has 3
+samples, and fall back to solo. Prompt reading counts for answers that are not streamed too
+(the engine's `timings.prompt_ms`). A single classification is priced by its measured service time,
+no longer capped at 5 s for the router (the queue's own forecast keeps that cap). Why: zz-leaky
+published a solo 17-22 tok/s while live requests decoded at 2-10, won 24% of the Tokyo router's
+LLM rounds, and half of what it took was refused or abandoned.
+
+**Not done yet** (honest list): cold-start priors from
 hardware for a unit with no samples yet; the scheduler (`choose_target`)
 weighing throughput. (The host-RAM ledger the first version of this list named
 is the next section.)
@@ -2745,7 +2773,10 @@ just for saturation. Admission atomically compares the queue's predicted wait
 with the budget, then waits for an engine slot (by `harmony_urgency`, then FIFO). Queue bounds still apply.
 An estimate beyond budget gives 429 `wait_budget_exceeded`; an accepted request
 whose actual wait reaches the deadline gives 429 `queue_deadline_exceeded`.
-These are final refusals: routers must not retry them onto a cold replica.
+Routers must not retry them onto a cold replica. A refusal that comes back within 2 s
+(`fleet_route.PROMPT_REFUSAL_S`) is sent once more, to a loaded target whose offer shows a
+free slot; if that refuses or cannot be reached, the caller gets the first refusal. One that
+comes after a wait is final.
 Cancellation removes the waiter and cannot strand a background thread or slot.
 
 Residence `units[].queue`, per-unit fleet inventory, and `/harmony/route`'s

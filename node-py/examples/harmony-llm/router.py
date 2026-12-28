@@ -63,6 +63,7 @@ from livestack_node.fleet_auth import (AuthError, bearer_token, effective_region
                                        principal_for, principals_from_env, resolve_owner)
 from livestack_node.client import satisfies as inventory_satisfies  # noqa: E402
 from livestack_node.preferences import (PreferenceError, parse_preference_list)  # noqa: E402
+from livestack_node.requirements import split_key  # noqa: E402
 
 ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
 FLEET_URL = os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
@@ -438,6 +439,9 @@ def _embed_owner(request: Request) -> "str | None":
         raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
 
 
+MIN_DECODE_TOK_S = float(os.environ.get("HARMONY_ROUTER_MIN_DECODE_TOK_S", "0") or 0)
+
+
 def _plan(path: str, body):
     """(requirement, prefer, kind) for a request."""
     if path in SPEECH_PATHS:
@@ -462,6 +466,10 @@ def _plan(path: str, body):
         derived = {"class": "llm"}
     requirement = {**(requirement or {}), **derived} if (requirement or derived) else None
     kind = "embed" if (derived or {}).get("class") == "embed" else "llm"
+    # A caller that states no floor gets the operator's. Background work has time.
+    if (kind == "llm" and MIN_DECODE_TOK_S > 0 and parsed.get("harmony_urgency") != "background"
+            and not any(split_key(k)[0] == "decode_tok_s" for k in requirement or {})):
+        requirement = {**(requirement or {"class": "llm"}), "decode_tok_s>=": MIN_DECODE_TOK_S}
     return requirement, prefer, kind
 
 
@@ -1061,6 +1069,9 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         tgt, r = choose(tried)
         return tgt, (r.get("expect") or "cold")
 
+    def spare(tried):
+        return fr.spare_target(choose(tried)[1], tried)
+
     # Caller headers travel as they came: credentials and owner assertions are the
     # caller's, never replaced or supplemented by anything of ours.
     headers = {k: v for k, v in request.headers.items()
@@ -1086,7 +1097,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
             on_busy=lambda t: fr.mark_busy(ACTIVE_FLEET_URL, t),
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
-            retry_unavailable=speech, client=_upstream(), url_prefix=mount)
+            retry_unavailable=speech, spare=spare if kind == "llm" else None,
+            client=_upstream(), url_prefix=mount)
         if speech:
             resp, _ = await send
         else:
