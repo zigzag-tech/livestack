@@ -20,10 +20,10 @@ from livestack_node import attach, counting
 from livestack_node.client import admit
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .contract import satisfies, validate_request
+from .contract import MAX_REFERENCE_IMAGES, satisfies, validate_request
 from .runtime import (GenerationCancelled, CONTROLNET_CLASSES, FLUX2_IMAGE_MODEL, QWEN_IMAGE_MODEL,
                       SDXL_IMAGE_MODEL, DepthConfigurationError, ImageRuntime,
-                      validate_controlnet_quantization, validate_depth_variant,
+                      placement, validate_controlnet_quantization, validate_depth_variant,
                       validate_offload)
 from .sdxl import SDXLImageRuntime
 from .flux2 import Flux2ImageRuntime
@@ -205,6 +205,8 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
                      else "CPU INT8")
     if config["model"] == FLUX2_IMAGE_MODEL:
         attrs["quantization_backend"] = config.get("quantization_backend", "bitsandbytes")
+        # The dev weights are not Apache: LICENSE.md in the model repository allows non-commercial use only.
+        attrs["license"] = "flux-non-commercial-license"
         # The FLUX.2 runtime also inpaints (flux2.py), so its unit offers both tasks and the specialist `inpaint`.
         attrs.update(task=["text_to_image", "inpaint"], inpaint=True)
         # It also paints from the prompt alone (flux2.py, no control image), so a request pinning this model
@@ -213,13 +215,23 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
     if offload is not None:
         attrs["offload"] = offload
         # Derived, never declared: a `granted` runtime refuses to load with anything
-        # on CPU or disk (flux2.py), so only it can say placement=gpu.
-        attrs["placement"] = "gpu" if offload.get("strategy") == "granted" else "offloaded"
+        # on CPU or disk (flux2.py), so only it can say placement=gpu, and only when its
+        # config does not let it keep blocks in host RAM (`host_ram_gib`).
+        attrs["placement"] = placement(offload)
     if depth is not None:
         attrs.update(depth_guide=True, controlnet_model=depth["model"],
                      controlnet_revision=depth["revision"],
                      controlnet_config_sha256=depth["config_sha256"],
                      controlnet_quantization=depth.get("quantization", "bf16"))
+    # How many reference images this unit is sized for: each adds up to 1 MP of tokens to every denoising
+    # step, so it is qualified per card and stated in the config, never assumed from the model.
+    max_references = config.get("max_reference_images", 0)
+    if "max_reference_images" in config:
+        if config["model"] != FLUX2_IMAGE_MODEL:
+            raise ValueError(f"{config['model']} cannot use reference images; remove max_reference_images")
+        if type(max_references) is not int or not 1 <= max_references <= MAX_REFERENCE_IMAGES:
+            raise ValueError(f"max_reference_images must be an integer from 1 to {MAX_REFERENCE_IMAGES}")
+        attrs["max_reference_images"] = max_references
     unit_name = config["unit"]
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-gpu")
     holder, busy = {}, counting()
@@ -325,6 +337,10 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
             request = validate_request(body)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
+        references = len(request.get("reference_images", ()))
+        if references > max_references:
+            raise HTTPException(422, f"this worker takes at most {max_references} reference_images, not {references}"
+                                if max_references else "this worker cannot use reference_images")
         if not satisfies(attrs, request["harmony_requires"]):
             raise HTTPException(422, "worker does not satisfy the model requirements")
         if not upscale and max(request["width"], request["height"]) > max_dimension:

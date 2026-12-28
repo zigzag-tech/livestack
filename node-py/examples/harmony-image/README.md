@@ -83,6 +83,37 @@ The `sdxl_depth_int8` unit supports `stabilityai/stable-diffusion-xl-base-1.0` w
 
 The `flux_2_dev_depth_int8` unit loads `black-forest-labs/FLUX.2-dev` with the integrated `alibaba-pai/FLUX.2-dev-Fun-Controlnet-Union` 2602 controller through the pinned VideoX-Fun pipeline. This is not a stock Diffusers ControlNet: the controller adds blocks to the 32B transformer. The transformer loads as INT8 through a meta-device, shard-streaming adapter and is dispatched across both logical GPUs using the configured `transformer_gib` budgets. Text encoding is CPU INT8 and VAE work is GPU BF16. `videox_fun_root` is mandatory. The controller's class/config/weight hashes, actual device map, per-device peaks, guidance, and control interval are included in evidence. Do not substitute FP8 or NF4 base checkpoints.
 
+### Reference images (FLUX.2-dev, with or without a depth guide)
+
+`reference_images` is a list of 1 to 4 pictures the result should take a subject, material or style from. Each
+has the shape of `control_image` (PNG, strict base64, lowercase SHA-256, at most 8 MiB), 16 MiB in all, sides
+64 to 4096 pixels, aspect ratio at most 8:1; they need not match the output size. Refer to them in the prompt
+("the mug from image 1"). A depth-guided request with one reference adds only this to the request above:
+
+```json
+{"reference_images": [{"media_type": "image/png", "b64_json": "...", "sha256": "..."}]}
+```
+
+The contract derives `"max_reference_images>=": 1` in `harmony_requires`; send it yourself too, so that an ingress
+from before this field refuses the request instead of ignoring the picture. Only a unit whose worker config sets
+`max_reference_images` (and whose node config states the same attribute) is eligible. Inpainting and upscaling
+refuse the field. The result's `harmony.reference_images.image_sha256` lists the pictures used, in order, and the
+ingress refuses a result that does not match. Without a depth guide the request must pin `model`, like any
+unguided FLUX.2 request.
+
+The pipeline scales a reference above 1 MP to 1 MP and adds one token per 16x16 pixels, up to 4096, to every
+step. A 1024x1024 output is 4096 tokens itself, so two full-size references roughly triple the work. Measure a unit's peak
+memory before raising its `max_reference_images`; on a split unit the second card's `margin_gib` must grow too.
+
+**One card smaller than the model.** The INT8 transformer, controller and VAE hold about 34 GiB. With
+`"offload": {"strategy": "granted", "card_gib": 13, "primary_margin_gib": 5, "host_ram_gib": 32}` on a node granted
+one card, the worker takes `card_gib` of it (margin included; a grant is all that is free, so without the cap it would
+fill the card) and the blocks that do not fit stay in host RAM and are copied in for each forward. The unit then advertises
+`placement: offloaded`; without `host_ram_gib`, `granted` still refuses anything off the cards.
+
+`tests/test_imagegen_flux2_pipeline.py` runs the real VideoX-Fun pipeline with a tiny model on the CPU:
+`VIDEOX_FUN_ROOT=<checkout> pytest tests/test_imagegen_flux2_pipeline.py`.
+
 ## FLUX.2-klein on node-f (2026-10-02)
 
 `harmony-klein-0` / `-1` (GPU 0 / 1, RTX 2070 8 GB, ports 8213 / 8214) run

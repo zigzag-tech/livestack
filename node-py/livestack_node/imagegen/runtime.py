@@ -118,6 +118,10 @@ def granted_memory(offload, environ=None):
         margin = _granted_margin(offload, index)
         if vram - margin <= 0:
             raise DepthConfigurationError(f"granted card {device} has no room: {vram:.0f} bytes")
+        if "card_gib" in offload:
+            # A grant is everything free on the card, not the unit's footprint. A unit that can keep
+            # blocks in host RAM would otherwise fill the card and leave nothing for its neighbours.
+            vram = min(vram, offload["card_gib"] * GIB)
         memory[index] = int(vram - margin)
     return memory
 
@@ -135,18 +139,30 @@ def granted_need(offload, held, block, cards):
     return int(held + sum(_granted_margin(offload, i) for i in range(cards)) + cards * block)
 
 
+def placement(offload):
+    """`gpu` only for a runtime that refuses to keep anything off the granted cards."""
+    return "gpu" if offload.get("strategy") == "granted" and "host_ram_gib" not in offload else "offloaded"
+
+
 def validate_offload(offload):
     if offload is None:
         return None
     if isinstance(offload, dict) and offload.get("strategy") == "granted":
         # GPU-only on the cards Harmony granted; nothing on CPU or disk (flux2.py refuses
         # a device map that puts anything there).
+        # `host_ram_gib` is the one exception, and it is explicit: blocks beyond the grant stay in
+        # host RAM, up to this much, and the unit says placement=offloaded. It then takes `card_gib` of the
+        # card, margin included, however much more is free: that is the footprint its node declares.
         if set(offload) - {"strategy", "controlnet_device", "primary_margin_gib", "margin_gib",
-                           "trace_memory"}:
+                           "host_ram_gib", "card_gib", "trace_memory"}:
             raise DepthConfigurationError("offload strategy=granted takes no per-card sizes")
-        for key in ("primary_margin_gib", "margin_gib"):
+        for key in ("primary_margin_gib", "margin_gib", "host_ram_gib", "card_gib"):
             if key in offload:
                 _positive_gib(offload[key], f"offload.{key}")
+        if ("host_ram_gib" in offload) != ("card_gib" in offload):
+            raise DepthConfigurationError("offload.host_ram_gib and offload.card_gib go together")
+        if "card_gib" in offload and offload["card_gib"] <= _granted_margin(offload, 0) / GIB:
+            raise DepthConfigurationError("offload.card_gib must exceed offload.primary_margin_gib")
         if type(offload.get("trace_memory", False)) is not bool:
             raise DepthConfigurationError("offload.trace_memory must be boolean")
         return dict(offload)

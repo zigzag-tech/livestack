@@ -36,3 +36,10 @@ Tests stage source to `/home/ubuntu/harmony-image/livestack-depth-qualification/
 ## Decision record
 
 The normative implementation contract lives in `openspec/changes/add-image-depth-guidance/design.md` and its delta specification. The initial candidate is Qwen base plus `InstantX/Qwen-Image-ControlNet-Union` in depth mode, using exact relative depth produced by a proxy renderer. RGB img2img is not part of this contract.
+
+## Reference images and one-card placement (2026-12-28)
+
+Superseded: "a guided request carries one picture" and "FLUX.2 depth is `placement: gpu` or exclusive". A
+request may add `reference_images` beside `control_image`, and a unit on one card smaller than the INT8 model
+may keep blocks in host RAM (`offload.host_ram_gib`, `placement: offloaded`). See
+`openspec/changes/add-image-references`.
