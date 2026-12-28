@@ -51,6 +51,7 @@ import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
 from livestack_node.decisions.simple_jev import MAX_QUESTIONS, branch_chat  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
+import requester_listener  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, NetDistance, embed_nodes,  # noqa: E402
                          seed_embed_nodes, pick_all as pick_embed_all)
 from request_language import derived_requirements, requirement_from  # noqa: E402
@@ -331,6 +332,8 @@ def health():
     body = {"status": "ok", "role": "router", "router_id": ROUTER_ID,
             "revision": REVISION, "contract": fr.ROUTE_CONTRACT, "region": REGION or None,
             "fleet_url": FLEET_URL or None, "units": {}}
+    if requester_listener.active:
+        body["listener_handoff"] = requester_listener.PROTOCOL
     if PUBLIC_ALL:
         # What a probe behind a public edge may read: up or not. The router id,
         # region and fleet URL name the fleet; the revision stays for rollout readback.
@@ -1825,7 +1828,11 @@ if __name__ == "__main__":
     print(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
           f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}", flush=True)
     _hosts = bind_hosts(BIND_HOST)
-    if len(_hosts) == 1:
+    _archive = requester_listener.managed(_hosts, PUBLIC_ALL, REVISION)
+    if _archive:
+        requester_listener.run(uvicorn.Server(server_config(_hosts[0])), _archive, REVISION,
+                               lambda: bind_sockets(_hosts, PORT)[0])
+    elif len(_hosts) == 1:
         uvicorn.Server(server_config(_hosts[0])).run()
     else:
         uvicorn.Server(server_config()).run(sockets=bind_sockets(_hosts, PORT))

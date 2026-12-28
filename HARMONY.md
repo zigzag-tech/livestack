@@ -2285,8 +2285,17 @@ health and settings. It stages the new source privately, checks its import
 and waits up to 420 seconds for two seconds without a pending or connected
 reader. A second check on the requester covers arrivals during validation.
 A busy deadline leaves the old installation active. This is for a zero-unit
-requester only. Model servers require the host drain. Allow a brief connection
-gap during the restart. The guard does not fence new clients. A failed
+requester only. Model servers require the host drain.
+
+Check the activation mode printed by preflight. The first transition from
+a legacy archive still has a brief connection gap. When both archives
+support `exec-v1`, the guard keeps the existing loopback listener. After
+the same reader checks the managed process drains its server, retains the
+kernel listen queue and executes the new revision. New arrivals can wait
+on that queue subject to backlog and caller deadlines. The guard verifies
+the new revision and the original PID and listener. An unsupported target
+or a missing advertised capability stops that upgrade. The process signal
+is private to the guard and requires the locked archive exchange. A failed
 activation retains a single previous source and settings pair in
 `~/.local/share/harmony-router/activation-recovery` and stops further guarded
 changes until the operator reconciles it.
