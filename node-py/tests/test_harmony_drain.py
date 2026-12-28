@@ -28,6 +28,7 @@ def test_a_drain_waits_for_the_admission_in_progress_and_fences_new_ones(monkeyp
             break
         time.sleep(0.01)
     d = c.post("/harmony/drain", json={"reason": "test", "deadline_s": 30}).json()
+    assert d["scope"] == "broker" and d.get("target") is None
     assert d["state"] == "fencing" and d["in_progress"] == 1
     fenced = c.post("/admit", json=BODY).json()
     assert fenced["granted"] is False and fenced["retry_after_s"] and fenced["draining"]
@@ -66,7 +67,8 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
     monkeypatch.setattr(sr, "_dependent_services", lambda: {})
     states = iter(["fencing", "fencing", "drained", "drained"])
     monkeypatch.setattr(sr, "_post", lambda b, p, body, t: calls.append(("post", p)) or
-                        {"drain_id": "d1", "state": "fencing", "in_progress": 1, "reason": body["reason"]})
+                        {"drain_id": "d1", "scope": "broker", "state": "fencing",
+                         "in_progress": 1, "reason": body["reason"]})
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states),
                                                      "in_progress": 1}
                         if p.startswith("/harmony/drain/") else {"in_progress": 0, "drains": []})
@@ -95,7 +97,8 @@ def test_a_slow_status_read_does_not_end_the_drain_and_a_failed_one_lifts_its_fe
     left the broker fenced (every admission refused) for six minutes."""
     import urllib.request
     sr = _safe_restart()
-    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: {"drain_id": "d1", "state": "fencing", "reason": body["reason"]})
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: {
+        "drain_id": "d1", "scope": "broker", "state": "fencing", "reason": body["reason"]})
     answers = iter([TimeoutError("timed out"), "drained"])
 
     def get(b, p, t):
@@ -126,7 +129,7 @@ def test_a_drain_post_that_times_out_is_found_by_its_token_and_adopted(monkeypat
     monkeypatch.setattr(sr, "_post", post)
     monkeypatch.setattr(sr.time, "sleep", lambda s: None)
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drains": ["late"]} if p == "/harmony/admissions"
-                        else {"drain_id": "late", "state": "drained", "reason": opened["reason"]})
+                        else {"drain_id": "late", "scope": "broker", "state": "drained", "reason": opened["reason"]})
     assert sr.drain_broker("http://b", 5, 0, "t") == (True, "late")
 
 from test_split_grant_real_need import LearnedNeedTest  # noqa: E402
