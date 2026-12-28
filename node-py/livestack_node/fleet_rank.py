@@ -570,10 +570,10 @@ def _saturated(inventory: Optional[Dict[str, Any]]) -> bool:
                                       and (q.get("in_flight") or 0) >= cap)
 
 
-def _classifier_price(inventory: Optional[dict], now: float, service_s: float):
-    """Use only this model's measured one-question cohort, with the queue's limits."""
+def _service_observation(inventory: Optional[dict], now: float, field_name: str, cohort: str):
+    """Match measured slot time to the model priced by the decode observation."""
     llm = (inventory or {}).get("llm")
-    timing = llm.get("classifier_service_s") if isinstance(llm, dict) else None
+    timing = llm.get(field_name) if isinstance(llm, dict) else None
     decode = llm.get("decode_tok_s") if isinstance(llm, dict) else None
     if not isinstance(timing, dict) or not isinstance(decode, dict):
         return None
@@ -583,15 +583,33 @@ def _classifier_price(inventory: Optional[dict], now: float, service_s: float):
     if (type(count) is not int or not 12 <= count <= 96 or
             type(measured) not in (int, float) or type(ttl) not in (int, float) or
             not 0 < ttl <= 900 or not now - ttl < measured <= now or
-            timing.get("cohort") != "routed_single_classifier" or
+            timing.get("cohort") != cohort or
             not isinstance(revision, str) or not revision.strip() or revision != decode.get("model_revision") or
-            type(value) not in (int, float) or not 2 * service_s < value <= 5):
+            type(value) not in (int, float) or not 0 < value < float("inf")):
         return None
+    if cohort == "routed_bounded_200":
+        # Only a fresh, dated decode reading can identify this generation price.
+        at, age, n = (decode.get(k) for k in ("measured_at", "ttl_s", "sample_count"))
+        if (type(at) not in (int, float) or type(age) not in (int, float)
+                or not 0 < age < float("inf") or not now - age < at <= now
+                or type(n) is not int or n < 1):
+            return None
     return value, count
 
 
+def _unique_warm_inventory(node, require, inventory):
+    """The receiver may take the least queued matching resident, independently of preferences."""
+    source = node.get("inventory")
+    units = source.get("units") if isinstance(source, dict) else None
+    if not isinstance(units, dict) or not isinstance(inventory, dict):
+        return False
+    warm = [u for u in _matching_units(node, "llm", require) if u.get("resident") is True]
+    return len(warm) == 1 and units.get(warm[0].get("kind")) is inventory
+
+
 def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool,
-                    now: float, *, single_classifier: bool = False) -> Optional[Dict[str, float]]:
+                    now: float, *, single_classifier: bool = False,
+                    bounded_generation: bool = False) -> Optional[Dict[str, float]]:
     """Expected seconds until a `tokens`-long answer is finished here:
     load (cold only) + first token + tokens / decode rate — or None when any
     term this target needs was never measured. Silence never becomes a
@@ -601,7 +619,8 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
     second beside a load and a decode, and a unit that published a decode rate
     but no first-token figure (an older engine) is still priceable. For a
     single classification, a higher measured service time can replace first
-    token plus decode when prompt processing dominates the cost."""
+    token plus decode when prompt processing dominates the cost. For warm
+    bounded text, the service p90 can price answers shorter than the cap."""
     decode = _measured(inventory, "llm.decode_tok_s", now)
     if not decode or decode <= 0:
         return None
@@ -614,13 +633,21 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
     queue = (inventory or {}).get("queue") or {}
     wait = max(0.0, float(queue.get("estimated_wait_s") or 0.0))
     service = first + tokens / decode
-    classifier = _classifier_price(inventory, now, service) if single_classifier and tokens == 1 else None
-    if classifier:
-        service = classifier[0]  # Contains the first token and prompt processing.
+    evidence = {}
+    if single_classifier and tokens == 1:
+        sample = _service_observation(inventory, now, "classifier_service_s", "routed_single_classifier")
+        if sample and 2 * service < sample[0] <= 5:
+            service, evidence["classifier_samples"] = sample
+    elif (bounded_generation is True and not cold and not single_classifier
+          and type(tokens) is int and tokens == 200):
+        sample = _service_observation(inventory, now, "bounded_generation_s", "routed_bounded_200")
+        if sample and 2 * sample[0] < service:
+            # Slot time includes the prompt and first token. Queue time stays separate.
+            service, evidence["generation_samples"] = sample
     total = wait + load + service
     return {"finish_s": round(total, 1), "load_s": round(load, 1),
-            "estimated_wait_s": round(wait, 1), "estimated_service_s": round(service, 3 if classifier else 1),
-            "decode_tok_s": decode, **({"classifier_samples": classifier[1]} if classifier else {})}
+            "estimated_wait_s": round(wait, 1), "estimated_service_s": round(service, 3 if evidence else 1),
+            "decode_tok_s": decode, **evidence}
 
 
 def slow_answer_s(inventory: Optional[Dict[str, Any]], tokens: Optional[int],
@@ -683,7 +710,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
          expected_tokens: Optional[int] = None,
          allow_regions: Optional[List[str]] = None,
          allow_unknown_region: bool = False,
-         max_wait_s: Optional[float] = None, single_classifier: bool = False) -> dict:
+         max_wait_s: Optional[float] = None, single_classifier: bool = False,
+         bounded_generation: bool = False) -> dict:
     """Order the fleet's nodes for one `(kind, vantage)`.
 
     `allow_regions` is the caller's region policy and is applied HERE, before
@@ -726,6 +754,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     roomy: set = set()
     displacement: Dict[str, str] = {}
     overlaps: Dict[str, float] = {}
+    measured_generation = set()
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -845,6 +874,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"cold (no {kind} unit resident; holding {held})",
                     **common))
                 continue
+            if (kind == "llm" and bounded_generation is True and expected_tokens == 200
+                    and _unique_warm_inventory(node, require, common["inventory"])):
+                measured_generation.add(target_id)
             eligible.append(RankedTarget(outcome="ranked", reason="", **common))
 
     # Warm first — UNLESS THE LOAD PAYS FOR ITSELF IN THIS ANSWER. A cold node
@@ -880,7 +912,8 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     if speed:
         pricing = {"single_classifier": kind == "llm" and single_classifier is True}
         for t in eligible:
-            est = finish_estimate(t.inventory, expected_tokens, False, now, **pricing)
+            est = finish_estimate(t.inventory, expected_tokens, False, now, **pricing,
+                                  bounded_generation=t.target_id in measured_generation)
             # Two unanswered warm calls can outlive the last successful
             # sample. Use their overlap as a floor, never an extra queue
             # charge. A free slot, unknown price or cold load cannot use it.
@@ -1028,6 +1061,10 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why += f"; classifier service≈{est['estimated_service_s']}s ({est['classifier_samples']} samples)"
             offers.setdefault(t.target_id, {}).update(
                 estimated_service_s=est["estimated_service_s"], classifier_samples=est["classifier_samples"])
+        if est and "generation_samples" in est:
+            why += f"; bounded service p90≈{est['estimated_service_s']}s ({est['generation_samples']} samples)"
+            offers.setdefault(t.target_id, {}).update(
+                estimated_service_s=est["estimated_service_s"], generation_samples=est["generation_samples"])
         if est and "classifier_overlap_s" in est:
             why += f"; two unanswered warm classifications for {est['classifier_overlap_s']}s"
             offers.setdefault(t.target_id, {})["classifier_overlap_s"] = est["classifier_overlap_s"]

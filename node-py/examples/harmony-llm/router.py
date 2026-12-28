@@ -544,6 +544,11 @@ def _short_classifier(body, wire_bytes):
     return bounded_text(chat)
 
 
+def _bounded_generation(path, body):
+    return (path == "chat/completions" and isinstance(body, dict)
+            and body.get("max_tokens") == 200 and bounded_text(body))
+
+
 def _single_classifier(path, body):
     return (path == "classifier" and isinstance(body, dict) and
             isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
@@ -579,7 +584,8 @@ async def route_explain(request: Request):
     await _wait_for_initial_view()
     _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
                           expected_tokens=_expected_tokens(body), regions=regions,
-                          max_wait_s=_explicit_wait(kind, body))
+                          max_wait_s=_explicit_wait(kind, body),
+                          bounded_generation=_bounded_generation("chat/completions", body))
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     return JSONResponse({"router": ROUTER_ID, "revision": REVISION, "requirement": requirement,
@@ -1029,6 +1035,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         view = _tts_view(view, voice_id)
     tokens = _expected_tokens(body, path)
     single = _single_classifier(path, body)
+    bounded = _bounded_generation(path, body)
     queue_limit = _explicit_wait(kind, body)
 
     def choose(exclude=()):
@@ -1037,7 +1044,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
                                      max_wait_s=queue_limit)
         return fr.choose(view, requirement, prefer, SELF_BASE, kind=kind, expected_tokens=tokens,
                          regions=regions, exclude=exclude, max_wait_s=queue_limit,
-                         single_classifier=single)
+                         single_classifier=single, bounded_generation=bounded)
 
     target, rec = choose()
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
