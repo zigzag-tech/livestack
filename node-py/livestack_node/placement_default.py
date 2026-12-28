@@ -169,8 +169,8 @@ def default_v1(problem: dict) -> dict:
                                      "distance_ms": t.get("distance_ms"),
                                      "load": t.get("load"), "preferences": t.get("preferences"),
                                      "finish_s": t.get("finish_s"),
-                                     **({k: t[k] for k in ("classifier_samples", "estimated_service_s")}
-                                        if "classifier_samples" in t else {})}})
+                                     **{k: t[k] for k in ("classifier_samples", "estimated_service_s",
+                                                           "classifier_overlap_s") if k in t}}})
     return {"ranking": rows}
 
 

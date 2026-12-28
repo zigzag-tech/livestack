@@ -712,6 +712,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     evicting: set = set()
     roomy: set = set()
     displacement: Dict[str, str] = {}
+    overlaps: Dict[str, float] = {}
 
     for host_id, host in sorted((view.get("hosts") or {}).items()):
         for node in host.get("nodes") or []:
@@ -729,6 +730,13 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 distance_band=band, load=load,
                 inputs_at=view.get("generated_at"),
             )
+            event = node.get("router_classifier_overlap")
+            if kind == "llm" and single_classifier is True and expected_tokens == 1 and isinstance(event, dict):
+                age, name = event.get("seconds"), event.get("unit")
+                units = ((node.get("inventory") or {}).get("units") or {})
+                if (type(age) in (int, float) and 5 < age <= 60 and isinstance(name, str)
+                        and isinstance(units, dict) and units.get(name) is common["inventory"]):
+                    overlaps[target_id] = age
             # Filters, in the order a reader would ask them. The FIRST rule that
             # eliminates a candidate is the reason recorded, because "it was also
             # far away" is not why it lost.
@@ -859,7 +867,15 @@ def rank(view: dict, kind: str, vantage: str = "direct",
     if speed:
         pricing = {"single_classifier": kind == "llm" and single_classifier is True}
         for t in eligible:
-            finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, False, now, **pricing)
+            est = finish_estimate(t.inventory, expected_tokens, False, now, **pricing)
+            # Two unanswered warm calls can outlive the last successful
+            # sample. Use their overlap as a floor, never an extra queue
+            # charge. A free slot, unknown price or cold load cannot use it.
+            age = overlaps.get(t.target_id)
+            if (age and est and t.target_id in saturated and _queue_offer(t)
+                    and round(age, 1) > est["finish_s"]):
+                est.update(finish_s=round(age, 1), classifier_overlap_s=round(age, 1))
+            finish[t.target_id] = est
         for t in cold:
             if t.target_id not in displacement:
                 finish[t.target_id] = finish_estimate(t.inventory, expected_tokens, True, now, **pricing)
@@ -999,6 +1015,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             why += f"; classifier service≈{est['estimated_service_s']}s ({est['classifier_samples']} samples)"
             offers.setdefault(t.target_id, {}).update(
                 estimated_service_s=est["estimated_service_s"], classifier_samples=est["classifier_samples"])
+        if est and "classifier_overlap_s" in est:
+            why += f"; two unanswered warm classifications for {est['classifier_overlap_s']}s"
+            offers.setdefault(t.target_id, {})["classifier_overlap_s"] = est["classifier_overlap_s"]
         if t.target_id in displacement:
             why += f"; finish unpriced: {displacement[t.target_id]}"
         if t.target_id in cold_ids and t.target_id in evicting:

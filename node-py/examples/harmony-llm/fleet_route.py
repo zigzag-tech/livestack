@@ -531,7 +531,8 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
         "targets": [{**{k: t.get(k) for k in ("target_id", "host_id", "rank", "reason",
                                                "preferences", "finish_s")},
                      **{k: t[k] for k in ("estimated_wait_s", "estimated_service_s",
-                                          "slot_available", "classifier_samples") if k in t}} for t in targets],
+                                          "slot_available", "classifier_samples",
+                                          "classifier_overlap_s") if k in t}} for t in targets],
         "filtered": [{"target_id": c.target_id, "host_id": c.host_id, "reason": c.reason}
                      for c in result.get("candidates") or []
                      if getattr(c, "outcome", "") == "filtered"
