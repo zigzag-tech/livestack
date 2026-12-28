@@ -13,6 +13,7 @@ import collections
 from contextlib import asynccontextmanager
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import parse_qsl, urlencode
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, Optional
@@ -35,6 +37,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
                'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length'}
+
+
+class UnknownUnitError(Exception):
+    def __init__(self, unit):
+        super().__init__(f'unknown unit: {unit!r}')
+        self.unit = unit
 
 log = logging.getLogger('livestack.process_node')
 
@@ -636,6 +644,8 @@ class ProcessNode:
         # One entry per admitted request, keyed by token, valued by the task
         # that owns the request. See `active`.
         self.holds = {}
+        self.hold_units = {}
+        self.explicit_holds = set()
         # What each open request asked for, by hold token, until `finish` records it; and the
         # log those records go to (`request_log`).
         self.asks = {}
@@ -1012,27 +1022,48 @@ class ProcessNode:
             # residents busy until the kernel proves that this process died.
             self.last_error = 'worker_state_unknown'
 
+    def note_hold(self, token, unit=None, owner=None, explicit=False):
+        if not token:
+            return token
+        if token not in self.holds:
+            self.holds[token] = owner if owner is not None else asyncio.current_task()
+        self.hold_units[token] = unit
+        if explicit:
+            self.explicit_holds.add(token)
+        return token
+
+    def _forget_hold(self, token):
+        self.hold_units.pop(token, None)
+        self.explicit_holds.discard(token)
+
     @property
     def active(self):
-        """Requests in flight: what makes every unit of this worker busy.
-
-        A hold lives no longer than the request task that took it. Cleanup that
-        never ran (a cancelled `finally`, a response generator that was never
-        started) would otherwise keep the device busy until the facade
-        restarts: on node-a, 2026-11-03, one leaked HTTP hold showed
-        asr busy:true for hours over an idle worker and every exclusive
-        admission of that card timed out on it.
-        """
+        """Requests in flight. Task-owned holds also end when their owner task ends;
+        explicit-lifecycle holds are returned by their ASGI/WS `finally`."""
         for token, owner in list(self.holds.items()):
-            if owner.done():
+            if token not in self.explicit_holds and hasattr(owner, 'done') and owner.done():
                 del self.holds[token]
+                self._forget_hold(token)
                 self._log_ask(self.asks.pop(token, None), 'abandoned')
                 log.warning('released a hold whose request ended without returning it')
         return len(self.holds)
 
-    def _protected(self):
+    def _prune_leases(self):
         now = time.monotonic()
         self.leases = {k:v for k,v in self.leases.items() if v['deadline'] > now}
+
+    def _unit_protected(self, unit):
+        self.active
+        self._prune_leases()
+        if any(self.hold_units.get(t) == unit for t in self.holds):
+            return True
+        if any(l.get('unit') == unit for l in self.leases.values()):
+            return True
+        return any(r.get('busy') and (r.get('kind') == unit or not r.get('kind'))
+                   for r in self.last_child_report.get('units', []))
+
+    def _protected(self):
+        self._prune_leases()
         return self.active or bool(self.leases) or any(
             r.get('busy') for r in self.last_child_report.get('units', []))
 
@@ -1542,6 +1573,7 @@ class ProcessNode:
                 if self._alive() and unit in self.resident and granted == self.devices:
                     token = uuid.uuid4().hex
                     self.holds[token] = owner or asyncio.current_task()
+                    self.hold_units[token] = unit
                     self.last_used = time.monotonic()
                     break
             if time.monotonic() >= deadline:
@@ -1552,7 +1584,7 @@ class ProcessNode:
         if cold: self.last_warm_s = time.monotonic() - began
         return token
 
-    def attach(self):
+    def attach(self, unit=None):
         """A hold on the running worker WITHOUT asking Harmony for room, or None when no worker
         runs. For reads of work already admitted (a managed job's status, artifacts, cancel):
         the job took its own admission, and asking again on every poll re-warmed an evicted
@@ -1561,10 +1593,10 @@ class ProcessNode:
         if not self._alive():
             return None
         token = uuid.uuid4().hex
-        self.holds[token] = asyncio.current_task()
+        self.note_hold(token, unit=unit, explicit=True)
         return token
 
-    async def start_without_admission(self):
+    async def start_without_admission(self, unit=None):
         """A hold on the worker, starting its PROCESS if needed, without asking Harmony for room.
 
         For a worker that admits its own GPU work (`worker_admits: true`): xc-tower's
@@ -1577,7 +1609,7 @@ class ProcessNode:
             if not self._alive():
                 await self._start()
         token = uuid.uuid4().hex
-        self.holds[token] = asyncio.current_task()
+        self.note_hold(token, unit=unit, explicit=True)
         return token
 
     async def _embedding_result(self, request, start, discard, stage):
@@ -1619,12 +1651,12 @@ class ProcessNode:
             request, lambda: self.http.send(req, stream=True),
             lambda response: response.aclose(), 'dispatch')
 
-    def embedding_response(self, hold, response):
-        # The ASGI call owns the grant even if the generator never starts or
-        # the peer disconnects while Starlette is sending a partial response.
+    def _response_with_hold(self, hold, response, used=True, abandon_incomplete=False):
+        if hold is not None:
+            self.explicit_holds.add(hold)
         finish = self.finish
 
-        class EmbeddingResponse(StreamingResponse):
+        class HeldResponse(StreamingResponse):
             async def __call__(self, scope, receive, send):
                 complete = False
 
@@ -1637,11 +1669,17 @@ class ProcessNode:
                 try:
                     await super().__call__(scope, receive, observe)
                 finally:
-                    finish(hold, abandoned=not complete)
+                    finish(hold, used, abandoned=abandon_incomplete and not complete)
                     await response.aclose()
 
-        return EmbeddingResponse(response.aiter_raw(), status_code=response.status_code,
+        return HeldResponse(response.aiter_raw(), status_code=response.status_code,
             headers={k: v for k, v in response.headers.items() if k.lower() not in HOP_HEADERS})
+
+    def embedding_response(self, hold, response):
+        return self._response_with_hold(hold, response, used=True, abandon_incomplete=True)
+
+    def http_response(self, hold, used, response):
+        return self._response_with_hold(hold, response, used=used, abandon_incomplete=False)
 
     def finish(self, token, used=True, *, abandoned=False):
         # Synchronous on purpose: it runs in `finally` blocks that may already
@@ -1650,7 +1688,9 @@ class ProcessNode:
         # `used=False` (a read through `attach`) does not count as use: a poll must not keep
         # an idle unit resident.
         ask = self.asks.pop(token, None)
-        if self.holds.pop(token, None) is not None and used:
+        held = self.holds.pop(token, None) is not None
+        self._forget_hold(token)
+        if held and used:
             if abandoned:
                 self._log_ask(ask, 'gave_up')
                 return
@@ -1675,9 +1715,28 @@ class ProcessNode:
             except (OSError,ValueError): pass
         return result
 
-    async def choose(self, path, body, content_type=''):
+    async def choose(self, path, body, content_type='', headers=None, query_params=None):
         for prefix, unit in self.config.get('routes', {}).items():
-            if path.startswith(prefix): return unit
+            if path.startswith(prefix):
+                if unit not in self.rows: raise UnknownUnitError(unit)
+                return unit
+        requested = None
+        if headers is not None:
+            for key in ('x-harmony-unit', 'X-Harmony-Unit'):
+                try: value = headers.get(key)
+                except AttributeError: value = None
+                if value: requested = value; break
+            if requested is None and hasattr(headers, 'items'):
+                for key, value in headers.items():
+                    if str(key).lower() == 'x-harmony-unit' and value:
+                        requested = value; break
+        if not requested and query_params is not None:
+            try: requested = query_params.get('unit')
+            except AttributeError: requested = None
+        if requested:
+            if not isinstance(requested, str) or requested not in self.rows:
+                raise UnknownUnitError(requested)
+            return requested
         if self.config['kind']=='polytts' and 'json' in content_type:
             try:
                 data = json.loads(body)
@@ -1755,7 +1814,7 @@ class ProcessNode:
 
             row.update(residency=2,resident=name in self.resident,
                        loading=self.warming == name,
-                       busy=bool(self._protected() or self.last_error))
+                       busy=bool(self._unit_protected(name)))
             if row['loading'] and self._alive():
                 # What this load has taken of its `ram_bytes` so far (the broker charges the rest).
                 row['host_held_bytes'] = int(self.host_mem_now['resident'])
@@ -2042,7 +2101,11 @@ def create_app(node):
         async for chunk in request.stream():
             if len(body)+len(chunk)>maximum:raise HTTPException(413,'inference body exceeds limit')
             body.extend(chunk)
-        unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
+        try:
+            unit=await node.choose('/'+path,body,request.headers.get('content-type',''),
+                                   headers=request.headers,query_params=request.query_params)
+        except UnknownUnitError as exc:
+            return JSONResponse({'error':'unknown_unit','unit':exc.unit},status_code=400)
         # A read of a managed job (its status, artifacts, cancel) rides the running worker:
         # the job holds its own admission. Anything else, or no worker, is admitted.
         # So does any GET/HEAD while the worker runs (a capabilities or voices read): it needs
@@ -2050,12 +2113,12 @@ def create_app(node):
         # Both rules are the pre-main drama3 facade's (d446ef9c), lost on the move to main.
         read_only=request.method in ('GET','HEAD') or (
             request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
-        hold=node.attach() if read_only else None
+        hold=node.attach(unit) if read_only else None
         used=hold is None
         embedding = request.method == 'POST' and path.rstrip('/') == 'v1/embeddings'
         if used and node.config.get('worker_admits'):
             # The worker asks the broker for what it runs here; the facade only keeps it running.
-            hold=await node.start_without_admission()
+            hold=await node.start_without_admission(unit)
         elif used:
             options = dict(wait_s=patience(body, request.headers.get('content-type',''), request.headers),
                            device_lease_ids=device_leases(request), purpose=purpose(request.headers))
@@ -2094,14 +2157,7 @@ def create_app(node):
                                        or isinstance(exc, HTTPException) and exc.status_code == 499)
             node.finish(hold, used, abandoned=abandoned)
             raise
-        async def stream():
-            try:
-                async for data in response.aiter_raw():yield data
-            finally:
-                node.finish(hold,used)
-                await response.aclose()
-        return StreamingResponse(stream(),status_code=response.status_code,
-            headers={k:v for k,v in response.headers.items() if k.lower() not in HOP_HEADERS})
+        return node.http_response(hold, used, response)
 
     @app.websocket('/{path:path}')
     async def websocket(path:str,ws:WebSocket):
@@ -2116,9 +2172,18 @@ def create_app(node):
         owner=asyncio.current_task()
         send_lock=asyncio.Lock()
         unit=node.config['default_unit']
+        header_unit=ws.headers.get('x-harmony-unit')
+        query_unit=dict(parse_qsl(ws.url.query,keep_blank_values=True)).get('unit')
 
         async def send_json(payload):
             async with send_lock:await ws.send_json(payload)
+
+        async def reject_unit(payload):
+            try:
+                async with send_lock:await ws.send_json(payload)
+            except Exception:pass
+            try:await ws.close(code=1008)
+            except Exception:pass
 
         async def refuse(reason):
             # The client is told WHY, in an error frame and in the close reason
@@ -2130,7 +2195,7 @@ def create_app(node):
                     await ws.close(code=1013,reason=reason[:100])
             except RuntimeError:pass
 
-        async def admit_and_report():
+        async def admit_and_report(selected_unit):
             """Admit on its own task so the socket keeps answering while a cold
             worker loads, and tell the client how long it has been and how long
             it is expected to take. A failure closes the socket with its reason."""
@@ -2140,7 +2205,7 @@ def create_app(node):
             except HTTPException as exc:
                 await refuse(str(exc.detail))
                 return
-            task=asyncio.create_task(node.begin(unit,owner,wait_s=ws_wait,purpose=purpose(
+            task=asyncio.create_task(node.begin(selected_unit,owner,wait_s=ws_wait,purpose=purpose(
                 ws.headers,(session or {}).get('start'))))
             grace=node.config.get('warm_notice_after_s',.25)
             expected=node.config.get('warm_expected_s',node.last_warm_s)
@@ -2164,6 +2229,8 @@ def create_app(node):
             try:hold=task.result()
             except HTTPException as exc:await refuse(str(exc.detail))
             except Exception as exc:await refuse('Harmony admission failed: '+type(exc).__name__)
+            else:
+                if hold:node.note_hold(hold,unit=selected_unit,owner=owner,explicit=True)
 
         async def release():
             nonlocal hold
@@ -2185,24 +2252,42 @@ def create_app(node):
                     if data.get('type') in ('start','resume'):
                         if data.get('protocol')!=1 or not data.get('sessionId'):
                             await ws.send_json({'type':'error','error':'invalid ASR session setup'});continue
-                        start=message['text']
+                        explicit=data.get('unit')
+                        if explicit in (None,''):explicit=None
+                        requested=explicit or header_unit or query_unit
                         start_id=data['sessionId']
+                        if requested and (not isinstance(requested,str) or requested not in node.rows):
+                            await reject_unit({'type':'error','error':'bad_request','reason':'unknown_unit',
+                                              'unit':requested,'sessionId':start_id})
+                            return
                         session=node.session(data['sessionId'],data['type']=='resume')
-                        if data['type']=='start':session['start']=dict(data)
+                        original_unit=session.get('unit')
+                        if data['type']=='resume' and original_unit:
+                            if requested and requested!=original_unit:
+                                await reject_unit({'type':'error','error':'bad_request','reason':'unit_mismatch',
+                                                  'unit':requested,'sessionId':start_id})
+                                return
+                            unit=original_unit
+                        else:
+                            unit=requested or node.config['default_unit']
+                        session['unit']=unit
+                        start=message['text']
+                        if data['type']=='start':session['start']={**data,'unit':unit}
                         elif session['start'] is None:
-                            session['start']={**data,'type':'start'}
+                            session['start']={**data,'type':'start','unit':unit}
                         elif 'context' in data and data['context']!=session['start'].get('context'):
                             await ws.send_json({'type':'error','error':'resume context does not match the original session'});return
+                        else:session['start']={**session['start'],'unit':unit}
                         ack={'type':'resumed' if data['type']=='resume' else 'started',
                              'protocol':1,'sessionId':data['sessionId'],'ackSeq':-1}
                         if int(data.get('control') or 1)>=2:ack['control']=2
                         await send_json(ack)
                         if admission is None and node.config.get('admit_on','start')=='start':
-                            admission=asyncio.create_task(admit_and_report())
+                            admission=asyncio.create_task(admit_and_report(unit))
                         continue
                 first=message
             if admission is None:
-                admission=asyncio.create_task(admit_and_report())
+                admission=asyncio.create_task(admit_and_report(unit))
             # While admission (and a cold worker's load) runs, the door KEEPS
             # READING. `started` above told the client to stream; a door that then
             # stops reading accepts a session it does not serve -- the client fills
@@ -2252,13 +2337,41 @@ def create_app(node):
                 return
             try:
                 backend_url=node.worker_url.replace('http://','ws://')+'/'+path
-                if ws.url.query:backend_url+='?'+ws.url.query
-                async with websockets.connect(backend_url,max_size=node.config.get('max_request_bytes',128*1024*1024)) as backend:
+                query_pairs=[(k,v) for k,v in parse_qsl(ws.url.query,keep_blank_values=True) if k!='unit']
+                query_pairs.append(('unit',unit))
+                backend_url+='?'+urlencode(query_pairs)
+                ws_params=inspect.signature(websockets.connect).parameters
+                header_kw=('additional_headers' if 'additional_headers' in ws_params
+                           else 'extra_headers' if 'extra_headers' in ws_params else None)
+                connect_kw={'max_size':node.config.get('max_request_bytes',128*1024*1024)}
+                if header_kw:connect_kw[header_kw]={'X-Harmony-Unit':unit}
+                async with websockets.connect(backend_url,**connect_kw) as backend:
                     if start:
-                        if session is not None and session['worker_pid']!=node.process.pid:
-                            start=json.dumps(session['start'])
+                        forward=dict(session['start']) if session is not None and session.get('start') else json.loads(start)
+                        forward['unit']=unit
+                        start=json.dumps(forward)
                         await backend.send(start)
-                        setup=await backend.recv()
+                        setup_timeout=max(0.05,float(node.config.get('backend_setup_timeout_s',15)))
+                        setup_deadline=time.monotonic()+setup_timeout
+                        setup_task=asyncio.create_task(backend.recv())
+                        try:
+                            while True:
+                                if pending is None:pending=asyncio.create_task(ws.receive())
+                                remaining=max(0.0,setup_deadline-time.monotonic())
+                                done,_=await asyncio.wait({setup_task,pending},
+                                    return_when=asyncio.FIRST_COMPLETED,timeout=remaining)
+                                if setup_task in done:
+                                    setup=setup_task.result()
+                                    break
+                                if not done:
+                                    raise TimeoutError('worker setup timeout')
+                                client_message=pending.result();pending=None
+                                if client_message['type']=='websocket.disconnect':return
+                                await take(client_message)
+                        finally:
+                            if not setup_task.done():
+                                setup_task.cancel()
+                                await asyncio.gather(setup_task,return_exceptions=True)
                         try:setup_data=json.loads(setup)
                         except (ValueError,TypeError):setup_data={}
                         if setup_data.get('type') not in ('started','resumed'):

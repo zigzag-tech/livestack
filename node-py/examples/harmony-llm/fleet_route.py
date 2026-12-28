@@ -129,8 +129,11 @@ STALE_MAX_S = float(os.environ.get("HARMONY_LLM_VIEW_STALE_MAX_S", "300"))
 # finish-time rule); the request itself is forwarded unchanged.
 DEFAULT_EXPECTED_TOKENS = 512
 
+BUSY_MARK_TTL_S = float(os.environ.get("HARMONY_FLEET_BUSY_MARK_TTL_S", "20"))
+
 _lock = threading.Lock()
 _cache: "dict[str, tuple[float, dict]]" = {}
+_busy_marks: "dict[tuple[str, str], float]" = {}
 _refreshed: "dict[str, int]" = {}  # lifetimes can overlap while the old fetch unwinds
 
 
@@ -195,6 +198,31 @@ def wants_fleet_route(prefer, headers, *, no_warm_local: bool = False,
     return "no_warm_local" if no_warm_local else None
 
 
+def _apply_busy_marks(url: str, view: dict) -> dict:
+    """Return `view` with unexpired busy overlays applied to a copy (caller holds _lock)."""
+    now = time.time()
+    for key, exp in list(_busy_marks.items()):
+        if exp <= now:
+            _busy_marks.pop(key, None)
+    if len(_busy_marks) > 512:
+        for key in sorted(_busy_marks, key=_busy_marks.get)[:len(_busy_marks) - 512]:
+            _busy_marks.pop(key, None)
+    marked = {target for (u, target), exp in _busy_marks.items() if u == url and exp > now}
+    if not marked:
+        return view
+    out = copy.deepcopy(view)
+    for host in (out.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            peer = str(node.get("peer") or "")
+            base = (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/")
+            if base in marked:
+                node["ready"] = False
+                for u in node.get("units") or []:
+                    if isinstance(u, dict):
+                        u["resident"] = False
+    return out
+
+
 def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "float | None" = None) -> "dict | None":
     """`GET <fleet broker>/fleet`, cached briefly. On a failed refresh the last
     good view stands in for up to `stale_max_s` (default STALE_MAX_S); past that
@@ -205,7 +233,7 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
     with _lock:
         hit = _cache.get(url)
         if hit and now - hit[0] < _VIEW_TTL_S:
-            return hit[1]
+            return _apply_busy_marks(url, hit[1])
         refreshed = url in _refreshed
     if refreshed:
         # A background refresher owns this URL: the request path NEVER fetches.
@@ -215,7 +243,10 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
         # fetched Vaughan's /fleet (2-9 s), and the client's 6 s handshake
         # timeout fired. Serve the last good view, bounded by stale_max.
         if hit and now - hit[0] <= stale_max:
-            return hit[1]
+            with _lock:
+                current = _cache.get(url)
+                if current and time.time() - current[0] <= stale_max:
+                    return _apply_busy_marks(url, current[1])
         return None
     try:
         view = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout).json()
@@ -223,12 +254,15 @@ def fleet_view(url: str, timeout: float = FLEET_FETCH_TIMEOUT_S, stale_max_s: "f
             raise ValueError("not a fleet view")
     except Exception:
         if hit and now - hit[0] <= stale_max:
-            return hit[1]
+            with _lock:
+                current = _cache.get(url)
+                if current and time.time() - current[0] <= stale_max:
+                    return _apply_busy_marks(url, current[1])
         return None
     with _lock:
         _cache[url] = (now, view)
         _note_seen(url, view, now)
-    return view
+        return _apply_busy_marks(url, view)
 
 
 # Every node row a view has shown, by fleet URL and peer, with when it was last
@@ -339,6 +373,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
     def loop():
         notify = on_first_view
         while not stop.is_set():
+            began = time.monotonic()
             try:
                 response = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s)
                 response.raise_for_status()
@@ -353,12 +388,14 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
                     _cache[url] = (now, view)
             except Exception as exc:
                 # A malformed row or a broken connection must not kill refresh.
-                log_line(json.dumps({"event": "fleet_refresh_failed", "error": type(exc).__name__}))
+                log_line(json.dumps({"event": "fleet_refresh_failed", "url": url,
+                                     "error": type(exc).__name__,
+                                     "detail": str(exc)[:120]}))
             else:
                 if notify is not None:
                     notify()
                     notify = None
-            stop.wait(every_s)
+            stop.wait(max(0.0, every_s - (time.monotonic() - began)))
 
         with _lock:
             if _refreshed[url] == 1:
@@ -425,11 +462,19 @@ def mark_cold(url: str, target_id: str) -> None:
 
 
 def mark_busy(url: str, target_id: str) -> None:
-    """A target refused because its device is held (503 + advice): drop it from
-    the cached view until the next refresh, so the next request does not go
-    straight back to it. Same mechanism as `mark_cold`; the view's own TTL (10 s)
-    bounds how long a wrong mark can last."""
-    mark_cold(url, target_id)
+    """Overlay a busy target for `HARMONY_FLEET_BUSY_MARK_TTL_S` (default 20 s) without
+    mutating the cached view or its timestamp, so a stale broker view cannot pin it
+    busy for `STALE_MAX_S` when refreshes fail."""
+    now = time.time()
+    ttl = max(0.1, float(BUSY_MARK_TTL_S))
+    with _lock:
+        for key, exp in list(_busy_marks.items()):
+            if exp <= now:
+                _busy_marks.pop(key, None)
+        _busy_marks[(url, target_id.rstrip("/"))] = now + ttl
+        if len(_busy_marks) > 512:
+            for key in sorted(_busy_marks, key=_busy_marks.get)[:len(_busy_marks) - 512]:
+                _busy_marks.pop(key, None)
 
 
 def busy_advice(status: int, headers, raw: bytes) -> "tuple[bool, str, float | None]":
