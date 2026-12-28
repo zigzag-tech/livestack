@@ -90,9 +90,9 @@ def _active_view():
     state = (chosen, tuple(lost))
     if state != (_fleet_state["active"], _fleet_state["lost"]):
         _fleet_state.update(active=chosen, lost=tuple(lost))
-        print(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
+        fr.log_line(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
                           "state": ("ok" if not lost else "degraded" if chosen else "no_fleet_view"),
-                          "active": chosen, "lost": lost}), flush=True)
+                          "active": chosen, "lost": lost}))
     if chosen:
         ACTIVE_FLEET_URL = chosen
     return chosen, view
@@ -102,7 +102,7 @@ PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
 # No node of this process is ever a target: a base URL no ranked row can equal.
 SELF_BASE = f"router://{ROUTER_ID}"
 OWN = OwnSends()        # what this router has running where (own_sends.py)
-ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=lambda m: print(m, flush=True))
+ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=fr.log_line)
 
 app = FastAPI(title="harmony-router", version="1.0.0")
 # Refresh the fleet view off the request path (see fleet_route.start_refresher); 0 turns it off.
@@ -168,9 +168,9 @@ def _log_public_error(request_id: str, surface: str, status: int, code: str, det
         text = detail if isinstance(detail, str) else json.dumps(detail, default=str)
     except Exception:
         text = repr(detail)
-    print(json.dumps({"event": "router_public_error", "router_id": ROUTER_ID,
+    fr.log_line(json.dumps({"event": "router_public_error", "router_id": ROUTER_ID,
                       "request_id": request_id, "surface": surface, "status": status,
-                      "code": code, "detail": text[:2000]}), flush=True)
+                      "code": code, "detail": text[:2000]}))
 
 
 def _retry_after_s(headers) -> int:
@@ -315,7 +315,7 @@ def _revision() -> str:
 
 
 REVISION = _revision()
-_PRINCIPALS = principals_from_env(log=lambda m: print(m, flush=True))
+_PRINCIPALS = principals_from_env(log=fr.log_line)
 
 
 # When set (e.g. `polyasr`), /health answers "can this router place that kind NOW":
@@ -583,9 +583,9 @@ def _prewarm_gate(target: str) -> "str | None":
 
 
 def _prewarm_event(rid: str, target: str, outcome: str, t0: float, **extra) -> None:
-    print(json.dumps({"event": "router_prewarm", "router_id": ROUTER_ID, "request_id": rid,
+    fr.log_line(json.dumps({"event": "router_prewarm", "router_id": ROUTER_ID, "request_id": rid,
                       "target": target, "outcome": outcome,
-                      "ms": round((time.time() - t0) * 1000, 1), **extra}), flush=True)
+                      "ms": round((time.time() - t0) * 1000, 1), **extra}))
 
 
 async def _prewarm_one(rid: str, target: str, query: str) -> None:
@@ -1450,9 +1450,9 @@ async def ws_transcribe(ws: WebSocket):
         nonlocal warned, owe_warming
         owe_warming = None
         warned += 1
-        print(json.dumps({"event": "router_warming", "router_id": ROUTER_ID,
+        fr.log_line(json.dumps({"event": "router_warming", "router_id": ROUTER_ID,
                           "request_id": ctx["request_id"], "why": why, "n": warned,
-                          "after_ms": round((time.time() - t0) * 1000, 1)}), flush=True)
+                          "after_ms": round((time.time() - t0) * 1000, 1)}))
         try:
             await ws.send_json(_warming_frame(_session_id_of(sent[0]) if sent else None, t0,
                                               expected_ms=_target_cold_load_ms(view, target)))
@@ -1503,11 +1503,11 @@ async def ws_transcribe(ws: WebSocket):
             # One operator-log line per placement: which engine serves this session.
             # Ids and counts only, no audio; lets "which engine heard this?" be a grep.
             top = (rec.get("targets") or [{}])[0]
-            print(json.dumps({"event": "router_engine_chosen", "router_id": ROUTER_ID,
+            fr.log_line(json.dumps({"event": "router_engine_chosen", "router_id": ROUTER_ID,
                               "request_id": ctx["request_id"],
                               "session_id": _session_id_of(first),
                               "target": target, "engine_id": top.get("target_id"),
-                              "host_id": top.get("host_id"), "attempt": n}), flush=True)
+                              "host_id": top.get("host_id"), "attempt": n}))
             # A cold provider, or a re-placement after a refusal, may hold the client
             # past its no-partial watchdog: say so now, not when a node first speaks.
             why_cold = ("re-placed after a refusal" if n > 1
@@ -1825,8 +1825,8 @@ def server_config(host=None):
 
 if __name__ == "__main__":
     import uvicorn
-    print(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
-          f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}", flush=True)
+    fr.log_line(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
+          f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}")
     _hosts = bind_hosts(BIND_HOST)
     _archive = requester_listener.managed(_hosts, PUBLIC_ALL, REVISION)
     if _archive:
