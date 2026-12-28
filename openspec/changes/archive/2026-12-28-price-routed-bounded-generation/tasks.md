@@ -11,4 +11,4 @@
 - [x] 2.3 Run the isolated serving, routing, placement and ledger suites and validate the specs. Record the later chronological errors and the unscorable counts.
 The first interval had three comparable prices. The [four-hour follow-up](evidence.md) had 85 from a single worker and met the registered error thresholds.
 
-- [ ] 2.4 Only after qualification, use the normal review and guarded release. Check the live serving and routing receipts and record capacity, timing and limits separately from actual chip displays.
+- [x] 2.4 Only after qualification, use the normal review and guarded release. Check the live serving and routing receipts and record capacity, timing and limits separately from actual chip displays.
