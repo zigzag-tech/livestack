@@ -63,7 +63,7 @@ DEFAULT_TTL_S = 60.0
 _BAND_ORDER = {"<50": 0, "<200": 1, "<600": 2, ">=600": 3, "unknown": 4}
 # Kinds whose model loads in seconds, so a near load beats a warm copy an ocean away
 # (see "SPEECH DOES NOT CROSS AN OCEAN" in `rank`).
-_SPEECH_KINDS = {"asr", "polyasr", "polyasr_first_speaker"}
+_SPEECH_KINDS = {"asr", "polyasr", "polyasr_first_speaker", "asr_first_speaker"}
 # Text-to-speech engines serve one request at a time, so their `in_flight` IS a queue.
 _TTS_KINDS = {"polytts", "qwen", "voxcpm", "cosyvoice", "dots"}
 TTS_DEEP_QUEUE = 4
@@ -240,13 +240,21 @@ def distance_to(view: dict, node_host: Optional[str], node_row: dict,
         return _region_median_distance(view, name, node_host, local_if_member=True)
     return None
 
+def _is_first_speaker_unit(unit: dict) -> bool:
+    return (unit.get("kind") == "asr_first_speaker"
+            or (unit.get("attributes") or {}).get("first_speaker") is True)
+
+
 def _serving_units(node: dict, kind: str) -> List[dict]:
     """A unit name or class is more specific than the node's service name."""
     units = [u for u in node.get("units") or [] if isinstance(u, dict)]
-    named = [u for u in units
+    if kind in ("polyasr_first_speaker", "asr_first_speaker"):
+        return [u for u in units if _is_first_speaker_unit(u)]
+    ordinary = [u for u in units if not _is_first_speaker_unit(u)]
+    named = [u for u in ordinary
              if u.get("kind") == kind or (u.get("attributes") or {}).get("class") == kind]
     # A facade such as polyasr can name a service none of its units names.
-    return named or (units if kind in (node.get("kinds") or []) else [])
+    return named or (ordinary if kind in (node.get("kinds") or []) else [])
 
 
 def _held_back(unit: dict, require: dict) -> bool:
@@ -407,7 +415,10 @@ def _serves(node_row: dict, kind: str) -> bool:
     if not kind:
         return True
     kinds = {k for k in (node_row.get("kinds") or []) if k}
-    kinds |= {u.get("kind") for u in (node_row.get("units") or []) if u.get("kind")}
+    units = [u for u in (node_row.get("units") or []) if isinstance(u, dict)]
+    kinds |= {u.get("kind") for u in units if u.get("kind")}
+    if kind in ("polyasr_first_speaker", "asr_first_speaker") and any(_is_first_speaker_unit(u) for u in units):
+        return True
     return kind in kinds
 
 
@@ -444,6 +455,8 @@ def warm_for(node: dict, kind: str,
         # ranked a cold, unclassed polyasr facade (zz-joe, Canada) ahead of honest
         # cold cn nodes for every cn dictation, 2026-12-04.
         return False
+    if kind in ("polyasr_first_speaker", "asr_first_speaker"):
+        return any(u.get("resident") for u in _matching_units(node, kind, require))
     if not any(isinstance(u, dict) and (u.get("attributes") or {}).get("class") for u in units):
         return None                      # nothing to judge on
     return any(u.get("resident") for u in _matching_units(node, kind, require))

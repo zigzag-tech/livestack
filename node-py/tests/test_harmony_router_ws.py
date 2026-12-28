@@ -209,7 +209,8 @@ def test_each_placement_logs_the_session_and_engine_chosen_and_nothing_else(worl
     row = logged[0]
     assert row["session_id"] == "s" and row["request_id"] and row["engine_id"] and row["attempt"] == 1
     assert set(row) == {"event", "router_id", "request_id", "session_id", "target", "engine_id",
-                        "host_id", "attempt"}                  # no audio, no transcript, no secrets
+                        "host_id", "attempt", "fleet_url", "view_age_s", "cold"}
+    assert row["cold"] is False and row["fleet_url"]            # no audio, no transcript, no secrets
 
 
 def test_a_failover_logs_one_engine_line_per_attempt(world, capfd):
@@ -362,12 +363,12 @@ def _frame_times(url, wait=4.0, until=("partial", "error")):
     return run_client(go())
 
 
-def test_a_cold_provider_gets_a_router_warming_frame_right_after_started(world):
+def test_a_cold_provider_gets_a_router_warming_frame_before_started(world):
     url, (node,) = world(("ok", {"resident": False}))
     frames = _frame_times(url)
     types = [f["type"] for f, _ in frames]
-    assert types[:2] == ["started", "warming"] and "partial" in types
-    warming, at = frames[1]
+    assert types[:2] == ["warming", "started"] and "partial" in types
+    warming, at = frames[0]
     assert at < 1.0
     assert warming["protocol"] == 1 and warming["sessionId"] == "s" and isinstance(warming["elapsedMs"], int)
     assert set(warming) <= {"type", "protocol", "sessionId", "elapsedMs", "expectedMs"}

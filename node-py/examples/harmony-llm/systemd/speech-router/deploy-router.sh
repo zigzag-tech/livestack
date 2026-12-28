@@ -11,8 +11,13 @@ B=${ROUTER_BASE:-$HOME/.local/share/harmony-speech-router}
 ENVF=${ROUTER_ENV:-$HOME/.config/harmony-speech-router/env}
 SRC=${ROUTER_SRC_REPO:-$HOME/livestack}
 UNIT=${ROUTER_UNIT:-harmony-speech-router.service}
+SYSTEM_SCOPE=${SYSTEM_SCOPE:-0}
+if [ -z "${ROUTER_PORT:-}" ] && [ -f "$ENVF" ]; then
+  ROUTER_PORT=$(sed -n 's/^HARMONY_ROUTER_PORT=//p' "$ENVF" | tail -n 1 | tr -d '\r' | sed 's/^"//; s/"$//')
+fi
 PORT=${ROUTER_PORT:-8189}
 DRY=${DRY_RUN:-0}
+scmd() { if [ "$SYSTEM_SCOPE" = 1 ]; then systemctl "$@"; else systemctl --user "$@"; fi; }
 rev=$(git -C "$SRC" rev-parse --verify --short=8 "$rev_in^{commit}")
 R=$B/releases/$rev
 if [ -d "$R" ]; then echo "release $rev already present"; else
@@ -27,10 +32,17 @@ setvar() { if grep -q "^$1=" "$ENVF"; then sed -i "s|^$1=.*|$1=$2|" "$ENVF"; els
 setvar HARMONY_ROUTER_REV "$rev"; setvar HARMONY_ROUTER_PUBLIC_ERRORS 1; setvar PYTHONUNBUFFERED 1
 ln -sfn "$R" "$B/current.new" && mv -T "$B/current.new" "$B/current"; echo "current -> releases/$rev"
 if [ "$DRY" = 1 ]; then echo "dry run: no quiet check, restart or health probe"; exit 0; fi
-"$B/relay-quiet.sh" 480 || { echo "relay never went quiet in 8 min: NOT restarting (code and env are switched; restart or rollback-router.sh later)"; exit 2; }
-systemctl --user restart "$UNIT"; sleep 3
+if [ -x "$B/relay-quiet.sh" ]; then
+  "$B/relay-quiet.sh" 480 || { echo "relay never went quiet in 8 min: NOT restarting (code and env are switched; restart or rollback-router.sh later)"; exit 2; }
+else
+  echo "no relay-quiet.sh at $B, restarting without quiet wait"
+fi
+scmd daemon-reload
+scmd restart "$UNIT"; sleep 3
 for _ in 1 2 3 4 5; do
   got=$(curl -s "http://127.0.0.1:$PORT/health" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("revision",""))' 2>/dev/null || true)
   [ "$got" = "$rev" ] && { echo "health reports rev $got: deployed"; exit 0; }; sleep 2
 done
-echo "health did not report $rev (got '${got:-nothing}'): run rollback-router.sh"; exit 3
+echo "health did not report $rev (got '${got:-nothing}'): run rollback-router.sh"
+scmd --no-pager status "$UNIT" || true
+exit 3
