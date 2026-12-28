@@ -205,6 +205,8 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
                      else "CPU INT8")
     if config["model"] == FLUX2_IMAGE_MODEL:
         attrs["quantization_backend"] = config.get("quantization_backend", "bitsandbytes")
+        # The dev weights are not Apache: LICENSE.md in the model repository allows non-commercial use only.
+        attrs["license"] = "flux-non-commercial-license"
         # The FLUX.2 runtime also inpaints (flux2.py), so its unit offers both tasks and the specialist `inpaint`.
         attrs.update(task=["text_to_image", "inpaint"], inpaint=True)
         # It also paints from the prompt alone (flux2.py, no control image), so a request pinning this model

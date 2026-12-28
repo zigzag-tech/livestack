@@ -186,6 +186,12 @@ def test_a_unit_says_how_many_references_it_is_sized_for(tmp_path, monkeypatch):
     assert captured["units"]["flux_2_dev_depth_int8"].attributes["max_reference_images"] == 2
 
 
+def test_flux2_dev_is_not_labelled_apache(tmp_path, monkeypatch):
+    captured = _capture_attach(monkeypatch)
+    worker.create_app(_flux_config(tmp_path))
+    assert captured["units"]["flux_2_dev_depth_int8"].attributes["license"] == "flux-non-commercial-license"
+
+
 def test_an_unconfigured_unit_advertises_no_references(tmp_path, monkeypatch):
     captured = _capture_attach(monkeypatch)
     worker.create_app(_flux_config(tmp_path))
