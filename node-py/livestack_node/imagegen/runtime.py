@@ -23,6 +23,9 @@ DEPTH_UNIT_QUANTIZATION = {
     "qwen_image_2512_depth_int8": "int8",
     "sdxl_depth_int8": "int8",
     "flux_2_dev_depth_int8": "int8",
+    # The one-card streaming variant: its own name, because an older broker keys units by name
+    # and would hide one of two hosts serving the same one.
+    "flux_2_dev_depth_offload_int8": "int8",
 }
 CONTROLNET_CLASSES = {
     QWEN_IMAGE_MODEL: "QwenImageControlNetModel",
