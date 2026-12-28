@@ -20,6 +20,15 @@ MAX_UPSCALE_SIDE = 4096
 MAX_UPSCALE_OUTPUT_SIDE = 8192
 MAX_UPSCALE_OUTPUT_PIXELS = 40_000_000
 UPSCALE_FACTORS = (2, 3, 4)
+#: `reference_images`: pictures the result should take its subject, material or style from. The FLUX.2
+#: pipeline appends each one's tokens to the image sequence, so every reference costs time and memory in
+#: every denoising step; it shrinks one above 1 MP to 1 MP, so larger inputs buy nothing. A unit says how
+#: many it is sized for (`max_reference_images`), up to this contract bound.
+MAX_REFERENCE_IMAGES = 4
+MAX_REFERENCE_TOTAL_BYTES = 16 * 1024 * 1024
+MIN_REFERENCE_SIDE, MAX_REFERENCE_SIDE = 64, 4096
+MAX_REFERENCE_ASPECT = 8
+_REFERENCE_NEED = "max_reference_images>="
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _GUIDED_REQUIREMENTS = (
@@ -76,6 +85,28 @@ def _validate_png(image_field, width: int, height: int, name: str = "control_ima
         raise ValueError(f"{name} dimensions must equal the requested width and height")
 
 
+def _validate_references(body: dict, req: dict) -> dict:
+    """Check `reference_images` and return the requirement they imply: a unit sized for that many."""
+    references = body["reference_images"]
+    if not isinstance(references, list) or not 1 <= len(references) <= MAX_REFERENCE_IMAGES:
+        raise ValueError(f"reference_images must be a list of 1 to {MAX_REFERENCE_IMAGES} PNG objects")
+    encoded_bytes = 0
+    for index, field in enumerate(references):
+        name = f"reference_images[{index}]"
+        width, height = _decode_png(field, name)
+        if not (MIN_REFERENCE_SIDE <= min(width, height) and max(width, height) <= MAX_REFERENCE_SIDE):
+            raise ValueError(f"{name} sides must be between {MIN_REFERENCE_SIDE} and {MAX_REFERENCE_SIDE} pixels")
+        if max(width, height) > MAX_REFERENCE_ASPECT * min(width, height):
+            raise ValueError(f"{name} aspect ratio must be at most {MAX_REFERENCE_ASPECT}:1")
+        encoded_bytes += len(field["b64_json"])
+    if encoded_bytes > 4 * ((MAX_REFERENCE_TOTAL_BYTES + 2) // 3):
+        raise ValueError(f"reference_images exceed the {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB total decoded limit")
+    asked = req.get(_REFERENCE_NEED, 0)
+    if type(asked) is not int or asked < 0:
+        raise ValueError(f"harmony_requires.{_REFERENCE_NEED} must be a nonnegative integer")
+    return {_REFERENCE_NEED: max(asked, len(references))}
+
+
 def _validate_guided_requirements(req: dict) -> None:
     missing = [key for key in _GUIDED_REQUIREMENTS if key not in req]
     if missing:
@@ -97,7 +128,7 @@ def _validate_upscale_request(body: dict, req: dict, wait) -> dict:
         raise ValueError("harmony_requires must describe task=upscale")
     if "upscale" in req and req["upscale"] is not True:
         raise ValueError("harmony_requires.upscale is derived from an init_image and a scale; do not state it otherwise")
-    forbidden = [key for key in ("prompt", "control_image", "mask_image") if key in body]
+    forbidden = [key for key in ("prompt", "control_image", "mask_image", "reference_images") if key in body]
     if forbidden:
         raise ValueError(f"an upscale request takes no {' or '.join(forbidden)}")
     if "depth_guide" in req:
@@ -168,6 +199,8 @@ def validate_request(body: dict) -> dict:
         raise ValueError("harmony_requires.inpaint is derived from init_image and mask_image; do not state it otherwise")
     if task == "inpaint" and ("control_image" in body or "depth_guide" in req):
         raise ValueError("an inpaint request cannot also be depth-guided")
+    if task == "inpaint" and "reference_images" in body:
+        raise ValueError("an inpaint request takes no reference_images")
     if "depth_guide" in req and req["depth_guide"] is not True:
         raise ValueError("harmony_requires.depth_guide must be literal JSON true")
 
@@ -188,6 +221,8 @@ def validate_request(body: dict) -> dict:
         _validate_guided_requirements(req)
         _validate_png(body["control_image"], dimensions["width"], dimensions["height"])
 
+    references_need = _validate_references(body, req) if "reference_images" in body else {}
+
     out = dict(body)
     out.update(dimensions)
     out["seed"] = seed
@@ -200,7 +235,8 @@ def validate_request(body: dict) -> dict:
     if task == "inpaint":
         for name in ("init_image", "mask_image"):
             _validate_png(body[name], dimensions["width"], dimensions["height"], name)
-    out["harmony_requires"] = {"class": "imagegen", **req, "task": task, **({"inpaint": True} if task == "inpaint" else {})}
+    out["harmony_requires"] = {"class": "imagegen", **req, "task": task, **({"inpaint": True} if task == "inpaint" else {}),
+                               **references_need}
     return out
 
 
