@@ -51,7 +51,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .planner import _SPECIALIST_ONLY_ATTRS as _SPECIALIST_ATTRS, _specialist_only
 from .preferences import observation, preference_key
-from .requirements import attrs_meet, clause_meets
+from .requirements import MEASURED, attrs_meet, clause_meets, split_key
 
 from .ledger import distance_band
 
@@ -562,6 +562,64 @@ def _measured(inventory: Optional[Dict[str, Any]], metric: str,
     return value
 
 
+# This many recent samples set a PRICE; one stalled request must not.
+RECENT_MIN_SAMPLES = 3
+
+
+def current_decode(inventory: Optional[Dict[str, Any]], now: float) -> Optional[float]:
+    """Tokens/s this unit does at its present load, else its solo rate, else None."""
+    value, _ = observation(inventory, {"metric": "llm.decode_recent_tok_s",
+                                       "min_samples": RECENT_MIN_SAMPLES}, now)
+    return value if value is not None else _measured(inventory, "llm.decode_tok_s", now)
+
+
+def _current_first_token_ms(inventory: Optional[Dict[str, Any]], now: float) -> Optional[float]:
+    value, _ = observation(inventory, {"metric": "llm.first_token_recent_ms",
+                                       "min_samples": RECENT_MIN_SAMPLES}, now)
+    return value if value is not None else _measured(inventory, "llm.first_token_ms", now)
+
+
+# A rejected unit gets no traffic, so nothing re-measures it. Evidence older than this
+# rejects nobody: the next request is served there, and its speed decides the ones after.
+FLOOR_EVIDENCE_S = 600.0
+
+
+def below_floor(inventory: Optional[Dict[str, Any]], require: Optional[Dict[str, Any]],
+                now: float) -> Optional[str]:
+    """Why a unit misses the caller's `decode_tok_s>=` floor, or None.
+
+    Never measured, or not lately, is None: unknown is not slow."""
+    floors = [(k, w) for k, w in (require or {}).items() if split_key(k)[0] in MEASURED]
+    if not floors:
+        return None
+    llm = (inventory or {}).get("llm") or {}
+    for metric in ("decode_recent_tok_s", "decode_tok_s"):
+        have = _measured(inventory, f"llm.{metric}", now)
+        if have is None or now - llm[metric]["measured_at"] > FLOOR_EVIDENCE_S:
+            continue
+        for key, want in floors:
+            if have < want or (split_key(key)[1] == ">" and have == want):
+                return f"{_render_clause(key, want)}: measured {have:g} tok/s"
+        return None
+    return None
+
+
+def _drop_slow_units(node: dict, kind: str, require: Optional[Dict[str, Any]],
+                     now: float) -> "tuple[dict, Optional[str]]":
+    """The node without its units under the floor, and why when none is left to serve."""
+    per_unit = (node.get("inventory") or {}).get("units") if isinstance(node.get("inventory"), dict) else None
+    if not isinstance(per_unit, dict) or not any(split_key(k)[0] in MEASURED for k in require or {}):
+        return node, None
+    serving = _matching_units(node, kind, require)
+    slow = [(u, why) for u in serving if (why := below_floor(per_unit.get(u.get("kind")), require, now))]
+    if not slow:
+        return node, None
+    if len(slow) == len(serving):
+        return node, slow[0][1]
+    dropped = [id(u) for u, _ in slow]
+    return {**node, "units": [u for u in node.get("units") or [] if id(u) not in dropped]}, None
+
+
 def _saturated(inventory: Optional[Dict[str, Any]]) -> bool:
     """No free slot: every slot in flight, or anything waiting. Unknown is not full."""
     q = (inventory or {}).get("queue") or {}
@@ -621,7 +679,7 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
     single classification, a higher measured service time can replace first
     token plus decode when prompt processing dominates the cost. For warm
     bounded text, the service p90 can price answers shorter than the cap."""
-    decode = _measured(inventory, "llm.decode_tok_s", now)
+    decode = current_decode(inventory, now)
     if not decode or decode <= 0:
         return None
     load = 0.0
@@ -629,14 +687,14 @@ def finish_estimate(inventory: Optional[Dict[str, Any]], tokens: int, cold: bool
         load = _measured(inventory, "llm.load_s", now)
         if load is None:
             return None
-    first = (_measured(inventory, "llm.first_token_ms", now) or 0.0) / 1000.0
+    first = (_current_first_token_ms(inventory, now) or 0.0) / 1000.0
     queue = (inventory or {}).get("queue") or {}
     wait = max(0.0, float(queue.get("estimated_wait_s") or 0.0))
     service = first + tokens / decode
     evidence = {}
     if single_classifier and tokens == 1:
         sample = _service_observation(inventory, now, "classifier_service_s", "routed_single_classifier")
-        if sample and 2 * service < sample[0] <= 5:
+        if sample and 2 * service < sample[0]:
             service, evidence["classifier_samples"] = sample
     elif (bounded_generation is True and not cold and not single_classifier
           and type(tokens) is int and tokens == 200):
@@ -655,7 +713,7 @@ def slow_answer_s(inventory: Optional[Dict[str, Any]], tokens: Optional[int],
     """Seconds a `tokens`-long answer takes on a unit MEASURED to have collapsed
     (under SLOW_DECODE_TOK_S), or None: healthy, never measured, or an answer so
     short that the slowness does not show."""
-    decode = _measured(inventory, "llm.decode_tok_s", now)
+    decode = current_decode(inventory, now)
     if not decode or decode >= SLOW_DECODE_TOK_S or not tokens:
         return None
     seconds = tokens / decode
@@ -669,7 +727,7 @@ def fast_but_unavailable(result: dict, now: float) -> List[str]:
     passing = ("filtered: device cannot fit", "filtered: device busy", "filtered: not ready")
     return [c.target_id for c in result.get("candidates") or []
             if c.outcome == "filtered" and c.reason.startswith(passing)
-            and (_measured(c.inventory, "llm.decode_tok_s", now) or 0) >= SLOW_DECODE_TOK_S]
+            and (current_decode(c.inventory, now) or 0) >= SLOW_DECODE_TOK_S]
 
 
 def _queue_offer(target: RankedTarget) -> dict:
@@ -762,6 +820,7 @@ def rank(view: dict, kind: str, vantage: str = "direct",
             target_id = peer[: -len("/livestack")] if peer.endswith("/livestack") else peer
             dist = distance_to(view, host_id, node, vantage)
             band = distance_band(dist)
+            node, too_slow = _drop_slow_units(node, kind, require, now)
             load = node.get("load") if isinstance(node.get("load"), dict) else None
             common = dict(
                 target_id=target_id, node=peer, host_id=host_id,
@@ -812,6 +871,9 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                         reason=f"filtered: no unit satisfies {gap}",
                         **common))
                     continue
+            if too_slow:
+                rows.append(RankedTarget(outcome="filtered", reason=f"filtered: too slow ({too_slow})", **common))
+                continue
             if node.get("state") != "fresh":
                 rows.append(RankedTarget(
                     outcome="filtered",

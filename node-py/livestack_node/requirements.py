@@ -17,6 +17,16 @@ from typing import Any, Mapping, Tuple
 
 CMPS = (">=", "<=", "!=", ">", "<")
 
+# Clauses about what a unit was MEASURED doing, not what it declares. Attributes cannot
+# answer them, so the declared evaluator passes them and whoever holds the measurements
+# decides (`fleet_rank.below_floor`): the ranker for the fleet, the facade for its units.
+MEASURED = frozenset({"decode_tok_s"})
+
+
+def declared_only(requires: Mapping) -> dict:
+    """`requires` without its measured clauses: what a planner can answer."""
+    return {k: w for k, w in requires.items() if split_key(k)[0] not in MEASURED}
+
 
 def split_key(key: str) -> Tuple[str, str]:
     """`context_len>=` -> ("context_len", ">="); a bare key has op ""."""
@@ -33,6 +43,8 @@ def _is_many(want: Any) -> bool:
 def clause_meets(attributes: Mapping, key: str, want: Any) -> bool:
     """Does one unit attribute satisfy one `require` clause?"""
     name, op = split_key(key)
+    if name in MEASURED:
+        return True
     if name not in attributes:
         return False
     have = attributes[name]

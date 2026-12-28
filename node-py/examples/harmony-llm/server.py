@@ -80,7 +80,9 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          DEFAULT_EXPECTED_TOKENS as _DEFAULT_EXPECTED_TOKENS,
                          OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
 from livestack_node.fleet_rank import (SLOW_DECODE_TOK_S as _SLOW_DECODE_TOK_S,  # noqa: E402
+                                       below_floor as _below_floor, current_decode as _current_decode,
                                        slow_answer_s as _slow_answer_s)
+from livestack_node.requirements import declared_only as _declared_only  # noqa: E402
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -1226,7 +1228,8 @@ def _service_estimate(name, body):
     """
     stats = SPEED.summary(name)
     tokens = (body or {}).get("max_completion_tokens", (body or {}).get("max_tokens"))
-    decode = stats.get("decode_tok_s_burst") or stats.get("decode_tok_s")
+    decode = (stats.get("decode_recent_tok_s") or stats.get("decode_tok_s_burst")
+              or stats.get("decode_tok_s"))
     if (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0
             and isinstance(decode, (int, float)) and decode > 0):
         return tokens / decode + (stats.get("first_token_ms") or 0) / 1000
@@ -1805,7 +1808,10 @@ def _local_satisfies(name: str, requires: dict) -> bool:
         if val is True or (isinstance(val, str)
                            and val.strip().lower() in ("true", "1", "yes")):
             return False
-    return attrs_meet(attrs, requires)
+    if not attrs_meet(attrs, requires):
+        return False
+    return _declared_only(requires) == requires or not _below_floor(
+        _inventory_for(name), requires, time.time())
 
 
 from request_language import (derived_requirements as _derived_requirements,  # noqa: E402
@@ -2468,7 +2474,7 @@ def _slow_units() -> dict:
     """Resident units whose measured decode rate has collapsed: {unit: tok/s}."""
     out = {}
     for n in list(getattr(manager, "resident", ()) or ()):
-        rate = SPEED.summary(n).get("decode_tok_s") if n in SPECS else None
+        rate = _current_decode(_inventory_for(n), time.time()) if n in SPECS else None
         if rate and rate < _SLOW_DECODE_TOK_S:
             out[n] = rate
     return out
@@ -3079,7 +3085,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         first_attempt = False
                         res = await _admit_while_connected(
                             queue_reader, unit if requirement is None else "",
-                            requires=requirement, owner_id=asserted or f"harmony-llm:{HOST_ID}",
+                            requires=None if requirement is None else _declared_only(requirement),
+                            owner_id=asserted or f"harmony-llm:{HOST_ID}",
                             owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                             queue_wait_s=wait_s)
                     except OSError:

@@ -18,6 +18,8 @@ from __future__ import annotations
 import time
 from typing import Mapping, Optional
 
+from livestack_node.demand_log import RECENT_S
+
 # How long a published number stays an opinion. Measured rows are re-taken on
 # every restart; a day is the outside bound before a silent number stops
 # ordering anything (`observation()` refuses stale).
@@ -51,6 +53,15 @@ def unit_inventory(attrs: Mapping, fitted: "Optional[Mapping]" = None,
             # compares only rates measured without a batch beside them.
             if (fitted or {}).get("cohort"):
                 llm[key]["cohort"] = fitted["cohort"]
+    # What the unit does NOW, batched or not (SpeedStats): prices and a caller's
+    # `decode_tok_s>=` floor read these, and they lapse with the evidence.
+    for key, stem in (("decode_recent_tok_s", "decode_recent"),
+                      ("first_token_recent_ms", "first_token_recent")):
+        v = (fitted or {}).get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            llm[key] = {"value": float(v), "sample_count": int(fitted[f"{key}_samples"]),
+                        "measured_at": float(fitted[f"{stem}_measured_at"]), "ttl_s": RECENT_S,
+                        "model_revision": revision or "measured", "cohort": "recent"}
     # What a cold start costs: measured loads (demand_log.LoadTimes) win; the
     # operator's declared `reload_cost` (seconds, the planner's own unit) is
     # the prior, published as declared so a reader can tell them apart.

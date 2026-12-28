@@ -41,8 +41,8 @@ class ServiceHistory:
         return observed
 
     @staticmethod
-    def _classifier_seconds(ordered):
-        return min(5.0, ordered[(len(ordered) - 1) // 2])
+    def _median_seconds(ordered):
+        return ordered[(len(ordered) - 1) // 2]
 
     @contextmanager
     def routed_question(self, enabled):
@@ -76,7 +76,7 @@ class ServiceHistory:
 
     def classifier_observation(self, unit, revision, *, wall=None):
         return self._observation((unit, 1, "routed"), revision, wall,
-                                 "routed_single_classifier", self._classifier_seconds)
+                                 "routed_single_classifier", self._median_seconds)
 
     def generation_observation(self, unit, revision, *, wall=None):
         return self._observation((unit, 200, "warm_bounded", revision), revision, wall,
@@ -118,7 +118,10 @@ class ServiceHistory:
             elif single_label:
                 # Prompt processing can dominate one-token classification.
                 # Bound the impact of head-of-line stalls on the next quote.
-                median = self._classifier_seconds(observed)
+                # This queue's own forecast stays within 5 s: a 30 s cap was no better on
+                # held-out calls (openspec measure-single-classifier-routing). What the
+                # ROUTER reads above is uncapped: 5 s for a 20 s host won it the call.
+                median = min(5.0, self._median_seconds(observed))
                 if median > 2 * decode_s:
                     seconds, source = median, "classifier_duration"
         price = {"source": source, "samples": len(observed), "limit": limit,

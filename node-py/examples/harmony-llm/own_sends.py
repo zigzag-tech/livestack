@@ -18,7 +18,7 @@ import heapq
 import threading
 import time
 
-from livestack_node.fleet_rank import finish_estimate
+from livestack_node.fleet_rank import current_decode, finish_estimate
 from livestack_node.preferences import observation
 from unit_queue import occupied_until
 
@@ -162,7 +162,10 @@ def _corrected(node: dict, delta: int, mine: "list[dict]", now: float) -> dict:
         # Ours are priced the way the node prices its own (server.py `_service_estimate`):
         # the answer's token bound at the unit's decode rate. Another unit for them would
         # make the two incomparable.
-        rate = ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value")
+        # The reported figure itself when it is too old to be an observation: these are
+        # our own sends, and some price beats none.
+        rate = (current_decode(unit, now)
+                or ((unit.get("llm") or {}).get("decode_tok_s") or {}).get("value"))
         # Only a one-question classification can use that cohort.
         classifier_s = None
         if any(r["single_classifier"] for r in mine):

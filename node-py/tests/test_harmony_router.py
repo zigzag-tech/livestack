@@ -1008,3 +1008,14 @@ def test_tts_preserves_caller_explicit_wait_header(tts, router, monkeypatch):
     r = client.post("/tts", json={"voice_id": "v1", "text": "hi"},
                     headers={"x-harmony-wait-s": "11"})
     assert r.status_code == 200 and nodes[0].got[0]["h"]["x-harmony-wait-s"] == "11"
+
+
+def test_the_operators_floor_applies_only_where_the_caller_stated_none(router, monkeypatch):
+    monkeypatch.setattr(router, "MIN_DECODE_TOK_S", 10.0)
+    plan = lambda **b: router._plan("chat/completions", {"model": "require:class=llm", "messages": [], **b})[0]
+    assert plan() == {"class": "llm", "decode_tok_s>=": 10.0}
+    assert plan(model="require:class=llm,decode_tok_s>=0")["decode_tok_s>="] == 0
+    assert plan(harmony_urgency="background") == {"class": "llm"}
+    assert "decode_tok_s>=" not in router._plan("embeddings", {"model": "embeddinggemma-2", "input": "x"})[0]
+    monkeypatch.setattr(router, "MIN_DECODE_TOK_S", 0.0)
+    assert plan() == {"class": "llm"}

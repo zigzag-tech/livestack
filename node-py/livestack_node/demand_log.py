@@ -39,6 +39,7 @@ _COMPLETION = re.compile(rb'"completion_tokens"\s*:\s*(\d+)')
 # llama.cpp's `timings` (Strata emits it on every answer): the engine's own
 # decode and prefill rates, measured inside the engine — better evidence than
 # anything a proxy can time.
+_PROMPT_MS = re.compile(rb'"prompt_ms"\s*:\s*([0-9.]+)')
 _DECODE_RATE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
 # Prompt tokens the engine took from its cache and tokens it had to read: llama.cpp's
 # `timings` (on every answer, streamed or not), else OpenAI's `cached_tokens`.
@@ -50,6 +51,8 @@ _CACHED = re.compile(rb'"cached_tokens"\s*:\s*(\d+)')
 _FIRST_TEXT = re.compile(rb'"(?:content|reasoning|reasoning_content)"\s*:\s*"[^"]')
 # Fewer generated tokens than this and a stream-timed rate is mostly noise.
 _MIN_TIMED_TOKENS = 8
+# How long a measurement says what a unit does NOW (SpeedStats `recent`).
+RECENT_S = 600.0
 
 
 def owner_namespace(owner: Optional[str]) -> Optional[str]:
@@ -142,7 +145,8 @@ class UsageTail:
         non-streamed answer arrives all at once, so the proxy cannot separate
         prefill from decode in it and says nothing. First token: a stream's
         first text chunk minus `sent_at` (when the request reached the engine,
-        so a queue wait is not counted as the engine's latency)."""
+        so a queue wait is not counted as the engine's latency); for a whole
+        answer, the engine's own `timings.prompt_ms`."""
         found = _DECODE_RATE.findall(self._buf)
         decode, source = None, None
         if found:
@@ -158,6 +162,12 @@ class UsageTail:
         first = None
         if self.streamed and self.first_text_at and sent_at:
             first = max(0.0, (self.first_text_at - sent_at) * 1000)
+        elif not self.streamed:
+            prompt = _PROMPT_MS.findall(self._buf)
+            try:
+                first = float(prompt[-1]) if prompt else None
+            except ValueError:
+                first = None
         return {"decode_tok_s": round(decode, 2) if decode and decode > 0 else None,
                 "first_token_ms": round(first, 1) if first is not None else None,
                 "speed_source": source}
@@ -173,7 +183,12 @@ class SpeedStats:
     published figure is the median of SOLO samples (cohort `solo`), and only a
     unit that has never run alone publishes the all-samples median under cohort
     `any`. Medians, so one stalled request cannot move the evidence. The sample
-    count is real, so `min_samples` in a preference means what it says."""
+    count is real, so `min_samples` in a preference means what it says.
+
+    The solo figure says what the unit CAN do. What it does NOW is the median of
+    the last `RECENT_S`, batched or not (`decode_recent_tok_s`): that is what a
+    price and a caller's speed floor read. zz-leaky, 2026-12-28, published a solo
+    22 tok/s while its live requests decoded at 2 to 10."""
 
     def __init__(self, window: int = 200) -> None:
         self._window = window
@@ -191,7 +206,7 @@ class SpeedStats:
                          first_token_ms, max(1, int(in_flight or 1))))
             del rows[:-self._window]
 
-    def summary(self, unit: str) -> dict:
+    def summary(self, unit: str, now: Optional[float] = None) -> dict:
         """The `fitted`-shaped row `selection.unit_inventory` reads, plus the
         cohort and the burst rate for an explanation. Empty when nothing was
         measured — silence, never a zero."""
@@ -211,6 +226,14 @@ class SpeedStats:
         if burst:
             out["decode_tok_s_burst"] = _median(burst)
             out["decode_tok_s_burst_samples"] = len(burst)
+        now = time.time() if now is None else now
+        for i, key, stem in ((1, "decode_recent_tok_s", "decode_recent"),
+                             (2, "first_token_recent_ms", "first_token_recent")):
+            seen = [(r[0], r[i]) for r in rows if r[i] is not None and now - r[0] <= RECENT_S]
+            if seen:
+                out[key] = _median([v for _, v in seen])
+                out[f"{key}_samples"] = len(seen)
+                out[f"{stem}_measured_at"] = max(t for t, _ in seen)
         return out
 
     def seed(self, path: str, max_bytes: int = 4 * 1024 * 1024) -> int:
