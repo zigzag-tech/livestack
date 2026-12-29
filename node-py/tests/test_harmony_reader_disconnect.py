@@ -13,7 +13,7 @@ from test_harmony_router import _Rows, router  # noqa: F401
 from test_harmony_router_own_sends import _row, _view
 import fleet_route
 from own_sends import OwnSends
-from unit_queue import Queues
+from unit_queue import QueueReceipt, Queues
 
 
 async def _until(ok, what, timeout=8):
@@ -94,6 +94,9 @@ def test_disconnect_withdraws_ticket_before_slot_opens(via, srv, node, router, m
                 assert (departed["http_status"], departed["outcome"]) == (499, "abandoned")
                 assert departed["unit"] == "llm_title"
                 assert departed["queue_ms"] > 0
+                trace = departed["local_queue"]
+                assert trace["decision"] == "withdrawn" and trace["release_us"] is None
+                assert trace["arrival_us"] < trace["decision_us"]
                 if via == "peer":
                     await _until(lambda: len(node["routes"]) == 1, "missing abandoned peer send")
                     assert node["routes"][0]["http_status"] == 499
@@ -161,8 +164,11 @@ def test_slot_granted_during_disconnect_is_released_even_if_parent_is_cancelled(
         got_result = asyncio.Event()
         discarded = []
 
+        receipt = QueueReceipt(time.monotonic())
+        assert receipt.snapshot() is None
+
         async def acquire():
-            slot = await queue.acquire_async("u", 1)
+            slot = await queue.acquire_async("u", 1, receipt=receipt)
             got_result.set()
             return slot
 
@@ -182,6 +188,11 @@ def test_slot_granted_during_disconnect_is_released_even_if_parent_is_cancelled(
         with pytest.raises(asyncio.CancelledError if parent_cancel else fleet_route.CallerGone):
             await asyncio.wait_for(fleet_route.while_connected(Reader(), acquire(), discard), 5)
         assert len(discarded) == 1
+        record = receipt.snapshot()
+        assert record["decision"] == "queued"
+        assert record["arrival_us"] < record["decision_us"] <= record["release_us"]
+        discarded[0].release()
+        assert receipt.snapshot() == record
         status = queue.status("u", 1)
         assert status["in_flight"] == status["waiting"] == 0
 

@@ -62,6 +62,7 @@ from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_no
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
 from service_history import ServiceHistory   # noqa: E402
 from bounded_text import bounded_text as _bounded_text   # noqa: E402
+from unit_queue import QueueReceipt as _QueueReceipt   # noqa: E402
 from unit_queue import validate_short_slots as _short_slots   # noqa: E402
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
 from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
@@ -1281,6 +1282,7 @@ async def _queue_admit(name, body, ctx, request=None):
         raise HTTPException(status_code=400, detail=str(e))
     ctx["unit"] = name
     _check_drain(ctx, name)
+    receipt = ctx["queue_receipt"] = _QueueReceipt(ctx.get("t0_mono"))
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
@@ -1294,7 +1296,7 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["bounded_text"] = short
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
                                             service_s=price["seconds"], urgency=urgency,
-                                            short=short, evidence=price)
+                                            short=short, evidence=price, receipt=receipt)
         slot = await _while_connected(request, acquisition, _discard_slot)
     except _CallerGone as e:
         ctx["unit"] = name
@@ -2210,6 +2212,7 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
         service_price=ctx.get("service_price"), bounded_text=ctx.get("bounded_text"),
+        local_queue=ctx["queue_receipt"].snapshot() if "queue_receipt" in ctx else None,
         **({"bounded_generation_sample": True} if ctx.get("bounded_generation_sample") else {}),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
