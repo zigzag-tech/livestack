@@ -29,10 +29,20 @@ the probe on any new systemd major version or on a new OS before relying on this
 
 1. The worker loop samples the attempt cgroup every turn (`resource_usage.sample`:
    `memory.events` `oom_kill`, `memory.peak`, `pids.events`/`pids.peak`, `cpu.stat`), and the
-   workspace filesystem's used-bytes delta at most every 5 s (`disk_delta_bytes`). The delta is
-   `statvfs`, filesystem-wide: it is an UPPER BOUND on the attempt's own writes, so it is
-   recorded but never audited, and the `disk` limit cause fires only on an infrastructure end
-   whose delta reached the declared `need.disk_bytes`.
+   workspace filesystem's used-bytes delta at most every 5 s (`disk_delta_bytes`). Other
+   processes can allocate and free blocks between `statvfs` readings. Both successful and
+   infrastructure outcomes may be classified as disk breaches at `need.disk_bytes`.
+   A final Linux wrapper receipt marks its volume reading with `disk_delta_basis: statvfs`.
+   After stopping a native attempt, the worker can review a disputed final reading for an
+   otherwise clean exit in a private workspace. This includes restart recovery. The walk
+   includes inputs, outputs and directories. It counts the larger of allocated and apparent
+   size for every entry and rejects symbolic links, unsupported types and device changes.
+   Its limits are 2,048 entries including the root, 16 levels of directories and a 75 ms
+   elapsed budget checked between operations. Incomplete evidence leaves the limit in force.
+   Only a complete footprint below the allowance moves the volume reading to
+   `filesystem_delta_bytes` and records `workspace_footprint_bytes` and
+   `disk_review: below_limit`. This measures retained files at stop, with no inference
+   about peak usage or writes outside the workspace.
 2. `resources.source` says where figures came from: `receipt` (the wrapper's exit receipt, the
    last sample filling only what it lacks), `unit` (the failed unit's retained properties) or
    `sampled`. `resource_evidence: "none"` means nothing could be read; no figure is zero-filled.
