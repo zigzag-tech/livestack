@@ -119,6 +119,31 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.node.process)
         self.assertEqual((await self.node.capability())['resident'], [])
 
+    async def test_own_node_drain_returns_retry_to_caller_without_holding_shutdown(self):
+        from fastapi import HTTPException
+        self.node.config['announce_url'] = 'http://worker:8766/livestack'
+        fence = {'granted':False, 'draining':True, 'retry_after_s':5,
+                 'draining_node':'http://worker:8766/livestack/'}
+        admit = unittest.mock.AsyncMock(return_value=fence)
+        self.node.admit = admit
+        with self.assertRaises(HTTPException) as error:
+            await asyncio.wait_for(self.node.begin('asr', wait_s=120), timeout=1)
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual(error.exception.headers['Retry-After'], '5')
+        self.assertEqual(admit.await_count, 1)
+        self.assertIsNone(self.node.process)
+
+    async def test_broker_and_other_node_drains_still_retry(self):
+        from fastapi import HTTPException
+        self.node.config['announce_url'] = 'http://worker:8766/livestack'
+        fence = {'granted':False, 'draining':True, 'retry_after_s':0.01}
+        admit = unittest.mock.AsyncMock(side_effect=[
+            fence, dict(fence, draining_node='http://worker:8767/livestack'), {'granted':False}])
+        self.node.admit = admit
+        with self.assertRaises(HTTPException):
+            await self.node.begin('asr', wait_s=1)
+        self.assertEqual(admit.await_count, 3)
+
     async def test_cold_refusal_spaces_repeated_immediate_admissions(self):
         self.node.refusal_delay_s = 5
         admit = unittest.mock.AsyncMock(return_value={'granted':False, 'reason':'card occupied'})

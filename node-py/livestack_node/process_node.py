@@ -1513,6 +1513,15 @@ class ProcessNode:
                 log.warning('admission refused: granted=%r degraded=%r device_match=%r reason=%r',
                             decision.get('granted'), decision.get('degraded'),
                             self.owns(granted), why)
+                # A broker restart can finish while we retry. Our own restart waits
+                # for these HTTP requests to exit, so give the retry to the caller.
+                target = decision.get('draining_node')
+                if target and decision.get('draining'):
+                    here = self.config.get('announce_url', f"http://127.0.0.1:{self.config['port']}/livestack")
+                    if target.rstrip('/') == here.rstrip('/'):
+                        retry = max(1, int(decision.get('retry_after_s') or 5))
+                        raise HTTPException(503, f'Harmony node draining (request {rid})',
+                                            headers={'Retry-After':str(retry)})
                 if failure is not None and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue                    # still making room after a failed warm
