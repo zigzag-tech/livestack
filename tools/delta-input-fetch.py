@@ -3,7 +3,7 @@
 
 A worker `input_mirror` command (livestack_node/workloads/input_mirror.py), called as
 
-    delta-input-fetch.py --source [user@host:]/authority/objects --state DIR [--timeout N] [--harmony-gzip] <sha256> <destination>
+    delta-input-fetch.py --source [user@host:]/authority/objects --state DIR [--timeout N] [--harmony-gzip] [--reference FILE] <sha256> <destination>
 
 Consecutive captured sources are nearly identical (measured 2026-12-10: 311 MB objects 51 KB apart), yet every
 fetch moved the whole object. On a slow long-RTT path that is most of a build's wall time. This keeps ONE copy of the
@@ -62,7 +62,7 @@ def sha256(path):
     return hasher.hexdigest()
 
 
-def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *, harmony_gzip=False):
+def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *, harmony_gzip=False, reference=None):
     if not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('digest must be 64 lowercase hex characters')
     state = Path(state).expanduser()
@@ -79,6 +79,11 @@ def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *
         target = Path(work)/digest
         if basis.is_file():
             shutil.copyfile(basis, target)
+        if reference:
+            # A second archive layout can share little with the most recent fetch.
+            # Append its comparison bytes privately. rsync replaces the entire target.
+            with Path(reference).expanduser().open('rb') as src, target.open('ab') as dst:
+                shutil.copyfileobj(src, dst, 1024*1024)
         command = [rsync, '-z', '--timeout=60']
         if harmony_gzip:
             if ':' not in source:
@@ -112,12 +117,13 @@ def main():
     parser.add_argument('--timeout', type=int, default=240)
     parser.add_argument('--harmony-gzip', action='store_true',
                         help='compare uncompressed Harmony archives via an SSH sender with Python 3')
+    parser.add_argument('--reference', help='file of extra local comparison bytes for alternating archive layouts')
     parser.add_argument('digest')
     parser.add_argument('destination')
     args = parser.parse_args()
     try:
         fetch(args.source, args.state, args.digest, args.destination, args.timeout,
-              harmony_gzip=args.harmony_gzip)
+              harmony_gzip=args.harmony_gzip, reference=args.reference)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print('delta input fetch failed: %s' % error, file=sys.stderr)
         return 1

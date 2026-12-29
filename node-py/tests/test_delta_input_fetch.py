@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -99,3 +100,18 @@ def test_gzip_deltas_compare_uncompressed_bytes_and_reproduce_the_digest(tmp_pat
     assert (state/'basis').read_bytes() == changed
     fetch(b'uncompressed object')
     assert (state/'basis').read_bytes() == b'uncompressed object'
+
+
+def test_reference_supplies_another_layout_without_becoming_the_next_basis(tmp_path, rig):
+    put, fetch, source, state = rig
+    assert fetch(put(b'last'))[0].returncode == 0
+    reference = tmp_path/'reference'
+    reference.write_bytes(b'other layout')
+    probe = tmp_path/'rsync'
+    probe.write_text('#!/bin/bash\nset -eu\ntest "$(cat "${!#}")" = "lastother layout"\n'
+                     'exec /usr/bin/rsync "$@"\n')
+    probe.chmod(0o700)
+    runpy.run_path(str(TOOL))['fetch'](str(source), state, put(b'next'), tmp_path/'out', 30,
+                                      rsync=str(probe), reference=reference)
+    assert (tmp_path/'out').read_bytes() == (state/'basis').read_bytes() == b'next'
+    assert reference.read_bytes() == b'other layout'

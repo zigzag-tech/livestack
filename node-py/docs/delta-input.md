@@ -44,3 +44,18 @@ a tar member. The worker stores the last verified comparison bytes in
 `<state>/basis`. Use an uncompressed tar as the initial basis. Budget space
 for the basis, the rsync working files and the compressed result. Keep the
 state directory private to trusted workers on that host.
+
+## Workers serving multiple archive layouts
+
+Use `--reference FILE` when the last capture alone is a poor comparison
+for the next one. For example, a build archive might store paths at its
+root while the test runner nests the same files under a subdirectory.
+Use a private regular file containing the comparison bytes of one or
+more verified captures. For `--harmony-gzip`, concatenate the raw tar
+streams after decompression. Never extract their members. Limit access
+and retention as for the original inputs.
+
+The tool appends the reference to a working copy of the latest basis
+before running rsync. Allow extra workspace equal to the reference size.
+Only the latest verified object becomes the next basis. The reference
+file is read-only to the tool. Refresh it when the layouts change.
