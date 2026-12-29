@@ -1098,7 +1098,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
             retry_unavailable=speech, spare=spare if kind == "llm" else None,
-            client=_upstream(), url_prefix=mount)
+            client=_upstream(), url_prefix=mount,
+            wait_until=time.monotonic() + queue_limit if queue_limit else None)
         if speech:
             resp, _ = await send
         else:
@@ -1442,6 +1443,38 @@ def _target_cold(view: dict, target: str, unit_kind: "str | None" = None) -> boo
                 asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")]
             return bool(asr) and not any(u.get("resident") for u in asr)
     return False
+
+
+def _same_device_targets(view: dict, target: str) -> "set[str]":
+    """Base URLs of every target on the same physical `device_id` as `target`
+    (including `target` itself). A facade node per port on one card shares its
+    admission queue and exclusive-lease fence: refusing for the device on one
+    port says nothing good about another port on the same card."""
+    t = target.rstrip("/")
+    out = {t}
+
+    def base(node):
+        p = str(node.get("peer") or "")
+        return (p[:-len("/livestack")] if p.endswith("/livestack") else p).rstrip("/")
+
+    did = None
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            if base(node) == t:
+                did = node.get("device_id")
+                break
+    if not did:
+        return out
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            if str(node.get("device_id") or "") == str(did) and base(node):
+                out.add(base(node))
+    return out
+
+
+def _is_device_admission_refusal(reason: str) -> bool:
+    r = (reason or "").lower()
+    return any(w in r for w in ("did not grant", "device_busy", "held exclusively", "device held"))
 
 
 def _target_cold_load_ms(view: dict, target: str, unit_kind: "str | None" = None) -> "int | None":
@@ -1857,6 +1890,13 @@ async def ws_transcribe(ws: WebSocket):
             last_refusal_detail = f"refused: {reason}"
             if any(w in reason.lower() for w in ("did not grant", "busy", "held")):
                 fr.mark_busy(ACTIVE_FLEET_URL, target)
+                view = _view()
+            if _is_device_admission_refusal(reason):
+                # Spend the next attempt on another card, not another port of the
+                # same card's admission queue (zz-dragon:8766 -> :8767 while an
+                # exclusive lease fenced the whole device, 2026-12-30).
+                for sibling in sorted(_same_device_targets(view, target) - set(tried)):
+                    tried.append(sibling)
             if committed and not replayable:
                 break
             if n >= max_attempts:

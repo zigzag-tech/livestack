@@ -513,6 +513,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.grant_log(grant_id, 'upstream_unavailable_or_client_gone', moved, ip)
                 return self.reply(502, {'error': 'upstream unavailable'})
             try:
+                # The upload leg has finished. Settle even a zero-byte
+                # rejection before the caller can observe the first header.
+                server.budget.settle(declared, moved)
                 data = response.read(65536)
                 self.send_response(response.status)
                 self.send_header('Content-Type', 'application/json')
@@ -525,7 +528,6 @@ class Handler(BaseHTTPRequestHandler):
                 logging.warning('edge grant reply interrupted grant=%s: %s', grant_id, error)
             finally:
                 connection.close()
-                server.budget.settle(declared, moved)
                 server.report_thresholds()
                 self.grant_log(grant_id, 'upstream_%d%s' % (response.status, '_early' if early else ''), moved, ip)
         finally:

@@ -104,6 +104,10 @@ def test_one_classifier_can_wait_for_a_single_observed_opening(srv, upstream, mo
     assert last["service_price"]["single_question"] is True
     assert check["used"] and check["samples"] == 20 and check["estimate_s"] > 30
     assert 0 < check["observed_s"] <= 26.25
+    receipt = last["local_queue"]
+    assert receipt["estimate_s"] == check["estimate_s"]
+    assert receipt["effective_s"] == check["observed_s"]
+    assert receipt["arrival_us"] <= receipt["decision_us"] <= receipt["release_us"]
 
 
 def busy(*, n=20, price=80, duration=4, capacity=3, reserved=0):

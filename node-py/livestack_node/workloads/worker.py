@@ -34,6 +34,7 @@ from .client import WorkloadClient
 from .doors import parse_object_relay
 from . import cpu_admission as cpu_signals
 from .cpu_admission import CpuAdmission
+from .workspace_footprint import disputed_volume, review_stopped_workspace
 from .resource_usage import sample as sample_resources, filesystem_used, unit_evidence, merge_evidence, CpuPeak
 from .lease import LeaseKeeper, retry_transient, transient
 from .model import ArtifactTooLarge, WorkloadError, encode, name
@@ -968,6 +969,7 @@ class WorkloadWorker:
                 if result is not None:
                     try:
                         completion = self._completion_from_exit(assignment, result)
+                        completion = self._review_stopped_disk(assignment, completion, old.get('disk_scope'), old)
                         completion = self._attach_or_end_oversized(assignment, completion, output,
                                                                    assignment['attempt_id'], budget=0)
                     except (WorkloadError, HTTPError) as error:
@@ -1025,6 +1027,31 @@ class WorkloadWorker:
             self._remove_workspace(path)
         self.journal.clear()
         self.reconciled = True
+
+    def _review_stopped_disk(self, assignment, completion, disk_scope, recovered=None):
+        if not completion or completion.get('outcome') != 'infrastructure':
+            return completion
+        result = completion.get('result')
+        docker = disk_scope in ('rootless-docker', 'rootless-docker-native')
+        if disk_scope != 'native' and not docker:
+            return completion
+        if not disputed_volume(assignment, result, private_docker=docker):
+            return completion
+        handler = self._handler_for_assignment(assignment, verify=False)
+        if handler.get('backend', 'native') != disk_scope:
+            return completion
+        reviewed = review_stopped_workspace(self.workspace, assignment, result, private_docker=docker,
+                                            recovered=recovered)
+        if docker and recovered is None:
+            # remove_data precedes artifact upload. Preserve the stopped reading
+            # across a crash, even when the walk refused a partial footprint.
+            data = reviewed['resources']
+            check = dict(attempt=assignment['attempt_id'], code=result['exit_code'],
+                         volume=result['resources']['disk_delta_bytes'], review=data['disk_review'],
+                         retained=data.get('workspace_footprint_bytes'))
+            self.journal.write(dict(assignment=assignment, phase='running',
+                                    disk_scope=disk_scope, disk_check=check))
+        return self._completion_from_exit(assignment, reviewed)
 
     def _completion_from_exit(self, assignment, result):
         handler = self._handler_for_assignment(assignment, verify=False)
@@ -1387,7 +1414,7 @@ class WorkloadWorker:
         execution_seconds = None
         cleanup_seconds = None
         output = root/'output'
-        handler_backend = None
+        handler_backend = disk_scope = None
         dependency_attempt = None
         try:
             lease = LeaseKeeper(self.client, assignment, root/'lease',
@@ -1455,7 +1482,13 @@ class WorkloadWorker:
                 env[dependency_cache.ENV_HANDSHAKE] = str(handshake)
             if lease.lost.is_set():
                 raise WorkloadError('execution lease lost during preparation', 409)
-            self.journal.write(dict(assignment=assignment, phase='running'))
+            # An updated configuration during recovery cannot establish that
+            # dockerd wrote only to the attempt's own data root at launch.
+            if handler.get('backend', 'native') == 'native':
+                disk_scope = 'native'
+            elif self.docker_cache is None and handler_backend in ('rootless-docker', 'rootless-docker-native'):
+                disk_scope = handler_backend
+            self.journal.write(dict(assignment=assignment, phase='running', disk_scope=disk_scope))
             started = time.monotonic()
             self.executor.start(attempt, handler['argv'], execution_cwd, output, env=env,
                 cpu=need['cpu'], memory_bytes=need['memory_bytes'],
@@ -1575,11 +1608,16 @@ class WorkloadWorker:
             cleanup_started = time.monotonic()
             try:
                 self._stop(attempt)
+                # A heartbeat replacing the local deadline mid-walk would
+                # invalidate the stopped directory's change-time evidence.
+                if lease is not None:
+                    lease.execution_stopped()
                 # The cgroup is gone with the unit: its RAM is back in
                 # MemAvailable, so the claim on the ledger ends here.
                 self._ledger_attempt = None
                 if self.host_ledger is not None:
                     self.host_ledger.drop('attempt', attempt)
+                completion = self._review_stopped_disk(assignment, completion, disk_scope)
                 self._record_docker_cache(completion, handler_backend, output)
                 self._record_metrics(completion, execution_seconds)
                 self._record_dependency_cache(completion, dependency_attempt, root/'source', output)

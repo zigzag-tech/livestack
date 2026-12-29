@@ -525,6 +525,7 @@ def build_app(broker: HostBroker):
     def _fence_answer(rec: dict) -> dict:
         what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
         return {"granted": False, "draining": True, "retry_after_s": 5,
+                **({"draining_node": rec["target"]} if rec["scope"] == "node" else {}),
                 "drain_id": rec["drain_id"],
                 "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
                           f"(drain {rec['drain_id']}); ask again"}

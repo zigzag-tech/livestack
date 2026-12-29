@@ -105,6 +105,26 @@ def _rmtree_onerror(func, path, exc_info):
                         str(path)[:200], getattr(func, '__name__', str(func))[:40], str(err)[:160])
 
 
+def _releases_in_use(root, proc_root='/proc'):
+    """Release dirs under `root` named in the PYTHONPATH of a running process (Linux; empty where there is no /proc).
+
+    Processes of other users are unreadable and skipped; the workers sharing a release root share a user."""
+    root, used = Path(root).resolve(), set()
+    for environ in Path(proc_root).glob('[0-9]*/environ'):
+        try:
+            entries = environ.read_bytes().split(b'\0')
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.startswith(b'PYTHONPATH='):
+                continue
+            for part in os.fsdecode(entry[len(b'PYTHONPATH='):]).split(os.pathsep):
+                path = Path(part).resolve() if part else None
+                if path is not None and root in path.parents:
+                    used.add(root / path.relative_to(root).parts[0])
+    return used
+
+
 def _rmtree_best_effort(path):
     """Remove a tree best-effort, never raising. Returns True only when the directory is gone."""
     target = Path(path)
@@ -563,6 +583,9 @@ class SelfUpdater:
 
     def _prune_releases(self, active_dir, previous_dir=None):
         """Keep active + previous (rollback) + at most 1 more `livestack-*` release dirs; never delete active.
+        Nor one a running process still imports from: a host's workers share this directory but update
+        separately (2026-12-29: one worker's update deleted the release two others ran, and they
+        crash-looped on their next restart).
 
         Strictly best-effort: a stubborn dir logs a warning and never fails a successful update.
         """
@@ -579,6 +602,7 @@ class SelfUpdater:
             cur = self.backend.current_node_py()
             if cur is not None and Path(cur).parent.is_dir():
                 protected.add(Path(cur).parent.resolve())
+            protected |= _releases_in_use(root)
             candidates = [p for p in root.iterdir()
                           if p.is_dir() and not p.is_symlink() and RELEASE_NAME_RE.fullmatch(p.name)]
             unprotected = [p for p in candidates if p.resolve() not in protected]

@@ -83,10 +83,12 @@ class SenseNovaRuntime:
             restore_bf16_modules(self.model, config["bf16_modules_checkpoint"])
         self.cfg_scale = config.get("cfg_scale", 4.0)
 
-    def generate(self, request):
+    def generate(self, request: dict, cancel=None):
+        from .runtime import GenerationCancelled, validate_image
+        if cancel is not None and cancel.is_set():
+            raise GenerationCancelled("caller went away before SenseNova generation")
         from PIL import Image
         from sensenova_u1.utils import make_offload_ctx, vram_mode_to_prefetch_count
-        from .runtime import validate_image
         torch = self.torch
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
@@ -99,6 +101,9 @@ class SenseNovaRuntime:
                 image_size=(request["width"], request["height"]),
                 cfg_scale=self.cfg_scale, cfg_norm="none", timestep_shift=3.0,
                 num_steps=self.steps, batch_size=1, seed=request["seed"], think_mode=False)
+            # The native sampler has no step callback. Skip conversion on disconnect.
+            if cancel is not None and cancel.is_set():
+                raise GenerationCancelled("caller went away during SenseNova generation")
             pixels = ((pixels[0].float() * 0.5 + 0.5).clamp(0, 1)
                       .permute(1, 2, 0).cpu().numpy())
             image = Image.fromarray((pixels * 255).round().astype("uint8"))

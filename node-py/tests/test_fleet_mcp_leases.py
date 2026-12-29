@@ -43,6 +43,23 @@ def test_plan_blocks_active_card_only_even_when_physical_memory_fits(state):
     assert m.plan_unit(view, target)["fit"][0]["verdict"] == "fits_after_eviction"
 
 
+def test_gpu_plan_cannot_use_host_ram_while_the_only_gpu_is_leased():
+    view = fleet()
+    cpu = view["hosts"]["worker"]["nodes"][1]
+    cpu.update(device_id="worker/cpu", device_mem={"capacity": 128 * GIB, "free": 100 * GIB},
+               units=[{"kind": "embed", "attributes": {"class": "embed", "backend": "cpu"}}])
+    view["device_leases"] = [lease()]
+    result = m.plan_unit(view, PROPOSAL)
+    assert not result["ok"]
+    assert [r["verdict"] for r in result["fit"]] == ["blocked_by_lease", "never_fits"]
+    target = dict(PROPOSAL, device_id="worker/cpu")
+    assert not m.plan_unit(view, target)["ok"]
+    cpu_plan = dict(target, attributes={"class": "embed", "backend": "cpu"}, footprint={"ram_gb": 1})
+    assert m.plan_unit(view, cpu_plan)["fit"][0]["verdict"] == "fits_now"
+    view["device_leases"].clear()
+    assert m.plan_unit(view, PROPOSAL)["ok"]
+
+
 @pytest.fixture
 def owner():
     import threading

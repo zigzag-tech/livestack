@@ -905,6 +905,16 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                     reason=f"filtered: device busy ({str(node['device_busy'])[:120]})",
                     **common))
                 continue
+            # An announcement and a successful residence read can outlive
+            # the descriptor that reports an exclusive hold. These observer
+            # gaps say nothing about permission to load. A completed cold
+            # descriptor can still omit load and report ready=False.
+            detail = node.get("detail")
+            if kind == "llm" and detail in ("capability_pending", "capability_failed",
+                                             "capability_unavailable"):
+                rows.append(RankedTarget(outcome="filtered", reason=f"filtered: {detail}",
+                                         **common))
+                continue
             room = _room(view, node, kind, require)
             short = _shortfall(room)
             if short:

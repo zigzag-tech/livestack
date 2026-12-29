@@ -177,6 +177,40 @@ def occupied_until(now: float, started: float, expected_end: float) -> float:
     return now + min(60.0, max(0.001, (now - started) / 2))
 
 
+class QueueReceipt:
+    """One request, scalar fields only. The demand log owns the snapshot."""
+
+    def __init__(self, origin: float | None):
+        self.origin = origin
+        self.fields: dict = {}
+
+    def offset(self, instant: float) -> int | None:
+        return None if self.origin is None else round((instant - self.origin) * 1_000_000)
+
+    def arrive(self, queue: "UnitQueue", started, now, urgency, budget, estimate):
+        self.fields = {
+            "arrival_us": self.offset(started), "urgency": urgency, "budget_s": budget,
+            "capacity": queue.max_concurrent, "reserved": queue.short_slots,
+            "active": len(queue._active), "waiting": len(queue._tickets),
+            "ahead": len(queue._ahead(URGENCIES[urgency], now)),
+            "estimate_s": round(estimate, 3), "effective_s": round(estimate, 3),
+            "decision": None, "decision_us": None, "release_us": None,
+        }
+
+    def finish(self, decision: str, slot: "Slot | None" = None):
+        # The disconnect watcher may discard an already granted slot. Preserve
+        # both boundaries in that race, even for a request that returned 499.
+        if not self.fields or self.fields["decision"] is not None:
+            return
+        self.fields["decision"] = decision
+        self.fields["decision_us"] = self.offset(slot.started if slot else time.monotonic())
+        if slot is not None:
+            slot.receipt = self
+
+    def snapshot(self):
+        return dict(self.fields) if self.fields else None
+
+
 class Slot:
     def __init__(self, queue: "UnitQueue", queue_ms: float, service_s: float = 60.0,
                  short: bool = False):
@@ -186,6 +220,7 @@ class Slot:
         self.started = time.monotonic()
         self.expected_end = self.started + service_s
         self._released = False
+        self.receipt: QueueReceipt | None = None
         self.price: float | None = None
         self._observed = False
 
@@ -354,14 +389,18 @@ class UnitQueue:
         return slot
 
     def _enter(self, started: float, service_s: float | None, max_wait_s: float,
-               urgency: str, short: bool = False, evidence: dict | None = None) -> Slot | _Ticket:
+               urgency: str, short: bool = False, evidence: dict | None = None,
+               receipt: QueueReceipt | None = None) -> Slot | _Ticket:
         """Caller holds _cv. Sync and async admission share every bound."""
         duration = self._service_s if service_s is None else max(0.001, service_s)
         rank = URGENCIES[urgency]
         now = time.monotonic()
-        if self._can_enter(rank, short, now):
+        immediate = self._can_enter(rank, short, now)
+        estimate = 0.0 if immediate else self._estimate(now, rank, short)
+        if receipt is not None:
+            receipt.arrive(self, started, now, urgency, max_wait_s, estimate)
+        if immediate:
             return self._slot(started, duration, short, service_s)
-        estimate = self._estimate(now, rank, short)
         detail = {"unit": self.name, "estimated_wait_s": round(estimate, 3),
                   "estimated_service_s": round(duration, 3), "max_wait_s": max_wait_s,
                   "urgency": urgency, "approximate": True}
@@ -380,6 +419,8 @@ class UnitQueue:
                      and evidence is not None and evidence.get("classifier") is True
                      and evidence.get("limit") == 1 and evidence.get("single_question") is True)):
                 estimate = self._observed_wait(now, estimate, max_wait_s, evidence, background=background)
+                if receipt is not None:
+                    receipt.fields["effective_s"] = round(estimate, 3)
         if estimate > max_wait_s or max_wait_s == 0:
             raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
                             {**detail, "error": "wait_budget_exceeded"})
@@ -441,14 +482,28 @@ class UnitQueue:
     async def acquire_async(self, service_s: float | None = None,
                             max_wait_s: float = DEFAULT_MAX_WAIT_S,
                             urgency: str = "normal", *, short: bool = False,
-                            evidence: dict | None = None) -> Slot:
+                            evidence: dict | None = None, receipt: QueueReceipt | None = None) -> Slot:
+        try:
+            return await self._acquire_async(service_s, max_wait_s, urgency, short, evidence, receipt)
+        except QueueFull as exc:
+            if receipt is not None:
+                receipt.finish(exc.detail["error"])
+            raise
+        except asyncio.CancelledError:
+            if receipt is not None:
+                receipt.finish("withdrawn")
+            raise
+
+    async def _acquire_async(self, service_s, max_wait_s, urgency, short, evidence, receipt) -> Slot:
         # Submit directly to the bounded queue. Waiting in asyncio.to_thread
         # first gave executor saturation an invisible, unbounded second queue.
         started = time.monotonic()
         loop = asyncio.get_running_loop()
         with self._cv:
-            ticket = self._enter(started, service_s, max_wait_s, urgency, short, evidence)
+            ticket = self._enter(started, service_s, max_wait_s, urgency, short, evidence, receipt)
             if isinstance(ticket, Slot):
+                if receipt is not None:
+                    receipt.finish("immediate", ticket)
                 return ticket
             ready = asyncio.Event()
             ticket.wake = lambda: loop.call_soon_threadsafe(ready.set)
@@ -457,6 +512,8 @@ class UnitQueue:
                 with self._cv:
                     result = self._advance(ticket)
                     if isinstance(result, Slot):
+                        if receipt is not None:
+                            receipt.finish("queued", result)
                         return result
                     ready.clear()
                 # A promotion or deadline also applies if no slot is released.
@@ -485,7 +542,10 @@ class UnitQueue:
 
     def _give_back(self, slot: Slot) -> None:
         self._active.remove(slot)
-        elapsed = max(0.001, time.monotonic() - slot.started)
+        released = time.monotonic()
+        if slot.receipt is not None:
+            slot.receipt.fields["release_us"] = slot.receipt.offset(released)
+        elapsed = max(0.001, released - slot.started)
         self._service_s = elapsed if not self._samples else 0.8 * self._service_s + 0.2 * elapsed
         self._samples += 1
         self._wake_next()

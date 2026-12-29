@@ -20,7 +20,10 @@ def run(*argv):
 
 
 def _allocate_image(root, image, mount, marker, expected, size, account,
-                    *, features='', mount_options='loop,nodev,nosuid', description='Harmony bounded workload workspace'):
+                    *, retained=False):
+    features = 'project,quota' if retained else ''
+    mount_options = 'loop,nodev,nosuid' + (',prjquota' if retained else '')
+    description = 'Harmony retained task environments' if retained else 'Harmony bounded workload workspace'
     if image.exists():
         if image.is_symlink() or not marker.exists() or json.loads(marker.read_text()) != expected:
             raise ValueError('existing workspace does not match owned provisioning metadata')
@@ -64,11 +67,29 @@ def _allocate_image(root, image, mount, marker, expected, size, account,
         raise ValueError('mounted filesystem is not the owned workspace image')
     if features and not set(features.split(',')) <= set(run('tune2fs', '-l', str(image)).split('Filesystem features:')[-1].splitlines()[0].strip().split()):
         raise ValueError('filesystem lacks requested project quota features')
-    os.chown(mount, account.pw_uid, account.pw_gid)
-    mount.chmod(0o700)
+    # TaskEnvironmentStore checks this shared root on every start, including after reprovisioning.
+    os.chown(mount, 0 if retained else account.pw_uid, account.pw_gid)
+    mount.chmod(0o1770 if retained else 0o700)
     stats = os.statvfs(mount)
     return dict(path=str(mount), bytes=size, mount_unit=unit,
                 filesystem_bytes=stats.f_blocks*stats.f_frsize)
+
+
+def _provision_root(*parts):
+    # A restrictive sudo umask can leave a 0700 parent above the worker's mount.
+    # Only traversal is needed. The images, markers and mounts stay private.
+    root = Path('/var/lib/livestack-workloads')
+    for part in ('', *parts):
+        root = root/part
+        root.mkdir(exist_ok=True, mode=0o755)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or root.resolve() != root or
+                info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError('workspace provisioning root must be private and root-owned')
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o711 != 0o711:
+            root.chmod(mode | 0o711)
+    return root
 
 
 def provision(worker, owner, size_gib, environment_size_gib=None, environment_host_id=None):
@@ -79,10 +100,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
     if not isinstance(size_gib, int) or not 1 <= size_gib <= 512:
         raise ValueError('workspace size must be 1..512 GiB')
     account = pwd.getpwnam(owner)
-    root = Path('/var/lib/livestack-workloads')/worker
-    root.mkdir(parents=True, exist_ok=True, mode=0o755)
-    if root.resolve() != root or root.stat().st_uid != 0:
-        raise ValueError('workspace provisioning root must be private and root-owned')
+    root = _provision_root(worker)
     image, mount, marker = root/'workspace.ext4', root/'workspace', root/'workspace.json'
     size = size_gib*1024**3
     expected = dict(version=1, worker=worker, owner=owner, uid=account.pw_uid, bytes=size)
@@ -96,10 +114,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
         if not isinstance(environment_host_id, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',
                                                                         environment_host_id):
             raise ValueError('--environment-host-id is required and must identify the shared physical host')
-        env_root = Path('/var/lib/livestack-workloads')/'environment-hosts'/environment_host_id
-        env_root.mkdir(parents=True, exist_ok=True, mode=0o755)
-        if env_root.resolve() != env_root or env_root.stat().st_uid != 0:
-            raise ValueError('environment provisioning root must be real and root-owned')
+        env_root = _provision_root('environment-hosts', environment_host_id)
         execution_view = env_root/'task-environment-view'
         try:
             view_info = execution_view.lstat()
@@ -118,8 +133,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
         env_expected = dict(version=1, host_id=environment_host_id, owner=owner, uid=account.pw_uid,
                             bytes=env_size, features=['project', 'quota'])
         env_result = _allocate_image(env_root, env_image, env_mount, env_marker,
-            expected=env_expected, size=env_size, account=account, features='project,quota',
-            mount_options='loop,nodev,nosuid,prjquota', description='Harmony retained task environments')
+            expected=env_expected, size=env_size, account=account, retained=True)
         result.update(environment_root=env_result['path'], environment_bytes=env_result['bytes'],
                       environment_mount_unit=env_result['mount_unit'],
                       environment_filesystem_bytes=env_result['filesystem_bytes'])
