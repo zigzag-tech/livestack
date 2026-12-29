@@ -36,3 +36,7 @@ These are simulated arrivals on recorded occupancy. Ten distinct releases across
 ## Separate background investigation
 
 Background work needs two slots to stay available. Among 63 scoped ten-second refusals, 61 had one sufficiently close worker match. Fourteen of these had two openings in time with a 50 ms check. One actual rank refusal saw room after 6.631 s. Its later retry did not. The one-slot classifier rule cannot help that request. On the development grid, using the joint service distribution of two or more supported slots with a 75% admission threshold would have admitted 56 additional background waits. Eighteen lacked a usable opening before expiry. No such change is enabled.
+
+## Verification on the proposed revision
+
+The isolated combined run on December 29 passed 756 tests and 13 subtests in 242.64 seconds. It covered the real HTTP and receipt checks, queue history, cancellations, backlog, demand records, router, placement and deadlines. The runner reported 77 warnings. During earlier runs a placement fixture left a planner running, and a socket test sometimes read before its simulated failed send. The combined run includes both test repairs. It used a private network namespace with loopback and no model requests to the fleet.
