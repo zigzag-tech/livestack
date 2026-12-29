@@ -180,6 +180,10 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
              "model": config["model"], "license": "apache-2.0", "quantization": config.get("quantization", "nf4")}
     if config.get("revision") is not None:
         attrs["revision"] = config["revision"]
+    if not isinstance(config.get("trial", False), bool):
+        raise ValueError("trial must be a boolean")
+    if config.get("trial"):
+        attrs["trial"] = True
     upscale = config["model"] in UPSCALE_MODELS
     max_dimension = config.get("max_dimension", 1024)
     if not upscale:

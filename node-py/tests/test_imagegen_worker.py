@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from livestack_node.imagegen import worker
+from livestack_node.planner import _specialist_only
 
 
 BASE_REVISION = "a" * 40
@@ -239,11 +240,33 @@ def test_worker_rejects_resolution_above_qualified_limit(tmp_path, monkeypatch):
     assert "768" in response.json()["detail"]
 
 
+def test_image_worker_advertises_and_enforces_trial(tmp_path, monkeypatch):
+    captured = _capture_attach(monkeypatch)
+    config = _legacy_config(tmp_path)
+    config["trial"] = True
+    worker.create_app(config)
+    attributes = captured["units"]["z"].attributes
+    need = {"class": "imagegen", "model": config["model"]}
+    assert worker.satisfies(attributes, {**need, "trial": True})
+    assert _specialist_only(captured["units"]["z"], {"class": "imagegen"})
+    assert not _specialist_only(captured["units"]["z"], {**need, "trial": True})
+    assert captured["inventory"]["trial"] is True
+
+
+def test_image_worker_rejects_ambiguous_trial_flag(tmp_path, monkeypatch):
+    _capture_attach(monkeypatch)
+    config = _legacy_config(tmp_path)
+    config["trial"] = "false"
+    with pytest.raises(ValueError, match="trial"):
+        worker.create_app(config)
+
+
 def test_legacy_worker_without_revision_keeps_legacy_attributes(tmp_path, monkeypatch):
     captured = _capture_attach(monkeypatch)
     config = _legacy_config(tmp_path)
     worker.create_app(config)
     unit = captured["units"]["z"]
+    assert "trial" not in unit.attributes
     assert "revision" not in unit.attributes
     assert "depth_guide" not in unit.attributes
     assert "controlnet_model" not in unit.attributes
