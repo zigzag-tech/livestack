@@ -484,13 +484,27 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
 
     async def connect_and_pause(url, query):
         up = await original(url, query)
-        send = up.send
+        send, recv = up.send, up.recv
         closed = False
+        attempted = asyncio.Event()
+
+        async def read_after_closed_write():
+            # The provider can finish before the server dequeues the audio.
+            # Preserve that real response in the socket until the write under
+            # test actually fails. The other tests cover a read winning first.
+            await asyncio.wait_for(attempted.wait(), 2)
+            return await recv()
 
         async def send_then_wait(message):
             nonlocal closed
             if closed:
-                seen.append("write_after_close")
+                try:
+                    await send(message)
+                except ConnectionClosed:
+                    seen.append("write_after_close")
+                    attempted.set()
+                    raise
+                raise AssertionError("closed socket accepted a write")
             await send(message)
             if mode == "busy" or isinstance(message, bytes):
                 # The actual provider sent a start plus refusal, or final plus
@@ -499,6 +513,7 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
                 closed = True
 
         up.send = send_then_wait
+        up.recv = read_after_closed_write
         return up
 
     monkeypatch.setattr(router, "_upstream_ws_connect", connect_and_pause)
