@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import inspect
 import io
 import json
 import threading
@@ -12,11 +13,53 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from livestack_node.imagegen import worker
+from livestack_node.imagegen.klein import KleinRuntime
+from livestack_node.imagegen.sensenova import SenseNovaRuntime
 from livestack_node.planner import _specialist_only
 
 
 BASE_REVISION = "a" * 40
 CONTROLNET_REVISION = "b" * 40
+
+
+@pytest.mark.parametrize("runtime", [
+    worker.ImageRuntime, worker.SDXLImageRuntime, worker.Flux2ImageRuntime,
+    worker.RealEsrganRuntime, KleinRuntime, SenseNovaRuntime,
+])
+def test_runtime_accepts_worker_cancellation_event(runtime):
+    # Every request goes through serve(), including the standalone runtime factories.
+    inspect.signature(runtime.generate).bind(None, {}, cancel=threading.Event())
+
+
+def test_sensenova_caller_left_during_admission():
+    cancel = threading.Event()
+    cancel.set()
+    runtime = SenseNovaRuntime.__new__(SenseNovaRuntime)
+    with pytest.raises(worker.GenerationCancelled):
+        runtime.generate({}, cancel=cancel)
+
+
+def test_klein_honors_disconnect_at_step_boundary():
+    from unittest.mock import MagicMock
+
+    cancel = threading.Event()
+    runtime = KleinRuntime.__new__(KleinRuntime)
+    runtime.torch = MagicMock()
+    runtime.torch.device.return_value = "cuda:0"
+
+    class Pipeline:
+        transformer = MagicMock()
+
+        def encode_prompt(self, prompt, device):
+            return MagicMock(), None
+
+        def __call__(self, callback_on_step_end=None, **kwargs):
+            cancel.set()
+            callback_on_step_end(self, 1, 0, {})
+
+    runtime.pipe = Pipeline()
+    with pytest.raises(worker.GenerationCancelled):
+        runtime.generate({"prompt": "orange", "width": 512, "height": 512, "seed": 7}, cancel=cancel)
 
 
 def _legacy_config(tmp_path):
