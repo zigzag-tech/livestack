@@ -18,3 +18,7 @@ Demand timing includes work outside the queue. The reconstruction would have ref
 ### Isolated verification
 
 The queue, service history, demand, deadline, routing, caller lifetime, drains, ownership, readiness and guarded restart checks passed on the change branch (334 tests). Repeating the available checks on the previous worker pin with only the two serving changes applied passed 265 tests. Each run emitted five warnings. No live requests were generated for these checks.
+
+### Post-release check on December 29
+
+The queue module on the two active dedicated GPU workers matched the merged source byte for byte. The workers reported serving revisions `c0fb5020` and `2ba6c3c0`. In the bounded timing sample, one background generation at 07:00 UTC entered the queue on 43 comparable completions. The original estimate was 54.018 seconds and the revised estimate was 7.405 seconds. The worker refused it after 10.010 seconds at the caller deadline. At 07:15 and 07:17 two classifications with estimates of 11.404 and 13.941 seconds correctly kept the ten-second refusal. The queue made no extra attempt. The timing record proves use and expiry of the guarded calculation. None of these refusals established a display or a useful chip.

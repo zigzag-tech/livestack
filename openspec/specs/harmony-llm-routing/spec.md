@@ -529,3 +529,49 @@ An LLM serving node MAY publish a 90th-percentile elapsed service estimate for b
 - **WHEN** an observation is missing, expired, mismatched, malformed, too small a sample, or derived from an interrupted, cold, remote or unbounded request
 - **THEN** it cannot qualify for this service adjustment
 - **AND** different requests, cold targets, classifiers and ordinary work retain their prices, eligibility, budgets and attempt limits
+
+### Requirement: Short background waits may use observed remaining service
+
+For validated bounded text arriving at an occupied unit the local queue MAY revise an excessive wait estimate using earlier completed service at that same unit. A revision SHALL be limited to a background request with a positive remaining budget of at most ten seconds, a multi-slot engine without a reserved subpool, no pending tickets and explicit active estimates. It SHALL retain the final interactive slot and at least one eighth of the caller's remaining allowance as forecast margin. The ticket SHALL use the original deadline, capacity and urgency order. Any comparison SHALL be observable with the original and revised waits in the request's demand record.
+
+#### Scenario: Output allowance exceeds measured service
+
+- **WHEN** two long requests are running on three slots and the predicted time to two free slots exceeds a short background request's ten-second allowance
+- **AND** sufficient earlier service evidence supports two vacancies within 8.75 seconds
+- **THEN** the request can wait once, consumes no slot until eligible, and starts only when two real slots are free
+
+#### Scenario: Evidence belongs to other jobs
+
+- **WHEN** a previous response was incomplete, forwarded, failed, from another unit, over an hour old or shorter than the elapsed time on the occupied slot
+- **THEN** it supplies no support for reducing that slot's remaining wait
+- **AND** a cohort holds at most 96 completions, with at least twenty applicable observations required for a reduction
+
+#### Scenario: A forecast does not authorize execution
+
+- **WHEN** another arrival keeps a waiting background request from starting until its deadline
+- **THEN** the queue records the expiry, releases its pending place and starts no inference
+- **AND** cancellation before the deadline also returns the place without a dispatch
+
+#### Scenario: Unchanged refusal
+
+- **WHEN** the caller has no wait budget, another ticket is queued, the work lacks bounded text proof or the revised estimate leaves insufficient margin
+- **THEN** the existing refusal stands and no further attempt is made
+
+### Requirement: LLM placement respects observed device reservations
+
+The capability of a locally brokered LLM node SHALL report a placement hold when all candidate devices are held in draining, exclusive or expired draining states. The observation SHALL use only a bounded read of the configured local lease endpoint. It SHALL preserve readiness evidence, residency and in-flight counters, disclose no lease identity, and distinguish an unverifiable read from a verified free card. Load and reservation authority SHALL remain with the host broker.
+
+#### Scenario: Only a reserved unloaded device matches
+- **WHEN** the host reports an active reservation on the worker's only device
+- **THEN** the fleet ranker excludes it even when it would otherwise be eligible to load
+- **AND** after a verified release the worker becomes eligible under normal rules
+
+#### Scenario: Reserved resident and unrelated devices
+- **WHEN** the worker's device starts draining while its model is resident
+- **THEN** the capability reports the hold while preserving load and residency evidence
+- **AND** a reservation on a different device alone does not block this worker
+
+#### Scenario: The local lease read fails
+- **WHEN** the local lease endpoint is unavailable, slow or produces an unverifiable active set
+- **THEN** discovery exposes an explicit unverified hold within its deadline
+- **AND** simultaneous probes do not multiply outstanding lease reads or recurse through fleet discovery
