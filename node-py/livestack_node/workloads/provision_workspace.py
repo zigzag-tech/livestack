@@ -20,7 +20,10 @@ def run(*argv):
 
 
 def _allocate_image(root, image, mount, marker, expected, size, account,
-                    *, features='', mount_options='loop,nodev,nosuid', description='Harmony bounded workload workspace'):
+                    *, retained=False):
+    features = 'project,quota' if retained else ''
+    mount_options = 'loop,nodev,nosuid' + (',prjquota' if retained else '')
+    description = 'Harmony retained task environments' if retained else 'Harmony bounded workload workspace'
     if image.exists():
         if image.is_symlink() or not marker.exists() or json.loads(marker.read_text()) != expected:
             raise ValueError('existing workspace does not match owned provisioning metadata')
@@ -64,8 +67,9 @@ def _allocate_image(root, image, mount, marker, expected, size, account,
         raise ValueError('mounted filesystem is not the owned workspace image')
     if features and not set(features.split(',')) <= set(run('tune2fs', '-l', str(image)).split('Filesystem features:')[-1].splitlines()[0].strip().split()):
         raise ValueError('filesystem lacks requested project quota features')
-    os.chown(mount, account.pw_uid, account.pw_gid)
-    mount.chmod(0o700)
+    # TaskEnvironmentStore checks this shared root on every start, including after reprovisioning.
+    os.chown(mount, 0 if retained else account.pw_uid, account.pw_gid)
+    mount.chmod(0o1770 if retained else 0o700)
     stats = os.statvfs(mount)
     return dict(path=str(mount), bytes=size, mount_unit=unit,
                 filesystem_bytes=stats.f_blocks*stats.f_frsize)
@@ -118,8 +122,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
         env_expected = dict(version=1, host_id=environment_host_id, owner=owner, uid=account.pw_uid,
                             bytes=env_size, features=['project', 'quota'])
         env_result = _allocate_image(env_root, env_image, env_mount, env_marker,
-            expected=env_expected, size=env_size, account=account, features='project,quota',
-            mount_options='loop,nodev,nosuid,prjquota', description='Harmony retained task environments')
+            expected=env_expected, size=env_size, account=account, retained=True)
         result.update(environment_root=env_result['path'], environment_bytes=env_result['bytes'],
                       environment_mount_unit=env_result['mount_unit'],
                       environment_filesystem_bytes=env_result['filesystem_bytes'])
