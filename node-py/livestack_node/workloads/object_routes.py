@@ -30,6 +30,19 @@ def attempt_owner(store, principal, headers, digest=None):
         return job['owner']
 
 
+def _acknowledge_verified_upload(handler, digest, result):
+    # Authority bytes are durable. A slow regional mirror must never delay
+    # the response or cause a client to repeat an accepted transfer.
+    handler.respond(200, result)
+    mirror = handler.server.artifact_mirror
+    if mirror:
+        blobs = handler.server.blobs
+        try:
+            mirror.put(digest, blobs.root/digest, blobs.max_object_bytes)
+        except (WorkloadError, OSError) as error:
+            logging.warning('artifact mirror unavailable for %s: %s', digest, error)
+
+
 def route_object(handler, principal, method, parts):
     if route_reference(handler, principal, method, parts):
         return True
@@ -67,17 +80,7 @@ def route_object(handler, principal, method, parts):
             result = blobs.put(owner, digest, size, handler.rfile)
         finally:
             handler.connection.settimeout(previous_timeout)
-        # The verified authority CAS is canonical. A regional mirror is only a
-        # best-effort cache, so it must not extend the caller's upload or keep a
-        # worker attempt alive after the canonical bytes are durable.
-        handler.respond(200, result)
-        if handler.server.artifact_mirror:
-            try:
-                handler.server.artifact_mirror.put(digest, blobs.root/digest, blobs.max_object_bytes)
-            except WorkloadError as error:
-                # The verified CAS write is authoritative. A cache outage must
-                # not make a caller repeat an already accepted object upload.
-                logging.warning('artifact mirror unavailable for %s: %s', digest, error)
+        _acknowledge_verified_upload(handler, digest, result)
     else:
         raise WorkloadError('unsupported object operation', 405)
     return True
@@ -128,5 +131,8 @@ def route_resumable_upload(handler, principal, method, digest):
     finally:
         handler.connection.settimeout(previous)
     handler._body_consumed = True
-    handler.respond(200, result)
+    if result['complete']:
+        _acknowledge_verified_upload(handler, digest, result)
+    else:
+        handler.respond(200, result)
     return True
