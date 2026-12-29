@@ -85,3 +85,16 @@ host's CPU. Worker config is read at start; a changed `cpu_admission` takes effe
 
 Verify on a host: start the worker, read `cpu_signal` in the authority roster
 (`GET /v1/workloads/workers`, per worker) -- `state: active` and a `detail` showing the rise.
+
+## Hosts that also run CPU-capped work: use `runqueue`
+
+`psi_some` counts tasks held at a cgroup CPU quota (`CPUQuota=`) as waiting for a core, so a few capped
+services keep it high on a host with idle cores. zz-whitby, 2026-12-29: eight browser services capped at 1-2
+cores each held `some avg10` at 88-90 while the host was 61% idle with 0.17 runnable tasks per core, and
+every worker there offered 0 CPU while release builds queued. `runqueue` does not count throttled tasks. The
+same day zz-leaky, truly saturated, read 5.6 runnable tasks per core at 9% idle, so `runqueue` still refuses
+where it should. To tell the two apart, compare `/proc/pressure/cpu` with idle time (`vmstat 5`) and look for
+`throttled_usec` in the services' `cpu.stat`.
+
+In force on zz-whitby: `{"policy": "runqueue", "stall_runnable_per_core": 2.0, "window_seconds": 5,
+"reserve_cpu": 4, "selftest_seconds": 5}` for the E2E workers; the release worker uses 3.0 and reserves 0.

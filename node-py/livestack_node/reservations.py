@@ -121,6 +121,11 @@ class ReservationLedger:
             if _vram(res) > 0:
                 self.releasing[(kind, device)] = {"bytes": {"vram_bytes": _vram(res)}, "at": now}
 
+    def unrelease(self, kind: str, device: str) -> None:
+        """The eviction did not happen (the node refused it): nothing is being released."""
+        with self._lock:
+            self.releasing.pop((kind, device), None)
+
     # -- reconciliation ---------------------------------------------------------
     def reconcile(self, device: str, capacity: Optional[Mapping[str, float]],
                   measured_free: Optional[Mapping[str, float]], explained: float,

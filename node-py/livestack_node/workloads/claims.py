@@ -188,6 +188,42 @@ class Claims:
         self._record('enable', worker=worker, owner=owner, reason=reason, generation=generation)
         return new
 
+    def forget(self, worker, *, owner, reason='', configured=()):
+        """Forget a retired worker's registration (admin). Refused while the authority still holds a
+        principal for it, while it reports within the freshness window, or while it has a running or
+        cleanup attempt. With no attempt history the row is deleted now; otherwise it is hidden from
+        the roster and the retention pass deletes it once its attempts are pruned (store._prune)."""
+        name(worker, 'worker'); name(owner, 'owner')
+        if not isinstance(reason, str) or len(reason) > MAX_REASON:
+            raise WorkloadError('invalid reason')
+        if worker in configured:
+            raise WorkloadError('worker_configured: remove its principal from authority.json first', 409)
+        now = self.store.clock()
+        fresh = self.store.limits.fresh_seconds
+        with self.store.transaction() as db:
+            row = db.execute('SELECT seen FROM workers WHERE id=?', (worker,)).fetchone()
+            if row is None:
+                raise WorkloadError('unknown_worker', 404)
+            if now - row['seen'] <= fresh:
+                raise WorkloadError(f"worker_connected: last report {int(now - row['seen'])}s ago, "
+                                    f"within the {int(fresh)}s freshness window", 409)
+            active = db.execute("SELECT count(*) FROM attempts WHERE worker=? AND state IN ('running','cleanup')",
+                                (worker,)).fetchone()[0]
+            if active:
+                raise WorkloadError(f'worker_has_active_attempts: {active}', 409)
+            history = db.execute('SELECT count(*) FROM attempts WHERE worker=?', (worker,)).fetchone()[0]
+            if history:
+                db.execute('INSERT INTO forgotten_workers(worker,seen,owner,reason,at) VALUES(?,?,?,?,?) '
+                           'ON CONFLICT(worker) DO UPDATE SET seen=excluded.seen,owner=excluded.owner,'
+                           'reason=excluded.reason,at=excluded.at', (worker, row['seen'], owner, reason, now))
+            else:
+                db.execute('DELETE FROM forgotten_workers WHERE worker=?', (worker,))
+                db.execute('DELETE FROM worker_claims WHERE worker=?', (worker,))
+                db.execute('DELETE FROM workers WHERE id=?', (worker,))
+        self._record('forget', worker=worker, owner=owner, reason=reason, deleted=not history,
+                     pending_attempts=history)
+        return dict(worker=worker, forgotten=True, deleted=not history, pending_attempts=history)
+
     def expire(self):
         """The 30 s tick: re-enable workers whose drain ran out. Returns the workers re-enabled."""
         now = self.store.clock()

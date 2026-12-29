@@ -36,7 +36,8 @@ Call these first, and paste what they return into your notes:
    `{kind, host, attributes: {class, ...}, footprint: {vram_gb, ram_gb}, priority?, exclusive_device?, caller_need?}`.
    Fix every `error`. Read every `warning`, and either act on it or say why not.
    It reports:
-   - current device fit (`fits_now`), candidate evictions (`fits_after_eviction`),
+   - current device fit (`fits_now`), a device lease (`blocked_by_lease`),
+     candidate evictions (`fits_after_eviction`),
      measured pressure (`insufficient_room`), pins (`blocked_by_pins`), an impossible
      footprint (`never_fits`), or missing evidence (`unknown`);
    - kind collisions and new or misspelt attribute names;
@@ -48,7 +49,13 @@ estimate. An exclusive claim needs every resident to leave. Wait for active work
 when the report shows pressure. The host checks leases, host memory, recent use
 and other live constraints at admission. A fit estimate reserves no capacity.
 
-The plan reports measured free GiB before the reserve. Each measured row
+A GPU can have free memory during a lease. A blocked row stays unavailable
+through draining, exclusivity and expiry cleanup. Wait for a clean release.
+If the row reports unverified lease evidence, check the operator's named
+host broker link. Plan again after it responds. The vocabulary reports
+physical measurements and does not authorize loading.
+
+A measured, unblocked plan reports free GiB before the reserve. Each such row
 also gives `assumed_reserve_bytes`. A proposed GPU load uses the host default
 of 2,000,000,000 bytes, capped at the proposed bytes on an empty device.
 With residents the estimate conservatively allows the full reserve. A host

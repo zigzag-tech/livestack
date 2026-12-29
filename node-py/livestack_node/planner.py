@@ -31,7 +31,8 @@ Two anti-pathology guards are built in:
 
 Default preemption is **idle-only**: a unit that holds an active (heartbeating)
 lease is never preempted — you wait for it or place elsewhere. Trading time for
-space (时间换空间) is expressed as :class:`Defer`. Set ``allow_busy_preemption`` to
+space (时间换空间) is expressed as :class:`Defer`. A unit whose work never pauses is
+asked to finish and step aside (:class:`Yield`), never interrupted. Set ``allow_busy_preemption`` to
 let a strictly-higher-priority request interrupt busy lower-priority work.
 """
 from __future__ import annotations
@@ -266,6 +267,9 @@ class Placement:
     # node reports without them, protected by `min_residency_s` alone.
     served: bool = True
     last_busy_at: float = 0.0
+    # Its node can hand its callers over: it honours a unit drain, and another host
+    # holds the same unit warm. Only such a unit is asked to `Yield`.
+    can_yield: bool = False
     # A unit SPLIT across devices is one placement row per device, each naming
     # the whole span (primary first) and charged only its own `share`. Empty
     # span = a whole unit on one device, charged its footprint, as always.
@@ -455,7 +459,19 @@ class Defer:
     reason: str = ""
 
 
-Action = Union[Load, Evict, Grant, Defer]
+@dataclass(frozen=True)
+class Yield:
+    """Ask a busy unit to finish what it has admitted and take nothing new, because
+    ``request_id`` (deferred by the same plan) has waited its turn for the room.
+    The broker holds a unit drain for that request; the eviction itself comes from a
+    later plan, once the unit is idle."""
+    request_id: str
+    kind: str
+    device_id: str
+    reason: str = ""
+
+
+Action = Union[Load, Evict, Grant, Defer, Yield]
 
 
 @dataclass(frozen=True)
@@ -477,6 +493,8 @@ class Plan:
                              + (f" ({a.reason})" if a.reason else ""))
             elif isinstance(a, Defer):
                 parts.append(f"defer {a.request_id} ({a.reason})")
+            elif isinstance(a, Yield):
+                parts.append(f"yield {a.kind}@{a.device_id} ({a.reason})")
         return "; ".join(parts)
 
 
@@ -515,6 +533,8 @@ class _World:
         self.req_budget: Optional[float] = None
         # When the request being placed began waiting (`_protected`).
         self.req_since: Optional[float] = None
+        # Planning what a request could have if units that can yield did (`_yields_for`).
+        self.yielding = False
         self.devices = {d.id: d for d in w.devices}
         # device_id -> {kind: Placement}
         self.resident: Dict[str, Dict[str, Placement]] = {d.id: {} for d in w.devices}
@@ -1164,13 +1184,51 @@ def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerP
             continue                            # equal importance and still wanted
         if _protected(world, p, u, pol, requester_kind):          # anti-thrash
             continue
-        if p.busy and not pol.allow_busy_preemption:
+        if p.busy and not (pol.allow_busy_preemption or (world.yielding and p.can_yield)):
             continue
         cands.append(p)
     cands.sort(key=lambda p: (p.busy, -units[p.kind].priority,
                               -_magnitude(units[p.kind].footprint),
                               units[p.kind].reload_cost))
     return cands
+
+
+def _yields_for(world: _World, req: Request, kinds: List[str], pol: PlannerPolicy) -> List[Yield]:
+    """The busy units that must step aside for a waiting ``req`` nothing else can place.
+
+    Idle-only preemption needs an idle instant, and a unit served by a steady stream
+    has none: each eviction attempt raced the next call and was refused
+    (xc-tower-ubuntu 2026-12-24, a FLUX request waited 25 min for three attempts).
+    The answer is to stop the stream, not to interrupt it. A unit is asked when
+
+    * its callers have somewhere to go (`Placement.can_yield`);
+    * the request outranks it by DECLARED priority. Waiting raises a request's claim on
+      idle room; it never entitles it to stop more important work (dictation);
+    * its protection against this request has run out (`_protection`: its floor, and at
+      most one batch window or its own reload time of the request's waiting);
+    * the request can still use the room: its own load fits the wait it has left.
+    """
+    if not req.wait_budget_s:
+        return []
+    world.yielding = True
+    try:
+        for kind in kinds:
+            u = world.w.units[kind]
+            if float((world.w.load_s or {}).get(kind, 0.0)) > req.wait_budget_s:
+                continue
+            declared = req.priority if req.priority is not None else u.priority
+            r = Request(**{**req.__dict__, "kind": kind})
+            opt = (_best_placement(world, r, u, pol, declared)
+                   or _best_span_placement(world, r, u, pol, declared))
+            if opt is None:
+                continue
+            # An idle victim is held too, or it is busy again when the last one finishes.
+            victims = {v.kind: v for v in opt.victims if v.can_yield}
+            return [Yield(req.id, v.kind, v.device_id, f"{kind}, which is waiting for its room")
+                    for v in victims.values()]
+    finally:
+        world.yielding = False
+    return []
 
 
 def _victims_to_free(world: _World, device_id: str, need: Res, requester_prio: int,
@@ -1944,6 +2002,11 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                            None))
             if blocker is not None:
                 reason = f"{blocker}; the room exists behind it"
+            yields = _yields_for(W, req, cands, pol)
+            if yields:
+                reason = (f"{', '.join(y.kind for y in yields)} asked to finish and step aside; "
+                          "the room exists behind it")
+                W.actions.extend(yields)
             W.defer(req, reason)
             continue
         req = Request(**{**req.__dict__, "kind": unit.kind})

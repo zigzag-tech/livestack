@@ -62,6 +62,7 @@ from fleet_embed import (AmbiguousEmbedder, attrs_meet, embed_nodes as _embed_no
                          pick_all as _pick_embed_all, EmbedView as _EmbedView)
 from service_history import ServiceHistory   # noqa: E402
 from bounded_text import bounded_text as _bounded_text   # noqa: E402
+from unit_queue import QueueReceipt as _QueueReceipt   # noqa: E402
 from unit_queue import validate_short_slots as _short_slots   # noqa: E402
 from unit_queue import Queues as _Queues, QueueFull as _QueueFull, wait_budget as _wait_budget   # noqa: E402
 from unit_queue import URGENCY_FIELD as _URGENCY_FIELD, urgency_of as _urgency_of   # noqa: E402
@@ -69,8 +70,9 @@ from unit_queue import queue_for_urgency as _queue_offer, view_for_urgency as _a
 from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as _SUPPORTED_CONTRACT,  # noqa: E402
                          RouteFailed as _RouteFailed, choose as _fleet_choose,
                          CallerGone as _CallerGone, while_connected as _while_connected,
+                         post_embedding as _post_embedding,
                          discard_response as _discard_response, discard_routed as _discard_routed,
-                         fleet_view as _fleet_view, mark_cold as _mark_cold,
+                         fleet_view as _fleet_view, mark_cold as _mark_cold, warm_elsewhere as _warm_elsewhere_in,
                          new_request_id as _new_request_id, parse_routed as _parse_routed,
                          route_row as _route_row,
                          send_routed as _send_routed, served_by as _served_by, view_age_s as _view_age_s,
@@ -79,7 +81,9 @@ from fleet_route import (ROUTED_HEADER as _ROUTED_HEADER, SUPPORTED_CONTRACT as 
                          DEFAULT_EXPECTED_TOKENS as _DEFAULT_EXPECTED_TOKENS,
                          OUTAGE_REMEMBER_S as _OUTAGE_REMEMBER_S)
 from livestack_node.fleet_rank import (SLOW_DECODE_TOK_S as _SLOW_DECODE_TOK_S,  # noqa: E402
+                                       below_floor as _below_floor, current_decode as _current_decode,
                                        slow_answer_s as _slow_answer_s)
+from livestack_node.requirements import declared_only as _declared_only  # noqa: E402
 
 HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
 MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
@@ -322,6 +326,11 @@ def _prefer_key(name: str, prefer):
     return ((key, _selection_rank(name)), receipt)
 
 
+def _model_revision(name: str) -> str:
+    return (f"measured:{_COMPOSITION[name][:19]}" if _COMPOSITION.get(name)
+            else f"declared:{SPECS[name]['model']}")
+
+
 def _inventory_for(name: str) -> dict:
     """One unit's `prefer` inventory. Speed measured on live requests wins over
     an offline-fitted cost row: it is newer and its sample count is real."""
@@ -331,10 +340,15 @@ def _inventory_for(name: str) -> dict:
     fitted.update(LOADS.summary(name))
     if spec.get("reload_cost") is not None:
         fitted.setdefault("reload_cost", spec["reload_cost"])
-    revision = (f"measured:{_COMPOSITION[name][:19]}" if _COMPOSITION.get(name)
-                else f"declared:{spec['model']}")
+    revision = _model_revision(name)
     inventory = _unit_inventory(_attributes_for(spec), fitted, revision=revision)
     inventory["queue"] = _QUEUES.status(name, _max_concurrent(name))
+    duration = _SERVICE_HISTORY.classifier_observation(name, revision)
+    if duration is not None:
+        inventory.setdefault("llm", {})["classifier_service_s"] = duration
+    generation = _SERVICE_HISTORY.generation_observation(name, revision)
+    if generation is not None:
+        inventory.setdefault("llm", {})["bounded_generation_s"] = generation
     return inventory
 
 
@@ -982,10 +996,32 @@ def _host_held(name: str) -> int:
     return worker_host_memory(p.pid)["resident"] if p is not None and p.poll() is None else 0
 
 
+# Units another host holds warm, by the fleet view, read off the request path: the residence
+# report must not wait for the fleet broker, which itself reads residence reports.
+_WARM_ELSEWHERE: "frozenset[str]" = frozenset()
+WARM_ELSEWHERE_EVERY_S = 10.0
+
+
+def _watch_warm_elsewhere():
+    global _WARM_ELSEWHERE
+    while True:
+        try:
+            _WARM_ELSEWHERE = _warm_elsewhere_in(_fleet_view(FLEET_URL), SELF_BASE)
+        except Exception as e:
+            _WARM_ELSEWHERE = frozenset()       # unknown is not "yes"
+            print(f"[harmony-llm] fleet view unreadable: {type(e).__name__}: {e}", flush=True)
+        time.sleep(WARM_ELSEWHERE_EVERY_S)
+
+
 for _name, _u in _UNITS.items():
     _u.extra_report = (lambda n=_name: {"stopped": _stopped(n),
                                         "host_held_bytes": _host_held(n),
                                         "served_count": _SERVED.get(n, 0),
+                                        # A waiting admission may ask it to step aside
+                                        # (planner `Yield`): its callers have a warm copy.
+                                        "can_yield": n in _WARM_ELSEWHERE,
+                                        # So that another host does not count on this copy.
+                                        "fenced": _fenced(n),
                                         "demand_log": DEMAND.status(),
                                         # Per-unit queue depth (design §4a):
                                         # what is in flight and what is waiting,
@@ -1064,6 +1100,7 @@ app.add_middleware(_CountRequests)
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues(reserves={n: s.get("short_slots", 0) for n, s in SPECS.items()})
 _SERVICE_HISTORY = ServiceHistory()
+_SLOT_RECEIPT = "x-harmony-slot-receipt"
 
 
 from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
@@ -1192,7 +1229,8 @@ def _service_estimate(name, body):
     """
     stats = SPEED.summary(name)
     tokens = (body or {}).get("max_completion_tokens", (body or {}).get("max_tokens"))
-    decode = stats.get("decode_tok_s_burst") or stats.get("decode_tok_s")
+    decode = (stats.get("decode_recent_tok_s") or stats.get("decode_tok_s_burst")
+              or stats.get("decode_tok_s"))
     if (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0
             and isinstance(decode, (int, float)) and decode > 0):
         return tokens / decode + (stats.get("first_token_ms") or 0) / 1000
@@ -1201,6 +1239,20 @@ def _service_estimate(name, body):
 
 async def _discard_slot(slot):
     slot.release()
+
+
+def _fenced(name: str) -> bool:
+    try:
+        return _drains.serving_fence(SELF_BASE + "/livestack", name) is not None
+    except _drains.DrainSnapshotError:
+        return True         # `_check_drain` refuses its callers until the ledger is readable
+
+
+def _stepping_aside(name: str) -> bool:
+    """Fenced by a drain while another host holds it warm: its callers belong there, so
+    this node does not offer it. With no warm copy elsewhere a fenced unit is still
+    offered, and `_check_drain` tells the caller when to ask again."""
+    return name in _WARM_ELSEWHERE and _fenced(name)
 
 
 def _check_drain(ctx, name):
@@ -1230,6 +1282,7 @@ async def _queue_admit(name, body, ctx, request=None):
         raise HTTPException(status_code=400, detail=str(e))
     ctx["unit"] = name
     _check_drain(ctx, name)
+    receipt = ctx["queue_receipt"] = _QueueReceipt(ctx.get("t0_mono"))
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
         if isinstance(body, dict) and "harmony_max_wait_s" in body:
@@ -1243,7 +1296,7 @@ async def _queue_admit(name, body, ctx, request=None):
         ctx["bounded_text"] = short
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
                                             service_s=price["seconds"], urgency=urgency,
-                                            short=short)
+                                            short=short, evidence=price, receipt=receipt)
         slot = await _while_connected(request, acquisition, _discard_slot)
     except _CallerGone as e:
         ctx["unit"] = name
@@ -1319,7 +1372,8 @@ def _view_with_self(view):
     by distance to an 18 s load on the tower over a 4 s one on node-h."""
     if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
         return view
-    resident = {n for n in getattr(manager, "resident", ()) if n in SPECS and _vllm_up(name=n)}
+    resident = {n for n in getattr(manager, "resident", ()) if n in SPECS and _vllm_up(name=n)
+                and not _stepping_aside(n)}
     hosts = {}
     for hid, host in view["hosts"].items():
         nodes = []
@@ -1396,7 +1450,8 @@ async def route_explain(request: Request):
             out["fleet"] = {"decision": "no fleet view", "fleet": FLEET_URL}
         else:
             rec = _fleet_choose(view, requirement, prefer, SELF_BASE,
-                                expected_tokens=_expected_tokens(body), regions=regions)[1]
+                                expected_tokens=_expected_tokens(body), regions=regions,
+                                bounded_generation=short and body["max_tokens"] == 200)[1]
             age = _view_age_s(FLEET_URL)
             rec.update(trigger=trigger, regions_source=regions_source, view_age_s=age,
                        view_stale=bool(age is not None and age > 10.0))
@@ -1551,6 +1606,8 @@ FLEET_URL = (os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
 # How the fleet names THIS node: the announced address (LIVESTACK_NODE_HOST).
 SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip()}"
              f":{NODE_PORT}")
+if FLEET_URL:
+    threading.Thread(target=_watch_warm_elsewhere, name="warm-elsewhere", daemon=True).start()
 # A single-unit node on a single-card box has nothing to arbitrate; going
 # through admission there would only add a round trip. Set this when a node
 # shares its card with other tenants that Harmony may need to shed for it.
@@ -1753,7 +1810,15 @@ def _local_satisfies(name: str, requires: dict) -> bool:
         if val is True or (isinstance(val, str)
                            and val.strip().lower() in ("true", "1", "yes")):
             return False
-    return attrs_meet(attrs, requires)
+    return attrs_meet(attrs, requires) and name not in _too_slow(requires)
+
+
+def _too_slow(requires: dict) -> "dict[str, str]":
+    """{unit: why} for this node's units measured under the caller's speed floor."""
+    if _declared_only(requires) == requires:
+        return {}
+    return _below_floor([{"kind": n, "attributes": _attributes_for(SPECS[n])} for n in SPECS],
+                        {n: _inventory_for(n) for n in SPECS}, requires, time.time())
 
 
 from request_language import (derived_requirements as _derived_requirements,  # noqa: E402
@@ -2024,12 +2089,21 @@ async def classifier(request: Request):
         except AuthError as e:
             raise HTTPException(status_code=e.status, detail=e.detail)
 
+    # Each question is a call inside this placement. Losing the route header
+    # here allowed the inner chat to place the same request a second time.
+    request_id = (request.headers.get("x-request-id") or "").strip() or _new_request_id()
+    route = request.headers.get(_ROUTED_HEADER)
     waited_ms = 0.0
     hosts: "set[str | None]" = set()
 
     async def invoke_chat(body: dict) -> dict:
         nonlocal waited_ms
-        headers = {"content-type": "application/json", "x-harmony-origin": "classifier"}
+        headers = {"content-type": "application/json", "x-harmony-origin": "classifier",
+                   "x-request-id": request_id}
+        if route:
+            headers[_ROUTED_HEADER] = route
+        if receipt:
+            headers[_SLOT_RECEIPT] = receipt
         if owner:
             headers["x-harmony-owner"] = owner
         if authorization:
@@ -2069,12 +2143,36 @@ async def classifier(request: Request):
         hosts.add(response.headers.get(SERVED_BY_HEADER))
         return response.json()
 
+    questions = payload.get("questions") if isinstance(payload, dict) else None
+    single = bool(_parse_routed(route) and isinstance(questions, dict) and len(questions) == 1)
     try:
-        answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
-        told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
-        if hosts and None not in hosts:      # every question's host, or no claim at all
-            told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
-        return JSONResponse(answer, headers=told)
+        with _SERVICE_HISTORY.routed_question(single) as receipt:
+            answer = await simple_jev_classify(payload, invoke_chat, _decision_heads())
+            told = {QUEUE_WAIT_HEADER: str(round(waited_ms))}
+            if hosts and None not in hosts:      # every question's host, or no claim at all
+                told[SERVED_BY_HEADER] = ", ".join(sorted(hosts))
+            return JSONResponse(answer, headers=told)
+    except HTTPException as exc:
+        # Only the original router handles a stale warm offer. A completed
+        # question makes the batch ineligible for a new placement.
+        routed = _parse_routed(route)
+        if exc.status_code == 409 and not hosts and routed:
+            try:
+                conflict = json.loads(exc.detail) if isinstance(exc.detail, str) else None
+            except (ValueError, RecursionError):
+                conflict = None
+            if (isinstance(conflict, dict) and conflict.get("error") == "route_contract"
+                    and conflict.get("router_version") == routed.version
+                    and conflict.get("supported") == _SUPPORTED_CONTRACT):
+                return JSONResponse(status_code=409, content={
+                    "error": "route_contract", "router_version": routed.version,
+                    "supported": _SUPPORTED_CONTRACT})
+            if (isinstance(conflict, dict) and conflict.get("error") == "route_stale"
+                    and routed.expect == "warm" and conflict.get("request_id") == request_id
+                    and conflict.get("reason") in ("unsatisfied", "not_resident", "stepping_aside")):
+                return JSONResponse(status_code=409, content={
+                    "error": "route_stale", "reason": conflict["reason"], "request_id": request_id})
+        raise
     except SimpleJevError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2114,6 +2212,8 @@ def _note_demand(ctx: dict, outcome: str, status: int, tail: "UsageTail | None" 
     DEMAND.record(
         ts=ctx["t0"], unit=unit, composition_hash=_COMPOSITION.get(unit or ""),
         service_price=ctx.get("service_price"), bounded_text=ctx.get("bounded_text"),
+        local_queue=ctx["queue_receipt"].snapshot() if "queue_receipt" in ctx else None,
+        **({"bounded_generation_sample": True} if ctx.get("bounded_generation_sample") else {}),
         adapter=ctx.get("adapter"), route=ctx.get("route") or ctx.get("path"),
         owner_ns=ctx.get("owner_ns"), principal=ctx.get("principal"),
         requirement_hash=ctx.get("requirement_hash"),
@@ -2256,8 +2356,10 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
                 print(f"[harmony-llm] {requirement} -> {node['model']} @ {node['base']} (fleet embed node)",
                       flush=True)
                 try:
-                    resp = await client.post(f"{node['base']}/v1/embeddings", json=out,
-                                             headers={"content-type": "application/json"})
+                    resp = await _post_embedding(request, client, f"{node['base']}/v1/embeddings",
+                                                 json=out, headers={"content-type": "application/json"})
+                except _CallerGone as exc:
+                    raise HTTPException(status_code=499, detail="caller left during embedding") from exc
                 except Exception as e:
                     dead = HTTPException(status_code=502, detail=(
                         f"embed node {node['base']} failed: {type(e).__name__}: {e or '(no message)'}"))
@@ -2338,7 +2440,8 @@ def _local_resident(requirement, prefer, unit, regions) -> list:
         return []
     cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
              if requirement is not None else [unit])
-    return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
+    return [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)
+            and not _stepping_aside(n)]
 
 
 def _local_ready(requirement, prefer, unit, regions, urgency="normal", short=False) -> bool:
@@ -2379,7 +2482,7 @@ def _slow_units() -> dict:
     """Resident units whose measured decode rate has collapsed: {unit: tok/s}."""
     out = {}
     for n in list(getattr(manager, "resident", ()) or ()):
-        rate = SPEED.summary(n).get("decode_tok_s") if n in SPECS else None
+        rate = _current_decode(_inventory_for(n), time.time()) if n in SPECS else None
         if rate and rate < _SLOW_DECODE_TOK_S:
             out[n] = rate
     return out
@@ -2696,7 +2799,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             stale = "unsatisfied"
         elif not up:
             stale = "not_resident"
+        elif all(_stepping_aside(n) for n in up):
+            stale = "stepping_aside"        # the router asks the copy that is staying
         else:
+            up = [n for n in up if not _stepping_aside(n)]
             # A resident offer owns a bounded queue. Saturation is not stale
             # capability and must not trigger a cold replica elsewhere.
             unit = min(up, key=lambda n: _QUEUES.status(n, _max_concurrent(n))["estimated_wait_s"])
@@ -2708,6 +2814,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             ctx["in_flight"] = int(_QUEUES.status(unit, _max_concurrent(unit))["in_flight"])
         except Exception:
             ctx["in_flight"] = None
+        if ctx.get("bounded_text") and ctx["service_price"]["limit"] == 200:
+            ctx["generation_revision"] = _model_revision(unit)
         ctx["shortcut"] = "warm-routed"
         already_here = True
     # A SPEED PREFERENCE IS A FLEET QUESTION (fleet_route.py). Everything below
@@ -2744,6 +2852,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         _say_slow()
     route_require = requirement if named_route is None else _identity_of(named_route)
     route_kind = {"kind": named_route} if named_route is not None else {}
+    if short and parsed_body["max_tokens"] == 200:
+        route_kind["bounded_generation"] = True
     if trigger:
         view = await _off_loop(lambda: _as_seen_by(_view_with_self(_fleet_view(FLEET_URL)), urgency, short))
         if view is None:
@@ -2932,6 +3042,16 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         # A requirement does not yet name a unit. A node drain still
         # covers it, including time spent waiting for a cold placement.
         _check_drain(ctx, unit if requirement is None else "")
+        # The planner knows what units declare, not how fast they are: asked by need alone it
+        # grants the very unit the floor ruled out. Name one that meets it, or refuse here.
+        ask_kind, ask_requires = (unit, None) if requirement is None else ("", _declared_only(requirement))
+        slow = _too_slow(requirement or {})
+        slow = {n: why for n, why in slow.items() if _local_satisfies(n, ask_requires or {})}
+        if slow:
+            ask_kind = next((n for n in _ordered(prefer) if _local_satisfies(n, requirement)), "")
+            if not ask_kind:
+                raise HTTPException(status_code=503, detail=f"too slow: {next(iter(slow.values()))}")
+            ask_requires = None
         asserted = (request.headers.get("x-harmony-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
@@ -2982,8 +3102,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         wait_s = admit_wait if first_attempt else max(0.0, retry_until - time.monotonic())
                         first_attempt = False
                         res = await _admit_while_connected(
-                            queue_reader, unit if requirement is None else "",
-                            requires=requirement, owner_id=asserted or f"harmony-llm:{HOST_ID}",
+                            queue_reader, ask_kind, requires=ask_requires,
+                            owner_id=asserted or f"harmony-llm:{HOST_ID}",
                             owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                             queue_wait_s=wait_s)
                     except OSError:
@@ -3316,7 +3436,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         body = _engine_for(SPECS[unit]).prepare_request(SPECS[unit], path, body)
 
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in {"host", "content-length"}}
+               if k.lower() not in {"host", "content-length", _SLOT_RECEIPT}}
     headers["x-request-id"] = ctx["request_id"]
     timeout = httpx.Timeout(_wait_budget(parsed_body) + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     if fleet_target and named_route is not None and isinstance(parsed_body, dict) \
@@ -3346,7 +3466,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                             and not any(_local_satisfies(n, requirement) for n in SPECS) else 0.0)
         except ValueError:
             retry_budget = 0.0
-        route_from = time.time()
+        route_from = time.monotonic()
+        # Re-reading a remembered view cannot restore time spent at a receiver.
+        wait = (_wait_budget(parsed_body) if path in ("chat/completions", "completions")
+                and isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body else 0.0)
+        wait_until = route_from + wait if wait else None
         # This facade owns the upstream pool for one forwarded call. Stop
         # its retries too if the reader leaves between attempts.
         client = httpx.AsyncClient(timeout=timeout)
@@ -3365,13 +3489,17 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         router_id=HOST_ID, request_id=ctx["request_id"],
                         method=request.method, path=path, body=body, headers=headers,
                         params=dict(request.query_params), timeout=timeout, attempts=attempts,
-                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client)
+                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client,
+                        wait_until=wait_until)
                 except _RouteFailed as e:
-                    if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
+                    if time.monotonic() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
                         raise HTTPException(status_code=e.status,
                                             detail={"error": "route_failed", "attempts": e.attempts})
                     await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
                     polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    if wait_until is not None and time.monotonic() >= wait_until:
+                        raise HTTPException(status_code=e.status,
+                                            detail={"error": "route_failed", "attempts": e.attempts})
                     latest = polled if polled is not None else live
                     tgt, _ = _fleet_choose(latest, route_require, prefer, SELF_BASE,
                                            expected_tokens=_expected_tokens(parsed_body),
@@ -3583,9 +3711,17 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # Only a complete, local reply can teach the queue. This point is
             # never reached if the stream was cut or its reader went away.
             slot, price = ctx.get("queue_slot"), ctx.get("service_price")
+            if (slot is not None and price and price["source"] == "decode_bound" and
+                    resp.status_code == 200 and not fleet_target and not elsewhere):
+                slot.observe_local_success()
             if (slot is not None and price and price["limit"] is not None and
                     resp.status_code == 200 and not fleet_target and not elsewhere):
-                _SERVICE_HISTORY.observe(ctx["unit"], price, time.monotonic() - slot.started)
+                revision = ctx.get("generation_revision")
+                usage = tail.completed_chat_tokens() if revision else None
+                ctx["bounded_generation_sample"] = _SERVICE_HISTORY.observe(
+                    ctx["unit"], price, time.monotonic() - slot.started,
+                    receipt=request.headers.get(_SLOT_RECEIPT) if ctx.get("routed_by") else None,
+                    warm_bounded_tokens=usage, revision=revision)
             result = ("ok" if resp.status_code < 400 else "refused", resp.status_code, tail)
         except (asyncio.CancelledError, GeneratorExit):
             result = ("abandoned", 499, None)

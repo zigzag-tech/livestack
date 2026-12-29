@@ -64,8 +64,8 @@ class KleinRuntime:
         # VRAM, was what e2e work was refused for). Host RAM never holds them.
         torch.cuda.empty_cache()
 
-    def generate(self, request):
-        from livestack_node.imagegen.runtime import validate_image
+    def generate(self, request: dict, cancel=None):
+        from livestack_node.imagegen.runtime import stop_when, validate_image
         torch, pipe = self.torch, self.pipe
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
@@ -77,7 +77,8 @@ class KleinRuntime:
             image = pipe(prompt_embeds=embeds.to("cuda:0", dtype=pipe.transformer.dtype),
                          width=request["width"], height=request["height"],
                          num_inference_steps=4, guidance_scale=1.0,
-                         generator=torch.Generator("cuda:0").manual_seed(request["seed"])).images[0]
+                         generator=torch.Generator("cuda:0").manual_seed(request["seed"]),
+                         **stop_when(pipe, cancel)).images[0]
         torch.cuda.synchronize()
         validate_image(image)
         del embeds

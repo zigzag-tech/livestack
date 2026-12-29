@@ -102,6 +102,19 @@ absent (no attempt), `sc.exe stop`, point the service's registry `Environment`
 `PYTHONPATH` and the handler argv at the new dir (or re-run the installer with
 `-Release`), `sc.exe start`. Roll back the same way to the old dir.
 
+If `LivestackCompilationVerifier` is installed for the worker, roll it in the SAME step: update its registry
+`Environment` `PYTHONPATH` to the new `<release>\node-py` too (its config JSON does not name the release), stop
+worker -> stop verifier -> start verifier -> start worker, and verify BOTH services `RUNNING` on the new
+`PYTHONPATH` before starting worker work. Worker `self_update` (`worker-self-update.md`) does this automatically
+(`self_update.verifier_service_name`, default `LivestackCompilationVerifier`).
+
+Also on Windows: never `os.open` a directory to fsync it (raises `PermissionError` regardless of ACL — use
+`workloads.fsutil.fsync_dir`, a no-op on `nt`), and keep `<state_dir>\handler-releases` inheriting the
+`state` directory ACL (service account `Modify`). A `handler-releases` ACL with only `SYSTEM`/`Administrators`
+ACEs causes `HandlerPackageStore` startup refusal `handler_registry_directory_not_writable_by_service_account`;
+repair with `icacls "C:\harmony\state\<worker>\handler-releases" /reset /t /c` or re-run `install-worker.ps1`
+(which now sets and resets `handler-releases` ACLs explicitly).
+
 ## Memory on a host that also runs WSL
 
 `vmmemWSL` is an ordinary consumer in Windows' available memory, and WSL keeps

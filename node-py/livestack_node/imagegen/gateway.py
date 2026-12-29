@@ -82,6 +82,15 @@ def _verify_guided_result(request, actual, target):
             raise RuntimeError(f"worker generation setting mismatch: {key}")
 
 
+def _verify_reference_result(request, actual):
+    """The worker must name the very references it conditioned on, in order. One that ignored the field
+    (a release from before it existed) returns no such evidence, and its picture is refused."""
+    evidence = actual.get("reference_images")
+    if (not isinstance(evidence, dict)
+            or evidence.get("image_sha256") != [image["sha256"] for image in request["reference_images"]]):
+        raise RuntimeError("worker result does not show that it used the supplied reference_images")
+
+
 def _verify_upscale_result(request, actual):
     """An upscale must come back at exactly init_image × scale; anything else is a substituted unit."""
     if (actual.get("width"), actual.get("height")) != (request["width"], request["height"]):
@@ -360,6 +369,8 @@ def create_app(config=None, call=json_call):
                     raise RuntimeError("worker result does not match every device lease")
                 if request["harmony_requires"].get("depth_guide") is True:
                     _verify_guided_result(request, actual, target)
+                if "reference_images" in request:
+                    _verify_reference_result(request, actual)
                 if request["harmony_requires"].get("upscale") is True:
                     _verify_upscale_result(request, actual)
                 actual["fleet_grant"] = grant

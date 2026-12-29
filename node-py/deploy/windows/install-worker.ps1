@@ -95,6 +95,14 @@ $volumes = Join-Path $Root 'volumes'
 $mount = Join-Path $Root "work\$WorkerId"
 foreach ($d in @($state, $configDir, $volumes, $mount)) { New-Item -ItemType Directory -Force $d | Out-Null }
 Lock $state 'M'
+# Handler release store: private to the service account + SYSTEM/Administrators, with (OI)(CI)
+# inheritance. `Lock` also strips any non-inherited ACL an admin pre-creation left behind, and
+# `/reset /t` clears stale non-inherited child package ACLs so they re-inherit Modify for the account.
+$handlerReleases = Join-Path $state 'handler-releases'
+New-Item -ItemType Directory -Force $handlerReleases | Out-Null
+Lock $handlerReleases 'M'
+icacls $handlerReleases /reset /t /c | Out-Null
+if ($LASTEXITCODE) { throw "icacls reset handler-releases failed" }
 Lock $configDir 'RX'
 Lock $volumes 'RX'
 $installed = Join-Path $configDir "$WorkerId.json"

@@ -38,4 +38,13 @@ it by name.
     over SSH). Its three workers (xc-win-1-native as `harmony-worker`, xc-win-1-wsl, xc-win-1-wsl-2 in WSL) use a
     loopback forward `harmony-workloads` on 127.0.0.1:18810 (transport-routes.md); backups `*.bak-meshlink-20261224`.
     Its direct path is off (bind 0.0.0.0:47790 refused; owner not found), so it is relay-only for now.
-  - Remaining: soak, then drop `object_relay` and retire the edge relay.
+  - 2026-12-25: xc-win-1's direct path works. Windows had refused binds on TCP 44620-48715 with no visible
+    socket and no excludedportrange entry (a hidden reservation, most likely Hyper-V/WinNAT); a reboot cleared it
+    and meshlinkd now listens on 0.0.0.0:47790. If the block returns, reboot, or run meshlinkd with
+    `--direct-port 41790` (checked free). Do not `net stop winnat` to test it: the stop hangs in STOP_PENDING and
+    cuts lima-win's NAT until a reboot (it did, 2026-12-25).
+  - 2026-12-25: the edge relay STAYS. Its only enabled door (`nanjing`, `cn-relay.zztech.cc:3389`) carries the
+    off-mesh iOS release workflow and the authority's upload grants (benchday `docs/harmony-relay-doors.md`), which
+    meshlink cannot reach; Osaka's tunnel is already gone. Meshlink workers keep `object_relay` as the fallback:
+    it costs nothing while the door exists (0 fallthroughs on zz-tower0 in the 24 h to 2026-12-25).
+    xc-win-1's WSL workers were retired 2026-12-24 and their registrations forgotten (`forget`).

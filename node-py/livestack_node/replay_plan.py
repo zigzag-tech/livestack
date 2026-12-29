@@ -22,7 +22,7 @@ from typing import Iterable
 from .planner import plan
 from .snapshots import SnapshotStore, plan_signature
 
-_PLAN_DECISIONS = {"evict", "load", "grant", "defer"}
+_PLAN_DECISIONS = {"evict", "load", "grant", "defer", "yield"}
 
 
 def _rows(paths: Iterable[str]):

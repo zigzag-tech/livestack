@@ -8,11 +8,44 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from contextlib import contextmanager
+from threading import Event
 
 import httpx
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as FastAPITestClient
 
 from livestack_node.process_node import ProcessNode, create_app
+
+
+class SessionClient(FastAPITestClient):
+    """Deliver the disconnect before TestClient cancels a running handler.
+
+    A final frame or even a server close is visible before the handler has
+    joined its backend tasks. Cancelling during that cleanup can raise a
+    CancelledError in TestClient.__exit__ or hide a leaked admission.
+    Each fixture uses one session at a time, including the resume case.
+    """
+
+    def __init__(self, app):
+        self.finished = Event()
+
+        async def tracked(scope, receive, send):
+            try:
+                await app(scope, receive, send)
+            finally:
+                if scope["type"] == "websocket":
+                    self.finished.set()
+
+        super().__init__(tracked)
+
+    @contextmanager
+    def websocket_connect(self, *args, **kwargs):
+        self.finished.clear()
+        with super().websocket_connect(*args, **kwargs) as ws:
+            yield ws
+            ws.close()
+            if not self.finished.wait(5):
+                raise AssertionError("websocket handler did not finish after disconnect")
 
 
 WORKER = r'''
@@ -85,6 +118,51 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(child.returncode)
         self.assertIsNone(self.node.process)
         self.assertEqual((await self.node.capability())['resident'], [])
+
+    async def test_own_node_drain_returns_retry_to_caller_without_holding_shutdown(self):
+        from fastapi import HTTPException
+        self.node.config['announce_url'] = 'http://worker:8766/livestack'
+        fence = {'granted':False, 'draining':True, 'retry_after_s':5,
+                 'draining_node':'http://worker:8766/livestack/'}
+        admit = unittest.mock.AsyncMock(return_value=fence)
+        self.node.admit = admit
+        with self.assertRaises(HTTPException) as error:
+            await asyncio.wait_for(self.node.begin('asr', wait_s=120), timeout=1)
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual(error.exception.headers['Retry-After'], '5')
+        self.assertEqual(admit.await_count, 1)
+        self.assertIsNone(self.node.process)
+
+    async def test_broker_and_other_node_drains_still_retry(self):
+        from fastapi import HTTPException
+        self.node.config['announce_url'] = 'http://worker:8766/livestack'
+        fence = {'granted':False, 'draining':True, 'retry_after_s':0.01}
+        admit = unittest.mock.AsyncMock(side_effect=[
+            fence, dict(fence, draining_node='http://worker:8767/livestack'), {'granted':False}])
+        self.node.admit = admit
+        with self.assertRaises(HTTPException):
+            await self.node.begin('asr', wait_s=1)
+        self.assertEqual(admit.await_count, 3)
+
+    async def test_cold_refusal_spaces_repeated_immediate_admissions(self):
+        self.node.refusal_delay_s = 5
+        admit = unittest.mock.AsyncMock(return_value={'granted':False, 'reason':'card occupied'})
+        self.node.admit = admit
+        async def refused(unit, **kwargs):
+            with self.assertRaises(Exception) as caught:
+                await self.node.begin(unit, **kwargs)
+            self.assertEqual(caught.exception.status_code, 503)
+            return caught.exception
+        await refused('asr')
+        retry = await refused('asr')
+        self.assertEqual(admit.await_count, 1)
+        self.assertEqual(retry.headers['Retry-After'], '5')
+        await refused('other')
+        await refused('asr', wait_s=1)
+        self.assertEqual(admit.await_count, 3)
+        self.node.refused_until['asr'] = 0
+        await refused('asr')
+        self.assertEqual(admit.await_count, 4)
 
     async def test_denied_or_degraded_admission_never_starts_worker(self):
         import livestack_node.process_node as pn
@@ -376,7 +454,7 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
         self.node.config['admit_on']='first_audio'
         # The real synchronous client runs off the asyncio fixture thread.
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'private-session'})
                     self.assertEqual(ws.receive_json(),{'type':'started','protocol':1,
@@ -445,7 +523,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
                 while True:
                     m=ws.receive_json()
                     if m['type']!='warming':return m
-            with TestClient(create_app(self.node))as c:
+            with SessionClient(create_app(self.node))as c:
                 with c.websocket_connect('/ws/transcribe')as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'replay','context':'private context'})
                     self.assertEqual(ws.receive_json()['type'],'started')
@@ -491,7 +569,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
             return {'granted':True,'device_id':self.cfg['device_id']}
         self.node.admit=admit
         def request():
-            with TestClient(create_app(self.node))as c:
+            with SessionClient(create_app(self.node))as c:
                 with c.websocket_connect('/ws/transcribe')as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'clean-end'})
                     m=ws.receive_json()
@@ -550,7 +628,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         got={'acks':[],'final':None,'ack_times':[]}
         def request():
             import time as _t
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'cold','control':2})
                     self.assertEqual(ws.receive_json()['type'],'started')
@@ -576,17 +654,13 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         self.node.admit=admit
         frame=b'BASR'+bytes([1,1,0,0])+(0).to_bytes(8,'big')+b'audio'
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'gone'})
                     ws.receive_json()
                     ws.send_bytes(frame)
                     self.assertEqual(ws.receive_json()['ackSeq'],0)
-                    # Close from the client side and let the handler see it:
-                    # TestClient (unlike uvicorn) cancels a handler still running
-                    # when the context exits, which would hide the path under test.
-                    ws.close()
-                    import time as _t;_t.sleep(.5)
+                    # Leaving the session sends a disconnect during admission.
         await asyncio.to_thread(request)
         await asyncio.sleep(1.2)
         self.assertEqual(self.node.active,0,'a socket that left during the load must not pin the device')
@@ -602,7 +676,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         self.node.config['warm_expected_s']=20
         seen=[]
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'warm-session'})
                     seen.append(ws.receive_json())
@@ -622,7 +696,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         from starlette.websockets import WebSocketDisconnect
         got={}
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'refused'})
                     ws.receive_json()
@@ -642,7 +716,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
             return {'granted':True,'device_id':self.cfg['device_id']}
         self.node.admit=admit
         def request():
-            with TestClient(create_app(self.node)) as c:
+            with SessionClient(create_app(self.node)) as c:
                 with c.websocket_connect('/ws/transcribe') as ws:
                     ws.send_json({'type':'start','protocol':1,'sessionId':'abandoned'})
                     ws.receive_json()

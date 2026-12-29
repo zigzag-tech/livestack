@@ -132,7 +132,7 @@ from . import meshlink_runtime, relay_control
 from .membership import MembershipPolicy, RosterFull, policy_from_env
 from .fleet_scheduler import SchedulerPolicy
 from .planner import (DEFAULT_DEVICE_RESERVE_BYTES, Defer, Device, Request, Residency,
-                      Unit, Evict, Grant, Load, plan as _plan)
+                      Unit, Evict, Grant, Load, Yield, plan as _plan)
 
 GB = 1_000_000_000
 DEFAULT_RESERVED_GB = DEFAULT_DEVICE_RESERVE_BYTES / GB
@@ -370,7 +370,7 @@ def build_app(broker: HostBroker):
     # Adding a model: the runbook, the vocabulary and a fit/match check, as MCP
     # (POST /mcp) and plain HTTP. All reads over the fleet view; see fleet_mcp.py.
     from . import fleet_mcp
-    fleet_mcp.mount(app, lambda: broker.fleet_view())
+    fleet_mcp.mount(app, lambda: broker.fleet_view(), lease_peers=lambda: broker.link_peers)
 
     # ---- DRAIN (openspec harmony-fleet-units-measured-footprints-drain, capability
     # harmony-drain-restart, scope "broker"). A restart used to drop every admission
@@ -525,6 +525,7 @@ def build_app(broker: HostBroker):
     def _fence_answer(rec: dict) -> dict:
         what = "host broker" if rec["scope"] == "broker" else f"{rec['scope']} {rec['target']}"
         return {"granted": False, "draining": True, "retry_after_s": 5,
+                **({"draining_node": rec["target"]} if rec["scope"] == "node" else {}),
                 "drain_id": rec["drain_id"],
                 "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
                           f"(drain {rec['drain_id']}); ask again"}
@@ -881,6 +882,7 @@ def build_app(broker: HostBroker):
         # order; a different requirement is never held up behind them.
 
         admit_started = time.monotonic()
+        yields = _drains.Yields(drain_store, req.id, owner)
 
         def attempt():
             # What this request can still wait: a protected load (planner
@@ -916,6 +918,8 @@ def build_app(broker: HostBroker):
                       f"planning raised {type(e).__name__}: {e} -- answering degraded", flush=True)
                 return {"granted": True, "device_id": None, "degraded": f"{type(e).__name__}: {e}"}
             _track(p)
+            if getattr(broker, "dispatch", True):       # an observe-only broker moves nothing
+                yields.sync({y.kind: y.reason for y in p.of(Yield) if y.request_id == req.id})
             grant = next((g for g in p.of(Grant) if g.request_id == req.id), None)
             dev = grant.device_id if grant is not None else None
             defer = next((d.reason for d in p.of(Defer) if d.request_id == req.id), None)
@@ -987,33 +991,42 @@ def build_app(broker: HostBroker):
             # queued for those GPUs, until that request's 3600 s window ran out.
             holding = None
         arrived = broker._now() if holding else 0.0
-        with admit_queue.waiting(wait_key, req.id), (holding(req, arrived) if holding else nullcontext()):
-            while True:
-                if admit_queue.is_head(wait_key, req.id) and not (
-                        holding and broker.exclusive_ahead(req, arrived)):
-                    attempted_at = broker._now() if holding else 0.0
-                    out = attempt()
-                    if out.get("granted") or time.monotonic() >= deadline:
-                        return out
-                    if holding:
-                        broker.admission_deferred(req.id, attempted_at)
-                elif time.monotonic() >= deadline:
-                    return {"granted": False, "device_id": None, "plan": {},
-                            "reason": ("still waiting behind earlier requests for the same requirement"
-                                       " or for the device"),
-                            "defer_reason": None}
-                if caller_gone():
-                    return {"granted": False, "device_id": None, "plan": {},
-                            "reason": "caller_gone", "defer_reason": None}
-                fence = drain_store.fence_for(kind or "")
-                if fence is not None:
-                    # A request still waiting for room is not work in progress: a drain that
-                    # began meanwhile tells it to ask again (callers do, within their budget)
-                    # rather than holding every admission on the host for its whole wait.
-                    # 2026-12-03: a FLUX painting waiting with harmony_wait_s 3600 would have
-                    # kept xc-tower-ubuntu's broker drain fencing for an hour.
-                    return _fence_answer(fence)
-                time.sleep(min(ADMIT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
+        outcome = "cancelled"
+        try:
+            with admit_queue.waiting(wait_key, req.id), (holding(req, arrived) if holding else nullcontext()):
+                while True:
+                    if admit_queue.is_head(wait_key, req.id) and not (
+                            holding and broker.exclusive_ahead(req, arrived)):
+                        attempted_at = broker._now() if holding else 0.0
+                        out = attempt()
+                        if out.get("granted"):
+                            outcome = "done"
+                        if out.get("granted") or time.monotonic() >= deadline:
+                            return out
+                        if holding:
+                            broker.admission_deferred(req.id, attempted_at)
+                    elif time.monotonic() >= deadline:
+                        return {"granted": False, "device_id": None, "plan": {},
+                                "reason": ("still waiting behind earlier requests for the same requirement"
+                                           " or for the device"),
+                                "defer_reason": None}
+                    else:
+                        yields.sync({})
+                    if caller_gone():
+                        return {"granted": False, "device_id": None, "plan": {},
+                                "reason": "caller_gone", "defer_reason": None}
+                    fence = drain_store.fence_for(kind or "")
+                    if fence is not None:
+                        # A request still waiting for room is not work in progress: a drain that
+                        # began meanwhile tells it to ask again (callers do, within their budget)
+                        # rather than holding every admission on the host for its whole wait.
+                        # 2026-12-03: a FLUX painting waiting with harmony_wait_s 3600 would have
+                        # kept xc-tower-ubuntu's broker drain fencing for an hour.
+                        return _fence_answer(fence)
+                    time.sleep(min(ADMIT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
+        finally:
+            # Granted, refused, timed out or gone: its hold on other units ends with it.
+            yields.close(outcome)
 
     # `:path`, because a fleet lease id names its device and a hosted device
     # id is a URL (`http://100.64.215.1:8190-<ms>-<seq>`). A bare `{lease_id}`

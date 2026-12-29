@@ -290,7 +290,85 @@ def test_cli_drain_enable_claims_and_export_against_a_real_authority(authority, 
     stale = cli('drain', 'w2', '--ttl', '60', '--if-generation', '99', ok=False)
     assert 'claim_generation_conflict' in stale
     assert cli('enable', 'w1', '--owner', 'agent-cli')['enabled'] is True
+    assert 'worker_configured' in cli('forget', 'w2', '--owner', 'agent-cli', ok=False)
     assert 'verdict' in cli('reload-status')
     no_expiry = subprocess.run([sys.executable, '-m', 'livestack_node.workloads.cli', '--config', str(config),
                                 'drain', 'w1'], capture_output=True, text=True, timeout=20)
     assert no_expiry.returncode != 0   # argparse: one of --until/--ttl is required
+
+
+def _worker_rows(authority):
+    with authority.store.transaction() as db:
+        return {r['id'] for r in db.execute('SELECT id FROM workers')}
+
+
+def test_forget_a_retired_worker_registration(authority):
+    """A retired worker (principal removed, silent) leaves a registration row nothing removes; `forget`
+    hides it now and the retention pass deletes it once no attempt references it."""
+    W3, W4 = 'y'*32, 'z'*32
+    authority.write(principals(workers=(('w1', W1, 'h1'), ('w2', W2, 'h2'), ('w3', W3, 'h3'), ('w4', W4, 'h4'))))
+    authority.reload()
+    w3, w4 = authority.client(W3), authority.client(W4)
+    w3.request('worker/report', REPORT)
+    w4.request('worker/report', REPORT)
+    job = authority.client(A).submit(dict(version=1, key='k', handler='test.v1',
+                                          input_digest=authority.digest, need={'cpu': 1}))
+    attempt = w3.request('worker/claim', {'boot': 'b1'})['assignment']
+    assert attempt['job_id'] == job['id']
+    enrolled = principals(workers=(('w1', W1, 'h1'), ('w2', W2, 'h2'), ('w3', W3, 'h3'), ('w4', W4, 'h4')))
+
+    assert authority.refused(ADMIN, 'claims/w3/forget', {'reason': 'retired'}).status == 409  # still configured
+    authority.now[0] += 200            # w3 goes silent; its lease runs out and the attempt holds cleanup
+    authority.store.sweep()
+    authority.write(principals()); authority.reload()   # w3 and w4 retired: principals removed
+    error = authority.refused(ADMIN, 'claims/w3/forget', {})
+    assert error.status == 409 and 'worker_has_active_attempts' in str(error)
+    assert authority.refused(ROLL, 'claims/w4/forget', {}).status == 403   # admin only
+    assert authority.refused(ADMIN, 'claims/nobody/forget', {}).status == 404
+
+    authority.write(enrolled); authority.reload()       # w3 comes back once and confirms the cleanup
+    w3.request('worker/report', dict(REPORT, cleaned=[attempt['attempt_id']]))
+    authority.write(principals()); authority.reload()
+    error = authority.refused(ADMIN, 'claims/w3/forget', {})
+    assert error.status == 409 and 'worker_connected' in str(error)
+    authority.now[0] += 200            # silent past the freshness window
+
+    gone = authority.call(ADMIN, 'claims/w4/forget', {'owner': 'ops', 'reason': 'retired'})
+    assert gone == dict(worker='w4', forgotten=True, deleted=True, pending_attempts=0)
+    hidden = authority.call(ADMIN, 'claims/w3/forget', {'owner': 'ops', 'reason': 'retired'})
+    assert hidden['deleted'] is False and hidden['pending_attempts'] == 1
+    roster = authority.client(ADMIN).roster()
+    assert not {'w3', 'w4'} & {w['id'] for w in roster['workers']}
+    assert not [d for d in roster['disagreements'] if d['worker'] in ('w3', 'w4')]
+    assert _worker_rows(authority) == {'w3'}   # w3's row waits for its attempt history (w1, w2 never reported)
+
+    if authority.client(A).get(job['id'])['state'] not in ('succeeded', 'failed', 'cancelled', 'expired'):
+        authority.client(A).cancel(job['id'])
+    authority.now[0] += 15 * 86400     # past the terminal window: the job and its attempts are pruned
+    authority.store.sweep()
+    assert _worker_rows(authority) == set()
+    ledger = [json.loads(line) for line in (authority.config.parent/'rollout-actions.jsonl').read_text().splitlines()]
+    assert [(r['worker'], r['deleted']) for r in ledger if r['kind'] == 'forget'] == [('w4', True), ('w3', False)]
+
+
+def test_a_report_after_forget_brings_the_worker_back(authority):
+    W3 = 'y'*32
+    authority.write(principals(workers=(('w1', W1, 'h1'), ('w2', W2, 'h2'), ('w3', W3, 'h3'))))
+    authority.reload()
+    w3 = authority.client(W3)
+    w3.request('worker/report', REPORT)
+    job = authority.client(A).submit(dict(version=1, key='k', handler='test.v1',
+                                          input_digest=authority.digest, need={'cpu': 1}))
+    attempt = w3.request('worker/claim', {'boot': 'b1'})['assignment']
+    authority.now[0] += 200
+    authority.store.sweep()
+    w3.request('worker/report', dict(REPORT, cleaned=[attempt['attempt_id']]))
+    authority.now[0] += 200
+    authority.write(principals()); authority.reload()
+    assert authority.call(ADMIN, 'claims/w3/forget', {})['deleted'] is False
+    authority.write(principals(workers=(('w1', W1, 'h1'), ('w2', W2, 'h2'), ('w3', W3, 'h3'))))
+    authority.reload()                 # re-enrolled: its next report un-forgets it
+    w3.request('worker/report', REPORT)
+    authority.store.sweep()
+    assert 'w3' in {w['id'] for w in authority.client(ADMIN).roster()['workers']}
+    assert job  # the job's history is untouched

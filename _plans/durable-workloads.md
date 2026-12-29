@@ -67,7 +67,9 @@ call; mirror failure is reported but does not replace the canonical CAS result
 or retry a completed job. The mirror is a reconstructible cache with its own
 configured retention bound, and downstream workers retain the authenticated
 authority fallback. Authority-side upload keeps regional write credentials off
-ordinary workers and makes an output available before its PUT is acknowledged.
+ordinary workers. The authority acknowledges verified whole and final resumable
+PUTs as soon as the canonical object is durable, then attempts the mirror copy.
+Partial chunks and status reads never trigger a mirror copy.
 
 An accepted absolute job deadline is also an authority-side lifetime bound. A
 queued job becomes `expired` when that time passes. A running job becomes

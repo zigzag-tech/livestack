@@ -17,7 +17,7 @@
 ## 3. Slice 3 — streaming ASR and TTS mounts
 
 - [x] 3.1 Router websocket `/ws/transcribe`: rank, upstream open, re-rank on `1013`/`error` before `started`, frame relay, bounded pre-ack buffer. Verify: fake nodes, one refusing at open.
-- [ ] 3.2 Router `/tts/{path}` mount to kind `polytts`, `voice_id` -> `require=voice:`. Verify: voice on one node only.
+- [x] 3.2 Router `/tts` and `/tts/{path}` mounts to kind `polytts`, `voice_id` -> `inventory["voice"]` narrowing. Verify: `tests/test_harmony_router.py::test_tts_mount_places_on_polytts_and_narrows_to_the_one_node_with_the_voice` (and `test_tts_mount_*` busy failover, exhaustion, unknown voice).
 
 ## 4. Slice 4 — measured path
 

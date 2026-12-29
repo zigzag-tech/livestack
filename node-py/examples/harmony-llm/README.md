@@ -610,3 +610,116 @@ the reload prefers the last good table. Unit-file note: hosts using a copy of
 drop-in works); the process itself needs the new code once, i.e. one restart.
 Scope: only the classifier table. `LIVESTACK_NODE_TOKENS*` (lease/model levers)
 still needs a restart. Test: `node-py/tests/test_classifier_principals_reload.py`.
+
+### Shared credit policy
+
+Opted-in clients send one chat request with the usual Harmony requirements to
+the mesh-only policy service. It matches explicit and derived needs before
+requesting a GPU. When no supported provider can serve the request within
+budget, the policy relays the original chat to the existing Harmony router on
+loopback port 8188. The normal fleet admission, lease, queue and placement
+rules apply there. Explicit model names, local-only constraints, region pins,
+images and native grammars stay on the original router. Embeddings continue
+to use that router directly. There are no synthetic GPU units for hosted models.
+
+The [Luna](https://artificialanalysis.ai/models/gpt-6-luna/) and
+[Haiku](https://artificialanalysis.ai/models/claude-haiku-5-5) profiles use
+the Artificial Analysis Intelligence Index v5.1.1 at the selected effort
+(2026-12-28). Compare vintages carefully with the local catalog above.
+
+| Profile | Effort | Index | Preferred for |
+| --- | --- | ---: | --- |
+| `gpt-6-luna` | max | 24 | Text and JSON |
+| `claude-haiku-5-5` | medium (default) | 22 | Function calls |
+
+[Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) uses stateless
+Responses with `store: false` because Chat Completions rejects max effort.
+[Anthropic's compatibility endpoint](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+ignores `reasoning_effort`. Eligibility includes each endpoint's schema and tool
+limitations. Hosted responses are buffered and returned as chat JSON or SSE.
+If an eligible attempt fails before emission, Harmony can try the other
+provider before local admission. Local streams are relayed as they arrive.
+
+#### Deployment
+
+Install a pinned Livestack archive (directories `node-py/livestack_node` and
+`node-py/examples/harmony-llm`) under `~/.local/share/harmony-credit-policy` on
+the host in `systemd/harmony-credit-policy.service`. The user service runs one
+process with the Harmony router virtualenv. Bind only to the mesh interface.
+Keep `~/.config/harmony-credits` mode 0700 and files mode 0600. Only this
+host holds `openai-key`, `claude-key`, `usage.sqlite` and `policy.json`.
+Preserve the ledger when deploying. Read keys at startup. Install each
+policy update by atomic rename in the same directory. The next request
+reads the new grants and bearer tokens. Invalid configuration fails closed.
+
+Provision a distinct random bearer token of at least 32 ASCII characters per
+client. The policy's `clients` object maps service names to these tokens.
+The two other required fields, `openai_cents` and `anthropic_cents`, each
+accept an integer US-cent cap per UTC calendar month (zero disables calls)
+or an allocation with a known expiry, for example
+
+```json
+{"remaining_cents": 1000, "expires_at": "2027-01-15T00:00:00Z"}
+```
+
+For subscription credits, use the grant form with the **verified portion**
+allocated to Harmony, minus any reserve for outside use. For the same expiry,
+the amount is a total allocation that includes prior Harmony spend. The
+ledger deducts usage from it. A different expiry starts a new window.
+Keep a single window per provider and update it only when the grant renews.
+Admission stops two minutes before expiry. Do not use an automatic monthly
+reset for a grant renewing on a different schedule.
+
+When renewal dates are unknown, use `{"rolling_31d_cents": 1000}` for a
+$10 limit over any 31 consecutive days. There is no calendar reset. SQLite
+keeps the current UTC hour and up to 744 previous hours per model. An old
+charge stops counting at the end of its hour plus 31 days. Switching into
+rolling mode carries all prior spend and reservations into the first hour.
+Switching back to a dated or calendar allocation starts a new window, so
+confirm a fresh grant before doing that. A provider billing refusal stops
+rolling requests to that provider until the next UTC day.
+
+Run `credit_grant.py` as the policy service user to inspect the estimate,
+install a verified grant or disable a provider. It preserves all credentials
+and the other provider's budget. Use `rolling-31d` for a recurring allowance
+or an ISO 8601 expiry with timezone for a dated grant. Update a dated grant
+when the next allowance appears on the billing page.
+
+```sh
+cd ~/.local/share/harmony-credit-policy/node-py
+harmony_credit_grant() { PYTHONPATH=. ~/.local/share/harmony-router/venv/bin/python examples/harmony-llm/credit_grant.py "$@"; }
+harmony_credit_grant show
+harmony_credit_grant openai "$OPENAI_CENTS" rolling-31d
+harmony_credit_grant anthropic "$CLAUDE_CENTS" rolling-31d
+```
+
+Use `harmony_credit_grant openai 0` or `harmony_credit_grant anthropic 0` to stop new provider calls.
+The estimate reflects existing reservations and any billing refusal.
+Disabling and restoring the same grant preserves that accounting.
+
+The [OpenAI](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)
+and [Claude](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
+billing pages show promotional credits. Turning off auto-recharge still
+allows purchased credits to be spent. Neither inference key exposes the
+promotional balance. Authenticated `GET /harmony/credits` reports the local
+ledger estimate, spend including reservations, period, exhaustion latch,
+minimum reservation and cooldown. Other applications' spend and changes
+to the provider account are invisible to this ledger.
+
+Before a network write, SQLite reserves a full context at long-context prices
+and the requested output budget. Observed input and output usage, including
+reasoning, replaces the reservation. Cached inputs count at full price.
+Ambiguous charges stay reserved. For dated or calendar limits, a billing
+refusal blocks the model for the window across clients and restarts.
+Ordinary throttling pauses the
+provider for one minute, authentication failures for one hour. An unavailable
+ledger prevents cloud dispatch. Keep rates aligned with the model pricing.
+
+The app receives only its own private JSON file containing `baseUrl` set
+to `http://100.64.0.7:8191/v1` and `token` set to its scoped client token.
+Use `attune.json` for the Attune server, `overlord.json` for a dedicated
+Overlord host, and `overlord.<account_id>.json` for an authorized hub account.
+Verify both clients with synthetic requests and an unauthorized 401 before
+enabling production traffic. Inspect `x-harmony-route` (credit or local)
+and `x-harmony-model` (hosted model). Never copy policy.json or a provider
+key to a client. To opt out, remove the client file before starting the app.

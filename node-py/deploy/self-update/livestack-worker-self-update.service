@@ -1,0 +1,9 @@
+[Unit]
+Description=Livestack workload worker pull self-update (one pass)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@PYTHON@ -B @LAUNCHER@ --config @CONFIG@ --once
+TimeoutStartSec=1800
+Nice=10

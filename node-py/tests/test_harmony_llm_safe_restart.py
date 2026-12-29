@@ -53,6 +53,25 @@ def node():
             self.end_headers()
             self.wfile.write(raw)
 
+        def do_POST(self):
+            if self.path != "/harmony/drain" or not hasattr(state, "store"):
+                return self.send_error(404)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            record = state.store.start(body["scope"], body["target"], ["inkling_mini"],
+                                       body["reason"], body["deadline_s"], None)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(record).encode())
+
+        def do_DELETE(self):
+            if not self.path.startswith("/harmony/drain/") or not hasattr(state, "store"):
+                return self.send_error(404)
+            ident, outcome = self.path.split("/")[-1].split("?outcome=")
+            state.store.update(ident, state=outcome)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
         def log_message(self, *a):
             pass
 
@@ -456,3 +475,136 @@ def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
     monkeypatch.setattr(sr, "_dependent_activity", late_busy)
     with pytest.raises(BlockingIOError, match="in flight"):
         sr._idle_dependencies(args, deadline=clock[0])
+
+
+# A real host cannot safely be put under memory pressure or leased between
+# two safety checks. Keep the HTTP paths, drain records and dispatch real.
+@pytest.fixture
+def reload_node(node, tmp_path):
+    from livestack_node.drains import DrainStore
+    node.store = DrainStore(str(tmp_path / "drains.json"))
+    node.capacity_reads = 0
+    node.flags = ["--fence", node.base, "--node-url", node.base + "/livestack"]
+    node.resident = {"kind": "inkling_mini", "resident": True,
+                     "queue": {"in_flight": 0, "waiting": 0},
+                     "footprint": {"ram_bytes": 24 * GiB}, "host_held_bytes": 5 * GiB}
+    node.residence = {"host_id": "one", "device_id": "one/gpu",
+                      "host_mem": {"available_bytes": 43 * GiB}, "units": [node.resident]}
+    node.card = {"host": "one", "device": "one/gpu", "leased": None, "residents": ["inkling_mini"]}
+    node.advert = {"host": "one", "as_of": sr.time.monotonic(), "cards": [node.card],
+                   "hosts": {"one": {"ram_bytes": 19 * GiB}}}
+    original = node.body
+
+    def response(path):
+        if path == "/livestack/residence":
+            return node.residence
+        if path == "/harmony/capacity":
+            node.capacity_reads += 1
+            if node.store.records and hasattr(node, "during"):
+                node.during()
+            return node.advert
+        return original(path)
+
+    node.body = response
+    return node
+
+
+GiB = 1024 ** 3
+
+
+def test_idle_model_cannot_restart_into_promised_ram(reload_node, tmp_path, capsys):
+    node = reload_node
+    node.advert["hosts"]["one"]["ram_bytes"] = 11 * GiB
+    assert _run(node, tmp_path, *node.flags) == (3, False)
+    assert not node.store.records
+    assert "reload" in capsys.readouterr().out
+
+
+def test_reload_fit_is_checked_at_both_boundaries(reload_node, tmp_path):
+    node = reload_node
+    assert _run(node, tmp_path, *node.flags) == (0, True)
+    assert node.capacity_reads == 2
+    assert [r["state"] for r in node.store.records.values()] == ["done"]
+
+
+@pytest.mark.parametrize("change,code", [("pressure", 3), ("lease", 3), ("lost", 2)])
+def test_reload_shortfall_after_idle_cancels_only_our_fence(reload_node, tmp_path, change, code):
+    node = reload_node
+
+    def arrival():
+        if change == "pressure":
+            node.advert["hosts"]["one"]["ram_bytes"] -= 1
+        elif change == "lease":
+            node.card["leased"] = "exclusive"
+        else:
+            node.advert["hosts"].clear()
+
+    node.during = arrival
+    assert _run(node, tmp_path, *node.flags) == (code, False)
+    assert [r["state"] for r in node.store.records.values()] == ["cancelled"]
+
+
+@pytest.mark.parametrize("field", ["negative", "stale", "future", "malformed", "ambiguous", "resident",
+                                   "device", "host", "budget", "clock", "oversize", "credit"])
+def test_invalid_reload_proof_stops_before_drain(reload_node, tmp_path, field):
+    n, a = reload_node, reload_node.advert
+    if field == "negative":
+        n.resident["footprint"]["ram_bytes"] = -1
+    elif field == "stale":
+        a["as_of"] -= 30
+    elif field == "future":
+        a["as_of"] += 60
+    elif field == "malformed":
+        n.resident["footprint"]["ram_bytes"] = True
+    elif field == "ambiguous":
+        a["cards"].append(dict(n.card))
+    elif field == "resident":
+        n.card["residents"].clear()
+    elif field == "device":
+        n.card["device"] = "two/gpu"
+    elif field == "host":
+        a["host"] = "other"
+    elif field == "budget":
+        a["hosts"]["one"]["ram_bytes"] = float("inf")
+    elif field == "clock":
+        a["as_of"] = None
+    elif field == "oversize":
+        a["hosts"]["one"]["ram_bytes"] = 10 ** 400
+    elif field == "credit":
+        n.resident["host_held_bytes"] = "more"
+    assert _run(n, tmp_path, *n.flags, "--check") == (2, False)
+    assert not n.store.records
+
+
+def test_reclaim_cannot_cross_model_boundaries(reload_node, tmp_path):
+    n = reload_node
+    n.resident["host_held_bytes"] = 44 * GiB
+    n.residence["units"].append({"kind": "second", "resident": True,
+                                 "queue": {"in_flight": 0, "waiting": 0}, "footprint": {"ram_bytes": 20 * GiB}})
+    n.card["residents"].append("second")
+    assert _run(n, tmp_path, *n.flags) == (3, False)
+    assert not n.store.records
+
+
+def test_no_credit_for_missing_measurement_and_no_charge_for_cold_units(reload_node, tmp_path):
+    n = reload_node
+    del n.resident["host_held_bytes"]
+    assert _run(n, tmp_path, *n.flags, "--check") == (3, False)
+    n.resident["resident"] = False
+    assert _run(n, tmp_path, *n.flags, "--check") == (0, False)
+    assert n.capacity_reads == 1
+
+
+# No clock can advance past NaN or infinity. No command should ever run
+# with an unbounded wait, even if one invocation happens to find an idle node.
+@pytest.mark.parametrize("flag", ["--wait-s", "--poll-s", "--quiet-s", "--ready-timeout-s"])
+def test_unbounded_guard_windows_fail_before_reading_the_service(tmp_path, flag):
+    assert sr.main([flag, "nan", "--restart-cmd", f"touch {tmp_path / 'unsafe'}"]) == 2
+    assert not (tmp_path / "unsafe").exists()
+
+
+def test_new_reader_while_proving_reload_prevents_dispatch(reload_node, tmp_path):
+    node = reload_node
+    node.during = lambda: setattr(node, "facade_in_flight", 1)
+    assert _run(node, tmp_path, *node.flags) == (3, False)
+    assert [r["state"] for r in node.store.records.values()] == ["cancelled"]

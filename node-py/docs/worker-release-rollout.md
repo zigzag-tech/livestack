@@ -34,6 +34,26 @@ Main now carries everything functional in them, including `transfer_max_bytes` (
 log line `object transfer ceiling is N bytes`), so a release built from main is a superset. Main also has
 platform (macOS/Windows) and task-environment code the deployed release lacks.
 
+## Pull-based self-update (opt-in per worker)
+
+Workers can pull the authority's signed desired release on their own timer instead of being pushed over SSH:
+see `worker-self-update.md` (`livestack_node.workloads.self_update`, Ed25519-pinned manifest, safe extraction,
+stock-interpreter smoke before switch, idle deferral, `~self-update-release.conf` on Linux / plist PYTHONPATH on
+launchd / SCM registry `Environment` on Windows, post-restart health check and automatic rollback). On Windows it
+also co-switches an installed `LivestackCompilationVerifier` service's `PYTHONPATH` in the same release so the
+worker and verifier never drift launch-contract modules. Self-update publishes plain `livestack-<sha8>` releases;
+releases after `70a11344` need no `_deps` on macOS Python 3.9. On Windows `handler-releases` must be writable by the
+worker service account (`HandlerPackageStore` verifies effective read/write at startup and fails by name; see
+`worker-self-update.md`).
+
+A worker running from a release dir now reports `labels.release` (`livestack-<sha8>`) and `labels.release_commit`
+(first 12 hex of commit) in its ordinary `labels` map from `node-py/RELEASE.json` (`worker.release_labels`; an
+explicit static/probed label of the same name wins, and labels are capped at 64). Authorities before and after
+self-update accept these because they are ordinary labels, and they appear in `GET workers` roster entries so an
+operator or reconciler can see which release a worker is actually running. Workers on `unit-autobuild` + rollout
+reconciler enforce stay managed by the reconciler by default: self-update skips when `~rollout-release.conf`
+exists unless `override_reconciler: true`.
+
 ## `transfer_max_bytes`
 
 `worker.json` key, integer 1 .. 8 GiB (the authority object bound), default 2 GiB, applied to every

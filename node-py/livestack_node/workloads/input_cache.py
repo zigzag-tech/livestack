@@ -19,6 +19,7 @@ import time
 from .archive import file_digest
 from .blobs import BlobStore
 from .model import WorkloadError, encode, name
+from .fsutil import fsync_dir
 from .transfer import InputTransfer
 
 
@@ -77,13 +78,7 @@ class InputCache:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.index)
-        if os.name == 'nt':
-            return  # no directory handles through os.open; NTFS journals the rename
-        descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        fsync_dir(self.root)
 
     def _recover_orphans(self, rows):
         # Called only while this worker owns its journal lock and no attempt is

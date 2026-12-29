@@ -6,6 +6,7 @@ into credentials, mutable external checkouts or runtime state.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack
 import gzip
 import hashlib
@@ -39,12 +40,22 @@ def file_digest(path):
     return h.hexdigest()
 
 
-def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_files=50000, compression="none"):
+def stage_file(copy):
+    source, target = copy
+    shutil.copyfile(source, target)
+    return file_digest(target)
+
+
+def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_files=50000, compression="none", modes=None):
     """Capture an explicit file set and reject a changing source during capture.
 
     The adapter must capture the complete dependency closure and enumerate it
     again after capture if its selection may change (new/deleted source paths).
     A source that changes during capture is retried by the caller, never mixed.
+
+    ``modes`` names every path's mode (0o644 or 0o755) for a caller that knows
+    it better than the disk does: a Windows checkout has no executable bit, the
+    Git index does. Without it the mode is read from the file, as always.
     """
     if compression not in ("none", "gzip"):
         raise WorkloadError("unsupported source compression")
@@ -52,12 +63,14 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
     names = sorted(set(paths))
     if not names or len(names) > max_files or MANIFEST in names:
         raise WorkloadError('invalid or oversized source file set')
+    if modes is not None and (set(modes) != set(names) or any(m not in (0o644, 0o755) for m in modes.values())):
+        raise WorkloadError('source modes must name every file as 0o644 or 0o755')
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='harmony-capture-', dir=output.parent) as staging:
         stage = Path(staging)/"tree"
         stage.mkdir()
-        records, before, total = [], {}, 0
+        records, before, total, copies = [], {}, 0, []
         for item in names:
             rel = relative_path(item)
             source = root.joinpath(*rel.parts)
@@ -71,10 +84,15 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
                 raise WorkloadError('source byte limit exceeded', 413)
             target = stage.joinpath(*rel.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
+            copies.append((source, target))
             before[item] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            records.append(dict(path=item, size=info.st_size, mode=0o755 if info.st_mode & 0o111 else 0o644,
-                                sha256=file_digest(target)))
+            mode = modes[item] if modes is not None else 0o755 if info.st_mode & 0o111 else 0o644
+            records.append(dict(path=item, size=info.st_size, mode=mode))
+        # Windows scans every new file for viruses and makes its writer and first
+        # reader wait, some 15 ms a file; many at once wait far less in all.
+        with ThreadPoolExecutor(16 if os.name == 'nt' else 1) as copiers:
+            for record, digest in zip(records, copiers.map(stage_file, copies)):
+                record['sha256'] = digest
         # Verify original bytes again: metadata alone is not source identity.
         for record in records:
             source = root/record['path']
@@ -86,7 +104,7 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
         raw = encode(manifest, 16*1024*1024).encode()
         (stage/MANIFEST).write_bytes(raw)
         temp = Path(staging)/'bundle.tar'
-        modes = {r['path']: r['mode'] for r in records}
+        recorded = {r['path']: r['mode'] for r in records}
         with ExitStack() as stack:
             raw = stack.enter_context(temp.open('wb'))
             # No filename/timestamp in gzip headers: equal captured bytes yield
@@ -99,7 +117,7 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
                 path = stage/item
                 info = tarfile.TarInfo(item)
                 info.size = path.stat().st_size
-                info.mode = 0o644 if item == MANIFEST else modes[item]
+                info.mode = 0o644 if item == MANIFEST else recorded[item]
                 info.mtime = 0
                 with path.open('rb') as stream:
                     archive.addfile(info, stream)

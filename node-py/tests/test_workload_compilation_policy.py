@@ -148,7 +148,6 @@ def test_forbidden_ui_worker_is_not_a_retry_alternative(authority):
 
 
 @pytest.mark.parametrize('mutation,reason', [
-    ('expire', b'compilation_policy_expired'),
     ('revoke', b'compilation_not_admitted'),
     ('missing', b'compilation_policy_unavailable'),
     ('oversized', b'compilation_policy_untrusted'),
@@ -160,9 +159,7 @@ def test_policy_changes_refuse_launch_and_renewal(authority, mutation, reason):
     submit('build')
     assignment = claim(clients, 'builder')
     assert verify(clients, 'builder', assignment)['version'] == 1
-    if mutation == 'expire':
-        value['expires'] = time.time()-1
-    elif mutation == 'revoke':
+    if mutation == 'revoke':
         value['hosts']['physical-builder'] = []
     elif mutation == 'unsupported':
         value['version'] = 2
@@ -350,9 +347,9 @@ def _roster(clients):
     return roster.build(clients['caller'].fixture_store, clients['caller'].fixture_server.principals)
 
 
-@pytest.mark.parametrize('days,expected', [(2, 'expiring'), (10, 'ok')])
-def test_roster_warns_before_the_policy_expires(authority, days, expected):
-    # Positive control (2 days, inside EXPIRY_WARN_SECONDS) and its negative (10 days): the warning is the
+@pytest.mark.parametrize('days,expected', [(2, 'expiring'), (10, 'ok'), (-1, 'expired')])
+def test_roster_reminds_of_the_policy_review(authority, days, expected):
+    # Positive controls (2 days ahead, 1 day overdue) and the negative (10 days): the warning is the
     # authority's, so every roster consumer (harmony-roster, fleet-drift, the hub recorder) sees the same thing.
     clients, submit, register, value, write, _ = authority
     value['expires'] = time.time() + days*86400
@@ -362,43 +359,60 @@ def test_roster_warns_before_the_policy_expires(authority, days, expected):
     assert doc['compilation_policy']['state'] == expected
     assert doc['compilation_policy']['revision'] == 'revision-1'
     warned = [w for w in doc['warnings'] if w['kind'] == 'compilation_policy_expiring']
-    if expected == 'expiring':
+    assert not [w for w in doc['warnings'] if w['kind'] == 'compilation_policy_unusable']
+    if expected != 'ok':
         assert len(warned) == 1 and warned[0]['worker'] is None
         assert 'revision-1' in warned[0]['detail'] and 'Renew' in warned[0]['detail']
-        assert 0 < warned[0]['expires_in_s'] <= 3*86400
+        assert (warned[0]['expires_in_s'] > 0) == (expected == 'expiring')
     else:
         assert not warned
 
 
-def test_expired_policy_names_refused_workers_and_waiting_jobs(authority):
+def test_work_goes_on_past_the_review_date(authority):
     clients, submit, register, value, write, _ = authority
     register('builder')
+    submit('build')
+    assignment = claim(clients, 'builder')
     value['expires'] = time.time() - 60
+    write()
+    register('ui')
+    assert verify(clients, 'builder', assignment)['version'] == 1
+    clients['builder'].request('worker/heartbeat', dict(boot='boot',
+        attempt_id=assignment['attempt_id'], fence=assignment['fence']))
+    # A host taken off the overdue policy is still refused at once.
+    value['hosts']['physical-builder'] = []
+    write()
+    with pytest.raises(WorkloadError, match='compilation_not_admitted'):
+        verify(clients, 'builder', assignment)
+
+
+def test_unusable_policy_names_refused_workers_and_waiting_jobs(authority):
+    clients, submit, register, value, write, _ = authority
+    register('builder')
+    value['version'] = 2
     write()
     for host in ('builder', 'ui'):
         with pytest.raises(WorkloadError) as error:
             register(host)
-        assert 'compilation_policy_expired' in str(error.value)
+        assert 'compilation_policy_unsupported' in str(error.value)
     doc = _roster(clients)
-    assert doc['compilation_policy']['state'] == 'expired'
-    assert doc['compilation_policy']['revision'] == 'revision-1'
+    assert doc['compilation_policy']['state'] == 'compilation_policy_unsupported'
     unusable = [w for w in doc['warnings'] if w['kind'] == 'compilation_policy_unusable']
     assert len(unusable) == 1 and unusable[0]['refused_workers'] == ['ui']  # builder is still fresh from before
     ui = next(e for e in doc['workers'] if e['id'] == 'ui')
-    assert ui['state'] == 'refused' and ui['policy_refusal']['code'] == 'compilation_policy_expired'
-    assert ui['ineligible_reasons'] == ['refused_by_policy: compilation_policy_expired']
+    assert ui['state'] == 'refused' and ui['policy_refusal']['code'] == 'compilation_policy_unsupported'
+    assert ui['ineligible_reasons'] == ['refused_by_policy: compilation_policy_unsupported']
     assert any(d['worker'] == 'ui' and d['kind'] == 'refused_by_policy' for d in doc['disagreements'])
     assert not any(d['worker'] == 'ui' and d['kind'].startswith('configured_') for d in doc['disagreements'])
     # A queued job with no fresh worker says the policy is why, not just "no fresh worker".
     clients['caller'].fixture_store.limits = replace(clients['caller'].fixture_store.limits, fresh_seconds=0.01)
-    time.sleep(0.05)  # builder's pre-expiry report goes stale: no worker is fresh
+    time.sleep(0.05)  # builder's earlier report goes stale: no worker is fresh
     job = submit('waits')
     reason = clients['caller'].request('jobs/'+job['id'])['reason']
-    assert 'compilation policy' in reason and 'expired' in reason and 'revision-1' in reason, reason
-    # Renewal clears the refusal on the next accepted report; no restart.
+    assert 'compilation policy' in reason and 'unsupported' in reason, reason
+    # Repair clears the refusal on the next accepted report; no restart.
     clients['caller'].fixture_store.limits = replace(clients['caller'].fixture_store.limits, fresh_seconds=60)
-    value['expires'] = time.time() + 14*86400
-    value['revision'] = 'revision-renewed'
+    value.update(version=1, expires=time.time() + 14*86400)
     write()
     register('ui')
     doc = _roster(clients)

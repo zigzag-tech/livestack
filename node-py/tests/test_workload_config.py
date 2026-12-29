@@ -57,3 +57,16 @@ def test_unknown_principal_key_and_bad_json_fail_closed(tmp_path):
         load_config(path)
     with pytest.raises(ValueError):
         load_config(tmp_path/'missing.json')
+
+
+def test_max_connections_is_validated_in_startup_and_reload_schemas(tmp_path):
+    cfg = load_config(write(tmp_path, max_connections=96))
+    assert cfg['max_connections'] == 96
+    for bad in (0, 3, 1000, '96'):
+        with pytest.raises(ValueError):
+            load_config(write(tmp_path, max_connections=bad))
+        from livestack_node.workloads.config import ReloadableConfig
+        reload_path = tmp_path/'reload.json'
+        reload_path.write_text(json.dumps(dict(principals=BASE['principals'], handlers=BASE['handlers'], max_connections=bad)))
+        with pytest.raises(ValueError):
+            load_config(reload_path, ReloadableConfig)

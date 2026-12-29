@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from livestack_node.workloads import unit_autobuild as ua
+from livestack_node.workloads.model import WorkloadError
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'build-worker-release.py'
 HANDLER = 'a' * 64
@@ -42,15 +43,26 @@ BAD_TEST = 'def test_bad():\n    assert False\n'
 
 
 class Client:
+    """Fake rollout authority with real CAS semantics on rollout/spec and manifest storage."""
+
     def __init__(self, status):
-        self.status, self.calls = status, []
+        self.status, self.calls = json.loads(json.dumps(status)), []
+        self.fail_sets = {}
 
     def request(self, route, body=None):
-        self.calls.append((route, body))
+        self.calls.append((route, json.loads(json.dumps(body)) if body is not None else None))
         if route == 'rollout':
-            return self.status
+            return json.loads(json.dumps(self.status))
         if route == 'rollout/units':
-            return {'id': ua.deployment_unit.unit_id(body['manifest'])}
+            uid = ua.deployment_unit.unit_id(body['manifest'])
+            self.status['manifests'][uid] = json.loads(json.dumps(body['manifest']))
+            return {'id': uid}
+        if route == 'rollout/spec':
+            if body.get('if_generation') != self.status['spec_generation']:
+                raise WorkloadError('spec_generation_mismatch', 409)
+            self.status['spec'] = json.loads(json.dumps(body['spec']))
+            self.status['spec_generation'] += 1
+            return {'ok': True, 'spec_generation': self.status['spec_generation']}
         return {'ok': True}
 
 
@@ -63,6 +75,12 @@ def world(tmp_path):
     shutil.copy(SCRIPT, repo / 'node-py' / 'scripts' / 'build-worker-release.py')
     base = commit(repo, {'LICENSE': 'x', 'tools/supervised-handlers.json': '{}', 'node-py/livestack_node/__init__.py': '',
                          'node-py/livestack_node/m.py': 'def f():\n    return 1\n',
+                         # smoke.release_import imports ENTRY_MODULES (worker_service, worker, handler_installer);
+                         # the minimal fake package must provide those modules for the probe to exercise real imports.
+                         'node-py/livestack_node/workloads/__init__.py': '',
+                         'node-py/livestack_node/workloads/worker.py': 'WORKER_MARK = 1\n',
+                         'node-py/livestack_node/workloads/worker_service.py': 'def main():\n    return 0\n',
+                         'node-py/livestack_node/workloads/handler_installer.py': 'INSTALL = True\n',
                          'node-py/tests/test_ok.py': GOOD_TEST}, when=1000)
     source = tmp_path / 'releases'
     source.mkdir()
@@ -244,3 +262,185 @@ def test_excluded_test_files_do_not_gate(world):
     world['cfg']['gate']['exclude'] = ['tests/test_env_bound.py']
     world['clock'][0] += 13 * 3600
     assert world['auto'].run_once()['outcome'] == 'proposed'
+
+
+# ---- multi-unit cohorts (target groups mapping to different declared units) --------------------------
+
+HANDLER_B = 'b' * 64
+
+
+def multi_unit_world(world, cohorts=3):
+    """Extend `world` so target groups span `cohorts` distinct declared units (plus the shared default).
+
+    Cohort i gets reconciler groups `g{i}a`/`g{i}b` on spec set `set{i}` declared at its own unit
+    `unit{i}` whose template has a distinct handler list.
+    """
+    status = world['client'].status
+    rcfg_body = json.loads(world['rcfg'].read_text())
+    base_manifest = status['manifests'][world['old_id']]
+    units_info = []
+    for i in range(cohorts):
+        manifest = dict(base_manifest, handlers=['%064x' % (i + 10)],
+                        capture=dict(size_bytes=0, cap_bytes=100 + i))
+        uid = ua.deployment_unit.unit_id(manifest)
+        status['manifests'][uid] = manifest
+        set_name = f'cohort-set-{i}'
+        status['spec']['sets'][set_name] = dict(unit=uid, min_claiming=1, selector=dict(ids=[f'c{i}-w1']))
+        for suffix in ('a', 'b'):
+            rcfg_body['enforce']['groups'].append(
+                dict(name=f'g{i}{suffix}', set=set_name, unit=uid, workers=[f'c{i}-w1']))
+        units_info.append((uid, f'g{i}a', f'g{i}b', manifest['handlers'][0]))
+    world['rcfg'].write_text(json.dumps(rcfg_body))
+    # Replace the original single-set groups so cfg['groups'] names exactly our cohort groups.
+    body = json.loads(world['rcfg'].read_text())
+    body['enforce']['groups'] = [g for g in body['enforce']['groups'] if g['name'].startswith('g')]
+    world['rcfg'].write_text(json.dumps(body))
+    world['cfg']['groups'] = [name for (_u, a, b, _h) in units_info for name in (a, b)]
+    return units_info
+
+
+def test_multi_unit_targets_propose_each_cohorts_own_unit_without_clobbering(world):
+    units_info = multi_unit_world(world, cohorts=3)
+    sha = runtime_commit(world)
+    # Simulate CAS increment per POST rollout/spec (our fake Client bumps generation).
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'proposed' and result['proposed_count'] == 3 and result['failed_count'] == 0
+    proposals = [c for c in result['cohorts'] if c['outcome'] == 'proposed']
+    new_units = [c['unit'] for c in proposals]
+    assert len(set(new_units)) == 3, 'each cohort computes its own unit id from its own template'
+
+    spec = world['client'].status['spec']
+    for i, (old_uid, ga, gb, handler_b) in enumerate(units_info):
+        new_uid = proposals[i]['unit']
+        assert spec['sets'][f'cohort-set-{i}']['unit'] == new_uid
+        # Both groups of cohort i point at new_uid, no other cohort's new unit.
+        cfg_units = groups_units(world)
+        assert cfg_units[ga] == new_uid and cfg_units[gb] == new_uid
+        for other_idx, proposal in enumerate(proposals):
+            if other_idx != i:
+                assert new_uid != proposal['unit']
+        registered = world['client'].status['manifests'][new_uid]
+        assert registered['handlers'] == [handler_b], 'manifest copied its own cohort template handlers'
+        assert registered['capture']['cap_bytes'] == 100 + i
+        assert registered['release']['name'] == f'livestack-{sha[:8]}'
+        assert proposals[i]['replaced'] == old_uid
+
+    # Spec CAS generations stepped 7 -> 8 -> 9 -> 10 (each cohort saw the previous cohort's write).
+    spec_posts = [body for route, body in world['client'].calls if route == 'rollout/spec']
+    assert [b['if_generation'] for b in spec_posts] == [7, 8, 9]
+    assert world['client'].status['spec_generation'] == 10
+    # Per-unit state is recorded separately; every group appears in only its own notification.
+    saved = json.loads(Path(world['cfg']['state']).read_text())
+    for old_uid, *_ in units_info:
+        assert saved['units'][old_uid]['last_built'] == world['clock'][0]
+    assert len(world['sent']) == 3
+    for i, proposal in enumerate(proposals):
+        assert proposals[i]['unit'] in world['sent'][i] and f'g{i}a' in world['sent'][i]
+        for j, other in enumerate(proposals):
+            if j != i:
+                assert f'g{j}a' not in world['sent'][i] and other['unit'] not in world['sent'][i]
+
+
+def test_multi_unit_one_cohort_gate_failure_leaves_other_cohort_state_and_proposal_intact(world):
+    units_info = multi_unit_world(world, cohorts=2)
+    # Make cohort 1's probe fail by making a candidate that fails release_import? Gate is shared tree;
+    # instead make cohort 0 rate-limited via prior last_built and cohort 1 healthy, then force cohort 1
+    # register failure through a client hook to test failure isolation on same candidate.
+    sha = runtime_commit(world)
+    ug0 = units_info[0][0]
+    client = world['client']
+    real_request = client.request
+    first_unit_calls = []
+
+    def flaky_unit_registration(route, body=None):
+        if route == 'rollout/units' and body is not None:
+            first_unit_calls.append(body['manifest']['handlers'])
+            # Fail ONLY the first cohort's registration (its unique handler id identifies it).
+            if body['manifest']['handlers'] == [units_info[0][3]]:
+                raise WorkloadError('boom_on_cohort_0_register', 503)
+        return real_request(route, body)
+
+    client.request = flaky_unit_registration
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'partial' and result['proposed_count'] == 1 and result['failed_count'] == 1
+    failed_c = next(c for c in result['cohorts'] if c['outcome'] == 'failed')
+    ok_c = next(c for c in result['cohorts'] if c['outcome'] == 'proposed')
+    assert failed_c['declared_unit'] == units_info[0][0] and ok_c['replaced'] == units_info[1][0]
+
+    spec = client.status['spec']
+    assert spec['sets']['cohort-set-0']['unit'] == units_info[0][0], 'failed cohort spec set untouched'
+    assert spec['sets']['cohort-set-1']['unit'] == ok_c['unit']
+    cfg_units = groups_units(world)
+    assert cfg_units['g0a'] == units_info[0][0] and cfg_units['g0b'] == units_info[0][0]
+    assert cfg_units['g1a'] == ok_c['unit'] and cfg_units['g1b'] == ok_c['unit']
+
+    saved = json.loads(Path(world['cfg']['state']).read_text())
+    assert sha in saved['units'][units_info[0][0]]['failed'], 'failure filed under failed cohort unit only'
+    assert sha not in saved['units'][units_info[1][0]]['failed']
+    assert saved['units'][units_info[1][0]]['last_built'] == world['clock'][0]
+    assert saved['units'][units_info[0][0]]['last_built'] != world['clock'][0]
+    assert len(world['sent']) == 2  # one failure notice for cohort 0, one proposal notice for cohort 1
+    assert 'FAILED at register' in world['sent'][0]
+
+
+def test_multi_unit_rate_limit_and_build_budget_are_bounded_and_isolated(world):
+    units_info = multi_unit_world(world, cohorts=3)
+    sha = runtime_commit(world)
+    # Rate-limit cohort 0 via its own prior last_built; cap per-run builds at 1.
+    world['cfg']['max_builds_per_run'] = 1
+    saved = dict(failed={}, history=[], last_built=0,
+                 units={units_info[0][0]: dict(last_built=world['clock'][0] - 60, failed={})})
+    Path(world['cfg']['state']).write_text(json.dumps(saved))
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'proposed' and result['proposed_count'] == 1
+    by_unit = {c['declared_unit']: c for c in result['cohorts']}
+    assert by_unit[units_info[0][0]]['outcome'] == 'deferred'
+    assert by_unit[units_info[0][0]]['reason'].startswith('rate_limited')
+    assert by_unit[units_info[1][0]]['outcome'] == 'proposed'
+    assert by_unit[units_info[2][0]]['outcome'] == 'deferred'
+    assert by_unit[units_info[2][0]]['stage'] == 'cohort_budget'
+    spec = world['client'].status['spec']
+    assert spec['sets']['cohort-set-0']['unit'] == units_info[0][0]
+    assert spec['sets']['cohort-set-1']['unit'] == by_unit[units_info[1][0]]['unit']
+    assert spec['sets']['cohort-set-2']['unit'] == units_info[2][0]
+
+    # Next tick after min_interval: rate-limited cohort 0 can build now; its budget was not consumed by deferrals.
+    world['clock'][0] += 6 * 3600 + 120
+    world['cfg']['max_builds_per_run'] = 3
+    result2 = world['auto'].run_once()
+    assert result2['outcome'] == 'proposed' and result2['proposed_count'] == 2 and result2['failed_count'] == 0
+
+
+def test_multi_unit_unsafe_group_or_missing_unit_still_fails_closed_before_any_change(world):
+    multi_unit_world(world, cohorts=2)
+    body = json.loads(world['rcfg'].read_text())
+    body['enforce']['groups'][3]['requires_approval'] = True   # g1a requires operator approval
+    world['rcfg'].write_text(json.dumps(body))
+    runtime_commit(world)
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'failed' and result['stage'] == 'config'
+    assert 'target_group_requires_approval' in result['reason']
+    assert world['client'].calls == [], 'config error stops the run before rollout read or unit registration'
+
+
+def test_multi_unit_target_set_without_declared_unit_fails_closed_at_declared(world):
+    multi_unit_world(world, cohorts=2)
+    world['client'].status['spec']['sets']['cohort-set-1']['unit'] = None
+    runtime_commit(world)
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'failed' and result['stage'] == 'declared'
+    assert 'target_set_has_no_declared_unit:cohort-set-1' in result['reason']
+    assert not [r for r, _ in world['client'].calls if r in ('rollout/units', 'rollout/spec')]
+
+
+def test_multi_unit_single_unit_result_keeps_legacy_shape(world):
+    # Existing groups e2e-canary and e2e share old_id; add a second group on the SAME unit -> still 1 cohort.
+    body = json.loads(world['rcfg'].read_text())
+    body['enforce']['groups'].append(dict(name='e2e-extra', set='e2e', unit=world['old_id'], workers=['e2e-2']))
+    world['rcfg'].write_text(json.dumps(body))
+    world['cfg']['groups'].append('e2e-extra')
+    sha = runtime_commit(world)
+    result = world['auto'].run_once()
+    assert result['outcome'] == 'proposed' and set(result) == {'outcome', 'unit', 'release', 'replaced'}
+    units = groups_units(world)
+    assert units['e2e-canary'] == units['e2e'] == units['e2e-extra'] == result['unit']

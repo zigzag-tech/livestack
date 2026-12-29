@@ -162,6 +162,8 @@ def test_a_node_drain_waits_for_work_already_admitted_on_the_node(ledger, monkey
     time.sleep(0.2)
     rec = c.get(f"/harmony/drain/{d['drain_id']}").json()
     assert rec["state"] == "fencing" and rec["node_busy"] == ["http://h:8300/livestack: 1 request(s) in flight"]
+    fenced = c.post("/admit", json=PAINT).json()
+    assert fenced["draining_node"] == "http://h:8300/livestack"
     busy["now"] = []
     assert _wait_state(c, d["drain_id"], "drained") == "drained"
 

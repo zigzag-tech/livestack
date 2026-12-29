@@ -504,6 +504,18 @@ request it is for:
   flash_next answered a critic call every 20 s, so its grace never ended and a FLUX
   painting waited behind it for 13 minutes.
 
+- **A unit that is never idle is asked to step aside** (planner `Yield`, openspec
+  `yield-busy-unit-to-waiting-request`). Once its protection has run out and only its room
+  would do, the broker holds a unit drain for the waiting request: new calls go to the copy
+  another host holds warm, admitted ones finish, and the idle unit is evicted. Only a unit
+  that is less important by *declared* priority is asked (waiting never entitles an image
+  job to stop dictation), and only when its node reports `can_yield`. The drain names the
+  request as `waiter`, closes with it, lapses in 30 s once the planner stops asking, and
+  lasts five minutes at most. A copy under a drain is `fenced` in the fleet view, and does not
+  count as another host's warm copy. Whole-device claims keep their own rules. xc-tower-ubuntu 2026-12-24: FLUX waited 25 min for an idle instant of
+  `qwen4_35b` while two evictions lost the race to a new call. A lost race (the node's 409)
+  is now a wait, not a planning fault, and no longer shows as `eviction_not_released`.
+
 Two live fixes from the same run: a load the broker is still committing or sending is not
 dropped as "ended" because its node, not yet asked, reports it not loading (10:31:14, the
 card went back to flash_next mid-commit); and a split's room after evicting an exclusive
@@ -930,6 +942,17 @@ being installed. It reads `requests_open` in the capability load and in
 a classifier opens. Only a zero count is idle. A node drain also defers new
 cold admissions and records its ID on the refused demand.
 
+A worker can be idle while another workload owns the memory the model
+would need to load again. A direct local harmony-llm guard reads the
+broker's `/harmony/capacity` before fencing and just before dispatch.
+The broker must report the matching host, device and residents on its local
+monotonic clock within 30 seconds. Its host RAM balance already accounts for
+job reservations. A resident model needs only the positive difference between
+its declared RAM and measured holdings. A shortfall or lease returns 3.
+Unreadable evidence returns 2. On either, keep the running model and let
+the jobs finish. An idle check is advisory. Verify actual completions after
+a restart because this check makes no reservation.
+
 For a legacy LLM the guard verifies that the Linux listener has no open clients.
 Run it on the service host in the listener's network namespace, with the default
 loopback base. A persistent connection can delay an upgrade. Never disconnect a
@@ -1011,6 +1034,32 @@ the gateway -- never an address, never Ollama / TEI / a cloud provider:
 - TypeScript: `embedTexts` / `generateEmbedding` in `@livestack/llm-utils`
   (`llm-utils/src/harmony-embedding.ts`) does all of the above, cached on disk
   under `.embedding-cache/embeddinggemma-2-512`.
+
+### Private local seed embed nodes on a router (`HARMONY_EMBED_SEED_PEERS`)
+
+A machine that runs its own embedder locally and wants it **private to itself**
+(other machines can use the fleet, never this machine's local model) runs the
+node on loopback without broker registration:
+
+- Node: `serve_gemma` (or any `livestack_node` `attach(..., kind="embed")` server)
+  bound to `127.0.0.1` with `LIVESTACK_REGISTER=0`. Because it never announces to
+  a broker, it never appears in any shared `/fleet` view.
+- Router: `HARMONY_EMBED_SEED_PEERS=http://127.0.0.1:18230` (comma-separated base
+  URLs). The router reads each seed's real unit `attributes` from its own
+  `/livestack/residence` and fitness from `/livestack/capability` (cached
+  `HARMONY_EMBED_SEED_TTL_S`, default 5 s), never hardcoded attributes, and
+  combines them with the broker `/fleet` embed nodes. Seeds still serve while
+  the fleet broker view is unreachable; candidate order and failover across
+  same-model nodes use `NetDistance` as usual. Other machines' routers neither
+  know the seed's address nor can dial a `127.0.0.1`-bound node on this host.
+- `scope` grants on embeddings: a broker node row carrying a `scope` owner grant
+  (`LIVESTACK_NODE_SCOPE`) is only offered by `pick`/`pick_all` to callers whose
+  resolved owner `_scope_admits` (`owner` or `owner:...` namespace). The router
+  derives that owner from the caller's bearer principal via `resolve_owner`;
+  anonymous callers never match a scoped node, and a fixed-owner token cannot
+  assert another owner via `x-harmony-owner`. Background `NetDistance` pings fall
+  back to `/livestack/health` when bare `/health` answers 404 (standard facades
+  mount under `/livestack`).
 
 Vectors of any other model or dimension are a different space: a store holding
 them is dropped and re-embedded, not mixed.
@@ -1405,30 +1454,29 @@ silent, registered but not configured, a strict-subset handler list versus a sam
 peer, `*handler_release` label skew between same-host peers, and failed handler
 activation. No token or secret leaves the authority. Code: `workloads/roster.py`.
 
-## Compilation policy: expiry, warnings and renewal
+## Compilation policy: review date, warnings and renewal
 
 The authority config key `compilation_policy` names an operator-owned JSON file (on the fleet authority host:
 `/etc/livestack/compilation-policy.json`, root-owned, mode 0644). Its shape is fixed (`workloads/compilation_policy.py`):
 `{version: 1, revision, expires, hosts: {physical host: [classes]}, enrollments: {enrolled host id: physical host}}`.
-`expires` is a Unix time and is deliberate operator control: a grant that nobody re-reads lapses on its own. The file
+`expires` is a Unix time: the date by which the owner reviews the list. Passing it warns and stops nothing. The file
 is re-read on every decision and every `worker/report`, so an edit takes effect at once; **never restart the authority
 to apply it.**
 
-**What expiry stops.** From `expires` on, every decision that needs the policy is refused `403
-compilation_policy_expired`, including `worker/report` from every worker on an enrolled (non-remote) host, whatever
-handlers it serves. Those workers stop being fresh, log `worker waiting after WorkloadError: compilation_policy_expired`,
-exit 71 and are restarted by systemd. Queued work they serve waits. This happened on 2026-10-31 and again on
-2026-12-01 (about 9.5 h of branch gates stuck `queued`, attempts 0, with nothing naming the cause).
+**What stops work.** Taking a host or class off the list, or a missing, untrusted or invalid file: decisions that need it
+are refused at once, including `worker/report` from every worker on an enrolled (non-remote) host if the file is unusable.
+Until 2026-12-25 passing `expires` did the same; it stopped every build on 2026-10-31 and on 2026-12-01 (about 9.5 h), so
+the owner made it a reminder.
 
 **How it is surfaced (since 2026-12-01).** `CompilationPolicy.status(now)` reports `ok`, `expiring` (within
-`EXPIRY_WARN_SECONDS`, 3 days), `expired`, or the refusal code of an unreadable file, with the revision and expiry
+`EXPIRY_WARN_SECONDS`, 3 days), `expired` (review overdue), or the refusal code of an unreadable file, with the revision and expiry
 whenever the file parsed. The roster (`GET /v1/workloads/workers`) carries it as `compilation_policy` and adds a
-fleet-level warning (`worker: null`): `compilation_policy_expiring` with `expires_in_s`, then
-`compilation_policy_unusable` with `refused_workers`. The authority remembers each worker's last refused report (in
+fleet-level warning (`worker: null`): `compilation_policy_expiring` with `expires_in_s` (negative once
+overdue) until it is renewed, or `compilation_policy_unusable` with `refused_workers` when the file cannot be used. The authority remembers each worker's last refused report (in
 memory, cleared by its next accepted one), so a refused worker reads `state: refused`, `ineligible_reasons:
 ["refused_by_policy: <code>"]`, disagreement `refused_by_policy` and, while jobs it serves wait,
 `refused_while_work_waits` instead of `silent`. A queued job read back with no placement verdict says
-`not placed: no worker has claimed; compilation policy ... is expired`, and placement's "no fresh worker" reasons carry
+`not placed: no worker has claimed; compilation policy ... is <refusal code>`, and placement's "no fresh worker" reasons carry
 the same suffix. Consumers: benchday `scripts/harmony-roster.mjs` (WARNINGS) and xc-setup's fleet-drift report, which
 pushes it to the owner's phone.
 
@@ -1444,7 +1492,7 @@ sudo python3 -I - <<'PY'
 import json, os, time
 p = '/etc/livestack/compilation-policy.json'
 v = json.load(open(p))
-v['expires'] = int(time.time() + 14 * 86400)                  # the renewal period the owner chose
+v['expires'] = int(time.time() + 365 * 86400)                 # the review period the owner chose (2026-12-25)
 v['revision'] = 'benchday-compilation-%s-renew' % time.strftime('%Y%m%d', time.gmtime())
 open(p + '.new', 'w').write(json.dumps(v, indent=2) + '\n')
 os.chmod(p + '.new', 0o644)
@@ -1453,7 +1501,7 @@ PY
 ```
 
 Verify: the roster's `compilation_policy.state` reads `ok` with the new revision, and refused workers register again
-within their retry interval (no restart). Renew when the `compilation_policy_expiring` warning appears, not after.
+within their retry interval (no restart). Renew when the `compilation_policy_expiring` warning appears.
 
 ## Work scopes, causes and blockers (2026-10-08)
 
@@ -1856,9 +1904,18 @@ priced at all. Every held-back cold row says why (`finish≈14.6s with its 12.0s
 load, not sooner than warm 7.3s`). Worked numbers: a 4,096-token answer is
 ~47 s on a cold node_g (12 s load, 116 tok/s) against ~100 s on a warm tower
 (41 tok/s), so it goes to node_g; a 300-token answer is 14.6 s against 7.3 s,
-so it stays on the tower. What it does not price yet: the requests that follow
-onto a unit once it is loaded (one answer only), what an eviction on the cold
-host costs that unit's users, and a warm target's queue wait.
+so it stays on the tower. The estimate includes measured queue wait. It covers
+one answer and leaves the cost to other users of any displacement unpriced.
+
+**Single-question classifications on shared cards.** An eight-second cold
+start assumes the new model can start loading. Free memory, readiness and
+residency come from different samples. If one different resident on that
+device plus the smallest compatible load exceeds the card's capacity, the
+placement receipt names the competing resident and leaves the finish time
+unpriced. A warm option keeps precedence. When all candidates are cold, a
+worker with measured free room and no such conflict comes first. A sole
+candidate can still ask its host broker for admission. The rule changes no
+queue limit or attempt count. Missing sizes give no evidence of conflict.
 
 **Dry run.** `POST /harmony/route` on any harmony-llm node takes the chat body
 you would send and returns the resolved requirement, this node's units with
@@ -1897,8 +1954,39 @@ and its engine stopped decoding (node-g: a 3-way burst lost ~5 s on its two
 running requests, 12.4 s → 7.6 s once fixed). They run on a worker thread now
 (`_off_loop`); `tests/test_harmony_llm_loop_blocking.py` reproduces it.
 
-**Not done yet** (honest list): a hard speed floor (`require llm.decode_tok_s
->= 60`, evidence-gated, with a rule for "no evidence"); cold-start priors from
+**A floor: `decode_tok_s>=20` (2026-12-28).** A caller that has no use for a slow answer
+says so in its requirement, in either spelling:
+
+```jsonc
+{"model": "require:class=llm,aa_index>=20,decode_tok_s>=20", ...}
+{"harmony_requires": {"class": "llm", "decode_tok_s>=": 20}, ...}
+```
+
+A unit measured below it is filtered (`filtered: too slow (decode_tok_s>=20: measured 4.1
+tok/s)`), warm or cold; when none is left the request is refused with that reason, not
+served slowly. Only `>=` and `>` are accepted. It is a MEASURED clause
+(`requirements.MEASURED`): no unit declares it, so the planner is never sent it
+(`declared_only`) and `fleet_rank.below_floor` decides. The figure is the unit's recent rate
+(below), else its solo rate. **No evidence from the last 10 minutes rejects nobody**: a
+rejected unit gets no traffic, so without that rule one slow spell would shut it out until its
+evidence aged out a day later. The first request after the silence re-measures it. A unit with
+no evidence of its own is held to that of a unit of the same model on the same node, so a floor
+never loads the long-context copy of a model just measured too slow. A node asks its planner
+for a unit that meets the floor by name, since the planner knows only what units declare.
+`HARMONY_ROUTER_MIN_DECODE_TOK_S` is the router's floor for requests that state none
+(0, the default, is off; `harmony_urgency: background` is exempt; a caller opts out with
+`decode_tok_s>=0`).
+
+**What a unit does NOW (2026-12-28).** Beside the solo median, a unit publishes the median of
+its last 10 minutes, batched or not: `llm.decode_recent_tok_s` and `llm.first_token_recent_ms`.
+Finish estimates, the collapsed-unit rule and the router's own-send prices read it once it has 3
+samples, and fall back to solo. Prompt reading counts for answers that are not streamed too
+(the engine's `timings.prompt_ms`). A single classification is priced by its measured service time,
+no longer capped at 5 s for the router (the queue's own forecast keeps that cap). Why: zz-leaky
+published a solo 17-22 tok/s while live requests decoded at 2-10, won 24% of the Tokyo router's
+LLM rounds, and half of what it took was refused or abandoned.
+
+**Not done yet** (honest list): cold-start priors from
 hardware for a unit with no samples yet; the scheduler (`choose_target`)
 weighing throughput. (The host-RAM ledger the first version of this list named
 is the next section.)
@@ -2011,6 +2099,11 @@ only (tokens + route hints); no audio or transcript is stored by it or by the ro
   (success, cause, first-byte/partial/final ms), never audio, transcript or the `start`
   context (tests: `test_the_decision_log_holds_features_and_outcomes_never_...`,
   `test_batch_asr_logs_never_hold_...`; checked on the live host with a grep).
+- **TTS mount (task 3.2):** `POST /tts` and `POST /tts/{path}` place on kind `polytts` (upstream `/tts` and `/tts/<path>`), with `voice_id` narrowed against `inventory["voice"]` before ranking (a node that does not advertise the voice is never a candidate, warm or cold). Speech rules apply: `retry_unavailable`, speech attempt budget, `route_failed` + `Retry-After` on exhaustion. `/tts` is operator-facing (not in the public speech vocabulary unless `HARMONY_ROUTER_PUBLIC_ERRORS=1`), so engine refusal bodies reach operator callers. Tests: `test_tts_mount_*` in `tests/test_harmony_router.py`.
+  HTTP speech (ASR and TTS) forwards `HARMONY_SPEECH_ADMIT_WAIT_S` (default 6 s) as `X-Harmony-Wait-S`
+  when the caller set none, and bounds each upstream try by `HARMONY_ROUTER_SPEECH_TIMEOUT_S` (default
+  300 s) instead of `wait_budget` + LLM proxy timeout, so an admission queue or stalled node fails over
+  within seconds rather than holding a slot for 10 minutes.
 - **Files in the repo:** `node-py/examples/harmony-llm/systemd/speech-router/` holds the unit,
   the env example (HARMONY_ROUTER_REV is the release sha), `apply.sh`, `rollback.sh`, `relay-quiet.sh` and
   `relay_target.py` exactly as installed on node-e (copy the scripts to
@@ -2223,8 +2316,17 @@ health and settings. It stages the new source privately, checks its import
 and waits up to 420 seconds for two seconds without a pending or connected
 reader. A second check on the requester covers arrivals during validation.
 A busy deadline leaves the old installation active. This is for a zero-unit
-requester only. Model servers require the host drain. Allow a brief connection
-gap during the restart. The guard does not fence new clients. A failed
+requester only. Model servers require the host drain.
+
+Check the activation mode printed by preflight. The first transition from
+a legacy archive still has a brief connection gap. When both archives
+support `exec-v1`, the guard keeps the existing loopback listener. After
+the same reader checks the managed process drains its server, retains the
+kernel listen queue and executes the new revision. New arrivals can wait
+on that queue subject to backlog and caller deadlines. The guard verifies
+the new revision and the original PID and listener. An unsupported target
+or a missing advertised capability stops that upgrade. The process signal
+is private to the guard and requires the locked archive exchange. A failed
 activation retains a single previous source and settings pair in
 `~/.local/share/harmony-router/activation-recovery` and stops further guarded
 changes until the operator reconciles it.
@@ -2674,7 +2776,10 @@ just for saturation. Admission atomically compares the queue's predicted wait
 with the budget, then waits for an engine slot (by `harmony_urgency`, then FIFO). Queue bounds still apply.
 An estimate beyond budget gives 429 `wait_budget_exceeded`; an accepted request
 whose actual wait reaches the deadline gives 429 `queue_deadline_exceeded`.
-These are final refusals: routers must not retry them onto a cold replica.
+Routers must not retry them onto a cold replica. A refusal that comes back within 2 s
+(`fleet_route.PROMPT_REFUSAL_S`) is sent once more, to a loaded target whose offer shows a
+free slot; if that refuses or cannot be reached, the caller gets the first refusal. One that
+comes after a wait is final.
 Cancellation removes the waiter and cannot strand a background thread or slot.
 
 Residence `units[].queue`, per-unit fleet inventory, and `/harmony/route`'s
@@ -2744,6 +2849,15 @@ On a three-slot unit with two active requests, a background caller with a
 10 s budget can therefore be refused immediately while interactive work
 starts at once. Local route offers report the effective capacity and wait.
 
+For a single default Simple Jev question with state, the requester router
+checks the exact compiled one-token chat against the same short-text rule as
+the serving queue. It considers requests up to 16 KiB on the wire. Rendered
+messages, including the repeated rubric and question, must fit 8,192 UTF-8
+bytes. The router leaves multiple questions, images, message arrays,
+decision heads, non-default templates and unknown request fields on the
+ordinary offer. The serving queue always checks its own chat independently.
+The request, urgency, deadline and reserve for interactive work are unchanged.
+
 Asynchronous callers enter the same bounded priority queue directly. The
 deadline includes all time waiting for a slot. A waiter uses a wake-up event
 and a timer for its deadline or promotion, leaving executor threads available
@@ -2804,6 +2918,14 @@ reads are plain HTTP: `GET /runbooks/add-model`, `GET /fleet/units/vocabulary`,
 change itself lands as tracked host config. The runbook is
 `node-py/livestack_node/runbooks/add-model.md`, served from the broker's own
 revision, so editing it and redeploying the broker updates every agent.
+For a targeted GPU plan the owner broker's active lease set controls
+whether a card can be recommended. An observer resolves the configured
+named link for the requested host and reads `/harmony/device-leases` once
+per host per batch. It reads at most four hosts, four concurrent replies
+per process and 128 KiB per reply, with a four-second deadline. It uses
+no redirects, caller addresses or proxies. A missing answer means
+unverified availability. Only admission can grant access.
+
 `HARMONY_MCP_VIEWS` merges other brokers' `/fleet` (the cn broker seeds only
 LLM/embed nodes; image, OCR and speech nodes announce to na). Code:
 `node-py/livestack_node/fleet_mcp.py`.
@@ -3026,9 +3148,12 @@ name; an old broker build therefore drops out of every plan until it is upgraded
 
 The job starts on the chosen host as a transient user unit under `fenced_exclusive_run`,
 so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
-between the plan and the lease sends the job to the next one. Code and data are not moved:
-`--path` limits the choice to hosts that already have them, so a job whose data is on one
-host has one candidate. One card per job, and the
+between the plan and the lease sends the job to the next one. Code and data are the caller's:
+`--path` limits the choice to hosts that already have them; `--before CMD` runs on your machine once
+a card is chosen and before it is leased (`HARMONY_HOST`, `HARMONY_ADDRESS`), to copy code and build its
+environment without holding a card; `--after CMD` fetches results. It may run again for another host,
+so make it repeatable. `--broker` is not needed: this machine's broker is asked first, then those in
+`/etc/livestack/fleet-brokers`. One card per job, and the
 program sees only that card (`CUDA_VISIBLE_DEVICES` is its UUID), as device 0.
 
 Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 10 hours,

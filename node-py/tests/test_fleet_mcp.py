@@ -18,7 +18,7 @@ def _unit(kind, vram_gb, attrs, resident=False, residency=2):
             "resident": resident, "residency": residency}
 
 
-VIEW = {"hosts": {
+VIEW = {"plan_lease_states": {"node_g": {}, "leaky": {}, "tower": {}}, "hosts": {
     "node_g": {"nodes": [_node("http://w:8188/livestack", "node_g/gpu0", [
         dict(_unit("flash_next", 21, {"class": "llm", "params_b": 125, "thinking": True}, resident=True),
              busy=False, priority=110)])]},

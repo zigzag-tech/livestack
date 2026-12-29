@@ -34,6 +34,7 @@ from .client import WorkloadClient
 from .doors import parse_object_relay
 from . import cpu_admission as cpu_signals
 from .cpu_admission import CpuAdmission
+from .workspace_footprint import disputed_volume, review_stopped_workspace
 from .resource_usage import sample as sample_resources, filesystem_used, unit_evidence, merge_evidence, CpuPeak
 from .lease import LeaseKeeper, retry_transient, transient
 from .model import ArtifactTooLarge, WorkloadError, encode, name
@@ -102,6 +103,27 @@ def transfer_byte_limit(config):
     return value
 
 
+def release_labels(livestack_pkg=None):
+    """Labels naming the immutable release a worker runs from, read from `<release>/node-py/RELEASE.json`.
+
+    Uses ordinary `labels` (never a new top-level report key) so even an authority from before
+    self-update accepts the report. Returns {} for checkout-based workers with no RELEASE.json.
+    """
+    pkg = Path(livestack_pkg) if livestack_pkg is not None else Path(__file__).resolve().parent.parent
+    release_json = pkg.parent / 'RELEASE.json'
+    try:
+        meta = json.loads(release_json.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    commit = meta.get('commit') if isinstance(meta, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        return {}
+    name = release_json.parent.parent.name
+    if not name or len(name) > 200:
+        return {}
+    return {'release': name, 'release_commit': commit[:12]}
+
+
 # Stall-watchdog limits (stall_watchdog.py): how long the main thread may stay in a
 # phase without announcing the next one. Each exceeds the longest bounded work the phase
 # does (the download budget is 3600 s), so only a wedge reaches them.
@@ -110,6 +132,17 @@ STALL_TRANSFER_SECONDS = 3600 + 300
 STALL_MATERIALIZE_SECONDS = 1800
 STALL_RUNNING_SECONDS = 300
 STALL_HANDOFF_SECONDS = 1800
+
+
+def _ledger_memory_claim(assignment, need):
+    """The scheduler's admission-time memory claim, or `need` (the cgroup cap) when absent.
+
+    Writing raw `need` here made the host broker charge full 10-16 GiB cgroup caps
+    for e2e attempts using ~1-2 GiB, so `free ram_bytes` hit 0 while MemAvailable
+    was tens of GiB and ASR model loads were refused.
+    """
+    claim = assignment.get('memory_claim')
+    return int(claim) if claim is not None else int(need['memory_bytes'])
 
 
 class WorkloadWorker:
@@ -684,8 +717,12 @@ class WorkloadWorker:
             available['disk_bytes'] = max(0, min(available['disk_bytes'], headroom))
         available['cpu'] = self._available_cpu(capacity)
         unavailable = self._disk_unavailable(capacity, filesystem_free)
+        tags = probed_labels.merged(self.config.get('labels', {}), self.probed_labels.labels())
+        for key, value in release_labels().items():
+            if key in tags or len(tags) < 64:
+                tags.setdefault(key, value)
         report = dict(capacity=capacity, available=available,
-                      labels=probed_labels.merged(self.config.get('labels', {}), self.probed_labels.labels()),
+                      labels=tags,
                       handlers=list(self.handlers), ready=not self.config.get('observe_only', False))
         if getattr(self, 'local_artifacts', None) is not None:
             self.local_artifacts.sweep()
@@ -740,7 +777,7 @@ class WorkloadWorker:
             if not self._sync_handler_registry(response.get('handler_sync')):
                 break
         else:
-            raise WorkloadError('handler_registry_changed_during_worker_sync', 503)
+            logging.warning('handler_registry_sync_still_changing: using last accepted worker report')
         instructions = response.get('environment_cleanup', [])
         if not isinstance(instructions, list) or len(instructions) > 64:
             raise WorkloadError('authority returned invalid environment cleanup instructions', 502)
@@ -842,14 +879,17 @@ class WorkloadWorker:
             digest = defaults.pop(key)
             defaults[key.split('@', 1)[0]] = digest
         self._record_handler_platform_skips(sync['generation'], skipped)
-        if current['generation'] != sync['generation']:
-            changed = True
-        if not changed:
+        if not changed and defaults == current['defaults']:
+            if current['generation'] != sync['generation']:
+                self.handler_packages.commit_pointer(sync['generation'], defaults)
+                current = {'generation': sync['generation'], 'defaults': defaults}
             self.handler_registry_state = current
             pruned = self._prune_handler_packages(sync)
             if pruned:
                 self.handler_inventory = self.handler_packages.inventory(sync['generation'], current['defaults'])
-            return pruned
+                return True
+            self.handler_inventory = dict(self.handler_inventory, generation=sync['generation'])
+            return False
         # Validate every selected package before replacing the durable pointer.
         installed_handlers = dict(self.handlers)
         for handler, digest in defaults.items():
@@ -929,6 +969,7 @@ class WorkloadWorker:
                 if result is not None:
                     try:
                         completion = self._completion_from_exit(assignment, result)
+                        completion = self._review_stopped_disk(assignment, completion, old.get('disk_scope'), old)
                         completion = self._attach_or_end_oversized(assignment, completion, output,
                                                                    assignment['attempt_id'], budget=0)
                     except (WorkloadError, HTTPError) as error:
@@ -986,6 +1027,31 @@ class WorkloadWorker:
             self._remove_workspace(path)
         self.journal.clear()
         self.reconciled = True
+
+    def _review_stopped_disk(self, assignment, completion, disk_scope, recovered=None):
+        if not completion or completion.get('outcome') != 'infrastructure':
+            return completion
+        result = completion.get('result')
+        docker = disk_scope in ('rootless-docker', 'rootless-docker-native')
+        if disk_scope != 'native' and not docker:
+            return completion
+        if not disputed_volume(assignment, result, private_docker=docker):
+            return completion
+        handler = self._handler_for_assignment(assignment, verify=False)
+        if handler.get('backend', 'native') != disk_scope:
+            return completion
+        reviewed = review_stopped_workspace(self.workspace, assignment, result, private_docker=docker,
+                                            recovered=recovered)
+        if docker and recovered is None:
+            # remove_data precedes artifact upload. Preserve the stopped reading
+            # across a crash, even when the walk refused a partial footprint.
+            data = reviewed['resources']
+            check = dict(attempt=assignment['attempt_id'], code=result['exit_code'],
+                         volume=result['resources']['disk_delta_bytes'], review=data['disk_review'],
+                         retained=data.get('workspace_footprint_bytes'))
+            self.journal.write(dict(assignment=assignment, phase='running',
+                                    disk_scope=disk_scope, disk_check=check))
+        return self._completion_from_exit(assignment, reviewed)
 
     def _completion_from_exit(self, assignment, result):
         handler = self._handler_for_assignment(assignment, verify=False)
@@ -1348,7 +1414,7 @@ class WorkloadWorker:
         execution_seconds = None
         cleanup_seconds = None
         output = root/'output'
-        handler_backend = None
+        handler_backend = disk_scope = None
         dependency_attempt = None
         try:
             lease = LeaseKeeper(self.client, assignment, root/'lease',
@@ -1362,10 +1428,11 @@ class WorkloadWorker:
             need = spec['need']
             if need.get('cpu', 0) <= 0 or need.get('memory_bytes', 0) < 64*1024**2:
                 raise WorkloadError('native execution requires CPU and at least 64 MiB RAM')
-            # Promised from here on: the attempt may grow to its cap (the
-            # cgroup limit is `need`), and the host broker must not grant that
-            # RAM to a model load. Refreshed by every report; dropped below.
-            self._ledger_attempt = (attempt, int(need['memory_bytes']))
+            # Promised from here on at the scheduler's admission-time memory
+            # claim (the cap only when no measured claim was assigned), so the
+            # host broker reserves what placement reserved. Refreshed by every
+            # report; dropped below.
+            self._ledger_attempt = (attempt, _ledger_memory_claim(assignment, need))
             self._ledger_refresh()
             self._beat('transfer', STALL_TRANSFER_SECONDS)
             transfer_started = time.monotonic()
@@ -1415,7 +1482,13 @@ class WorkloadWorker:
                 env[dependency_cache.ENV_HANDSHAKE] = str(handshake)
             if lease.lost.is_set():
                 raise WorkloadError('execution lease lost during preparation', 409)
-            self.journal.write(dict(assignment=assignment, phase='running'))
+            # An updated configuration during recovery cannot establish that
+            # dockerd wrote only to the attempt's own data root at launch.
+            if handler.get('backend', 'native') == 'native':
+                disk_scope = 'native'
+            elif self.docker_cache is None and handler_backend in ('rootless-docker', 'rootless-docker-native'):
+                disk_scope = handler_backend
+            self.journal.write(dict(assignment=assignment, phase='running', disk_scope=disk_scope))
             started = time.monotonic()
             self.executor.start(attempt, handler['argv'], execution_cwd, output, env=env,
                 cpu=need['cpu'], memory_bytes=need['memory_bytes'],
@@ -1535,11 +1608,16 @@ class WorkloadWorker:
             cleanup_started = time.monotonic()
             try:
                 self._stop(attempt)
+                # A heartbeat replacing the local deadline mid-walk would
+                # invalidate the stopped directory's change-time evidence.
+                if lease is not None:
+                    lease.execution_stopped()
                 # The cgroup is gone with the unit: its RAM is back in
                 # MemAvailable, so the claim on the ledger ends here.
                 self._ledger_attempt = None
                 if self.host_ledger is not None:
                     self.host_ledger.drop('attempt', attempt)
+                completion = self._review_stopped_disk(assignment, completion, disk_scope)
                 self._record_docker_cache(completion, handler_backend, output)
                 self._record_metrics(completion, execution_seconds)
                 self._record_dependency_cache(completion, dependency_attempt, root/'source', output)

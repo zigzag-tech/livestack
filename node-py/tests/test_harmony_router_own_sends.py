@@ -248,6 +248,106 @@ def test_held_general_tickets_do_not_hide_real_protected_capacity(router, monkey
     asyncio.run(exercise())
 
 
+def test_classifier_uses_the_same_short_offer_as_its_one_token_chat(router, monkeypatch):  # noqa: F811
+    """A short ranking can start while neither queue admits another general background job."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from bounded_text import bounded_text
+    from livestack_node.decisions.simple_jev import classify
+
+    protected, general = _SlowNode(), _SlowNode()
+    protected.hold.set()
+    general.hold.set()
+    a, b = UnitQueue("u", 5, short_slots=2), UnitQueue("u", 3)
+    held = [q.acquire(service_s=duration) for q, duration in ((a, 110), (a, 110), (b, 18), (b, 18))]
+    try:
+        rows = [_row(peer.base, at=time.time(), in_flight=2) for peer in (protected, general)]
+        for row, q in zip(rows, (a, b)):
+            unit = row["inventory"]["units"]["u"]
+            unit["queue"] = q.status()
+            unit["llm"]["decode_tok_s"]["model_revision"] = "measured:test"
+            assert unit["queue"]["estimated_background_wait_s"] > 10
+        snapshot = _view(*rows)
+        original = copy.deepcopy(snapshot)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *args, **kw: snapshot)
+        monkeypatch.setattr(router, "ROUTES", _Rows())
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", OwnSends())
+        q = {"type": "choice", "instructions": "Pick the most useful next action.",
+             "criteria": {"inspect": "Inspect parser", "review": "Review the parser test"}}
+        body = {"model": "require:class=llm", "state": {"answer": "Parser test paused."},
+                "questions": {"chips": q}, "harmony_urgency": "background", "harmony_max_wait_s": 10}
+        chats = []
+
+        async def invoke(chat):
+            chats.append(chat)
+            return {"model": "test", "choices": [{"logprobs": {"content": [{"top_logprobs": [
+                {"token": "A", "logprob": -0.1}, {"token": "B", "logprob": -2.1}
+            ]}]}}]}
+
+        asyncio.run(classify(body, invoke))
+        assert len(chats) == 1 and bounded_text(chats[0])
+        assert not a.has_capacity("background") and a.has_capacity("background", short=True)
+        assert not b.has_capacity("background", short=True)
+        with TestClient(router.app) as client:
+            res = client.post("/v1/classifier", json=body)
+            assert res.status_code == 200, res.text
+            assert (protected.got, general.got) == (1, 0)
+            decision = router.ROUTES.rows[-1]["fleet_route"]
+            assert decision["expected_tokens"] == 1
+            assert decision["targets"][0]["slot_available"]
+            assert decision["targets"][0]["estimated_wait_s"] == 0
+        assert snapshot == original
+    finally:
+        for slot in held:
+            slot.release()
+        for peer in (protected, general):
+            peer.srv.shutdown()
+            peer.srv.server_close()
+
+
+def test_classifier_price_checks_the_rendered_utf8_and_shape(router, monkeypatch):  # noqa: F811
+    # Direct pricing checks observe malformed input before public validation
+    # and prove that oversize or out-of-scope requests never invoke the renderer.
+    from livestack_node.decisions.simple_jev import branch_chat
+    q = {"type": "choice", "criteria": {"a": "Inspect", "b": "Leave"},
+         "instructions": "Choose an action."}
+    base = {"model": "require:class=llm", "questions": {"chips": q}, "state": {"answer": ""}}
+
+    def short(body):
+        wire = json.dumps(body, ensure_ascii=False).encode()
+        return router._short_classifier(body, len(wire))
+
+    chat, _ = branch_chat(base, "chips")
+    spare = 8192 - sum(len(m["content"].encode()) for m in chat["messages"])
+    full = "看" * (spare // 3) + "x" * (spare % 3)
+    assert short({**base, "state": {"answer": full}})
+    assert not short({**base, "state": {"answer": full + "x"}})
+    assert not short({**base, "questions": {"chips": {**q, "instructions": "x" * 3000}}})
+    assert not short({**base, "questions": {"chips": {**q, "type": "invalid"}}})
+    assert not short({**base, "questions": {"chips": {**q, "type": []}}})
+    assert not short({**base, "questions": {"chips": {**q, "criteria": {}}}})
+    assert not short({**base, "questions": {"chips": {**q, "criteria": {"a": "ok"}}}})
+    assert not router._short_classifier({**base, "state": chr(0xD800)}, 512)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the router compiled an unverified branch")
+
+    monkeypatch.setattr(router, "branch_chat", unexpected)
+    assert not router._short_classifier(base, 16_385)
+    assert not router._short_classifier(base, 0)
+    assert not short({**base, "questions": {"first": q, "second": q}})
+    assert not short({**base, "questions": None})
+    assert not short({**base, "options": {"head": "specialist"}})
+    assert not short({**base, "options": {"template": "jemm"}})
+    assert not short({**base, "unrecognized": True})
+    assert not short({**base, "state": {"evidence": [{"image": {"media_type": "image/png",
+                                                                 "b64_json": "QQ=="}}]}})
+    assert not short({**base, "state": {"evidence": [{"image": {"media_type": []}}]}})
+    assert not short({"questions": {"chips": q}, "messages": [{"role": "user", "content": "review"}]})
+
+
 def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(router, monkeypatch):  # noqa: F811
     from fastapi.testclient import TestClient
 
@@ -298,6 +398,167 @@ def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(r
         for peer in (fast, free):
             peer.srv.shutdown()
             peer.srv.server_close()
+
+
+def _classifier_evidence(row, at, seconds, **extra):
+    llm = row["inventory"]["units"]["u"]["llm"]
+    llm["decode_tok_s"].update(model_revision="measured:fixture", measured_at=at)
+    llm["classifier_service_s"] = {"value": seconds, "sample_count": 12, "ttl_s": 900,
+                                   "measured_at": at, "cohort": "routed_single_classifier",
+                                   "model_revision": "measured:fixture", **extra}
+    return row
+
+
+def test_single_question_uses_prior_service_and_replays_the_same_placement(router, monkeypatch):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    full, available = _SlowNode(), _SlowNode()
+    full.hold.set()
+    available.hold.set()
+    try:
+        start = time.time()
+        a = _classifier_evidence(_row(full.base, at=start, in_flight=2, wait_s=1.0), start, 0.6)
+        b = _classifier_evidence(_row(available.base, at=start), start, 5.0)
+        view = _view(a, b)
+        saved = copy.deepcopy(view)
+        monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: view)
+        log = _Rows()
+        monkeypatch.setattr(router, "ROUTES", log)
+        monkeypatch.setattr(router, "_PRINCIPALS", None)
+        monkeypatch.setattr(router, "OWN", OwnSends())
+        choice = {"type": "choice", "criteria": {"a": "Inspect", "b": "Test"}}
+        body = {"model": "require:class=llm", "state": {"message": "A task."}, "questions": {"a": choice},
+                "harmony_max_wait_s": 30, "harmony_urgency": "interactive"}
+        with TestClient(router.app) as client:
+            def post(path, data):
+                result = client.post("/v1/" + path, json=data)
+                assert result.status_code == 200, result.text
+                return log.rows[-1]["fleet_route"]
+
+            record = post("classifier", body)
+            assert (full.got, available.got) == (1, 0)
+            assert record["expected_tokens"] == 1
+            assert record["targets"][0]["finish_s"] == 1.6
+            assert record["targets"][1]["estimated_service_s"] == 5.0
+            assert "classifier" in record["targets"][0]["reason"]
+            assert record["targets"][0]["classifier_samples"] == 12
+            assert post("classifier", {**body, "harmony_max_wait_s": 0})["chosen"] == available.base
+            for path, change in [("classifier", {"questions": {"a": choice, "b": choice}}),
+                                 ("chat/completions", {"max_tokens": 1})]:
+                rec = post(path, {**body, **change})
+                assert rec["chosen"] == available.base
+                assert all("classifier_samples" not in t for t in rec["targets"])
+            assert view == saved
+
+            # In a rolling upgrade the otherwise slow peer still publishes
+            # pooled one-token observations from direct and routed traffic.
+            _classifier_evidence(b, start, 5.0, cohort="single_classifier")
+            mixed = post("classifier", body)
+            assert mixed["chosen"] == available.base
+            assert "classifier_samples" not in mixed["targets"][0]
+            assert mixed["targets"][1]["classifier_samples"] == 12
+    finally:
+        for node in (full, available):
+            node.srv.shutdown()
+            node.srv.server_close()
+
+
+# Controlling the clock and exact in-flight set at a sample boundary is
+# essential. A live queue cannot guarantee either condition.
+def test_unobserved_classifier_sends_cost_their_measured_service_only():
+    clock = _Clock()
+    own = OwnSends(clock)
+    view = _view(_classifier_evidence(_row(), clock.now, 3))
+    clock.now += 1
+    own.begin(T, 1, 100, single_classifier=True)
+    own.begin(T, 1, 100, single_classifier=True)
+    clock.now += 1
+    assert _queue(own.correct(view)) == (2, 0, 2.0)
+    assert _queue(view) == (0, 0, 0.0)
+    old = _view(_classifier_evidence(_row(), clock.now - 2, 3, cohort="single_classifier"))
+    # The same pending sends are already one second old. Without an
+    # eligible sample the ordinary overdue-slot charge still applies.
+    unmeasured = _view(_row(at=clock.now - 2))
+    assert _queue(own.correct(old)) == _queue(own.correct(unmeasured)) == (2, 0, 0.5)
+    other = OwnSends(clock)
+    other.begin(T, 1, 100)
+    other.begin(T, 1, 100)
+    assert _queue(other.correct(view)) == (2, 0, 0.01)
+
+
+# Only a direct price can cover corrupt or exactly expiring observations.
+@pytest.mark.parametrize("change", [{"sample_count": 11}, {"sample_count": "12"}, {"sample_count": 97},
+                                     {"value": True}, {"value": float("inf")},
+                                     {"measured_at": 1001}, {"measured_at": 100}, {"ttl_s": 901},
+                                     {"model_revision": "other"}, {"cohort": "stream"},
+                                     {"cohort": "single_classifier"}, {"cohort": None}])
+def test_bad_duration_never_changes_a_classifier_price(change):
+    from livestack_node.fleet_rank import finish_estimate
+
+    row = _classifier_evidence(_row(), 1000, 4)
+    unit = row["inventory"]["units"]["u"]
+    unit["llm"]["classifier_service_s"].update(change)
+    ordinary = finish_estimate(unit, 1, False, 1000)
+    assert ordinary["estimated_service_s"] == 0
+    assert finish_estimate(unit, 1, False, 1000, single_classifier=True) == ordinary
+
+
+# A worker can finish in less than half the route display's 100 ms tick.
+# Preserve those seconds in queue corrections, and charge first-token and
+# queue costs exactly once. Clocks are fixed for these boundary checks.
+def test_single_service_is_separate_from_queue_load_and_decode():
+    from livestack_node.fleet_rank import finish_estimate
+
+    row = _classifier_evidence(_row(wait_s=2.0), 1000, 0.041)
+    unit = row["inventory"]["units"]["u"]
+    timing = unit["llm"]["classifier_service_s"]
+    llm = unit["llm"]
+    llm["first_token_ms"] = {**llm["decode_tok_s"], "value": 10}
+    llm["load_s"] = {**llm["decode_tok_s"], "value": 9}
+    price = finish_estimate(unit, 1, True, 1000, single_classifier=True)
+    assert price["estimated_service_s"] == 0.041
+    assert price["estimated_wait_s"] == 2 and price["load_s"] == 9
+    timing["value"] = 4
+    assert finish_estimate(unit, 1, True, 1000, single_classifier=True)["finish_s"] == 15
+    assert finish_estimate(unit, 2, True, 1000, single_classifier=True)["finish_s"] == 11
+    timing["value"] = 0.04
+    assert "classifier_samples" not in finish_estimate(unit, 1, False, 1000, single_classifier=True)
+    del llm["decode_tok_s"]
+    assert finish_estimate(unit, 1, False, 1000, single_classifier=True) is None
+
+
+# Ledger reconstruction can straddle the exact boundary of a measurement.
+# A controlled clock makes that boundary observable without a wall-clock race.
+def test_single_classification_replays_the_same_observation_at_expiry(monkeypatch):
+    from types import SimpleNamespace
+    from livestack_node import fleet_rank, placement, placement_default
+
+    a = _classifier_evidence(_row(T, 999, in_flight=2, wait_s=1.0), 101, 0.6)
+    b = _classifier_evidence(_row("http://b:8188", 999), 101, 5.0)
+    monkeypatch.setattr(fleet_rank, "time", SimpleNamespace(time=lambda: 1000.99))
+    monkeypatch.setattr(placement, "time", SimpleNamespace(time=lambda: 1001.01))
+    problem, observed = placement_default.problem_from_fleet(
+        _view(a, b), "llm", vantage="direct", require={"class": "llm"}, prefer=[],
+        regions=[], expected_tokens=1, single_classifier=True)
+    replay = placement_default.default_v1(problem)
+    assert observed["chosen"] == T
+    assert replay["ranking"][0]["id"] == observed["chosen"]
+    assert problem["ts"] == observed["generated_at"]
+    assert replay["ranking"][0]["explain"]["classifier_samples"] == 12
+    assert replay["ranking"][0]["explain"]["estimated_service_s"] == 0.6
+
+
+@pytest.mark.parametrize("bad", [{"measured_at": -(10 ** 400)}, {"measured_at": float("nan")},
+                                 {"sample_count": True}, {"model_revision": None}, {"model_revision": ""}])
+def test_missing_or_corrupt_classifier_observations_do_not_price(bad):
+    from livestack_node.fleet_rank import finish_estimate
+
+    unit = _classifier_evidence(_row(), 1000, 4, **bad)["inventory"]["units"]["u"]
+    if "model_revision" in bad:
+        unit["llm"]["decode_tok_s"].update(bad)
+    assert finish_estimate(unit, 1, False, 1000.0, single_classifier=True) == finish_estimate(
+        unit, 1, False, 1000.0)
 
 
 def test_classifier_is_priced_per_question_when_the_faster_server_is_full(router, monkeypatch):  # noqa: F811

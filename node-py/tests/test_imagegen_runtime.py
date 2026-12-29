@@ -178,6 +178,7 @@ def test_black_output_is_refused_instead_of_reported_as_success():
     ("Qwen/Qwen-Image-2512", "qwen_image_2512_depth_int8", "int8"),
     ("stabilityai/stable-diffusion-xl-base-1.0", "sdxl_depth_int8", "int8"),
     ("black-forest-labs/FLUX.2-dev", "flux_2_dev_depth_int8", "int8"),
+    ("black-forest-labs/FLUX.2-dev", "flux_2_dev_depth_offload_int8", "int8"),
 ])
 def test_exact_depth_unit_quantization_pairs_are_accepted(model, unit, quantization):
     assert runtime.validate_depth_variant(model, unit, quantization) is None

@@ -44,9 +44,14 @@ A caller sizing its in-flight work (ZZOPS's dispatch cap) asks this route. It re
 - `admissible`: **jobs those seats could run at once now**. Callers should prefer it. It is the
   handler's running attempts plus the jobs admissible now, summed over physical hosts, and never
   more than `ready_workers`.
+- `admissible_now`: jobs that can **start now** (the simulated part of `admissible`, excluding running
+  jobs). The explicit headroom figure.
 - `hosts`: per host `seats`, `running`, `admissible_now`, `admissible` and `refused` (`{code: count}`,
   the same codes placement records, e.g. `memory_insufficient`, `host_pressure`, `worker_busy`).
-- `charge`: the `admit` vector and `memory_claim_bytes` that were used. `basis` says where they came from.
+- `shapes`: bounded list (at most `MAX_SHAPES` = 8) of the simulated job shapes, each with `selector`,
+  `need`, `weight` (occurrences in the recent window) and its simulated `admissible_now`.
+- `charge`: the `admit` vector and `memory_claim_bytes` of the primary (most frequent) shape. `basis`
+  says where the charge and shapes came from.
 
 `workloads/capacity.py` computes `admissible` by replaying admission over the ledger `place` builds
 (`placement._ledger`). It uses the same charge (`admission_charge`), the same fit test
@@ -54,8 +59,15 @@ A caller sizing its in-flight work (ZZOPS's dispatch cap) asks this route. It re
 disk, then the other dimensions), and the same per-host debit after each simulated admission. A second
 seat on a host therefore sees the first one's claim. Nothing is written.
 
-- The charge comes from the handler's **latest job**, through `need`/`admit` and the learned peaks.
-  With no job on record there is no declared need. Placement charges an undeclared dimension nothing
+- Shapes come from the handler's **latest 64 jobs** (`SHAPE_WINDOW_JOBS`), grouped by `(selector, need,
+  admit)`, most frequent first, capped at `MAX_SHAPES` (8). Charges come through `need`/`admit` and
+  the learned peaks. Shapes are replayed **round-robin** (rotated start each cycle, at most one
+  simulated job per shape per cycle) against one shared ledger, so a narrow-selector shape that fits
+  nowhere never hides capacity that another shape can use. Running attempts are counted once per
+  worker up front. With one shape on record the replay equals the original latest-job pass, including
+  `basis`, `charge` and `hosts[].refused`. With several shapes, `hosts[].refused` reports the primary
+  (most frequent) shape's refusals on workers neither running nor simulated.
+- With no job on record there is no declared need: placement charges an undeclared dimension nothing
   (it has no default vector), so each idle eligible seat counts as one job, and `basis` says so.
 - It does not model queued jobs' priority holds, release pins, environment affinity or failure
   avoidance. Those belong to a particular job, not to capacity.
@@ -63,8 +75,11 @@ seat on a host therefore sees the first one's claim. Nothing is written.
 
 This was built because of node-g on 2026-11-19. It offered 7 idle `benchday.e2e.full.v1` seats
 while `harmony-llm` held about 57 of 60 GB at peak, and it took none of an 8-shard run. Its
-`admissible` is 0. Test: `tests/test_workload_admissible_capacity.py`, where the positive control
-places real jobs and checks that exactly `admissible` of them start.
+`admissible` is 0. Shape-mix replay was added after 2026-12-28: two narrow-selector
+(`native_performance`) jobs made `_template()` pick that label set, so `admissible` fell to 2 on 15
+ready seats while 7 `zz-whitby` seats sat idle (`capability_absent`) and 43 branch gates queued.
+Tests: `tests/test_workload_admissible_capacity.py`, including the positive controls that place real
+jobs and check they start as predicted.
 
 ### Durable host hold (`host_health` table)
 

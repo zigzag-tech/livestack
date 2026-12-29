@@ -15,7 +15,7 @@ from livestack_node.membership import MembershipPolicy
 @pytest.fixture
 def facades():
     data = SimpleNamespace(
-        embedding=set(), language=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
+        cold=set(), reserved=set(), embedding=set(), language=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
         fast=threading.Event(), pending=threading.Event(), arrived=threading.Event(), release=threading.Event(),
         lock=threading.Lock(),
     )
@@ -47,8 +47,9 @@ def facades():
                 node = str(data.nodes.get(n, n))
                 encoded = json.dumps(dict(
                     kind='embed' if n in data.embedding else 'llm',
+                    **({'device_busy': 'device_reserved'} if n in data.reserved else {}),
                     ready=n not in data.unready, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
-                    units=[dict(kind='model-' + node, residency=2, busy=False, resident=True,
+                    units=[dict(kind='model-' + node, residency=2, busy=False, resident=n not in data.cold,
                                 attributes=({'class': 'embed', 'model': 'test-vectors'}
                                             if n in data.embedding else
                                             {'class': 'llm'} if n in data.language else {}),
@@ -230,6 +231,66 @@ def test_a_batch_completion_cannot_move_the_time_of_an_earlier_proof(facades):
 
 def readiness(view):
     return {node['peer']: node for host in view['hosts'].values() for node in host['nodes']}
+
+
+@pytest.mark.parametrize('gap', ['capability_pending', 'capability_failed', 'capability_unavailable'])
+def test_lease_evidence_gap_is_not_cold_admission(facades, monkeypatch, gap):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    from fleet_route import choose
+
+    peer = facades.peers[0]
+    facades.language.add(0)
+    facades.unready.add(0)
+    facades.cold.add(0)
+    facades.reserved.add(0)
+    broker = HostBroker(peers=[peer], dispatch=False)
+    # An announced facade's service kind survives a descriptor failure.
+    broker.roster.register(peer.base, host_id='host-0', kinds=['llm'])
+    broker.capability_ttl_s = 15
+    broker.snapshot()
+
+    def route(view):
+        row = readiness(view)[peer.base]
+        assert row['state'] == 'fresh'
+        assert not row['units'][0]['resident']
+        return choose(view, {'class': 'llm'}, [], 'http://router')
+
+    target, record = route(broker.fleet_view())
+    assert target is None and 'device_reserved' in record['filtered'][0]['reason']
+    broker._capability_at[peer.base] -= 16
+    facades.reads.clear()
+    if gap == 'capability_pending':
+        facades.stalled.add(0)
+        with ThreadPoolExecutor(1) as worker:
+            refresh = worker.submit(broker.fleet_view)
+            try:
+                assert facades.pending.wait(2)
+                unverified = broker.fleet_view()
+            finally:
+                facades.release.set()
+            assert route(refresh.result(timeout=3))[0] is None
+    elif gap == 'capability_failed':
+        facades.failed.add(0)
+        unverified = broker.fleet_view()
+        facades.failed.remove(0)
+    else:
+        # An observation can disappear between a timestamp read and a cache lookup.
+        broker._capability_at[peer.base] += 16
+        del broker._capabilities[peer.base]
+        unverified = broker.fleet_view()
+    assert readiness(unverified)[peer.base]['detail'] == gap
+    assert facades.reads[0] == int(gap != 'capability_unavailable')
+    target, record = route(unverified)
+    assert target is None
+    assert record['filtered'] and gap in record['filtered'][0]['reason']
+
+    # A verified unloaded unit with no load estimate can start normally on release.
+    facades.reserved.clear()
+    broker._capability_at[peer.base] -= 16
+    target, record = route(broker.fleet_view())
+    assert target == peer.base.removesuffix('/livestack')
+    assert record['expect'] == 'cold'
 
 
 def test_concurrent_view_shows_available_proof_without_blocking_or_duplicate_probes(facades):

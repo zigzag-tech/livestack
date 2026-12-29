@@ -24,10 +24,25 @@ of an admin (operator) or `rollout` principal.
 - A drain never touches a running attempt (it keeps its lease, heartbeats and completes).
 - `needs_operator` (set by the reconciler after a failed rollback) does not expire into service; only an
   admin `enable` clears it.
-- Ledger: `<state_dir>/rollout-actions.jsonl` (`drain`, `enable`, `drain_expired`, `claim_imported`,
+- Ledger: `<state_dir>/rollout-actions.jsonl` (`drain`, `enable`, `drain_expired`, `forget`, `claim_imported`,
   `file_claim_edit`, `rollout_spec`), bounded 8 MiB x 3 files.
 
 Legacy `authority.json` `claim_enabled` + SIGHUP keeps working (see `authority-principal-reload.md`).
+
+## Forgetting a retired worker (`forget`, admin only)
+
+    forget WORKER --owner NAME --reason "host retired"
+
+A worker whose principal was removed keeps its registration row, and the roster reports it as
+`registered_not_configured` for ever; nothing else removes it. `forget` is for that case and is refused
+otherwise: `worker_configured` (remove the principal from `authority.json` and SIGHUP first),
+`worker_connected` (it reported within `fresh_seconds`), `worker_has_active_attempts` (a running attempt
+or one in cleanup; a cleanup hold ends only when the worker confirms it), `unknown_worker`. With no
+attempt history the row (and its claim row) is deleted at once; otherwise it is recorded in
+`forgotten_workers`, hidden from the roster at once, and the retention pass deletes it once the job
+prune has removed its attempts (`attempts.worker` is a foreign key, so job history is never rewritten).
+A report after the forget (the worker re-enrolled) brings it back. Ledger: `forget` with `deleted` and
+`pending_attempts`.
 
 ## Deployment unit (`deployment-unit.v1`)
 
@@ -238,11 +253,29 @@ Never touched, enforced in code: a target group with `"requires_approval": true`
 worker in `never_workers` (the Mac, `node-f-e2e-5`) is a configuration error that stops the run before any call. Those
 keep the operator approval file / manual path. The tool uses the reconciler's `rollout` principal and never prints it.
 
+Target groups do NOT have to share one declared unit. `unit_autobuild` groups `groups` by their spec set's
+declared unit into cohorts (`declared_cohorts`, preserving group order): each cohort builds against its own
+declared unit's manifest as template (`handlers`/`verifier`/`capture`/`min_authority`), and rate-limit / failed-
+candidate retry gates and `last_built` state are kept per declared unit in `state.units[unit_id]` (never shared
+across cohorts; legacy top-level `last_built` seeds a new entry once on migration). Per-cohort proposal applies
+`rollout/units` -> `rollout/spec` -> `write_config_units` for that cohort's sets and groups ONLY; from the second
+cohort onward it re-reads `GET rollout` before `rollout/spec` so `if_generation` matches the fresh spec generation
+and a later cohort never overwrites an earlier cohort's spec set or config group. One cohort failing its gate,
+probe or registration leaves that cohort's unit/config/spec untouched (one failure notification per cohort unit +
+candidate commit), while other healthy cohorts still propose in the same run. At most `max_builds_per_run` cohorts
+(default 3, int >= 1) run gate+build work per invocation — remaining would-build cohorts defer quietly at stage
+`cohort_budget` and are picked up on later ticks. Candidate-global gates (`min_commit_age_minutes`,
+`authority_lag_limit`, `config` safety checks including any `requires_approval` or `never_workers` group, `kill_file`)
+still stop or defer the whole run before changes. With one cohort the JSON result has the exact legacy shape; with
+multiple cohorts the result is `{outcome: proposed|up_to_date|deferred|partial|failed, proposed_count, failed_count,
+cohorts: [{..., declared_unit}]}` (`partial` or `failed` exits non-zero from `main`).
+
 Config (`~/.config/livestack-workloads/unit-autobuild.json`, no secrets; example in xc-setup
 `config/machines/node-a/unit-autobuild/unit-autobuild.json`): `enabled`, `kill_file`, `repo`,
 `reconciler_config`, `state`, `release_source`, `groups` (reconciler enforce group names), `never_workers`,
-`min_commit_age_minutes`, `min_interval_hours`, `retry_after_hours`, `authority_lag_limit`, `gate{python,tests,exclude,timeout_seconds}`,
-`probe{python,extra_path}`, `notify_cmd`. State: `unit-autobuild.json` (bounded history and failures).
+`min_commit_age_minutes`, `min_interval_hours`, `retry_after_hours`, `max_builds_per_run` (default 3), `authority_lag_limit`, `gate{python,tests,exclude,timeout_seconds}`,
+`probe{python,extra_path}`, `notify_cmd`. State: `unit-autobuild.json` (bounded history, `failed` and per-unit
+`units` — at most 64 tracked units, each failure map trimmed to 20).
 
 Kill switch: `systemctl --user disable --now livestack-unit-autobuild.timer`, `touch` the `kill_file`, or `"enabled": false`.
 Tests: `tests/test_workload_unit_autobuild.py` (real throwaway git repo, the real build script and probe).

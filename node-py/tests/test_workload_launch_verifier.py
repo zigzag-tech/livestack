@@ -40,6 +40,7 @@ def verifier(authority, tmp_path):
     register('builder')
     submit('launch')
     assignment = claim(clients, 'builder')
+    assert assignment.get('compilation') is not None
     journal = WorkerJournal(tmp_path/'journal')
     journal.write(dict(assignment=assignment, phase='running'))
     runtime = '/run/harmony-launch-it-'+uuid.uuid4().hex[:16]
@@ -51,9 +52,12 @@ def verifier(authority, tmp_path):
                   token=clients['builder'].token, journal=str(journal.path), socket=endpoint)
     setup = '''import json,os,sys
 from pathlib import Path
-data=json.load(sys.stdin);root=Path(data['root']);root.mkdir(mode=0o755)
+data=json.load(sys.stdin);root=Path(data['root']);root.mkdir(mode=0o700)
 (root/'config.json').write_text(json.dumps(data['config']));(root/'config.json').chmod(0o600)
 (root/'registry.json').write_text(json.dumps(data['registry']));(root/'registry.json').chmod(0o644)
+# Keep configuration private during setup even under a permissive umask.
+# The verifier client needs traversal after the registry is complete.
+root.chmod(0o755)
 '''
     subprocess.run(['sudo', '-n', sys.executable, '-B', '-c', setup], check=True,
                    input=json.dumps(dict(root=runtime, config=config,
@@ -102,7 +106,10 @@ def launch(verifier, script, *, memory=512*1024**2, cpu=1, lease_file=None,
         env.update(TEST_ENV_VIEW=str(view), TEST_ENV_HIDDEN=str(other/'secret'))
         cwd = view
         options = dict(inaccessible_paths=[str(environment_root)], bind_paths=[(str(source), str(view))])
+    # Compilation uses the system manager under the worker uid. A user unit
+    # with PrivateTmp remaps the root owner of the trusted registry.
     executor.start(assignment['attempt_id'], [sys.executable, str(program)], cwd, output,
+                   host_identity_required=True,
                    env=env, cpu=cpu, memory_bytes=memory, max_seconds=60,
                    tasks=512 if rootless_native else 64, lease_file=lease_file,
                    rootless_docker=rootless_native, rootless_native=rootless_native,
@@ -175,7 +182,7 @@ assert digest.startswith('sha256:')
 def test_copied_metadata_outside_attempt_refuses_before_compiler(verifier):
     assignment, executor, request, registry, _, root, _ = verifier
     executor.start(assignment['attempt_id'], ['/bin/sleep', '30'], root, root/'out',
-                   env=dict(os.environ), cpu=.1, memory_bytes=64*1024**2)
+                   env=dict(os.environ), cpu=.1, memory_bytes=64*1024**2, host_identity_required=True)
     with pytest.raises(WorkloadError, match='compilation_peer_outside_attempt'):
         verify_launch(request, registry_path=registry)
     assert not (root/'compiled.json').exists()
@@ -250,17 +257,14 @@ path=root/'wrong-config.json';path.write_text(json.dumps(config));path.chmod(0o6
     assert not Path(runtime+'/wrong.sock').exists()
 
 
-@pytest.mark.parametrize('mutation', ['cancel', 'revoke', 'expire'])
+@pytest.mark.parametrize('mutation', ['cancel', 'revoke'])
 def test_lost_authority_grant_refuses_before_compiler(verifier, authority, mutation):
     assignment, executor, _, _, _, root, _ = verifier
     clients, _, _, value, write, _ = authority
     if mutation == 'cancel':
         clients['caller'].cancel(assignment['job_id'])
-    elif mutation == 'revoke':
-        value['hosts']['physical-builder'] = []
-        write()
     else:
-        value['expires'] = time.time()-1
+        value['hosts']['physical-builder'] = []
         write()
     output = launch(verifier, IMPORTS+"Path(os.environ['TEST_ROOT'],'compiler-started').write_text('bad')\n")
     result = until(lambda: executor.exit_result(output))

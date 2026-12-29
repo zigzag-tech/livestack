@@ -1,6 +1,7 @@
 """Source identity checked against real files, modes and malicious tar members."""
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 import tarfile
 
@@ -58,3 +59,31 @@ def test_wrong_digest_never_publishes_directory(tmp_path):
     with pytest.raises(WorkloadError, match='digest'):
         unpack(tmp_path/'a.tar', tmp_path/'private', '0'*64)
     assert not (tmp_path/'private').exists()
+
+
+def test_named_modes_give_the_archive_an_executable_checkout_gives(tmp_path):
+    """A Windows checkout has no executable bit; the Git index names it instead."""
+    executable, bare = tmp_path/'executable', tmp_path/'bare'
+    for root in (executable, bare):
+        root.mkdir()
+        (root/'run.sh').write_bytes(b'#!/bin/sh\n')
+        (root/'data').write_bytes(b'data\n')
+    modes = {'run.sh': 0o755, 'data': 0o644}
+    b = capture(bare, list(modes), tmp_path/'b.tar', modes=modes)
+    assert [(r['path'], r['mode']) for r in b['manifest']['files']] == [('data', 0o644), ('run.sh', 0o755)]
+    with tarfile.open(tmp_path/'b.tar') as archive:
+        assert {m.name: m.mode for m in archive if m.name in modes} == modes
+    if os.name != 'nt':
+        (executable/'run.sh').chmod(0o755)
+        a = capture(executable, list(modes), tmp_path/'a.tar')
+        assert a['digest'] == b['digest']
+
+
+@pytest.mark.parametrize('modes', [{}, {'file': 0o600}, {'file': 0o644, 'other': 0o644}])
+def test_modes_that_do_not_name_exactly_the_files_are_refused(tmp_path, modes):
+    root = tmp_path/'source'
+    root.mkdir()
+    (root/'file').write_bytes(b'input')
+    with pytest.raises(WorkloadError, match='modes'):
+        capture(root, ['file'], tmp_path/'a.tar', modes=modes)
+    assert not (tmp_path/'a.tar').exists()

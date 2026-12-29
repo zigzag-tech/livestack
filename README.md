@@ -98,3 +98,8 @@ Legend:
 - Minimal surprises and gotchas.
 - Introduce new concepts and abstractions only when absolutely necessary.
 - Battle-test a new feature, hurt it plenty, before releasing it.
+
+## Dart compute clients
+
+- `dart/job_fabric_client`: pure-Dart Socket.IO client for the compute job fabric (moved from the KoiHop/meshlink transport repository in 4.4; run `dart test` inside `dart/job_fabric_client`).
+

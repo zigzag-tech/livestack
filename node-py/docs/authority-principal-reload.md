@@ -78,10 +78,14 @@ were installed. Tokens and policy contents are never logged.
 
 ## Handlers and the handler release policy
 
-The same SIGHUP also re-reads `handlers`, `handler_release_policy` and
-`environment_handlers` (the sections `ReloadableConfig` names). A new handler id
-can therefore be installed, given a release policy and environment purpose,
-without a restart.
+The same SIGHUP also re-reads `handlers`, `handler_release_policy`,
+`environment_handlers` and optional `max_connections` (the sections `ReloadableConfig`
+names). A new handler id can therefore be installed, given a release policy and
+environment purpose, without a restart. `max_connections` (4..512, default 32) is the
+base socket/thread slot share of the authority's connection bound, which becomes
+`max_connections + 2*worker_principals`; raise systemd `TasksMax` (via drop-in plus
+`daemon-reload`) above that bound plus ~32 server background threads before raising
+`max_connections` so admitted threads never hit the cgroup thread limit.
 
 - `handlers` is **add-only**. A file that drops an installed id is refused whole
   (`principal_reload_refused: handler_removal_refused: <id> ...`): removing one could
