@@ -534,7 +534,10 @@ def _ledger(db, now, limits, principals):
         for a in active:
             if a["host"] != h:
                 continue
-            claim = _memory_claim(db, json.loads(a["job_spec"]), learned)
+            # Charge the admission-time claim while running so placement and the
+            # worker's host-ledger entry agree (never a cap or a moving peak).
+            claim = (a["memory_claim"] if a["memory_claim"] is not None
+                     else _memory_claim(db, json.loads(a["job_spec"]), learned))
             if claim is not None:
                 pending += max(0, claim - view["attempts"].get(a["id"], 0))
         # A service whose units are all resident cannot load again, so its
@@ -880,11 +883,11 @@ def place(db, now, limits, principals=None, compilation_policy=None, *, only_job
             active_environment_writers.add(environment_handle)
         pinned_release = (_matching_release(reports[chosen['id']], spec) or spec.get('handler_release')
                           if spec.get('handler_release') else None)
-        db.execute("INSERT INTO attempts(id,job,worker,boot,host,fence,state,need,expires,created,compilation,environment_generation,handler_release,decision_id) "
-                   "VALUES(?,?,?,?,?,?,'running',?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO attempts(id,job,worker,boot,host,fence,state,need,expires,created,compilation,environment_generation,handler_release,decision_id,memory_claim) "
+                   "VALUES(?,?,?,?,?,?,'running',?,?,?,?,?,?,?,?)",
                    (aid, row["id"], chosen["id"], chosen["boot"], chosen["host"], fence,
                     encode(stored_admit), now+limits.lease_seconds, now, compilation, environment_generation,
-                    encode(pinned_release) if pinned_release is not None else None, decision_id))
+                    encode(pinned_release) if pinned_release is not None else None, decision_id, claim))
         db.execute("UPDATE jobs SET state='running',placement=NULL,fence=?,updated=?,reason=? WHERE id=?",
                    (fence, now, grants[0].reason, row["id"]))
         filtered = {item['worker']: item['reason'] for item in rejected}

@@ -133,6 +133,17 @@ STALL_RUNNING_SECONDS = 300
 STALL_HANDOFF_SECONDS = 1800
 
 
+def _ledger_memory_claim(assignment, need):
+    """The scheduler's admission-time memory claim, or `need` (the cgroup cap) when absent.
+
+    Writing raw `need` here made the host broker charge full 10-16 GiB cgroup caps
+    for e2e attempts using ~1-2 GiB, so `free ram_bytes` hit 0 while MemAvailable
+    was tens of GiB and ASR model loads were refused.
+    """
+    claim = assignment.get('memory_claim')
+    return int(claim) if claim is not None else int(need['memory_bytes'])
+
+
 class WorkloadWorker:
     # Match the authority's object bound without widening input/downloads.
     MAX_HANDLER_OUTPUT_BYTES = 8 * 1024**3
@@ -1390,10 +1401,11 @@ class WorkloadWorker:
             need = spec['need']
             if need.get('cpu', 0) <= 0 or need.get('memory_bytes', 0) < 64*1024**2:
                 raise WorkloadError('native execution requires CPU and at least 64 MiB RAM')
-            # Promised from here on: the attempt may grow to its cap (the
-            # cgroup limit is `need`), and the host broker must not grant that
-            # RAM to a model load. Refreshed by every report; dropped below.
-            self._ledger_attempt = (attempt, int(need['memory_bytes']))
+            # Promised from here on at the scheduler's admission-time memory
+            # claim (the cap only when no measured claim was assigned), so the
+            # host broker reserves what placement reserved. Refreshed by every
+            # report; dropped below.
+            self._ledger_attempt = (attempt, _ledger_memory_claim(assignment, need))
             self._ledger_refresh()
             self._beat('transfer', STALL_TRANSFER_SECONDS)
             transfer_started = time.monotonic()
