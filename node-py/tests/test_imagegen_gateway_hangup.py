@@ -220,7 +220,7 @@ def test_an_unanswering_facade_does_not_hold_the_leases_to_the_deadline(monkeypa
         raise OSError("connection refused")
     started = time.monotonic()
     assert module._await_worker_idle(call, "http://w", time.monotonic() + 60,
-                                     poll_s=0.01, unreachable_s=0.1) is False
+                                     poll_s=0.01, unreachable_s=0.1) == "unreachable"
     assert time.monotonic() - started < 2
 
 
@@ -235,7 +235,7 @@ def test_a_facade_whose_worker_has_exited_counts_as_idle():
         reports.append(path)
         return {"units": [{"kind": "flux", "busy": True}],
                 "worker": {"running": False, "pid": None, "last_error": "worker_state_unknown"}}
-    assert module._await_worker_idle(call, "http://w", time.monotonic() + 60, poll_s=0.01) is True
+    assert module._await_worker_idle(call, "http://w", time.monotonic() + 60, poll_s=0.01) == "idle"
     assert reports == ["/livestack/residence"]
 
 
