@@ -423,3 +423,30 @@ zz-leaky `polyasr` only. Release `~/.local/share/harmony-process-node/releases/m
 Proof: a waited align (`X-Harmony-Wait-S: 600`) from zz-tower0 returned 200 in 80 s, with qwen4_35b moved aside.
 Other facades keep their releases. The change matters wherever one worker serves several units that evict each
 other (polyasr's single executor). Roll back: delete the drop-in, daemon-reload, restart polyasr.
+
+## Pending deploy: shared cards, proved capabilities, a reason per card, 2026-12-29
+
+Release = `agent/share-idle-card-room-on-e7ae1dcc` at 6c9186db: the release leaky, whitby, dragon and
+xc-tower run (e7ae1dcc) plus 2b2859aa (gpu_run `--before/--after`) and this change, nothing else from main. zz-joe
+runs 5896c833 + 6ab92fb6, so it also gets what e7ae1dcc added (a busy unit yields to a more important request).
+Replayed on zz-leaky: 4861 plans, 0 differences.
+
+From zz-leaky, one host at a time (`H` = 127.0.0.1's own address or the ssh name):
+
+    S=6c9186db; R=.local/share/livestack-releases/hostd-main-e7ae1dcc-share-$S
+    git -C ~/livestack archive $S node-py | ssh $H "mkdir -p $R && tar -x -C $R"
+    ssh $H "printf '[Service]\nWorkingDirectory=/home/ubuntu/$R/node-py\nEnvironment=PYTHONPATH=/home/ubuntu/$R/node-py\n' \
+      | sudo tee /etc/systemd/system/livestack-hostd.service.d/zzzzzzzzzzzz-share-$S.conf && sudo systemctl daemon-reload"
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600"
+    curl -s http://$H:8799/harmony/gpu/facts -H 'content-type: application/json' -d '{"paths":[]}'   # shares_cards: true
+
+Interrupts: new admissions on that host wait while it drains and restarts. systemd also restarts polyasr, polytts and
+the first-speaker service there, on zz-dragon harmony-llm too; the script waits until they are idle. A program under a
+whole-card lease keeps running if the broker answers again before its lease lapses.
+
+Undo: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. Mixed releases are safe: a host on the
+old one gives a `--share` job a whole card and is skipped by `--capability`.
+
+After all hosts: apply `histo-playback-share.patch` in each Histo worktree, and point `HARMONY_NODE_PY` at the new
+release's `node-py` (the `~/livestack` checkout is older). Only then undo zz-joe's Chromium diversion: the old script,
+still in other worktrees, asks for `/usr/bin/chromium` and fails on two cards.
