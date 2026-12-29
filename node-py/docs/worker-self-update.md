@@ -192,7 +192,9 @@ semantics. `worker.lock` is NOT used as a busy signal because the worker holds i
    and non-fatal: read-only release dirs (`chmod -R a-w`, e.g. `0555` dirs / `0444` files) get a Python 3.9 `onerror`
    handler that chmods the parent directory (`0755`) and entry (`0755` dir / `0644` file) and retries once; stubborn
    dirs or `OSError` during removal log a bounded `logging.warning` naming the path and continue with remaining
-   candidates within `MAX_PRUNE_PER_RUN` (result `pruned` lists only dirs actually removed). A failed prune never
+   candidates within `MAX_PRUNE_PER_RUN` (result `pruned` lists only dirs actually removed). A release in the
+   `PYTHONPATH` of any running process is kept too (Linux): workers on one host share the release root but update
+   separately, so another worker may still run it. A failed prune never
    leaves `pending` set or causes a successful update to re-enter `_finish_pending` or fail. On the CLI, uncaught
    update/CLI exceptions write the full stack trace to **stderr** (each line capped at 200 chars; 3-arg
    `traceback.format_exception`) before printing compact single-line JSON on stdout, so operators see the exact

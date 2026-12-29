@@ -1430,6 +1430,32 @@ def test_prune_releases_removes_real_readonly_0555_dirs_and_only_returns_pruned(
         _restore_modes(keep_extra)
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='reads /proc')
+def test_prune_releases_keeps_a_release_another_running_process_imports_from(tmp_path):
+    releases = tmp_path / 'releases'
+    names = ['livestack-' + c * 8 for c in '12345']   # oldest first; 5 is active, 4 previous
+    for age, name in enumerate(names):
+        (releases / name / 'node-py').mkdir(parents=True)
+        os.utime(releases / name, (1000 + age, 1000 + age))
+    other = subprocess.Popen([sys.executable, '-c', 'print("up", flush=True); input()'], text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             env=dict(os.environ, PYTHONPATH=f'{releases / names[0] / "node-py"}:/elsewhere'))
+    try:
+        assert other.stdout.readline() == 'up\n'
+        u = su.SelfUpdater.__new__(su.SelfUpdater)
+        u.releases_dir, u.clock = releases, __import__('time').time
+
+        class _B:
+            def current_node_py(self):
+                return releases / names[4] / 'node-py'
+        u.backend = _B()
+        u._prune_releases(releases / names[4], releases / names[3])
+        assert (releases / names[0]).is_dir()
+        assert not (releases / names[1]).exists()
+    finally:
+        other.communicate('\n', timeout=10)
+
+
 def test_finish_pending_persists_pending_none_before_prune_and_survives_stubborn_rmtree(tmp_path, signer, monkeypatch):
     state_dir = tmp_path / 'state'
     state_dir.mkdir()
