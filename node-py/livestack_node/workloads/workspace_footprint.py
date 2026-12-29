@@ -5,7 +5,7 @@ import re
 import stat
 import time
 
-# Only a completed native workspace can be examined. This never runs in
+# Only a stopped private workspace can be examined. This never runs in
 # admission, the sampling loop or authority reads. Include the inputs and
 # supervisor files, and count hard links separately, to overstate the bound.
 MAX_ENTRIES = 2048
@@ -17,10 +17,11 @@ class Inconclusive(Exception):
     pass
 
 
-def _footprint(root, limit):
+def _footprint(root, limit, *, require_docker=False):
     deadline = time.monotonic() + BUDGET_SECONDS
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
     count = total = 0
+    docker_data = False
 
     def account(info):
         nonlocal count, total
@@ -34,6 +35,7 @@ def _footprint(root, limit):
             raise Inconclusive('at_or_above_limit')
 
     def visit(directory, depth):
+        nonlocal docker_data
         if depth > MAX_DEPTH:
             raise Inconclusive('inspection_depth')
         before = os.fstat(directory)
@@ -49,6 +51,8 @@ def _footprint(root, limit):
                         if not os.path.samestat(info, os.fstat(child)):
                             raise Inconclusive('directory_changed')
                         visit(child, depth + 1)
+                        if depth == 0 and entry.name == 'docker-data':
+                            docker_data = True
                     finally:
                         os.close(child)
         if before.st_ctime_ns != os.fstat(directory).st_ctime_ns:
@@ -59,6 +63,8 @@ def _footprint(root, limit):
         initial = os.fstat(fd)
         account(initial)
         visit(fd, 0)
+        if require_docker and not docker_data:
+            raise Inconclusive('docker_data_missing')
         if not os.path.samestat(initial, root.lstat()):
             raise Inconclusive('directory_changed')
         if time.monotonic() >= deadline:
@@ -68,8 +74,10 @@ def _footprint(root, limit):
         os.close(fd)
 
 
-def disputed_volume(assignment, result):
-    if not isinstance(result, dict) or type(result.get('exit_code')) is not int or result['exit_code'] != 0:
+def disputed_volume(assignment, result, *, private_docker=False):
+    if not isinstance(result, dict) or type(result.get('exit_code')) is not int:
+        return False
+    if result['exit_code'] != 0 and not (private_docker and result['exit_code'] == 75):
         return False
     if assignment.get('environment') is not None:
         return False
@@ -85,14 +93,33 @@ def disputed_volume(assignment, result):
             and type(data.get('disk_delta_bytes')) is int and data['disk_delta_bytes'] >= declared)
 
 
-def review_stopped_workspace(workspace, assignment, result):
-    """Only called for a disputed receipt once the native unit is stopped."""
+def _saved_footprint(check, attempt, result, limit):
+    # Only a complete, positive pre-cleanup measurement can contradict
+    # the exact same final receipt. Do not remeasure a partly removed tree.
+    if (not isinstance(check, dict) or check.get('attempt') != attempt
+            or type(check.get('code')) is not int or check['code'] != result['exit_code']
+            or type(check.get('volume')) is not int or check['volume'] != result['resources']['disk_delta_bytes']):
+        raise Inconclusive('saved_check_mismatch')
+    if check.get('review') != 'below_limit':
+        raise Inconclusive('saved_check_inconclusive')
+    size = check.get('retained')
+    if type(size) is not int or not 0 < size < limit:
+        raise Inconclusive('saved_check_mismatch')
+    return size
+
+
+def review_stopped_workspace(workspace, assignment, result, *, private_docker=False, recovered=None):
+    """Only called for a disputed receipt once the supervised unit is stopped."""
     attempt = assignment['attempt_id']
     if not re.fullmatch('[0-9a-f]{32}', attempt):
         raise ValueError('unexpected workspace identity')
     data = dict(result['resources'])
     try:
-        retained = _footprint(workspace/attempt, assignment['spec']['need']['disk_bytes'])
+        limit = assignment['spec']['need']['disk_bytes']
+        if private_docker and recovered is not None and 'disk_check' in recovered:
+            retained = _saved_footprint(recovered['disk_check'], attempt, result, limit)
+        else:
+            retained = _footprint(workspace/attempt, limit, require_docker=private_docker)
     except Inconclusive as error:
         data['disk_review'] = str(error)
     except OSError:

@@ -33,9 +33,14 @@ the probe on any new systemd major version or on a new OS before relying on this
    processes can allocate and free blocks between `statvfs` readings. Both successful and
    infrastructure outcomes may be classified as disk breaches at `need.disk_bytes`.
    A final Linux wrapper receipt marks its volume reading with `disk_delta_basis: statvfs`.
-   After stopping a native attempt, the worker can review a disputed final reading for an
-   otherwise clean exit in a private workspace. This includes restart recovery. The walk
-   includes inputs, outputs and directories. It counts the larger of allocated and apparent
+   After stopping a native attempt or a private rootless Docker attempt the worker
+   can review a disputed final reading for an otherwise clean exit. Private Docker
+   also supports review of exit 75. A corrected disk reading preserves the handler's
+   exit policy. The running journal must confirm the backend at launch. A shared Docker
+   cache, a task environment or a missing launch record precludes review. The worker
+   checks the private Docker data root before cleanup. It records the review outcome
+   in the same bounded journal so recovery never accepts a partial footprint after
+   cleanup starts. The walk includes inputs, diagnostics, outputs and directories. It counts the larger of allocated and apparent
    size for every entry and rejects symbolic links, unsupported types and device changes.
    Its limits are 2,048 entries including the root, 16 levels of directories and a 75 ms
    elapsed budget checked between operations. Incomplete evidence leaves the limit in force.

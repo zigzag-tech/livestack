@@ -201,7 +201,8 @@ def _handler_package(tmp_path, version, output, delay=0, exit_code=0, infrastruc
                      infrastructure_outputs=()):
     source = ("import os, time\nfrom pathlib import Path\n"
               "out=Path(os.environ['HARMONY_OUTPUT'])\n"
-              "(out/'worker.pid').write_text(str(os.getpid()))\n"
+              "(out/'worker.pid.tmp').write_text(str(os.getpid()))\n"
+              "(out/'worker.pid.tmp').replace(out/'worker.pid')\n"
               f"time.sleep({delay!r})\n"
               f"(out/{output!r}).write_text({version!r})\n"
               f"raise SystemExit({exit_code})\n").encode()
