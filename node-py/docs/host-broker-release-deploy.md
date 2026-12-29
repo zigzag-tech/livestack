@@ -424,16 +424,16 @@ Proof: a waited align (`X-Harmony-Wait-S: 600`) from zz-tower0 returned 200 in 8
 Other facades keep their releases. The change matters wherever one worker serves several units that evict each
 other (polyasr's single executor). Roll back: delete the drop-in, daemon-reload, restart polyasr.
 
-## Pending deploy: shared cards, proved capabilities, a reason per card, 2026-12-29
+## Deployed: shared cards, proved capabilities, a reason per card, 2026-12-29
 
-Release = `agent/share-idle-card-room-on-e7ae1dcc` at 6c9186db: the release leaky, whitby, dragon and
-xc-tower run (e7ae1dcc) plus 2b2859aa (gpu_run `--before/--after`) and this change, nothing else from main. zz-joe
-runs 5896c833 + 6ab92fb6, so it also gets what e7ae1dcc added (a busy unit yields to a more important request).
+On zz-whitby, zz-dragon, zz-leaky, zz-joe and xc-tower-ubuntu. Release = `agent/share-idle-card-room-on-e7ae1dcc` at c11d88b0: the release leaky, whitby, dragon and
+xc-tower ran (e7ae1dcc) plus 2b2859aa (gpu_run `--before/--after`) and this change, nothing else from main. zz-joe
+ran 5896c833 + 6ab92fb6, so it also got what e7ae1dcc added (a busy unit yields to a more important request).
 Replayed on zz-leaky: 4861 plans, 0 differences.
 
 From zz-leaky, one host at a time (`H` = 127.0.0.1's own address or the ssh name):
 
-    S=6c9186db; R=.local/share/livestack-releases/hostd-main-e7ae1dcc-share-$S
+    S=c11d88b0; R=.local/share/livestack-releases/hostd-main-e7ae1dcc-share-$S
     git -C ~/livestack archive $S node-py | ssh $H "mkdir -p $R && tar -x -C $R"
     ssh $H "printf '[Service]\nWorkingDirectory=/home/ubuntu/$R/node-py\nEnvironment=PYTHONPATH=/home/ubuntu/$R/node-py\n' \
       | sudo tee /etc/systemd/system/livestack-hostd.service.d/zzzzzzzzzzzz-share-$S.conf && sudo systemctl daemon-reload"
@@ -446,6 +446,11 @@ whole-card lease keeps running if the broker answers again before its lease laps
 
 Undo: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. Mixed releases are safe: a host on the
 old one gives a `--share` job a whole card and is skipped by `--capability`.
+
+zz-joe would not drain for over an hour: its polytts facade (release fbac0514) counted three finished requests as in flight. There was no
+client connection, no new request and no CPU use, so polytts was restarted and the count went to 0. That facade ends a request only inside
+its stream, which never runs when the caller leaves before the first byte. Main's facade already ends it in the response itself; zz-joe's
+polytts still needs that release.
 
 After all hosts: apply `histo-playback-share.patch` in each Histo worktree, and point `HARMONY_NODE_PY` at the new
 release's `node-py` (the `~/livestack` checkout is older). Only then undo zz-joe's Chromium diversion: the old script,
