@@ -17,6 +17,19 @@ while it waits. A host on an older release still gives it a whole card.
 says a program is installed. A card without a result yet runs CMD first, under the same lease;
 one that fails is passed over (`capabilities`). `--proof-of` names the programs it depends on.
 
+`--share --quiet` is for a program whose result depends on speed: playback, latency, a benchmark.
+The driver's per-process figures say how much the OTHER programs on the card compute (`quiet_card`, sent along with
+the job). A card that is busy already is given back before the program starts. A neighbour that stays above
+`--quiet-limit` for `--quiet-patience` seconds stops the program, which starts again on another card; the disturbing
+card is left alone for a while, and a whole card is asked for last. `--passed-if CMD` judges the program's output here;
+without it exit status 0 is a pass. A pass is kept however busy the neighbours were. A failure is kept only from a quiet
+card (or the last, whole one), so it is the program's own. Standard output is held back until the run that counts has
+ended. The last line on stderr is the verdict:
+
+    {"state": "quiet-verdict", "verdict": "quiet" | "disturbed" | "unknown" | "not-run", ...}
+
+"unknown" means the driver did not say whose load it was. Quiet is observed, not guaranteed.
+
 The job is a transient systemd user unit on the chosen host, so a dropped connection does
 not leave a program running outside its lease; interrupting this command stops the unit,
 which stops the program and then releases the card. Code and data are the caller's: `--path`
@@ -28,21 +41,32 @@ Any broker can answer for the whole fleet: this machine's own is asked first, th
 the fleet list, so a machine without a broker needs no address either.
 """
 import argparse
+import base64
 import json
 import os
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
+from pathlib import Path
 
 REFUSED = 75          # exclusive_run's exit status when the lease is refused or lost
 CARD_WAIT_S = 120.0   # how long one chosen card may take to drain before the fleet is asked again
 REPLAN_S = 30.0
+QUIET_LIMIT = 20.0    # percent of the card its neighbours may compute
+QUIET_PATIENCE_S = 20.0
+QUIET_BEFORE_S = 5.0
+QUIET_TRIES = 3       # disturbed runs before only a whole card will do
+AVOID_S = 600.0       # a card that disturbed a run
+AVOID_BUSY_S = 120.0  # a card that was busy when looked at: looking again is cheap
 
 
 def plan(brokers, owner, need, **asks):
@@ -80,11 +104,20 @@ def _home(path):
     return '"$HOME"/' + shlex.quote(path[2:]) if path.startswith('~/') else shlex.quote(path)
 
 
-def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker, command, proof=None):
+def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker, command, proof=None, quiet=None):
     """The shell text that starts the job on the chosen host. `marker` is printed by the job
-    itself, so the caller can tell a refused lease from a program that exited 75."""
+    itself, so the caller can tell a refused lease from a program that exited 75. `quiet` has the limit, the
+    patience and whether to stop; the monitor's source goes along, since the host's release may not have it."""
     runner = choice['runner']
     inner = ''
+    if quiet:
+        source = base64.b64encode(zlib.compress((Path(__file__).parent / 'quiet_card.py').read_bytes(), 9)).decode()
+        watch = [runner['python'], '-c', f'import base64,zlib;exec(zlib.decompress(base64.b64decode("{source}")))', '--tag', quiet_tag(marker),
+                 '--limit', f"{quiet['limit']:g}"]
+        if quiet['stop']:       # a whole card has no neighbours to look for
+            inner += shlex.join([*watch, '--before', f'{QUIET_BEFORE_S:g}']) + f' || exit {REFUSED}; '
+        command = [*watch, '--patience', f"{quiet['patience']:g}", *([] if quiet['stop'] else ['--no-stop']), '--', *command]
+        max_seconds += QUIET_BEFORE_S
     if proof and choice.get('prove'):       # refused before the marker: the next card is tried
         inner = shlex.join([runner['python'], '-m', 'livestack_node.capabilities',
                             *(w for p in proof['of'] for w in ('--of', p)), proof['capability'], '--', '/bin/sh', '-c', proof['command']]
@@ -100,6 +133,10 @@ def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker
             f'--setenv=CUDA_VISIBLE_DEVICES={shlex.quote(choice["cuda_visible"])} ' + shlex.join(lease))
 
 
+def quiet_tag(marker):
+    return marker.replace('started', 'quiet')
+
+
 def _address(choice, broker):
     return urllib.parse.urlsplit(choice.get('broker') or broker).hostname
 
@@ -111,19 +148,35 @@ def _argv(address, script):
             address, script]
 
 
-def attempt(choice, broker, **job):
-    """(started, status) of one try on one card."""
+def attempt(choice, broker, *, stdout=None, report=None, **job):
+    """(started, status) of one try on one card. `report` is filled with what the monitor said, under a `quiet` job."""
     unit = 'harmony-gpu-' + uuid.uuid4().hex[:12]
     marker = 'harmony-gpu-started-' + unit
     address = _address(choice, broker)
-    return supervise(_argv(address, remote_script(choice, unit, marker=marker, **job)), marker,
-                     _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'))
+    stop = _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}')
+    said = None
+    if report is not None:
+        tag = quiet_tag(marker).encode() + b' '
+
+        def said(line):
+            own, found, told = line.partition(tag)      # the program may have left its last line open
+            if found:
+                report.update(json.loads(told))
+                sys.stderr.buffer.write(own + b'\n' if own else b'')
+                return True
+            if line.startswith(b'{"state": "shared-ended"'):
+                report['models'] = json.loads(line)['beside_busy']
+    started, status = supervise(_argv(address, remote_script(choice, unit, marker=marker, **job)), marker, stop,
+                                stdout=stdout, said=said)
+    if report is not None and started and 'exit' not in report:
+        subprocess.run(stop, stderr=subprocess.DEVNULL)      # a lost connection: never run it twice at once
+    return started, status
 
 
-def supervise(argv, marker, stop_argv, stdin=None):
+def supervise(argv, marker, stop_argv, stdin=None, stdout=None, said=None):
     """(started, status) of a remote unit: `marker` on its stderr means the job itself began; a signal here runs
-    `stop_argv`."""
-    child = subprocess.Popen(argv, stdin=stdin, stderr=subprocess.PIPE, start_new_session=True)
+    `stop_argv`. `said` sees each other line first and keeps it from being shown by returning true."""
+    child = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, start_new_session=True)
     stopping = []
 
     def stop(number, _frame):
@@ -137,6 +190,8 @@ def supervise(argv, marker, stop_argv, stdin=None):
         for line in child.stderr:
             if line.strip() == marker.encode():
                 started = True
+                continue
+            if said and said(line):
                 continue
             sys.stderr.buffer.write(line)
             sys.stderr.buffer.flush()
@@ -192,6 +247,95 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
         sleep(min(REPLAN_S, max(0.0, deadline - clock())))
 
 
+def run_quiet(brokers, owner, need, *, quiet, passed_if=None, wait_seconds, before=None, after=None, here=here, planner=plan,
+              attempter=attempt, judge=None, out=None, sleep=time.sleep, clock=time.monotonic, **job):
+    """`run` for a program whose result counts only when its neighbours were quiet. `planner` takes `share`."""
+    judge, out = judge or judged, out or sys.stdout.buffer
+    begun, deadline = clock(), clock() + wait_seconds
+    avoid, attempts, seen, disturbed, kept, why = {}, [], set(), 0, None, ''
+
+    def end(status, verdict, **more):
+        out.flush()
+        print(json.dumps({'state': 'quiet-verdict', 'verdict': verdict, 'status': status, **more, 'attempts': attempts}),
+              file=sys.stderr, flush=True)
+        return status
+
+    def give(kept):
+        status, verdict, more, output = kept
+        output.seek(0)
+        shutil.copyfileobj(output, out)
+        return end(status, verdict, **more)
+
+    while True:
+        # A shared place is free in minutes and a whole card may not be in an hour, so that is asked for last.
+        modes = [True] * (disturbed < QUIET_TRIES) + [False] * (disturbed >= QUIET_TRIES or clock() >= begun + wait_seconds / 2)
+        choice = None
+        for share in modes:
+            answer = planner(brokers, owner, need, share=share)
+            fitting = [r for r in answer['ranked'] if r['fits']]
+            if not fitting and not any(r.get('waits') for r in answer['ranked']):
+                raise ValueError('no card in the fleet can ever take this: ' + '; '.join(
+                    f"{r['device']}: {r['why_not']}" for r in answer['ranked']))
+            why = '; '.join(f"{r['device']}: {r.get('why_not', 'not quiet or not granted')}" for r in answer['ranked'])
+            choice = next((r for r in fitting if bool(r.get('share')) == share and (r['device'], share) not in seen
+                           and not (share and avoid.get(r['device'], 0) > clock())), None)
+            if choice:
+                break
+        if choice is None:
+            if clock() >= deadline:
+                print('no quiet card was free in time: ' + why, file=sys.stderr)
+                return give(kept) if kept else end(REFUSED, 'disturbed' if disturbed else 'not-run', stopped=bool(disturbed))
+            seen.clear()
+            sleep(min(REPLAN_S, max(0.0, deadline - clock())))
+            continue
+        device = choice['device']
+        seen.add((device, share))
+        print(f'Harmony chose {device}, ' + ('shared' if share else 'whole') + (f", evicting {', '.join(choice['evicts'])}"
+              if choice['evicts'] else ''), file=sys.stderr, flush=True)
+        at = (choice.get('host'), _address(choice, answer.get('asked'))) if before or after else ()
+        if before and here(before, *at):
+            print(f'the --before command failed for {device}; asking again', file=sys.stderr, flush=True)
+            continue
+        report, output = {}, tempfile.TemporaryFile()
+        started, status = attempter(choice, answer.get('asked'), owner=owner, vram_gib=need['vram_gib'], stdout=output,
+                                    report=report, quiet={**quiet, 'stop': share}, **job)
+        if not started:
+            busy = report.get('verdict') == 'busy'
+            if busy:
+                avoid[device] = clock() + AVOID_BUSY_S
+                attempts.append({'device': device, 'verdict': 'busy', 'neighbours_mean': report['neighbours_mean'],
+                                 'neighbours': report['neighbours']})
+            print(f'{device} ' + (f"is busy ({report['neighbours_mean']:g}% used by {', '.join(report['neighbours'])})" if busy
+                  else f'was not granted (exit {status})') + '; asking again', file=sys.stderr, flush=True)
+            continue
+        if 'exit' not in report:        # the monitor was cut off, and what it said before the start is not about the run
+            report = {'verdict': 'unknown', 'models': report.get('models', [])}
+        verdict = report.pop('verdict')
+        facts = {'device': device, 'whole': not share, **report}
+        attempts.append({'device': device, 'verdict': verdict, 'whole': not share, 'status': status,
+                         'neighbours_worst': report.get('neighbours_worst'), 'stopped': report.get('stopped', False)})
+        if not report.get('stopped'):
+            if after and here(after, *at):
+                print(f'the --after command failed; the program itself ended {status}', file=sys.stderr)
+                status = status or 1
+            passed = status == 0 and judge(passed_if, output)
+            kept = (status, verdict, {'passed': passed, **facts}, output)
+            if passed or verdict == 'quiet' or not share:
+                return give(kept)
+        disturbed += 1
+        avoid[device] = clock() + AVOID_S
+        print(f"{device}: " + ('stopped' if report.get('stopped') else 'failed') + f' beside {", ".join(report.get("neighbours") or ["unknown load"])}'
+              f" (verdict {verdict}, neighbours up to {report.get('neighbours_worst')}%); trying another card", file=sys.stderr, flush=True)
+
+
+def judged(command, output):
+    """Whether the program's output passes `command`, run on this machine."""
+    if not command:
+        return True
+    output.seek(0)
+    return subprocess.run(['/bin/sh', '-c', command], stdin=output, stdout=subprocess.DEVNULL).returncode == 0
+
+
 def default_brokers():
     from .host_run import FLEET_FILE, brokers
     if os.environ.get('HARMONY_GPU_BROKER'):
@@ -214,6 +358,13 @@ def main():
     parser.add_argument('--arch')
     parser.add_argument('--path', action='append', default=[], help='must exist on the host; repeatable')
     parser.add_argument('--share', action='store_true', help='take only --vram-gib of a card, beside a resident model')
+    parser.add_argument('--quiet', action='store_true', help='with --share: only a run whose neighbours compute little counts')
+    parser.add_argument('--quiet-limit', type=float, default=QUIET_LIMIT, metavar='PERCENT',
+                        help='how much of the card its neighbours may compute (default %(default)g)')
+    parser.add_argument('--quiet-patience', type=float, default=QUIET_PATIENCE_S, metavar='SECONDS',
+                        help='how long they may exceed it before the program is stopped (default %(default)g)')
+    parser.add_argument('--passed-if', metavar='CMD', help='with --quiet: run here with the program\'s output on stdin; '
+                        '0 when it passes')
     parser.add_argument('--capability', metavar='NAME', help='only a card seen to do this; needs --proof')
     parser.add_argument('--proof', metavar='CMD', help='shell command: 0 when the leased card can do it (90 s at most)')
     parser.add_argument('--proof-of', metavar='PATH', action='append', default=[],
@@ -233,22 +384,33 @@ def main():
             cpus=args.cpus, os=args.os, arch=args.arch, paths=args.path).items() if v is not None}
     if bool(args.capability) != bool(args.proof):
         parser.error('--capability and --proof go together')
-    asks = {'share': args.share, 'capability': args.capability}
+    if args.quiet and not args.share or args.passed_if and not args.quiet:
+        parser.error('--quiet goes with --share, and --passed-if with --quiet')
+    if not 0 < args.quiet_limit <= 100 or args.quiet_patience < 5:
+        parser.error('--quiet-limit is a percentage and --quiet-patience at least 5 s')
     proof = {'capability': args.capability, 'command': args.proof, 'of': args.proof_of} if args.proof else None
     brokers = [args.broker] if args.broker else default_brokers()
     if args.workdir != '~/' and not args.before:      # --before may be what creates it
         need['paths'] = need['paths'] + [args.workdir]
     try:
         if args.plan:
-            print(json.dumps(plan(brokers, args.owner, need, **asks), indent=2))
+            print(json.dumps(plan(brokers, args.owner, need, share=args.share, capability=args.capability), indent=2))
             return
         if not command or not args.max_seconds or args.max_seconds <= 0:
             parser.error('a command and --max-seconds are required')
-        status = run(brokers, args.owner, need, wait_seconds=args.wait_seconds, before=args.before, after=args.after,
-                     planner=lambda *asked: plan(*asked, **asks), proof=proof,
-                     workdir=args.workdir, max_seconds=args.max_seconds, command=command)
+        job = dict(wait_seconds=args.wait_seconds, before=args.before, after=args.after, proof=proof,
+                   workdir=args.workdir, max_seconds=args.max_seconds, command=command)
+        if args.quiet:
+            status = run_quiet(brokers, args.owner, need, passed_if=args.passed_if,
+                               quiet={'limit': args.quiet_limit, 'patience': args.quiet_patience},
+                               planner=lambda *asked, share: plan(*asked, share=share, capability=args.capability), **job)
+        else:
+            status = run(brokers, args.owner, need, planner=lambda *asked: plan(
+                *asked, share=args.share, capability=args.capability), **job)
     except (OSError, ValueError) as exc:
         print(f'Harmony GPU run failed: {exc}', file=sys.stderr)
+        if args.quiet:
+            print(json.dumps({'state': 'quiet-verdict', 'verdict': 'not-run', 'status': REFUSED}), file=sys.stderr)
         status = REFUSED
     raise SystemExit(status)
 

@@ -3189,6 +3189,45 @@ job goes elsewhere if it fails. Each host keeps the results per card
 program (`--proof-of`) voids them, a failure is tried again after an hour, and a host whose
 release cannot report results is refused by name.
 
+### Shared, quiet or whole card (2026-12-29)
+
+| The program | Ask for |
+| --- | --- |
+| Only needs its memory; slower is fine | `--share` |
+| Is measured against the clock: playback, latency, a benchmark | `--share --quiet` |
+| Needs most of the card, or must never be slowed | neither: a whole card, possibly after an hour or more |
+
+A quiet run shares a card and checks that nobody else computes hard on it. The driver reports use per process; what does not
+descend from the job (or carry its environment) is a neighbour. The job's own load never counts against it.
+
+1. The leased card is watched for 5 s before the program (and before its `--proof`). A busy one is given back and left for 2 minutes.
+2. A 5 s mean above `--quiet-limit` (20 % of the card) marks the run disturbed. A 20 s mean (`--quiet-patience`) above it stops
+   the program at once and the next card is tried. The disturbing card is left alone for 10 minutes.
+3. A whole card is asked for after three disturbed runs, or once half of `--wait-seconds` has gone.
+4. `--passed-if CMD` judges the program's stdout on the caller's machine (without it, exit 0 passes). A pass counts beside any
+   neighbour. A failure counts from a quiet card; from any other the program runs again elsewhere, so it must be repeatable.
+
+stdout appears once the run that counts has ended. The exit status is that program's own; 75 means there is no result. The last
+line of stderr says what was seen, with each attempt and the neighbours' load over time (`course`):
+
+    {"state": "quiet-verdict", "verdict": "quiet", "status": 0, "passed": true, "device": "...", "neighbours_worst": 7.2, ...}
+
+`disturbed`: a neighbour exceeded the limit. `unknown`: the driver did not say whose load it was. `not-run`: no card was given.
+
+**Limits.** Quiet is observed, not guaranteed: a neighbour may start at any moment, and a burst that does not lift a 5 s mean above
+the limit goes unreported. Only GPU computing is watched, not the PCIe bus, the CPU, the disk or the network. Drivers 550, 580 and
+595 report per process. zz-dragon (RTX 4080, 620.85.02) does not, so a run there is `unknown`: a pass counts, a failure is tried
+elsewhere. The figures of a host are read inside the job, so the monitor is sent with it and no broker needs a new release.
+
+**Not proved on real cards (2026-12-29).** Reading the figures per process was checked on real hosts. The complete quiet run was not: its
+only real run was called off before it gave a verdict. A busy card given back, a program stopped midway, the move to another card, the
+whole card at the end and a job told apart from its neighbours by its processes have been seen in unit tests only. No program uses `--quiet`
+yet. Watch the first real run, and check its verdict line, before relying on it.
+
+The default limit rests on up to five minutes of natural load on zz-whitby, xc-tower-ubuntu and zz-joe, and a few seconds on zz-leaky. How
+much of a neighbour a program really tolerates was not measured, so set the limit for yours. A resident model serving small requests used 6 to 12 %, FLUX painting
+and a training job 30 to 97 %. FLUX paused for about 20 s now and then, which is why a look before the start is not enough.
+
 A refused model load names each card's reason first (`leased by <owner> (draining), and
 qwen4_35b busy`), also for units that need host RAM; MiniMax H3 used to get the bare phrase.
 
