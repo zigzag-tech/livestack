@@ -1608,6 +1608,10 @@ class WorkloadWorker:
             cleanup_started = time.monotonic()
             try:
                 self._stop(attempt)
+                # A heartbeat replacing the local deadline mid-walk would
+                # invalidate the stopped directory's change-time evidence.
+                if lease is not None:
+                    lease.execution_stopped()
                 # The cgroup is gone with the unit: its RAM is back in
                 # MemAvailable, so the claim on the ledger ends here.
                 self._ledger_attempt = None

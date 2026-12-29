@@ -38,7 +38,9 @@ the probe on any new systemd major version or on a new OS before relying on this
    also supports review of exit 75. A corrected disk reading preserves the handler's
    exit policy. The running journal must confirm the backend at launch. A shared Docker
    cache, a task environment or a missing launch record precludes review. The worker
-   checks the private Docker data root before cleanup. It records the review outcome
+   seals the local watchdog deadline at zero once the unit and cgroup have stopped.
+   Remote renewals continue through upload without replacing files during review.
+   The worker checks the private Docker data root before cleanup. It records the review outcome
    in the same bounded journal so recovery never accepts a partial footprint after
    cleanup starts. The walk includes inputs, diagnostics, outputs and directories. It counts the larger of allocated and apparent
    size for every entry and rejects symbolic links, unsupported types and device changes.
