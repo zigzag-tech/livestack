@@ -123,6 +123,10 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
             unproved.add(device)
         if refusal:
             row["why_not"] = refusal
+            # Memory in use now comes back; only a machine too small for the job never can take it.
+            total = (facts.get(host) or {}).get("ram_total_bytes")
+            if ram is not None and _host_refusal(need, float("inf") if total is None else total, facts.get(host)) is None:
+                row["waits"] = True
         elif capability and able is None:
             row["why_not"] = f"host cannot report whether {capability} works there"
         elif capability and state == "failed":
@@ -189,6 +193,14 @@ def _gpus() -> dict:
     return {hashlib.sha256(u[4:].encode()).hexdigest()[:8]: u for u in uuids}
 
 
+def _ram_total() -> Optional[int]:
+    import os
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError):
+        return None
+
+
 def host_facts(paths=()) -> dict:
     """What THIS host can say about itself. Read now; a fact it cannot read is absent."""
     import os
@@ -198,7 +210,7 @@ def host_facts(paths=()) -> dict:
     from .capabilities import known
     home = os.path.expanduser("~")
     return {"os": platform.system().lower(), "arch": platform.machine().lower(),
-            "cpus": os.cpu_count(), "gpus": _gpus(), "disk_free_bytes": shutil.disk_usage(home).free,
+            "cpus": os.cpu_count(), "ram_total_bytes": _ram_total(), "gpus": _gpus(), "disk_free_bytes": shutil.disk_usage(home).free,
             "paths": {p: os.path.exists(os.path.expanduser(p)) for p in paths},
             "capabilities": known(),    # what its cards were seen to do
             "shares_cards": True,       # this release has `fenced_exclusive_run --shared`
