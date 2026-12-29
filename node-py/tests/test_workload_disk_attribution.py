@@ -16,6 +16,49 @@ from test_workload_worker import fleet, submit
 MIB = 1024**2
 
 
+def test_handoff_renews_without_mutating_the_stopped_workspace(fleet, monkeypatch):
+    from livestack_node.workloads.lease import LeaseKeeper
+
+    _, config, caller, digest = fleet
+    config['lease_interval'] = .08
+    worker = WorkloadWorker(config)
+    start = LeaseKeeper.start
+    review = worker._review_stopped_disk
+    running = []
+
+    def observe_start(keeper):
+        result = start(keeper)
+        assert float(keeper.path.read_text()) > time.monotonic()
+        running.append(keeper)
+        return result
+
+    def observe_handoff(*args, **kwargs):
+        keeper, = running
+        before = keeper.path.parent.stat().st_ctime_ns
+        local = keeper.path.read_bytes()
+        # Delay only our observation of a real supervised stop. The worker
+        # must still renew with the authority while we measure and upload.
+        for _ in range(2):
+            last = keeper.deadline
+            until = time.monotonic() + 3
+            while keeper.deadline == last and not keeper.lost.is_set() and time.monotonic() < until:
+                time.sleep(.01)
+            assert keeper.deadline > last and not keeper.lost.is_set()
+        assert keeper.path.parent.stat().st_ctime_ns == before
+        assert keeper.path.read_bytes() == local == b'0'
+        return review(*args, **kwargs)
+
+    monkeypatch.setattr(LeaseKeeper, 'start', observe_start)
+    monkeypatch.setattr(worker, '_review_stopped_disk', observe_handoff)
+    try:
+        job = submit(caller, digest, exit=0)
+        assert worker.step()
+        assert len(running) == 1 and running[0].stopped.is_set()
+        assert caller.get(job['id'])['state'] == 'succeeded'
+    finally:
+        worker.close()
+
+
 # The worker and unrelated writer share one volume. Keep unrelated test
 # cleanup on the build disk from cancelling out the controlled increase.
 @pytest.fixture
