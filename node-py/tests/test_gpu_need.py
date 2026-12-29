@@ -166,3 +166,37 @@ def test_the_plan_endpoint_asks_each_host_and_names_the_ones_it_cannot_see(monke
     assert doc["unreachable"][0]["host"] == "c"
     assert next(r for r in doc["ranked"] if r["host"] == "c")["why_not"] == "host does not report its os"
     assert client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"device_id": "b/0"}}).status_code == 400
+
+
+def test_ram_can_return_before_the_gpu_wait_deadline():
+    need = {"vram_gib": 18, "ram_gib": 30}
+    hosts = {"a": facts(ram_total_bytes=64*GIB)}
+    busy, _ = order(need, [advert("a", card("a/0"), ram=25)], hosts)
+    ready, _ = order(need, [advert("a", card("a/0"), ram=32)], hosts)
+    assert not busy[0]["fits"] and "25.0 ram_gib" in busy[0]["why_not"]
+    assert drive([busy, ready], {"a/0": (True, 0)}) == (0, ["a/0"])
+    assert drive([busy]*9, {}) == (75, [])
+
+
+@pytest.mark.parametrize("host,cap", [
+    (facts(ram_total_bytes=16*GIB, paths={"~/data": True}), 24),
+    (facts(ram_total_bytes=64*GIB, paths={"~/data": False}), 24),
+    (facts(ram_total_bytes=64*GIB, paths={"~/data": True}), 8),
+])
+def test_low_ram_must_not_hide_a_permanent_mismatch(host, cap):
+    rows, _ = order({"vram_gib": 18, "ram_gib": 30, "paths":["~/data"]},
+                    [advert("a", card("a/0",cap=cap), ram=5)], {"a":host})
+    assert not rows[0]["fits"] and not rows[0].get("waits")
+
+
+def test_busy_tenant_delays_exclusive_job_even_with_enough_free_vram():
+    busy = card("a/0", cap=32, free=20, residents=["llm"], placed=12)
+    busy["busy_residents"] = ["llm"]
+    idle = card("b/0", free=4, residents=["llm"], placed=20)
+    rows, by = order({"vram_gib": 16}, [advert("a", busy), advert("b", idle)])
+    assert not by["a/0"]["fits"] and by["a/0"]["waits"]
+    assert "busy" in by["a/0"]["why_not"] and "llm" in by["a/0"]["why_not"]
+    assert rows[0]["device"] == "b/0" and rows[0]["fits"]
+    busy["busy_residents"] = []
+    rows, _ = order({"vram_gib": 16}, [advert("a", busy), advert("b", idle)])
+    assert rows[0]["device"] == "a/0" and rows[0]["fits"]

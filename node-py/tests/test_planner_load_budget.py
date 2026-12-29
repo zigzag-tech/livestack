@@ -52,3 +52,25 @@ def test_a_refusal_carries_the_arithmetic():
     assert r.startswith("no device can fit even with preemption")
     assert "h/gpu0" in r and "short by" in r and "reserve" in r
     assert "short by {'vram_bytes': 8" in r        # 22.55 - (22.68 - 1) = 0.87e9
+
+
+def test_gpu_shortfall_reported_when_host_ram_fits():
+    from dataclasses import replace
+    unit = Unit("llm", {"vram_bytes": 11 * GB, "ram_bytes": 2 * GB})
+    world = replace(_world(unit, {"h/gpu0": {"vram_bytes": 10 * GB}}),
+                    hosts={"h": {"ram_bytes": 32 * GB}})
+    refusal, = [a.reason for a in plan(world).actions if type(a).__name__ == "Defer"]
+    assert "h/gpu0" in refusal and "short by {'vram_bytes': 2" in refusal
+
+
+def test_refusal_uses_measured_card_layout_and_excludes_busy_memory():
+    from dataclasses import replace
+    from livestack_node.planner import Placement
+    unit = Unit("llm", {"vram_bytes": 8 * GB},
+                footprint_by_cards={1: {"vram_bytes": 11 * GB}})
+    world = replace(_world(unit),
+                    units={"llm": unit, "active": Unit("active", {"vram_bytes": 14 * GB})},
+                    placements=(Placement("active", "h/gpu0", busy=True, leases=1),))
+    refusal, = [a.reason for a in plan(world).actions if type(a).__name__ == "Defer"]
+    assert "11000000000" in refusal and "short by {'vram_bytes': 2" in refusal
+    assert "evictable []" in refusal

@@ -107,7 +107,10 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
         kept = reservations.get(device)
         capacity, free = _vram(card.get("capacity")), _vram(card.get("measured_free"))
         ram = ((ad.get("hosts") or {}).get(host) or {}).get("ram_bytes")
-        refusal = _host_refusal(need, ram, facts.get(host))
+        # A host advert gives unpromised RAM right now. Check permanent
+        # constraints first, so a missing dataset never becomes a wait.
+        static = {k: v for k, v in need.items() if k != "ram_gib"}
+        refusal = _host_refusal(static, ram, facts.get(host))
         if refusal:
             row["why_not"] = refusal
         elif not ((facts.get(host) or {}).get("gpus") or {}).get(device.rsplit("/", 1)[-1]):
@@ -119,8 +122,20 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
             row["why_not"] = f"{capacity / GIB:.1f} GiB card, the job needs {need['vram_gib']:g}"
         elif kept and kept != owner:
             row["why_not"] = f"reserved for {kept}"
+        elif "ram_gib" in need and (ram is None or ram < need["ram_gib"] * GIB):
+            row["why_not"] = _host_refusal(need, ram, facts.get(host))
+            total = facts[host].get("ram_total_bytes")
+            reserve = ((ad.get("host_reserve") or {}).get(host) or {}).get("ram_bytes", 0)
+            if total is not None and total - reserve < need["ram_gib"] * GIB:
+                row["why_not"] += f" (at most {(total-reserve)/GIB:.1f} GiB after host reserve)"
+            elif ram is not None:
+                row["waits"] = True
         elif card.get("leased") not in (None, "shared"):
             row.update(why_not=f"leased by {card.get('leased_by') or 'another job'}", waits=True)
+        elif card.get("busy_residents"):
+            # Admission waits on busy tenants even when it needs no eviction.
+            # Replan without opening a drain until a snapshot reports idle.
+            row.update(why_not=f"busy residents: {', '.join(card['busy_residents'])}", waits=True)
         else:
             evicts = sorted(card.get("residents") or []) if free < want else []
             placed = _vram(card.get("placed")) or 0.0
@@ -161,8 +176,10 @@ def host_facts(paths=()) -> dict:
     import platform
     import shutil
     import sys
+    from .meters import host_mem
     home = os.path.expanduser("~")
     return {"os": platform.system().lower(), "arch": platform.machine().lower(),
+            "ram_total_bytes": (host_mem() or {}).get("total_bytes"),
             "cpus": os.cpu_count(), "gpus": _gpus(), "disk_free_bytes": shutil.disk_usage(home).free,
             "paths": {p: os.path.exists(os.path.expanduser(p)) for p in paths},
             # How to start a program under this broker's own livestack release.

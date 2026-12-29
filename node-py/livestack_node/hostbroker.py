@@ -2315,6 +2315,8 @@ class HostBroker:
                 "foreign": w.foreign(d.id), "free": _device_dims(w.free(d.id)),
                 "measured_free": dict((world.measured_free or {}).get(d.id) or {}),
                 "residents": sorted({p.kind for p in world.placements if p.device_id == d.id}),
+                "busy_residents": sorted({p.kind for p in world.placements
+                                          if p.device_id == d.id and p.busy}),
                 "leased": (world.device_leases or {}).get(d.id, {}).get("state"),
                 "leased_by": (world.device_leases or {}).get(d.id, {}).get("owner"),
             })
