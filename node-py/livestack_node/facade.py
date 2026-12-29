@@ -303,6 +303,8 @@ def build_router(manager, coordinator, capability: Capability,
     device_candidates = resolve_device_candidates(capability.host_id, device_id
                                                   if device_id != resolve_device_id(capability.host_id)
                                                   else None)
+    from .llm_device_lease import local_lease_probe
+    lease_probe = local_lease_probe(capability.kind, device_candidates)
     from .identity_facts import valid_identity
     identity_node_id = identity_node_id or None
     benchday_host_id = benchday_host_id or None
@@ -452,6 +454,8 @@ def build_router(manager, coordinator, capability: Capability,
                 # broken engine.
                 out["ready"] = False
                 out["detail"] = f"readiness probe failed: {e}"
+        if lease_probe is not None:
+            lease_probe.project(out)
         return out
 
     @router.get("/health")

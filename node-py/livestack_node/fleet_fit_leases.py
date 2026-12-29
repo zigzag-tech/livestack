@@ -37,6 +37,11 @@ def for_host(view: Mapping, host: str) -> Optional[dict]:
 
 
 def _read(host, base):
+    return read_lease_states(host, base, timeout_s=TIMEOUT_S)
+
+
+def read_lease_states(host, base, *, timeout_s):
+    """Validated active states only. None signals incomplete evidence."""
     # Only a named, operator-configured broker origin can be contacted.
     # http.client neither follows redirects nor consults environment proxies.
     if not _readers.acquire(blocking=False):
@@ -47,7 +52,7 @@ def _read(host, base):
                 or url.path not in ("", "/") or url.fragment or url.query):
             return None
         client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        connection = client(url.hostname, url.port, timeout=TIMEOUT_S)
+        connection = client(url.hostname, url.port, timeout=timeout_s)
         try:
             connection.request("GET", "/harmony/device-leases")
             with connection.getresponse() as response:
