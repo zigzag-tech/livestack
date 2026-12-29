@@ -9,6 +9,14 @@ the program starts on the chosen host under `fenced_exclusive_run` (same lease, 
 drain and warm fence), and if that card is taken first the fleet is asked again until
 `--wait-seconds`. `--plan` prints the ranking and runs nothing.
 
+`--share` is for a small program that can sit beside a resident model: it takes `--vram-gib`
+of a card and leaves the rest in use, an idle card first. Nothing is evicted and no card is held
+while it waits. A host on an older release still gives it a whole card.
+
+`--capability NAME --proof CMD` asks for a card that was seen to do something, where a path only
+says a program is installed. A card without a result yet runs CMD first, under the same lease;
+one that fails is passed over (`capabilities`). `--proof-of` names the programs it depends on.
+
 The job is a transient systemd user unit on the chosen host, so a dropped connection does
 not leave a program running outside its lease; interrupting this command stops the unit,
 which stops the program and then releases the card. Code and data are the caller's: `--path`
@@ -37,21 +45,24 @@ CARD_WAIT_S = 120.0   # how long one chosen card may take to drain before the fl
 REPLAN_S = 30.0
 
 
-def plan(brokers, owner, need):
+def plan(brokers, owner, need, **asks):
     """The first answer among `brokers`, with the one that gave it as `asked`."""
     silent = []
     for broker in brokers:
         try:
-            return {**_plan(broker, owner, need), 'asked': broker}
+            answer = _plan(broker, owner, need, asks)
+            if asks.get('capability') and answer.get('capability') != asks['capability']:
+                raise OSError('its release does not know capabilities')
+            return {**answer, 'asked': broker}
         except OSError as error:      # down, or (404) a build from before this endpoint
             silent.append(f'{broker}: {error}')
     raise ValueError('no broker answered; name one with --broker, or install the fleet list '
                      '(xc-setup scripts/harmony-fleet-brokers-sync.sh). ' + '; '.join(silent))
 
 
-def _plan(broker, owner, need):
+def _plan(broker, owner, need, asks):
     request = urllib.request.Request(broker.rstrip('/') + '/harmony/gpu/plan',
-        data=json.dumps({'owner': owner, 'need': need}).encode(),
+        data=json.dumps({'owner': owner, 'need': need, **{k: v for k, v in asks.items() if v}}).encode(),
         headers={'content-type': 'application/json'}, method='POST')
     try:
         # The mesh is reached directly; a proxy in the environment must not carry it.
@@ -69,15 +80,20 @@ def _home(path):
     return '"$HOME"/' + shlex.quote(path[2:]) if path.startswith('~/') else shlex.quote(path)
 
 
-def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker, command):
+def remote_script(choice, unit, *, owner, vram_gib, workdir, max_seconds, marker, command, proof=None):
     """The shell text that starts the job on the chosen host. `marker` is printed by the job
     itself, so the caller can tell a refused lease from a program that exited 75."""
     runner = choice['runner']
-    inner = 'echo ' + shlex.quote(marker) + ' >&2; exec ' + shlex.join(command)
+    inner = ''
+    if proof and choice.get('prove'):       # refused before the marker: the next card is tried
+        inner = shlex.join([runner['python'], '-m', 'livestack_node.capabilities',
+                            *(w for p in proof['of'] for w in ('--of', p)), proof['capability'], '--', '/bin/sh', '-c', proof['command']]
+                           ) + f' || exit {REFUSED}; '
+    inner += 'echo ' + shlex.quote(marker) + ' >&2; exec ' + shlex.join(command)
     lease = [runner['python'], '-m', 'livestack_node.fenced_exclusive_run',
              '--device-id', choice['device'], '--owner', owner, '--min-free-gib', f'{vram_gib:g}',
              '--wait-seconds', f'{CARD_WAIT_S:g}', '--max-seconds', f'{max_seconds:g}',
-             '--', '/bin/sh', '-c', inner]
+             *(['--shared'] if choice.get('share') else []), '--', '/bin/sh', '-c', inner]
     return ('export XDG_RUNTIME_DIR=/run/user/$(id -u); exec systemd-run --user --quiet --collect --pipe --wait '
             f'--unit={unit} --working-directory={_home(workdir)} '
             f'--setenv=PYTHONPATH={shlex.quote(runner["pythonpath"])} --setenv=PATH="$PATH" '
@@ -197,6 +213,11 @@ def main():
     parser.add_argument('--os', default='linux')
     parser.add_argument('--arch')
     parser.add_argument('--path', action='append', default=[], help='must exist on the host; repeatable')
+    parser.add_argument('--share', action='store_true', help='take only --vram-gib of a card, beside a resident model')
+    parser.add_argument('--capability', metavar='NAME', help='only a card seen to do this; needs --proof')
+    parser.add_argument('--proof', metavar='CMD', help='shell command: 0 when the leased card can do it (90 s at most)')
+    parser.add_argument('--proof-of', metavar='PATH', action='append', default=[],
+                        help='a program the proof depends on, there or not; a change voids the result; repeatable')
     parser.add_argument('--workdir', default='~/')
     parser.add_argument('--max-seconds', type=float, help='the GPU time asked for; required to run')
     parser.add_argument('--wait-seconds', type=float, default=7200)
@@ -210,16 +231,21 @@ def main():
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     need = {k: v for k, v in dict(vram_gib=args.vram_gib, ram_gib=args.ram_gib, disk_gib=args.disk_gib,
             cpus=args.cpus, os=args.os, arch=args.arch, paths=args.path).items() if v is not None}
+    if bool(args.capability) != bool(args.proof):
+        parser.error('--capability and --proof go together')
+    asks = {'share': args.share, 'capability': args.capability}
+    proof = {'capability': args.capability, 'command': args.proof, 'of': args.proof_of} if args.proof else None
     brokers = [args.broker] if args.broker else default_brokers()
     if args.workdir != '~/' and not args.before:      # --before may be what creates it
         need['paths'] = need['paths'] + [args.workdir]
     try:
         if args.plan:
-            print(json.dumps(plan(brokers, args.owner, need), indent=2))
+            print(json.dumps(plan(brokers, args.owner, need, **asks), indent=2))
             return
         if not command or not args.max_seconds or args.max_seconds <= 0:
             parser.error('a command and --max-seconds are required')
         status = run(brokers, args.owner, need, wait_seconds=args.wait_seconds, before=args.before, after=args.after,
+                     planner=lambda *asked: plan(*asked, **asks), proof=proof,
                      workdir=args.workdir, max_seconds=args.max_seconds, command=command)
     except (OSError, ValueError) as exc:
         print(f'Harmony GPU run failed: {exc}', file=sys.stderr)

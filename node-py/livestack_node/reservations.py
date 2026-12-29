@@ -57,6 +57,8 @@ class ReservationLedger:
         self.reserved: Dict[Tuple[str, str], Res] = {}
         # (kind, device) -> {"bytes": Res, "at": t}: an eviction not yet seen released
         self.releasing: Dict[Tuple[str, str], dict] = {}
+        # lease id -> a job sharing its card: {"device", "owner", "bytes": Res, "expires_at"}
+        self.shared: Dict[str, dict] = {}
         # device -> last foreign figure (vram) the reading revealed
         self.foreign: Dict[str, float] = {}
         # kind -> seconds its loads took (dispatch to resident), EWMA
@@ -126,6 +128,36 @@ class ReservationLedger:
         with self._lock:
             self.releasing.pop((kind, device), None)
 
+    # -- small jobs beside a resident model -------------------------------------
+    def share(self, lease_id: str, device: str, owner: str, res: Mapping[str, float],
+              expires_at: float) -> None:
+        """A program holds ``res`` on ``device`` without owning the card. No plan spends
+        those bytes until it is dropped or stops renewing; what it still holds after that
+        reads as foreign memory, never as free."""
+        with self._lock:
+            self.shared[lease_id] = {"device": device, "owner": owner,
+                                     "bytes": {"vram_bytes": _vram(res)}, "expires_at": expires_at}
+
+    def renew_share(self, lease_id: str, expires_at: float, now: float) -> bool:
+        with self._lock:
+            row = self.shared.get(lease_id)
+            if row is None or row["expires_at"] <= now:
+                return False
+            row["expires_at"] = expires_at
+            return True
+
+    def unshare(self, lease_id: str) -> bool:
+        with self._lock:
+            return self.shared.pop(lease_id, None) is not None
+
+    def shares_on(self, device: str, now: float) -> list:
+        """The live shared jobs on ``device``; lapsed ones are dropped first."""
+        with self._lock:
+            for key in [k for k, e in self.shared.items() if e["expires_at"] <= now]:
+                del self.shared[key]
+            return [{"owner": e["owner"], **e["bytes"]} for e in self.shared.values()
+                    if e["device"] == device]
+
     # -- reconciliation ---------------------------------------------------------
     def reconcile(self, device: str, capacity: Optional[Mapping[str, float]],
                   measured_free: Optional[Mapping[str, float]], explained: float,
@@ -138,6 +170,7 @@ class ReservationLedger:
         (an unmeasured card: on the report alone);
         past ``release_timeout_s`` it is dropped as a discrepancy (what it kept
         shows up as foreign). The foreign figure is what nothing explains."""
+        explained += sum(_vram(e) for e in self.shares_on(device, now))
         with self._lock:
             mine = [(key, e) for key, e in self.releasing.items() if key[1] == device]
             cap = _vram(capacity)
@@ -171,10 +204,11 @@ class ReservationLedger:
             self.foreign[device] = foreign
 
     def held(self, device: str, measured: bool) -> Res:
-        """Bytes on ``device`` the plan must not spend that it does not place: evictions
-        not yet released, and, while the card is unmeasured, its last foreign figure."""
+        """Bytes on ``device`` the plan must not spend that it does not place: evictions not
+        yet released, jobs sharing the card, and, while it is unmeasured, its last foreign figure."""
         with self._lock:
             total = sum(_vram(e["bytes"]) for key, e in self.releasing.items() if key[1] == device)
+            total += sum(_vram(e["bytes"]) for e in self.shared.values() if e["device"] == device)
             if not measured:
                 total += self.foreign.get(device, 0.0)
         return {"vram_bytes": total} if total > 0 else {}
@@ -185,6 +219,8 @@ class ReservationLedger:
                 "reserved": [{"unit": k, "device": d, **v} for (k, d), v in self.reserved.items()],
                 "releasing": [{"unit": k, "device": d, "since": e["at"], **e["bytes"]}
                               for (k, d), e in self.releasing.items()],
+                "shared": [{"lease_id": k, "device": e["device"], "owner": e["owner"], **e["bytes"]}
+                           for k, e in self.shared.items()],
                 "foreign": dict(self.foreign),
                 "load_s": dict(self.load_s),
                 "events": list(self.events),
