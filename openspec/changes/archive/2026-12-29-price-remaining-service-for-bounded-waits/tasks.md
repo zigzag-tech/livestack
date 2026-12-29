@@ -6,4 +6,4 @@
 
 ## 2. Delivery
 
-- [ ] 2.1 Submit through the repository workflow and verify pinned guarded adoption. Inspect subsequent bounded outcomes for wait, deadline expiry and chip usefulness separately.
+- [x] 2.1 Submit through the repository workflow and verify pinned guarded adoption. Inspect subsequent bounded outcomes for wait, deadline expiry and chip usefulness separately.
