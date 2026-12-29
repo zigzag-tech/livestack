@@ -34,6 +34,7 @@ from .client import WorkloadClient
 from .doors import parse_object_relay
 from . import cpu_admission as cpu_signals
 from .cpu_admission import CpuAdmission
+from .workspace_footprint import disputed_volume, review_stopped_workspace
 from .resource_usage import sample as sample_resources, filesystem_used, unit_evidence, merge_evidence, CpuPeak
 from .lease import LeaseKeeper, retry_transient, transient
 from .model import ArtifactTooLarge, WorkloadError, encode, name
@@ -968,6 +969,7 @@ class WorkloadWorker:
                 if result is not None:
                     try:
                         completion = self._completion_from_exit(assignment, result)
+                        completion = self._review_stopped_disk(assignment, completion)
                         completion = self._attach_or_end_oversized(assignment, completion, output,
                                                                    assignment['attempt_id'], budget=0)
                     except (WorkloadError, HTTPError) as error:
@@ -1025,6 +1027,18 @@ class WorkloadWorker:
             self._remove_workspace(path)
         self.journal.clear()
         self.reconciled = True
+
+    def _review_stopped_disk(self, assignment, completion):
+        if not completion or completion.get('outcome') != 'infrastructure':
+            return completion
+        result = completion.get('result')
+        if not disputed_volume(assignment, result):
+            return completion
+        handler = self._handler_for_assignment(assignment, verify=False)
+        if handler.get('backend', 'native') != 'native':
+            return completion
+        reviewed = review_stopped_workspace(self.workspace, assignment, result)
+        return self._completion_from_exit(assignment, reviewed)
 
     def _completion_from_exit(self, assignment, result):
         handler = self._handler_for_assignment(assignment, verify=False)
@@ -1580,6 +1594,7 @@ class WorkloadWorker:
                 self._ledger_attempt = None
                 if self.host_ledger is not None:
                     self.host_ledger.drop('attempt', attempt)
+                completion = self._review_stopped_disk(assignment, completion)
                 self._record_docker_cache(completion, handler_backend, output)
                 self._record_metrics(completion, execution_seconds)
                 self._record_dependency_cache(completion, dependency_attempt, root/'source', output)
