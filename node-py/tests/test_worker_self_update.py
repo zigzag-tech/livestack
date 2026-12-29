@@ -1277,6 +1277,32 @@ def test_full_http_self_update_end_to_end_and_cli_check(tmp_path, real_bundles, 
             u = su.SelfUpdater(world.cfg, world.config_path, client=client, runner=world.runner,
                                clock=_time.time, sleep=_time.sleep,
                                platform_name='linux', proc_root=world.proc_root, unit_dir=world.unit_dir)
+            # Both CLI calls must observe the same private service as u.once().
+            # A real worker with the identical unit name may run on the host.
+            # Keep release resolution, the signed HTTP check and CLI code intact.
+            backend = osp.make_backend
+
+            def private_backend(platform_name, su_cfg, cfg, **kwargs):
+                assert su_cfg['unit_dir'] == str(world.unit_dir)
+                kwargs.update(runner=world.runner, proc_root=world.proc_root)
+                return backend('linux', su_cfg, cfg, **kwargs)
+
+            monkeypatch.setattr(osp, 'make_backend', private_backend)
+            world.config_path.write_text(json.dumps(world.cfg))
+
+            def check_version(installed, outcome):
+                rc = su.main(['--config', str(world.config_path), '--check'])
+                captured = capsys.readouterr()
+                assert rc == 0
+                for secret in (TOKEN_SECRET, world.cfg['token']):
+                    assert secret not in captured.out and secret not in captured.err
+                report = json.loads(captured.out.strip())
+                assert report['current_release'] == real_bundles[installed]['name']
+                assert report['desired_release'] == real_bundles['B']['name']
+                assert report['outcome'] == outcome
+
+            check_version('A', 'update_available')
+            assert world.restart_count == 0
             # No `download` override: real default_download_stream fetches bundle over HTTP from authority.
             result = u.once()
             assert result['outcome'] == 'updated', result
@@ -1290,15 +1316,8 @@ def test_full_http_self_update_end_to_end_and_cli_check(tmp_path, real_bundles, 
             r2 = u.once()
             assert r2['outcome'] == 'up_to_date' and world.restart_count == 1
 
-            # CLI `--check` in-process over real HTTP, stdout JSON contains no token.
-            world.config_path.write_text(json.dumps(world.cfg))
-            monkeypatch.setattr(osp.LinuxSystemdBackend, 'current_node_py',
-                                lambda self: osp.node_py_of(self.effective_pythonpath(), ':'))
-            monkeypatch.setattr(osp.LinuxSystemdBackend, 'reconciler_managed', lambda self: False)
-            rc = su.main(['--config', str(world.config_path), '--check'])
-            captured = capsys.readouterr()
-            assert rc == 0 and TOKEN_SECRET not in captured.out and TOKEN_SECRET not in captured.err
-            assert json.loads(captured.out.strip())['outcome'] == 'up_to_date'
+            check_version('B', 'up_to_date')
+            assert world.restart_count == 1
         finally:
             client.close()
     finally:
