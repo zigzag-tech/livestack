@@ -640,7 +640,7 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
                       on_busy: "Callable[[str], None] | None" = None,
                       spare: "Callable[[list], Optional[str]] | None" = None,
                       client: "httpx.AsyncClient | None" = None,
-                      url_prefix: str = "/v1"):
+                      url_prefix: str = "/v1", wait_until: "float | None" = None):
     """Forward to `first = (target base, expect)`. A stale route or a connection
     failure before the response can ask `rechoose(excluded targets)` once.
     A prompt queue refusal (429) is tried once more on `spare(tried)`, a loaded target
@@ -667,6 +667,22 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
     returned is that same client: the caller closes only a client it did not
     pass. Without one, each attempt gets its own client, closed on refusal and
     handed back with the answer for the caller to close."""
+    # A positive explicit LLM wait belongs to the dispatch, not the receiver.
+    # Both entry points preserve attempts across re-picks. Leave the first
+    # body byte-exact and never apply this deadline to an accepted response.
+    def expired():
+        return wait_until is not None and time.monotonic() >= wait_until
+
+    def next_body():
+        if wait_until is None or not attempts:
+            return body
+        remaining = wait_until - time.monotonic()
+        if remaining <= 0:
+            return None
+        request = json.loads(body)
+        request["harmony_max_wait_s"] = min(remaining, request["harmony_max_wait_s"])
+        return json.dumps(request, separators=(",", ":")).encode()
+
     owned = client is None
     base_path = url_prefix.rstrip("/")
     rel_path = f"{base_path}/{path}" if path else base_path
@@ -674,7 +690,13 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
     retry_after_s: "float | None" = None
     target, expect = first
     full = None         # the first queue refusal, the answer if the spare does no better
+    status = 503
     for attempt in range(max_attempts):
+        payload = next_body()
+        if payload is None:
+            if full is not None:
+                return full, client
+            break
         tried.append(target)
         asked_at = time.monotonic()
         hdrs = {**headers, ROUTED_HEADER: format_routed(router_id, expect),
@@ -683,13 +705,13 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
             client = httpx.AsyncClient(timeout=timeout)
         refused, status = None, 502
         try:
-            req = client.build_request(method, f"{target}{rel_path}", content=body,
+            req = client.build_request(method, f"{target}{rel_path}", content=payload,
                                        headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             # Do not turn a caller deadline into a retry, nor a full queue into a new
             # model load on another host: only a prompt refusal, once, to a free slot.
             if (resp.status_code == 429 and spare and full is None and attempt < max_attempts - 1
-                    and time.monotonic() - asked_at < PROMPT_REFUSAL_S):
+                    and not expired() and time.monotonic() - asked_at < PROMPT_REFUSAL_S):
                 other = spare(list(tried))
                 if other:
                     full = _Replay(429, resp.headers, await resp.aread())
@@ -739,7 +761,7 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         attempts.append({"target": target, "expect": expect, "result": refused})
         if full is not None:
             return full, client
-        if attempt == max_attempts - 1:
+        if attempt == max_attempts - 1 or expired():
             break
         nxt, nxt_expect = rechoose(list(tried))
         if not nxt and expect == "warm" and refused == "route_stale/not_resident":
@@ -760,13 +782,16 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
     # (the target may queue), and it is the only attempt that waits.
     if attempts and all(a["result"].endswith("saturated") or a["result"].startswith("saturated")
                         for a in attempts):
+        payload = next_body()
+        if payload is None:
+            raise RouteFailed(status, attempts, retry_after_s)
         first_target = attempts[0]["target"]
         hdrs = {**headers, ROUTED_HEADER: format_routed(router_id, "cold"),
                 "x-request-id": request_id}
         if owned:
             client = httpx.AsyncClient(timeout=timeout)
         try:
-            req = client.build_request(method, f"{first_target}{rel_path}", content=body,
+            req = client.build_request(method, f"{first_target}{rel_path}", content=payload,
                                        headers=hdrs, params=params, timeout=timeout)
             resp = await client.send(req, stream=True)
             attempts.append({"target": first_target, "expect": "cold",

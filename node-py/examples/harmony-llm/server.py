@@ -3463,7 +3463,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                             and not any(_local_satisfies(n, requirement) for n in SPECS) else 0.0)
         except ValueError:
             retry_budget = 0.0
-        route_from = time.time()
+        route_from = time.monotonic()
+        # Re-reading a remembered view cannot restore time spent at a receiver.
+        wait = (_wait_budget(parsed_body) if path in ("chat/completions", "completions")
+                and isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body else 0.0)
+        wait_until = route_from + wait if wait else None
         # This facade owns the upstream pool for one forwarded call. Stop
         # its retries too if the reader leaves between attempts.
         client = httpx.AsyncClient(timeout=timeout)
@@ -3482,13 +3486,17 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         router_id=HOST_ID, request_id=ctx["request_id"],
                         method=request.method, path=path, body=body, headers=headers,
                         params=dict(request.query_params), timeout=timeout, attempts=attempts,
-                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client)
+                        on_stale=lambda t: _mark_cold(FLEET_URL, t), client=client,
+                        wait_until=wait_until)
                 except _RouteFailed as e:
-                    if time.time() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
+                    if time.monotonic() - route_from + FLEET_REMEMBERED_POLL_S >= retry_budget:
                         raise HTTPException(status_code=e.status,
                                             detail={"error": "route_failed", "attempts": e.attempts})
                     await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
                     polled = await _off_loop(lambda: _view_with_self(_fleet_view(FLEET_URL)))
+                    if wait_until is not None and time.monotonic() >= wait_until:
+                        raise HTTPException(status_code=e.status,
+                                            detail={"error": "route_failed", "attempts": e.attempts})
                     latest = polled if polled is not None else live
                     tgt, _ = _fleet_choose(latest, route_require, prefer, SELF_BASE,
                                            expected_tokens=_expected_tokens(parsed_body),

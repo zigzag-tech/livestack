@@ -1098,7 +1098,8 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
             retry_unavailable=speech, spare=spare if kind == "llm" else None,
-            client=_upstream(), url_prefix=mount)
+            client=_upstream(), url_prefix=mount,
+            wait_until=time.monotonic() + queue_limit if queue_limit else None)
         if speech:
             resp, _ = await send
         else:
