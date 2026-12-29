@@ -161,7 +161,8 @@ class WorkloadStore:
                                                ("attempts", "progress_pending", "TEXT"),
                                                ("attempts", "progress_dropped", "INTEGER"),
                                                ("attempts", "bucket_tokens", "REAL"),
-                                               ("attempts", "bucket_at", "REAL")):
+                                               ("attempts", "bucket_at", "REAL"),
+                                               ("attempts", "memory_claim", "INTEGER")):
                 if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_environment ON jobs(environment_handle,state)")
@@ -1260,6 +1261,7 @@ class WorkloadStore:
                  "lease_remaining": max(0, attempt["expires"] - self.clock()),
                  "expires": attempt["expires"], "worker": attempt["worker"], "boot": attempt["boot"],
                  "owner": job["owner"], "spec": job["spec"],
+                 "memory_claim": attempt["memory_claim"],
                  "compilation": json.loads(attempt['compilation']) if attempt['compilation'] else None}
         if attempt['handler_release']:
             result['handler_release'] = json.loads(attempt['handler_release'])
