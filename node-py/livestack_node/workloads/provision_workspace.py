@@ -75,6 +75,23 @@ def _allocate_image(root, image, mount, marker, expected, size, account,
                 filesystem_bytes=stats.f_blocks*stats.f_frsize)
 
 
+def _provision_root(*parts):
+    # A restrictive sudo umask can leave a 0700 parent above the worker's mount.
+    # Only traversal is needed. The images, markers and mounts stay private.
+    root = Path('/var/lib/livestack-workloads')
+    for part in ('', *parts):
+        root = root/part
+        root.mkdir(exist_ok=True, mode=0o755)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or root.resolve() != root or
+                info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError('workspace provisioning root must be private and root-owned')
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o711 != 0o711:
+            root.chmod(mode | 0o711)
+    return root
+
+
 def provision(worker, owner, size_gib, environment_size_gib=None, environment_host_id=None):
     if os.geteuid() != 0:
         raise ValueError('workspace provisioning requires root')
@@ -83,10 +100,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
     if not isinstance(size_gib, int) or not 1 <= size_gib <= 512:
         raise ValueError('workspace size must be 1..512 GiB')
     account = pwd.getpwnam(owner)
-    root = Path('/var/lib/livestack-workloads')/worker
-    root.mkdir(parents=True, exist_ok=True, mode=0o755)
-    if root.resolve() != root or root.stat().st_uid != 0:
-        raise ValueError('workspace provisioning root must be private and root-owned')
+    root = _provision_root(worker)
     image, mount, marker = root/'workspace.ext4', root/'workspace', root/'workspace.json'
     size = size_gib*1024**3
     expected = dict(version=1, worker=worker, owner=owner, uid=account.pw_uid, bytes=size)
@@ -100,10 +114,7 @@ def provision(worker, owner, size_gib, environment_size_gib=None, environment_ho
         if not isinstance(environment_host_id, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',
                                                                         environment_host_id):
             raise ValueError('--environment-host-id is required and must identify the shared physical host')
-        env_root = Path('/var/lib/livestack-workloads')/'environment-hosts'/environment_host_id
-        env_root.mkdir(parents=True, exist_ok=True, mode=0o755)
-        if env_root.resolve() != env_root or env_root.stat().st_uid != 0:
-            raise ValueError('environment provisioning root must be real and root-owned')
+        env_root = _provision_root('environment-hosts', environment_host_id)
         execution_view = env_root/'task-environment-view'
         try:
             view_info = execution_view.lstat()
