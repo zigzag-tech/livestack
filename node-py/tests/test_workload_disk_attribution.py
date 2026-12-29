@@ -1,6 +1,8 @@
 """A second process on the same volume must not be charged to the handler."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+import shutil
+import tempfile
 from pathlib import Path
 import time
 
@@ -14,10 +16,32 @@ from test_workload_worker import fleet, submit
 MIB = 1024**2
 
 
-@pytest.mark.parametrize('mode', ['sibling-writer', 'own-overrun', 'recovery', 'unsupported-link'])
-def test_volume_delta_against_actual_native_workspace(fleet, tmp_path, mode):
-    inside = mode == 'own-overrun'
+# The worker and unrelated writer share one volume. Keep unrelated test
+# cleanup on the build disk from cancelling out the controlled increase.
+@pytest.fixture
+def shared_volume():
+    with tempfile.TemporaryDirectory(dir='/dev/shm', prefix='disk-review-') as root:
+        yield Path(root)
+
+
+@pytest.mark.parametrize('mode', [
+    'sibling-writer', 'own-overrun', 'recovery', 'unsupported-link',
+    'docker-retry', 'docker-ok', 'docker-overrun', 'docker-recovery', 'docker-legacy', 'docker-changed', 'docker-before',
+])
+def test_volume_delta_against_stopped_workspace(fleet, tmp_path, shared_volume, mode):
+    inside = mode in ('own-overrun', 'docker-overrun')
+    recovery = mode in ('recovery', 'docker-recovery', 'docker-legacy', 'docker-changed', 'docker-before')
+    docker = mode.startswith('docker-')
+    retry = docker and mode != 'docker-ok'
+    limit = 4*MIB
     _, config, caller, digest = fleet
+    config['workspace'] = str(shared_volume/'attempts')
+    need = {'cpu': 1, 'disk_bytes': limit}
+    if docker:
+        if not all(shutil.which(tool) for tool in ('rootlesskit', 'slirp4netns', 'newuidmap', 'dockerd')):
+            pytest.skip('requires installed rootless Docker prerequisites')
+        config['capacity']['memory_bytes'] = need['memory_bytes'] = 512*MIB
+        config['handlers']['native.v1'].update(backend='rootless-docker', infrastructure_outputs=['artifact'])
     # Start the independent writer only after the wrapper has taken its baseline.
     script = tmp_path/'installed-handler.py'
     marker = tmp_path/'handler-ready'
@@ -35,13 +59,16 @@ while not Path({str(resume)!r}).exists():
 """ + script.read_text())
     worker = WorkloadWorker(config)
     try:
-        job = submit(caller, digest, _need={'cpu': 1, 'disk_bytes': 2*MIB},
-                     write_mb=12 if inside else 0)
-        if mode == 'recovery':
+        job = submit(caller, digest, _need=need, exit=75 if retry else 0,
+                     write_mb=8 if inside else 0)
+        if recovery:
             def interrupt(*_args):
                 raise RuntimeError('stop after the real exit receipt')
 
-            worker._attach_artifacts = interrupt
+            if mode == 'docker-before':
+                worker._review_stopped_disk = interrupt
+            else:
+                worker._attach_artifacts = interrupt
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(worker.step)
             try:
@@ -49,17 +76,28 @@ while not Path({str(resume)!r}).exists():
                 while not marker.exists() and not running.done() and time.monotonic() < deadline:
                     time.sleep(.02)
                 assert marker.exists(), 'the native handler did not reach its barrier'
-                with (tmp_path/'sibling-data').open('wb') as f:
-                    for _ in range(32):
+                with (shared_volume/'sibling-data').open('wb') as f:
+                    for _ in range(12):
                         f.write(os.urandom(MIB))
                     f.flush()
                     os.fsync(f.fileno())
             finally:
                 resume.touch()
-            if mode == 'recovery':
+            if recovery:
                 with pytest.raises(RuntimeError, match='stop after the real exit receipt'):
                     running.result(timeout=50)
-                assert worker.journal.read()['phase'] == 'running'
+                record = worker.journal.read()
+                assert record['phase'] == 'running'
+                if docker:
+                    private = worker.workspace/record['assignment']['attempt_id']/'docker-data'
+                    assert private.exists() == (mode == 'docker-before')
+                    assert ('disk_check' in record) == (mode != 'docker-before')
+                if mode == 'docker-legacy':
+                    record.pop('disk_scope', None)
+                    worker.journal.write(record)
+                if mode == 'docker-changed':
+                    record['disk_check']['volume'] += 1
+                    worker.journal.write(record)
                 worker.close()
                 worker = WorkloadWorker(config)
                 worker.reconcile()
@@ -67,19 +105,29 @@ while not Path({str(resume)!r}).exists():
                 assert running.result(timeout=50)
         outcome = caller.get(job['id'])
         resources = outcome['result']['result']['resources']
-        assert outcome['result']['result']['exit_code'] == 0
+        assert outcome['result']['result']['exit_code'] == (75 if retry else 0)
         assert len(outcome['attempts']) == 1
-        if inside or mode == 'unsupported-link':
+        if mode in ('docker-legacy', 'docker-changed'):
+            assert outcome['state'] == 'failed'
+            assert outcome['cause']['kind'] == 'disk_exhausted'
+            if mode == 'docker-legacy':
+                assert 'disk_review' not in resources
+            else:
+                assert resources['disk_review'] == 'saved_check_mismatch'
+        elif inside or mode == 'unsupported-link':
             expected = 'at_or_above_limit' if inside else 'unsupported_entry'
             assert resources['disk_review'] == expected
             assert outcome['state'] == 'failed'
-            assert resources['disk_delta_bytes'] >= 2*MIB
+            assert resources['disk_delta_bytes'] >= limit
             assert outcome['result']['cause']['kind'] == 'disk'
             assert outcome['cause']['kind'] == 'disk_exhausted'
         else:
-            assert outcome['state'] == 'succeeded', outcome['reason']
-            assert resources['filesystem_delta_bytes'] >= 2*MIB
-            assert 0 < resources['workspace_footprint_bytes'] < 2*MIB
+            assert outcome['state'] == ('queued' if retry else 'succeeded'), (outcome['reason'], resources)
+            if retry:
+                assert outcome['result']['outcome'] == 'infrastructure'
+                caller.request('jobs/'+job['id']+'/cancel', {})
+            assert resources['filesystem_delta_bytes'] >= limit
+            assert 0 < resources['workspace_footprint_bytes'] < limit
             assert 'disk_delta_bytes' not in resources
             artifact, = [item for item in outcome['result']['result']['artifacts'] if item['name'] == 'artifact']
             assert InputTransfer(caller).get(artifact['digest'], tmp_path/'retrieved').read_bytes() == b'captured bytes'
@@ -127,3 +175,28 @@ def test_incomplete_walk_keeps_the_same_disk_limit(tmp_path, reason):
     assert checked['resources']['disk_review'] == reason
     assert limit_breach(checked, need) == limit_breach(result, need)
     assert checked['resources']['disk_delta_bytes'] == 9*MIB
+
+
+# A real daemon cannot deterministically produce these corrupt checkpoints.
+@pytest.mark.parametrize('change', [
+    {'attempt': 'b'*32}, {'code': False}, {'code': 7}, {'review': 'at_or_above_limit'},
+    {'volume': False}, {'retained': True}, {'retained': 0}, {'retained': 8*MIB},
+])
+def test_bad_checkpoint_cannot_clear_a_disk_breach(tmp_path, change):
+    from livestack_node.workloads import workspace_footprint as review
+    from livestack_node.workloads.causes import limit_breach
+
+    need = {'disk_bytes': 8*MIB}
+    assignment = {'attempt_id': 'a'*32, 'spec': {'need': need}}
+    result = dict(exit_code=75, resources=dict(oom_kill=0, pids_max_events=0,
+                  disk_delta_basis='statvfs', disk_delta_bytes=9*MIB))
+    assert not review.disputed_volume(assignment, result)
+    assert review.disputed_volume(assignment, result, private_docker=True)
+    assert not review.disputed_volume(dict(assignment, environment={}), result, private_docker=True)
+    assert not review.disputed_volume(assignment, dict(result, exit_code=7), private_docker=True)
+    check = dict(attempt='a'*32, code=75, volume=9*MIB, review='below_limit', retained=4096)
+    check.update(change)
+    checked = review.review_stopped_workspace(tmp_path, assignment, result, private_docker=True,
+                                              recovered={'disk_check': check})
+    assert checked['resources']['disk_review'].startswith('saved_check_')
+    assert limit_breach(checked, need) == limit_breach(result, need)
