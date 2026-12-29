@@ -351,10 +351,10 @@ class UnitQueue:
         with self._cv:
             return self._can_enter(rank, short, time.monotonic())
 
-    def _background_wait(self, now, estimate, allowance, evidence):
-        # The normal estimate would refuse this request. With no tickets
-        # ahead, two free slots suffice and preserve interactive headroom.
-        # A queue with separate general slots needs a different calculation.
+    def _observed_wait(self, now, estimate, allowance, evidence, *, background):
+        # Only estimate an empty waiting list on an unpartitioned engine.
+        # Background needs two vacancies to keep interactive headroom.
+        # A classifier at normal or interactive priority needs one.
         vacancies = [0.0] * (self.max_concurrent - len(self._active))
         support = []
         for slot in self._active:
@@ -368,10 +368,12 @@ class UnitQueue:
                 seconds, count = remaining
                 vacancies.append(seconds)
                 support.append(count)
-        measured = heapq.nsmallest(2, vacancies)[1] if support else None
+        measured = None
+        if support:
+            measured = heapq.nsmallest(2, vacancies)[1] if background else min(vacancies)
         use = measured is not None and measured <= allowance * 7 / 8
         if evidence is not None:
-            evidence["background_wait"] = {
+            evidence["background_wait" if background else "classifier_wait"] = {
                 "estimate_s": round(estimate, 3),
                 "observed_s": round(measured, 3) if measured is not None else None,
                 "samples": min(support) if support else None,
@@ -407,11 +409,18 @@ class UnitQueue:
                 urgency == "background" and waiting >= max(1, self.max_waiting // 2)):
             raise QueueFull(f"{self.name}: queue is full ({len(self._tickets)} waiting, "
                             f"max_concurrent {self.max_concurrent})", {**detail, "error": "queue_full"})
-        if (short and urgency == "background" and 0 < max_wait_s <= 10 and estimate > max_wait_s
-                and not self._tickets and not self.short_slots and self.max_concurrent > 1):
-            estimate = self._background_wait(now, estimate, max_wait_s, evidence)
-            if receipt is not None:
-                receipt.fields["effective_s"] = round(estimate, 3)
+        if (short and 0 < max_wait_s < estimate and not self._tickets
+                and not self.short_slots and self.max_concurrent > 1):
+            # The server supplies the classifier price from the actual
+            # one-label chat. An ordinary one-token request cannot opt in.
+            background = urgency == "background"
+            if ((background and max_wait_s <= 10) or
+                    (urgency in ("normal", "interactive") and max_wait_s <= 30
+                     and evidence is not None and evidence.get("classifier") is True
+                     and evidence.get("limit") == 1 and evidence.get("single_question") is True)):
+                estimate = self._observed_wait(now, estimate, max_wait_s, evidence, background=background)
+                if receipt is not None:
+                    receipt.fields["effective_s"] = round(estimate, 3)
         if estimate > max_wait_s or max_wait_s == 0:
             raise QueueFull(f"{self.name}: estimated wait exceeds caller budget",
                             {**detail, "error": "wait_budget_exceeded"})

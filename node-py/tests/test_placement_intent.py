@@ -15,6 +15,13 @@ from test_hostd_admit_wait import _Broker, _Plan  # noqa: E402
 GB = 1e9
 
 
+@pytest.fixture(autouse=True)
+def placement_without_background_loop(monkeypatch):
+    # The intent fixture owns no devices. Starting a real reconcile thread
+    # for each HTTP client leaves it sweeping a partial broker after teardown.
+    monkeypatch.setenv("LIVESTACK_REPLAN_INTERVAL", "0")
+
+
 class Broker(_Broker):
     def __init__(self, answer):
         super().__init__(grant_after=0)

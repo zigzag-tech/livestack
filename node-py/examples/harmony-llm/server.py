@@ -1292,6 +1292,9 @@ async def _queue_admit(name, body, ctx, request=None):
             name, body if ctx.get("path") == "chat/completions" else None,
             _service_estimate(name, body), classifier=ctx.get("route") == "classifier")
         short = ctx.get("path") == "chat/completions" and _bounded_text(body)
+        if (price.get("classifier") and ctx.get("routed_by") and request is not None
+                and _SERVICE_HISTORY.pending_question(request.headers.get(_SLOT_RECEIPT))):
+            price["single_question"] = True
         ctx["service_price"] = price
         ctx["bounded_text"] = short
         acquisition = _QUEUES.acquire_async(name, _max_concurrent(name), max_wait_s=budget,
