@@ -98,17 +98,26 @@ _HOLD_CODES = frozenset(("resources_insufficient", "memory_insufficient", "disk_
 _STARVED_REPORTED = {}
 
 
-def _hold_plan(admit, rejected, workers, reports):
+def _hold_plan(admit, claim, rejected, workers, reports, views):
     """[(worker, host)] for each host that refuses a job only for lack of free resources it could ever supply.
 
-    Only a job the host could ever fit (its capacity covers `admit`) holds: a job bigger than the machine must
-    not freeze it."""
+    On a measured host the admission-time memory claim can exceed a declared floor
+    or fall below an execution cap. Use the same charge as resource_refusal and
+    _hold_charge, including when admit omits memory. Only permanent ceilings count:
+    running attempts and outstanding model loads can drain."""
     by_id = {w["id"]: w for w in workers}
     held, plan = set(), []
     for item in rejected:
         w = by_id.get(item["worker"])
-        if (w is None or item.get("code") not in _HOLD_CODES or w["host"] in held
-                or any(reports[w["id"]]["capacity"].get(k, 0) < n for k, n in admit.items())):
+        if w is None or item.get("code") not in _HOLD_CODES or w["host"] in held:
+            continue
+        capacity = reports[w["id"]]["capacity"]
+        view = views.get(w["host"])
+        measured = view is not None and claim is not None
+        if measured and claim > min(capacity.get(MEMORY, 0),
+                                    view["memory_total_bytes"] - view["memory_reserve_bytes"]):
+            continue
+        if any(capacity.get(k, 0) < n for k, n in admit.items() if not (measured and k == MEMORY)):
             continue
         held.add(w["host"])
         plan.append(w)
@@ -156,7 +165,8 @@ def _hold_for_starved(row, admit, claim, rejected, workers, reports, host_free, 
     CPU at zero, so each new job joined the pile."""
     if now-row["created"] < limits.starvation_seconds:
         return
-    plan = [w for w in _hold_plan(admit, rejected, workers, reports) if w["host"] not in starved_hosts]
+    plan = [w for w in _hold_plan(admit, claim, rejected, workers, reports, views)
+            if w["host"] not in starved_hosts]
     # The job runs on ONE host, so it holds one: the nearest to fitting it. Holding every refusing host froze
     # all of them for a job only one can serve, and left nothing for a second starved job to hold.
     plan = sorted(plan, key=lambda w: _hold_shortfall(admit, worker_free[w["id"]]))[:1]
@@ -861,7 +871,7 @@ def place(db, now, limits, principals=None, compilation_policy=None, *, only_job
                 _hold_for_starved(row, admit, claim, rejected, workers, reports, host_free, worker_free, memory_terms,
                                   views, now, limits, starved_hosts)
                 if priority > 0 and now-row["created"] < limits.starvation_seconds:
-                    plan = _hold_plan(admit, rejected, workers, reports)
+                    plan = _hold_plan(admit, claim, rejected, workers, reports, views)
                     if plan:
                         pending_holds.append((priority, row["id"], plan, admit, claim))
             _wait(db, row, now, reason, blockers)
