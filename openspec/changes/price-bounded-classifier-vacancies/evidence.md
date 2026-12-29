@@ -25,6 +25,14 @@ The 08:00 to 12:00 window was discarded as soon as the worker restarted for the 
 
 The replacement from 08:15 through 12:15 UTC used a single process and three slots. All 728 jobs in the observation and its surrounding history had timings. Of 960 grid points, 31 had three occupied slots and 17 of these already had a queue. The rule preserved one grant and all 13 refusals at the remaining 14 points. No decision changed, so this check supplies no estimate of improvement. Keep the change disabled during the final independent observation.
 
+## Independent eight-hour check
+
+The registered December 29 12:30 to 20:30 UTC window used one process with three slots and no restart. The first evaluation stopped at an assertion that still expected 960 samples. Correcting the assertion to match the registered 1,920 points changed neither the grid nor the rules. All 887 jobs in the observation and surrounding history had timings.
+
+Three slots were occupied at 223 points. At 183 of those points the queue already had a waiter. Among the other 40 points the comparison preserved ten grants, kept twenty refusals and revised ten. Mean absolute vacancy error on these ten fell from 53.142 s to 7.135 s. All ten first releases and all ten openings checked again after 50 ms fell within 30 s. The 90th percentile for first release was 13.308 s. The longest time to a usable opening was 21.001 s.
+
+These are simulated arrivals on recorded occupancy. Ten distinct releases across four UTC hours contributed. As a sensitivity check, keeping the first chronological point and then only points sharing no active jobs with those kept yielded eight cases. Their mean absolute error fell from 58.555 s to 8.340 s. The small number of observations gives limited evidence about rare deadline misses. No new user request was made. The comparison meets the prespecified queue criteria in development and the final window. Deployment still needs a safe idle period. This check does not establish the display or selection rate of suggested replies.
+
 ## Separate background investigation
 
 Background work needs two slots to stay available. Among 63 scoped ten-second refusals, 61 had one sufficiently close worker match. Fourteen of these had two openings in time with a 50 ms check. One actual rank refusal saw room after 6.631 s. Its later retry did not. The one-slot classifier rule cannot help that request. On the development grid, using the joint service distribution of two or more supported slots with a 75% admission threshold would have admitted 56 additional background waits. Eighteen lacked a usable opening before expiry. No such change is enabled.

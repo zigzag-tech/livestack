@@ -74,6 +74,13 @@ class ServiceHistory:
                     unit, duration = sample
                     self._append((unit, 1, "routed"), self._clock(), duration)
 
+    def pending_question(self, receipt):
+        """Only an outstanding single-question loopback can justify this wait."""
+        if not isinstance(receipt, str) or len(receipt) != 32:
+            return False
+        with self._lock:
+            return receipt in self._pending and self._pending[receipt] is None
+
     def classifier_observation(self, unit, revision, *, wall=None):
         return self._observation((unit, 1, "routed"), revision, wall,
                                  "routed_single_classifier", self._median_seconds)
