@@ -68,6 +68,7 @@ REFUSED = 75          # exclusive_run's exit status when the lease is refused or
 DEVICE_LOST = 76      # and when the card failed under the program
 CARD_WAIT_S = 120.0   # how long one chosen card may take to drain before the fleet is asked again
 REPLAN_S = 30.0
+OUT_REPLAN_S = 10.0
 QUIET_LIMIT = 20.0    # percent of the card its neighbours may compute
 QUIET_PATIENCE_S = 20.0
 QUIET_BEFORE_S = 5.0
@@ -89,6 +90,30 @@ def plan(brokers, owner, need, **asks):
             silent.append(f'{broker}: {error}')
     raise ValueError('no broker answered; name one with --broker, or install the fleet list '
                      '(xc-setup scripts/harmony-fleet-brokers-sync.sh). ' + '; '.join(silent))
+
+
+def wait_for_change(answer, seconds, sleep=time.sleep):
+    """Until the broker that made this plan hears that a card went out or came back, or `seconds`."""
+    if answer.get('rev') is None or not answer.get('asked'):      # an older broker
+        return sleep(seconds)
+    began = time.monotonic()
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{answer['asked'].rstrip('/')}/harmony/faults/wait?rev={answer['rev']}&timeout={seconds:g}",
+                         timeout=seconds + 10) as response:
+            json.load(response)
+    except (OSError, ValueError):
+        sleep(max(0.0, seconds - (time.monotonic() - began)))
+
+
+def replan_s(ranked):
+    """A card that is out and comes back by itself is asked about more often: the news of it can be lost."""
+    return OUT_REPLAN_S if any(r.get('out') and r.get('waits') for r in ranked) else REPLAN_S
+
+
+def silent_hosts(answer):
+    """Hosts that may take the job once they answer again: down or restarting, not on an old build."""
+    return sorted(g['host'] for g in answer.get('unreachable') or [] if g.get('gap') in ('unreachable', 'out-of-service'))
 
 
 def _plan(broker, owner, need, asks):
@@ -290,8 +315,10 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
         broker = answer.get('asked')
         fitting = [r for r in answer['ranked'] if r['fits']]
         if not fitting and not any(r.get('waits') for r in answer['ranked']):
-            raise ValueError('no card in the fleet can ever take this: ' + '; '.join(
-                f"{r['device']}: {r['why_not']}" for r in answer['ranked']))
+            why = '; '.join(f"{r['device']}: {r['why_not']}" for r in answer['ranked'])
+            if not silent_hosts(answer):
+                raise ValueError('no card in the fleet can ever take this: ' + why)
+            print(f"no card that answers can take this ({why}); waiting for {', '.join(silent_hosts(answer))}", file=sys.stderr, flush=True)
         choice = next((r for r in fitting if r['device'] not in tried), None)
         if choice is not None:
             print(f"Harmony chose {choice['device']}" + (f", evicting {', '.join(choice['evicts'])}"
@@ -326,7 +353,7 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
                 f"{r['device']}: {r.get('why_not', 'not granted')}" for r in answer['ranked']), file=sys.stderr)
             return REFUSED
         tried.clear()
-        sleep(min(REPLAN_S, max(0.0, deadline - clock())))
+        wait_for_change(answer, min(replan_s(answer['ranked']), max(0.0, deadline - clock())), sleep)
 
 
 def run_quiet(brokers, owner, need, *, quiet, passed_if=None, wait_seconds, before=None, after=None, here=here, planner=plan,
@@ -355,7 +382,7 @@ def run_quiet(brokers, owner, need, *, quiet, passed_if=None, wait_seconds, befo
         for share in modes:
             answer = planner(brokers, owner, need, share=share)
             fitting = [r for r in answer['ranked'] if r['fits']]
-            if not fitting and not any(r.get('waits') for r in answer['ranked']):
+            if not fitting and not any(r.get('waits') for r in answer['ranked']) and not silent_hosts(answer):
                 raise ValueError('no card in the fleet can ever take this: ' + '; '.join(
                     f"{r['device']}: {r['why_not']}" for r in answer['ranked']))
             why = '; '.join(f"{r['device']}: {r.get('why_not', 'not quiet or not granted')}" for r in answer['ranked'])
@@ -368,7 +395,7 @@ def run_quiet(brokers, owner, need, *, quiet, passed_if=None, wait_seconds, befo
                 print('no quiet card was free in time: ' + why, file=sys.stderr)
                 return give(kept) if kept else end(REFUSED, 'disturbed' if disturbed else 'not-run', stopped=bool(disturbed))
             seen.clear()
-            sleep(min(REPLAN_S, max(0.0, deadline - clock())))
+            wait_for_change(answer, min(replan_s(answer['ranked']), max(0.0, deadline - clock())), sleep)
             continue
         device = choice['device']
         seen.add((device, share))

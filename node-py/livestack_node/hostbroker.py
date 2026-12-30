@@ -483,6 +483,12 @@ class HostBroker:
         self.outcomes = None
         self.reach: Dict[str, dict] = {}            # host -> {how, at, boot_id, error}: this broker's own links
         self.peer_faults: Dict[str, dict] = {}      # host -> {faults, reach, outcomes, cards}
+        self.fault_rev = 0                          # grows with every change known here; `gpu_run` waits on it
+        self.fault_moves = self._world_moves = 0    # of this broker's own record, and those the last plan saw
+        self.fault_changed = threading.Event()      # a change of our own, to be told to the others
+        self.fault_hints: set = set()               # brokers that said they have changed
+        self.fault_hinted = threading.Event()
+        self.replan = threading.Event()             # plan now and not at the next tick
         # Kinds no peer will ever report (e.g. "build" on a peerless BUILD-host
         # broker). Without them, admit() for such a kind defers "unknown kind".
         self.extra_units: Dict[str, Unit] = dict(extra_units or {})
@@ -694,7 +700,36 @@ class HostBroker:
         if why is None and host != self.host_id:
             row = ((self.peer_faults.get(host) or {}).get("faults") or {}).get(part)
             why = row.get("out") if isinstance(row, dict) and isinstance(row.get("out"), str) else None
+            heard = (self.reach.get(host) or {})
+            if why and heard.get("how") != "ok":
+                why += "; its host has not answered since it said so"
         return why
+
+    def fault_moved(self, _part: str) -> None:
+        """`FaultBook.changed`: called with the book locked, so it only sets flags."""
+        self.fault_rev += 1
+        self.fault_moves += 1
+        self.fault_changed.set()
+        self.replan.set()
+
+    def tell_faults(self) -> None:
+        """Wake what waits here, and tell every other broker to read this one again. They are only
+        told to look: what they then believe is what this broker answers. One that is missed, or
+        too old to know the call, reads it at its next round."""
+        with self._exclusive_condition:
+            self._exclusive_condition.notify_all()
+        self.roster.probe_soon()
+
+        def one(entry):
+            base = entry.split("=", 1)[-1].rstrip("/")
+            try:
+                _http(f"{base}/harmony/faults/changed", {"host": self.host_id}, timeout=3)
+            except Exception:
+                pass
+        entries = [e for e in self.link_peers if (self.reach.get(e.split("=", 1)[0]) or {}).get("how") in (None, "ok")]
+        if entries:
+            with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
+                list(pool.map(one, entries))
 
     def device_out(self, device_id: str, loads: bool = True) -> Optional[str]:
         """The same for a card, which is also out while its host is. ``loads=False``: may what is resident
@@ -2499,6 +2534,13 @@ class HostBroker:
         plan's snapshot (``as_of``), so an advert costs no probe. Nothing places from it
         until the ranker and its refusals exist."""
         from .planner import _World, _device_dims
+        if getattr(self, "_last_world", None) is not None and self._world_moves != self.fault_moves and self._plan_lock.acquire(timeout=3.0):
+            # A part has gone or come back since that plan: its card must not be missing from this.
+            try:
+                moves = self.fault_moves
+                self._last_world, self._world_moves = self.snapshot(), moves
+            finally:
+                self._plan_lock.release()
         world = getattr(self, "_last_world", None)
         host_out = self.part_out(f"host:{self.host_id}")
         gone = [{"device": d, "host": self.host_id, "out": why, "returns": self.faults.comes_back(f"device:{d}")
@@ -2528,7 +2570,7 @@ class HostBroker:
             })
         engines = sorted({u.engine for u in world.units.values() if u.engine})
         return {"host": self.host_id, "as_of": world.now, "wall_time": time.time(),
-                "cards": cards + gone, "out": host_out, "claimed": self.claimed_hosts(),
+                "fault_rev": self.fault_rev, "cards": cards + gone, "out": host_out, "claimed": self.claimed_hosts(),
                 "hosts": {h: dict(v) for h, v in (world.hosts or {}).items()},
                 "host_reserve": {h: dict(v) for h, v in (world.host_reserve or {}).items()},
                 "engines": engines, "load_s": dict(self.reservations.load_s)}
@@ -2604,8 +2646,9 @@ class HostBroker:
         evictions) happen under `_plan_lock`, so the next plan sees them; the
         calls to the peers happen after it is released."""
         with self._plan_lock:
+            moves = self.fault_moves
             world = self.snapshot(requests, last_evicted_at, device_lease_id)
-            self._last_world = world               # what `capacity_advert` reads
+            self._last_world, self._world_moves = world, moves      # what `capacity_advert` reads
             p = plan(world, self.policy)
             requested_ids = {r.id for r in (requests or [])}
             semantic = {r.id: r for r in world.requests if not r.kind}
@@ -3125,7 +3168,8 @@ class HostBroker:
             for part, row in (doc.get("faults") or {}).items():
                 if isinstance(row, dict) and part not in rows and row.get("state") != "healthy":
                     rows[part] = {"part": part, "state": row.get("state"), "out": row.get("out"), "reason": None,
-                                  "held_back": None, "person": row.get("person"), "said_by": host}
+                                  "held_back": None, "person": row.get("person"), "said_by": host,
+                                  **{k: row.get(k) for k in ("since", "read_at", "next_read_at", "clears")}}
         gate = self.host_health.read()
         if gate["held"]:
             rows.setdefault(f"host:{self.host_id}", {
@@ -3134,7 +3178,7 @@ class HostBroker:
         return [rows[k] for k in sorted(rows)]
 
     # -- links (Phase 2: from a star to a matrix) ----------------------------
-    def measure_links(self, now: Optional[float] = None) -> Dict[str, float]:
+    def measure_links(self, now: Optional[float] = None, only: Optional[set] = None) -> Dict[str, float]:
         """Time a cheap call to each peer BROKER and learn its own link row.
 
         `/peers` and not `/status`, deliberately: `/status` refreshes every node
@@ -3159,18 +3203,22 @@ class HostBroker:
             base = base.rstrip("/")
             started = time.monotonic()
             try:
-                return named, base, _http(f"{base}/peers", timeout=5), (time.monotonic() - started) * 1000.0
+                return named, base, _http(f"{base}/peers", timeout=5), (time.monotonic() - started) * 1000.0, started
             except Exception as e:
-                return named, base, e, None
+                return named, base, e, None, started
 
-        entries = self.link_peers
+        entries = [e for e in self.link_peers if only is None or e.split("=", 1)[0] in only]
         if not entries:
             return dict(self.link_ms)
         with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
             answers = list(pool.map(one, entries))
         reach = self.__dict__.setdefault("reach", {})
         peer_faults = self.__dict__.setdefault("peer_faults", {})
-        for named, base, doc, ms in answers:
+        asked = self.__dict__.setdefault("_links_asked", {})
+        for named, base, doc, ms, started in answers:
+            if started < asked.get(base, 0.0):
+                continue                # an answer asked for later is already in: this one is old
+            asked[base] = started
             if ms is None:
                 self._last_probe_error[base] = str(doc)
                 reach[named or base] = {"how": _how_unreached(doc, base), "at": time.time(), "error": str(doc)[:160]}
@@ -3183,10 +3231,14 @@ class HostBroker:
                 self.peer_links[hid] = {k: float(v) for k, v in links.items()
                                         if isinstance(v, (int, float))}
             reach[hid] = {"how": "ok", "at": time.time(), "boot_id": doc.get("boot_id")}
+            before = (peer_faults.get(hid) or {}).get("faults")
             peer_faults[hid] = {k: doc[k] for k in ("faults", "reach", "outcomes", "cards")
                                 if isinstance(doc.get(k), (dict, list, int))}
             if isinstance(doc.get("faults"), dict) and getattr(self, "faults", None) is not None:
                 self.faults.adopt(doc["faults"])
+                if _outs(before) != _outs(doc["faults"]):
+                    self.fault_rev += 1
+                    self.replan.set()
         return dict(self.link_ms)
 
     def links_view(self) -> Dict[str, Dict[str, float]]:
@@ -3543,6 +3595,10 @@ def _definite_failure(exc: BaseException) -> bool:
     status = getattr(exc, "code", None)
     return (isinstance(exc, transport.HTTPError) and isinstance(status, int)
             and status not in _NO_ANSWER_STATUSES)
+
+
+def _outs(faults: Optional[Mapping]) -> dict:
+    return {p: (r.get("state"), bool(r.get("out"))) for p, r in (faults or {}).items() if isinstance(r, dict)}
 
 
 def _how_unreached(exc: BaseException, base: str) -> str:

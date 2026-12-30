@@ -484,3 +484,114 @@ def test_a_note_is_history_and_changes_nothing(web):
     assert got["state"] == "healthy" and got["out"] is None and not b.device_out(A)
     assert client.get(url).json()["parts"][0]["state"] == "healthy" and b.faults.view()[0]["history"][0]["at"] == 1798570000
     assert client.post(url, json={**body, "at": 9e12}).status_code == 409
+
+
+# -- everybody learns at once ----------------------------------------------------------------
+def test_a_change_is_told_and_read_again_and_a_lost_message_costs_one_round(two, monkeypatch):
+    from livestack_node import hostbroker
+    said = {"host_id": "far", "faults": {"host:far": {"state": "fenced", "out": "0.5 GiB free", "person": None}}, "reach": {}}
+    sent = []
+
+    def http(url, body=None, timeout=5, headers=None):
+        if url.endswith("/changed"):
+            sent.append((url, body))
+            raise OSError(404, "an old broker")
+        return json.loads(json.dumps(said))
+    monkeypatch.setattr(hostbroker, "_http", http)
+    two.link_peers = ["far=http://far:1"]
+    two.measure_links()
+    assert two.device_out("far/0") == "0.5 GiB free"
+    rev = two.fault_rev
+    said["faults"] = {}
+    client = TestClient(hostd.build_app(two))
+    assert client.post("/harmony/faults/changed", json={"host": "stranger"}).json() == {"ok": False}
+    assert client.post("/harmony/faults/changed", json={"host": "far"}).json() == {"ok": True} and two.fault_hints == {"far"}
+    two.measure_links(only={"far"})             # what the message leads to, or else the next round
+    assert two.device_out("far/0") is None and two.fault_rev > rev
+    two.faults.changed = two.fault_moved
+    hard(two, A)
+    assert two.fault_changed.is_set() and two.replan.is_set()
+    two.tell_faults()
+    assert sent == [("http://far:1/harmony/faults/changed", {"host": "box"})]
+
+
+def test_an_answer_asked_for_earlier_does_not_undo_a_later_one(two, monkeypatch):
+    from livestack_node import hostbroker
+    first, slow = threading.Event(), threading.Event()
+
+    def http(url, body=None, timeout=5, headers=None):
+        if not first.is_set():
+            first.set()
+            slow.wait(5)
+            return {"host_id": "far", "faults": {"host:far": {"state": "fenced", "out": "old news"}}}
+        return {"host_id": "far", "faults": {}}
+    monkeypatch.setattr(hostbroker, "_http", http)
+    two.link_peers = ["far=http://far:1"]
+    late = threading.Thread(target=two.measure_links)
+    late.start()
+    first.wait(5)
+    two.measure_links()
+    slow.set()
+    late.join()
+    assert two.device_out("far/0") is None
+
+
+def test_what_a_host_said_earlier_does_not_hold_back_what_it_offers_now(web, monkeypatch):
+    b, client = web
+    b.plan_and_apply([])
+    b.link_peers, b.reach["up"], b.reach["old"] = ["up=http://up:1", "old=http://old:1"], {"how": "ok"}, {"how": "ok"}
+    b.peer_faults["up"] = {"faults": {"device:up/0": {"state": "fenced", "out": "driver-hung"}, "host:up": {"state": "fenced", "out": "disk"}}}
+    monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5: {**advert(url.split("//")[1].split(":")[0], card(url.split("//")[1].split(":")[0] + "/0")), "engines": []})
+    monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0: {"host": url.split("//")[1].split(":")[0], "os": "linux", "gpus": {"0": "GPU-o"}, "runner": {}})
+    rows = {r["device"]: r for r in client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 23}}).json()["ranked"]}
+    assert rows["up/0"]["fits"] and rows["old/0"]["fits"]
+
+
+def test_a_card_that_came_back_is_offered_before_the_next_plan(web):
+    b, client = web
+    b.faults.changed = b.fault_moved
+    b.faults.observe(f"device:{A}", "driver", False, "driver-hung", "x", sure=True)
+    b.plan_and_apply([])
+    ask = lambda: next(r for r in client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 1}}).json()["ranked"] if r["device"] == A)
+    assert ask()["out"]
+    b.faults.act(f"device:{A}", "return", "me", "fine")
+    b.faults.clock = lambda: time.time() + 30
+    b.faults.tick()
+    assert "out" not in ask()
+
+
+def test_a_waiting_program_is_woken_by_the_change_and_not_by_its_timer(web):
+    b, client = web
+    rev = b.fault_rev
+    threading.Timer(0.3, lambda: b.fault_moved("x")).start()
+    began = time.monotonic()
+    assert client.get(f"/harmony/faults/wait?rev={rev}&timeout=20").json()["rev"] > rev
+    assert time.monotonic() - began < 3
+    slept = []
+    gpu_run.wait_for_change({"asked": "http://127.0.0.1:9", "rev": 1}, 10, slept.append)
+    gpu_run.wait_for_change({"asked": "http://127.0.0.1:9"}, 10, slept.append)      # an older broker
+    assert [round(s) for s in slept] == [10, 10]
+
+
+def test_a_job_waits_for_a_host_that_is_restarting(capsys):
+    answers = [{"ranked": [], "unreachable": [{"host": "b", "gap": "unreachable"}]},
+               {"ranked": [{"device": "b/0", "host": "b", "fits": True, "evicts": []}], "asked": None}]
+    got = gpu_run.run(["x"], "me", {"vram_gib": 1}, wait_seconds=100, planner=lambda *_a: answers.pop(0),
+                      attempter=lambda *a, **k: (True, 0), sleep=lambda _s: None, clock=lambda: 0.0)
+    assert got == 0 and "waiting for b" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="can ever"):
+        gpu_run.run(["x"], "me", {"vram_gib": 1}, wait_seconds=100, planner=lambda *_a: {"ranked": [], "unreachable": [{"host": "t", "gap": "old-build"}]})
+
+
+def test_recheck_over_http(web, monkeypatch, tmp_path):
+    b, client = web
+    assert client.post("/harmony/faults/recheck").json()["parts"] == []
+    d = fd.DiskDetector(b.faults, "box", str(tmp_path), run=lambda *_: (0, "", ""), usage=lambda _p: type("U", (), {"free": GB // 2}))
+    b.fault_watch = fd.FaultWatch(b.faults, [d])
+    try:
+        b.faults.observe("host:box", "disk", False, "disk", "x", sure=True)
+        doc = client.post("/harmony/faults/recheck", json={"part": "host:box"}).json()
+        assert "needs 4.5 GiB more free" in doc["parts"][0]["clears"]
+        assert client.post("/harmony/faults/recheck", json={"part": "rm -rf"}).status_code == 400
+    finally:
+        b.fault_watch = None

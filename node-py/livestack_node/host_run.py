@@ -29,7 +29,7 @@ import uuid
 from pathlib import Path
 
 from .gpu_need import _host_refusal, validate
-from .gpu_run import REFUSED, REPLAN_S, _argv, _home, here, supervise
+from .gpu_run import REFUSED, _argv, _home, here, replan_s, supervise, wait_for_change
 
 FLEET_FILE = '/etc/livestack/fleet-brokers'
 
@@ -60,8 +60,9 @@ def rank_hosts(need, reports):
         advert, facts = report
         ram = ((advert.get('hosts') or {}).get(host) or {}).get('ram_bytes')
         why = advert.get('out') or claimed.get(host) or _host_refusal(need, ram, facts)
+        row['rev'] = advert.get('fault_rev')
         if why:
-            row['why_not'] = why
+            row.update(why_not=why, **({'out': True, 'waits': True} if advert.get('out') else {}))
         else:
             row.update(fits=True, ram_gib=round(ram / 2 ** 30, 1), cpus=facts['cpus'], runner=facts['runner'])
     out.sort(key=lambda r: (not r['fits'], -r.get('cpus', 0), -r.get('ram_gib', 0), r['host']))
@@ -127,7 +128,10 @@ def run(need, fleet, *, before=None, after=None, here=_here, wait_seconds, plann
         if clock() >= deadline:
             print('no host had room in time: ' + '; '.join(f"{r['host']}: {r['why_not']}" for r in ranked), file=sys.stderr)
             return REFUSED
-        sleep(min(REPLAN_S, max(0.0, deadline - clock())))
+        # Of the brokers that can say when something changes, that of a host which is out, else any.
+        news = next((r for r in sorted(ranked, key=lambda r: not r.get('out')) if r.get('rev') is not None), None)
+        wait_for_change({'asked': news and fleet.get(news['host']), 'rev': news and news['rev']},
+                        min(replan_s(ranked), max(0.0, deadline - clock())), sleep)
 
 
 def main():

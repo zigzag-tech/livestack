@@ -53,6 +53,7 @@ class GpuDetector:
     """Does the driver answer, is every known card there, does one ask for a reset, any fatal Xid?"""
 
     every_s = 15.0
+    lives_s = 90.0                      # a card not read for this long is not known to be well
 
     def __init__(self, book, host: str, run: Callable = bounded_run, clock: Callable[[], float] = time.time,
                  log: Callable[[str], None] = lambda *_: None):
@@ -62,6 +63,9 @@ class GpuDetector:
 
     def part(self, device: str) -> str:
         return f"device:{device}"
+
+    def covers(self, part: str) -> bool:
+        return part.startswith("device:") and part[7:] in self.book.cards
 
     def left_alone(self, device: str) -> bool:
         """Opening a crashed card runs its failing start again (every 5 s on zz-dragon). Until a
@@ -188,14 +192,24 @@ class HostDetector:
     def __init__(self, book, hosts: Callable[[], List[str]], reach: Callable[[], Dict[str, dict]],
                  said: Callable[[], Dict[str, Dict[str, str]]]):
         self.book, self.hosts, self.reach, self.said = book, hosts, reach, said
+        self.judged: Dict[str, float] = {}
+
+    def covers(self, part: str) -> bool:
+        return (part.startswith("host:") and part[5:] in self.hosts()
+                or part.startswith("service:") and part[8:].removesuffix("/harmony-broker") in self.hosts())
 
     def check(self) -> None:
         reach, said = self.reach(), self.said()
+        for part, rec in list(self.book.parts.items()):
+            if "link" in rec["evidence"] and not self.covers(part):
+                self.book.observe(part, "link", True)       # taken off the fleet list: nobody will read it again
         for host in self.hosts():
-            how = (reach.get(host) or {}).get("how")
+            row = reach.get(host) or {}
+            how, at = row.get("how"), row.get("at")
             part, broker = f"host:{host}", f"service:{host}/harmony-broker"
-            if how is None:
-                continue
+            if how is None or at is not None and at == self.judged.get(host):
+                continue                # one answer is one reading, however often it is looked at
+            self.judged[host] = at
             if how == "ok":
                 self.book.observe(part, "link", True)
                 self.book.observe(broker, "link", True)
@@ -228,19 +242,32 @@ class DiskDetector:
               " f.write(b'x'*4096); f.flush(); os.fsync(f.fileno())\n")
 
     def __init__(self, book, host: str, path: str, run: Callable = bounded_run, usage: Callable = shutil.disk_usage,
-                 min_free: Optional[float] = None):
+                 min_free: Optional[float] = None, back_free: Optional[float] = None):
         self.book, self.host, self.path, self.run, self.usage = book, host, path, run, usage
         self.min_free = min_free if min_free is not None else float(os.environ.get("LIVESTACK_FAULT_DISK_GIB", "1")) * 2 ** 30
+        # The gap between the two marks, and not a wait, is what stops it going in and out.
+        self.back_free = back_free if back_free is not None else max(
+            self.min_free, float(os.environ.get("LIVESTACK_FAULT_DISK_BACK_GIB") or 5 * self.min_free / 2 ** 30) * 2 ** 30)
+
+    def covers(self, part: str) -> bool:
+        return part == f"host:{self.host}"
 
     def check(self) -> None:
         part = f"host:{self.host}"
         status, _out, err = self.run([sys.executable, "-c", self.SCRIPT, self.path], 20.0)
-        if status != 0:
-            why = (err.strip().splitlines() or ["the write failed"])[-1]
-            self.book.observe(part, "disk", False, "disk", f"cannot write {self.path}: {why}", confirm_s=60)
-            return
-        free = self.usage(self.path).free
-        self.book.observe(part, "disk", free >= self.min_free, "disk", f"{free / 2**30:.2f} GiB free at {self.path}", confirm_s=60)
+        why = (err.strip().splitlines() or ["the write failed"])[-1] if status != 0 else ""
+        try:
+            free = self.usage(self.path).free if status is not None else None  # a disk that hangs is not asked twice
+        except OSError:
+            free = None
+        mark = self.back_free if is_out(self.book, part, "disk") else self.min_free
+        if free is not None and free < mark:
+            self.book.observe(part, "disk", False, "disk", f"{free / 2**30:.2f} GiB free at {self.path}" + (f"; {why}" if why else ""),
+                              confirm_s=10, needs=f"{(self.back_free - free) / 2**30:.1f} GiB more free at {self.path}")
+        elif why:
+            self.book.observe(part, "disk", False, "disk-write", f"cannot write {self.path}: {why}", confirm_s=60)
+        else:
+            self.book.observe(part, "disk", True)
 
 
 class MemoryDetector:
@@ -251,6 +278,9 @@ class MemoryDetector:
     def __init__(self, book, host: str, proc: str = "/proc"):
         self.book, self.host, self.proc = book, host, proc
 
+    def covers(self, part: str) -> bool:
+        return part == f"host:{self.host}"
+
     def check(self) -> None:
         try:
             with open(f"{self.proc}/meminfo") as fh:
@@ -260,8 +290,12 @@ class MemoryDetector:
         except (OSError, ValueError, KeyError, StopIteration, AttributeError):
             return                      # no Linux, or no pressure figures: no opinion
         share = info["MemAvailable"] / info["MemTotal"]
-        self.book.observe(f"host:{self.host}", "memory", not (share < 0.03 and stall > 20), "memory",
-                          f"{share:.1%} of memory available, everything stalled {stall:.0f}% of the last minute", confirm_s=180)
+        part = f"host:{self.host}"
+        least, most = (0.06, 5) if is_out(self.book, part, "memory") else (0.03, 20)
+        self.book.observe(part, "memory", not (share < least and stall > most), "memory",
+                          f"{share:.1%} of memory available, everything stalled {stall:.0f}% of the last minute", confirm_s=180,
+                          needs=f"{(0.06 - share) * info['MemTotal'] / 2**20:.1f} GiB more memory available, or programs that wait for it "
+                                "less than 5% of the time")
 
 
 class Outcomes:
@@ -277,10 +311,19 @@ class Outcomes:
     RECENT = 1800.0
 
     def __init__(self, book, clock: Callable[[], float] = time.time, elsewhere: Callable[[], List[dict]] = lambda: [],
-                 other_copy: Callable[[str, str], bool] = lambda _part, _job: False):
-        self.book, self.clock, self.elsewhere, self.other_copy = book, clock, elsewhere, other_copy
+                 other_copy: Callable[[str, str], bool] = lambda _part, _job: False,
+                 started: Callable[[str], float] = lambda _part: 0.0):
+        self.book, self.clock, self.elsewhere, self.other_copy, self.started = book, clock, elsewhere, other_copy, started
         self.rows: List[dict] = []
         self.lock = threading.Lock()
+
+    def covers(self, part: str) -> bool:
+        with self.lock:
+            return any(r["part"] == part for r in self.rows) or part in self._accused()
+
+    def _accused(self) -> List[str]:
+        """Also those accused before this broker restarted: the failures are gone, so it is tried again."""
+        return [p for p, r in list(self.book.parts.items()) if "outcomes" in r["evidence"]]
 
     def add(self, job: str, part: str, ok: bool, detail: str = "") -> None:
         with self.lock:
@@ -315,12 +358,14 @@ class Outcomes:
                 worked.setdefault(r["job"], set()).add(r["part"])
         with self.lock:
             mine = list(self.rows)
-        for part in {r["part"] for r in mine}:
+        for part in {*(r["part"] for r in mine), *self._accused()}:
             run: List[dict] = []            # the failures since the last success there
             for r in sorted((r for r in mine if r["part"] == part), key=lambda r: r["at"]):
                 run = [] if r["ok"] else run + [r]
             quiet = self.RECENT * 2 ** max(0, len((self.book.parts.get(part) or {}).get("fences") or []) - 1)
-            run = [r for r in run if now - r["at"] < quiet and r["job"] not in bad]
+            # What failed in a process that has been restarted since says nothing about the new one.
+            began = self.started(part)
+            run = [r for r in run if now - r["at"] < quiet and r["at"] > began and r["job"] not in bad]
             if part.startswith("device:"):
                 run = [r for r in run if worked.get(r["job"], set()) - {part}]
                 guilty = len({r["job"] for r in run}) >= 2
@@ -333,11 +378,23 @@ class Outcomes:
             hold = None if part.startswith("device:") or self.other_copy(part, jobs[0]) else \
                 "no other node can serve this; taking it out would leave none"
             self.book.observe(part, "outcomes", False, "jobs-fail-here", f"{len(run)} failures in a row here ({', '.join(jobs)[:120]}); "
-                              f"last: {run[-1]['detail']}", sure=True, hold=hold)
+                              f"last: {run[-1]['detail']}", sure=True, hold=hold,
+                              needs=("a restart of that service, or " if part.startswith("service:") else "")
+                                    + time.strftime("%H:%M UTC, when it is tried again", time.gmtime(run[-1]["at"] + quiet)))
+
+
+def is_out(book, part: str, kind: str) -> bool:
+    """Is ``part`` out for ``kind``? Then it is held to the return mark and no longer to the fencing mark."""
+    rec = book.parts.get(part)
+    return bool(rec) and rec["state"] in ("fenced", "proving") and kind in rec["kinds"]
 
 
 class FaultWatch:
-    """Runs the detectors and the proofs. One that raises is logged and tried again; it stops nothing."""
+    """Runs the detectors and the proofs, each on its own thread, so that one stuck reading leaves the
+    others fresh. One that raises is logged and tried again; it stops nothing."""
+
+    FAST_S = 5.0                # a part that is out or in doubt is read this often
+    GAP_S = 2.0                 # `recheck` measures no more often than this
 
     def __init__(self, book, detectors: List, *, log: Callable[[str], None] = lambda *_: None,
                  busy: Callable[[str], Optional[str]] = lambda _device: None, popen: Callable = subprocess.Popen,
@@ -345,17 +402,98 @@ class FaultWatch:
         self.book, self.detectors, self.log, self.busy, self.popen, self.clock = book, detectors, log, busy, popen, clock
         self.stop = threading.Event()
         self.due: Dict[int, float] = {}
+        self.looked: Dict[int, float] = {}
+        self.looking = {i: threading.Lock() for i in range(len(detectors))}
         self.proving: Dict[str, dict] = {}
+        self.asked, self.rounds = threading.Lock(), threading.Lock()
+        self.waiting = 0
+        self.last_round = (-1e9, -1e9, None)    # began, ended, what was measured
+        self.before_look: Callable[[str], None] = lambda _part: None    # links are read elsewhere
+        book.reads = lambda part: any(self._covers(d, part) for d in self.detectors)
+        book.next_read = self.next_read
 
-    def once(self) -> None:
-        for i, d in enumerate(self.detectors):
-            if self.clock() < self.due.get(i, 0.0):
-                continue
-            self.due[i] = self.clock() + d.every_s
+    @staticmethod
+    def _covers(detector, part: str) -> bool:
+        return getattr(detector, "covers", lambda _part: False)(part)
+
+    def _pause(self, d) -> float:
+        """Until the next look. What only a person clears is not looked at more often for it."""
+        rows = [r for p, r in list(self.book.parts.items()) if self.book.comes_back(p)
+                and (r["evidence"] or r["state"] == "proving") and self._covers(d, p)]
+        confirming = [self.book.prove_s("", r) for r in rows if r["state"] == "proving" and not r["evidence"]]
+        return min([d.every_s, *([self.FAST_S] if rows else []), *(max(1.0, s) for s in confirming)])
+
+    def next_read(self, part: str) -> Optional[float]:
+        due = [self.due.get(i, 0.0) for i, d in enumerate(self.detectors) if self._covers(d, part)]
+        return self.book.clock() + max(0.0, min(due) - self.clock()) if due else None
+
+    def _look(self, i: int) -> None:
+        d = self.detectors[i]
+        with self.looking[i]:
+            pause = min(self.FAST_S, d.every_s)
             try:
                 d.check()
+                self.looked[i] = self.clock()
+                pause = self._pause(d)
             except Exception as e:
                 self.log(f"[faults] {type(d).__name__} could not look: {type(e).__name__}: {e}")
+            self.due[i] = self.clock() + pause
+
+    def once(self) -> None:
+        for i in range(len(self.detectors)):
+            if self.clock() >= self.due.get(i, 0.0):
+                self._look(i)
+        self.settle()
+
+    def _not_read(self) -> None:
+        """A good reading ages too: a card whose detector has stopped answering is not known to be well."""
+        for i, d in enumerate(self.detectors):
+            if not getattr(d, "lives_s", None):
+                continue
+            age = self.clock() - self.looked.setdefault(i, self.clock())
+            for device in list(self.book.cards):
+                seen = "freshness" in (self.book.parts.get(f"device:{device}") or {}).get("evidence", {})
+                if (age > d.lives_s or seen) and self.book.comes_back(f"device:{device}"):
+                    self.book.observe(f"device:{device}", "freshness", age <= d.lives_s, "not-read",
+                                      f"nothing has read this card for {age:.0f} s", confirm_s=0)
+
+    def recheck(self, part: Optional[str] = None) -> List[dict]:
+        """Measure now, and once more where one more reading decides. It only looks: the readings are
+        judged as always. Callers that come together share a round; one is never answered from a
+        reading that began before it asked."""
+        from .faults import Refused
+        came = self.clock()
+        with self.asked:
+            if self.waiting >= 8:
+                raise Refused("already being measured for eight others; ask again in a few seconds")
+            self.waiting += 1
+        try:
+            with self.rounds:
+                if self.last_round[0] < came or self.last_round[2] not in (None, part):
+                    time.sleep(max(0.0, min(self.GAP_S, self.last_round[1] + self.GAP_S - self.clock())))
+                    began = self.clock()
+                    self._round(part)
+                    soon = [self.book.prove_s(p, r) for p, r in list(self.book.parts.items()) if r["state"] == "proving"
+                            and not r["evidence"] and self.book.reads(p) and self.book.prove_s(p, r) <= self.FAST_S]
+                    if soon:
+                        time.sleep(max(soon) + 0.1)
+                        self._round(part)
+                    self.last_round = (began, self.clock(), part)
+        finally:
+            with self.asked:
+                self.waiting -= 1
+        with self.book.lock:
+            return [row for row in self.book.view() if (part is None and row["state"] != "healthy") or row["part"] == part]
+
+    def _round(self, part: Optional[str]) -> None:
+        self.before_look(part or "")
+        for i, d in enumerate(self.detectors):
+            if part is None or self._covers(d, part) or part not in self.book.parts:
+                self._look(i)
+        self.settle()
+
+    def settle(self) -> None:
+        self._not_read()
         self.book.tick()
         for part, rec in list(self.book.parts.items()):
             # Soft faults only: a hard one never reaches PROVING without a person.
@@ -369,9 +507,15 @@ class FaultWatch:
         def loop():
             while not self.stop.wait(1.0):
                 try:
-                    self.once()
+                    self.settle()
                 except Exception as e:
                     self.log(f"[faults] watch error: {type(e).__name__}: {e}")
+        def look(i):
+            while not self.stop.wait(0.5):
+                if self.clock() >= self.due.get(i, 0.0):
+                    self._look(i)
+        for i, d in enumerate(self.detectors):
+            threading.Thread(target=look, args=(i,), name=f"harmony-{type(d).__name__}", daemon=True).start()
         threading.Thread(target=loop, name="harmony-faults", daemon=True).start()
         for d in self.detectors:
             if isinstance(d, GpuDetector) and sys.platform.startswith("linux") and shutil.which("journalctl"):

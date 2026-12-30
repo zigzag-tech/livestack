@@ -117,6 +117,7 @@ Each broker keeps one record of what is broken: `device:<id>`, `service:<card>/<
 leases, `gpu_run` plans, node readiness and the page read that record, so nobody has to choose another card by hand.
 
     python -m livestack_node.faults list
+    python -m livestack_node.faults recheck [<part>]            # measure again now: after cleaning a disk, restarting a service
     python -m livestack_node.faults repair host:zz-dragon --by <who> --why "replacing the driver"
     python -m livestack_node.faults reboot host:zz-dragon --by <who> --why "new kernel" --back-in-minutes 15
     python -m livestack_node.faults return host:zz-dragon --by <who> --why "driver 595 is in"
@@ -132,22 +133,32 @@ wins. `report`, `work` and `prove` go to the card's own host.
 **Before you repair or reboot a machine, claim it** (`repair`, `reboot`). The second claimant is refused with the first
 one's name and reason. A host that is down before its stated return is shown as planned; after that it is a fault.
 
-| Fault | Noticed by | Within about | Taken out | Returns |
-|---|---|---|---|---|
-| Fatal Xid | kernel log | 1 s (45 s through `nvidia-smi` where hostd may not read the log) | that card | a person: `prove`, then `return` |
-| Card gone, or driver asks for a reset | `nvidia-smi` | 1 min | that card | the same |
-| Wrong result | `report`, `prove` | when it is reported | that card | the same |
-| Driver hangs or fails | `nvidia-smi`, 10 s limit | 1 min | that card, or all cards when it names none | by itself: 5 min steady and a small known-answer product |
-| Driver replaced under running programs | `nvidia-smi` | 1 min | new loads and jobs on the card | the same, after the reboot |
-| Host unreachable | links, and a second broker that agrees | 3 min | the host | by itself: 2 min steady |
-| Broker down or hung | links | 2 min | calls to that broker | the same |
-| Disk full or read-only | 4 KB write, free space | 1 min | new loads and jobs on the host | the same |
-| Memory gone and stalled | `/proc` | 3 min | the same | the same |
-| Model that fails to load | three failed loads in a row | the third | that model on that card, unless it is the only one | tried again after 30 min |
-| Card on which good jobs fail | two jobs in a row that worked elsewhere | the second | that card | tried again after 30 min, with the small product |
+| Fault | Noticed by | Within about | Taken out | Returns when | How fast, once that is so |
+|---|---|---|---|---|---|
+| Fatal Xid | kernel log | 1 s (45 s through `nvidia-smi` where hostd may not read the log) | that card | a person: `prove`, then `return` | 15 s after `return` |
+| Card gone, or driver asks for a reset | `nvidia-smi` | 1 min | that card | the same | the same |
+| Wrong result | `report`, `prove` | when it is reported | that card | the same | the same |
+| Driver hangs or fails | `nvidia-smi`, 10 s limit | 1 min | that card, or all cards when it names none | the driver answers for 60 s, and a small known-answer product is right | about 70 s |
+| Driver replaced under running programs | `nvidia-smi` | 1 min | new loads and jobs on the card | the new driver is loaded (a reboot), and the small product is right | about 20 s |
+| Card not read for 90 s | the watch itself | 90 s | that card | it is read | about 10 s |
+| Host unreachable | links, and a second broker that agrees | 3 min | the host | it answers for 30 s | about 40 s |
+| Broker down or hung | links | 2 min | calls to that broker | it answers for 10 s, or 30 s if it hung | about 20 s or 40 s |
+| Disk full | free space under 1 GiB | 20 s | new loads and jobs on the host | 5 GiB are free, read twice | 5 s with `recheck`, 10 s without |
+| Disk that cannot be written | 4 KB write | 1 min | the same | it is written for 15 s | about 20 s |
+| Memory gone and stalled | `/proc` | 3 min | the same | 6% available, or programs hardly waiting for it, for 30 s | about 35 s |
+| Model that fails to load | three failed loads in a row | the third | that model on that card, unless it is the only one | its service was restarted, or 30 min passed | about 10 s |
+| Card on which good jobs fail | two jobs in a row that worked elsewhere | the second | that card | 30 min passed, and the small product is right | about 20 s |
 
 - **One bad reading takes nothing out.** The part is `suspect` and still works. Each fence within a day doubles the time
-  it is watched; the fourth waits for a person.
+  it is watched; the fourth waits for a person. Free space and the loaded driver are exact measurements, so neither
+  rule applies to them: the gap between the two disk marks stops the going in and out.
+- **A fault is a statement about now.** What is out is read every 5 s. If nothing has read it for a minute (90 s for
+  links) it is `unknown`: still out, and being read again. Only what a person retired, or must prove, stays without reading.
+- **Say so after a repair.** `recheck`, or `POST /harmony/faults/recheck` with `{"part": ...}` or nothing, measures at once
+  and answers with the new state, or with what is missing ("needs 4.5 GiB more free"). It cannot declare anything
+  healthy, so any program may call it; calls within 2 s share one measurement. `return` and a broker's start do the same.
+- **Everybody learns at once.** A broker whose record changes tells the others to read it again, and plans again itself.
+  `gpu_run` waits on that change. A lost message costs one round (5 to 15 s).
 - **Waiting jobs move.** A request waiting for the card is refused at once with the reason, and `gpu_run` plans again.
 - **Running programs are not stopped.** When the program ends, `exclusive_run` says `device-lost` and exits 76. `gpu_run` runs it again on
   another card only with `--repeatable`. After a lost connection (255) it never does: the program may still be running.
@@ -172,7 +183,8 @@ should `report`.
 
 hostd's user must be able to read the kernel log (group `systemd-journal`); `GET /harmony/faults` says under `watch`
 whether it can. The proof needs torch in hostd's Python, or `LIVESTACK_PROOF_PYTHON`. The record is
-`faults-<host>.json` in the ledger directory. The workload authority's `host-hold` is separate: it stops workload jobs,
+`faults-<host>.json` in the ledger directory. `LIVESTACK_FAULT_DISK_GIB` (1) and `LIVESTACK_FAULT_DISK_BACK_GIB` (5 times
+that) are the two disk marks. The workload authority's `host-hold` is separate: it stops workload jobs,
 and a person retiring a whole host sets both.
 
 ## Two brains, two layers

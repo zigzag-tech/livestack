@@ -16,15 +16,45 @@ or None.
   themselves. zz-dragon's card passed enumeration, a small product and three passes over 30 GiB, then gave a wrong
   answer after a minute at 320 W. A quick proof is therefore not evidence, and the long one can crash the card again.
   A person runs it (`faults prove`), on a fenced card only, and then returns the card.
-- **Soft** faults (the driver did not answer, a host was unreachable) clear after steady good readings: 5 minutes for a
-  card plus one small known-answer computation, 2 minutes for a host or service. The time doubles with each fence in
-  24 h. The fourth fence in 24 h waits for a person.
+- **Soft** faults (the driver did not answer, a host was unreachable) clear after steady good readings, 5 to 60 s by
+  kind (`RULES`), and a card also owes one small known-answer computation. The time doubles with each fence in 24 h.
+  The fourth fence in 24 h waits for a person.
 - **Limit.** At most max(2, a third) of the fleet's parts of one kind are fenced automatically. Past that the part stays
   suspect with `held_back`, and the alert says so. The count comes from what the other brokers publish, so brokers
   fencing in the same few seconds can pass it by one each.
 
 Records live in `faults-<host>.json` beside the lease store. Each transition is logged, kept (last 20) and sent to
 `LIVESTACK_FAULT_NOTIFY_CMD`.
+
+## How a fault ends
+
+`RULES` gives each kind what brings it back, for how long that must be seen, and how long its evidence lives.
+
+- **Exact measurements** (free disk space, the loaded driver, whether a card has been read) clear on one more good
+  reading, 3 to 5 s later. They have a return mark apart from the fencing mark (5 GiB against 1), which stops flapping, so
+  neither the doubling nor the "fourth waits for a person" rule counts them.
+- **Noisy ones** keep a steady time. A driver gets 60 s: zz-dragon's answered between its failed starts, which came
+  every 5 s. A host or a hung broker gets 30 s, a refused connection 10 s (a restart), memory 30 s (its pressure figure
+  is itself a one-minute average).
+- **Lifetime.** Evidence older than 60 s (links 90 s) makes the part `unknown`. It stays out and says since when nobody
+  has read it. It never becomes "healthy" by age, and it is never silently "broken". A broker that starts reads
+  everything it had recorded first. Good readings age too: a card not read for 90 s is fenced as `not-read`, within the
+  fleet limit. Each detector has its own thread, so one stuck reading does not age the others.
+- **Reading pace.** 15 to 30 s while healthy, 5 s while in doubt or out, 3 s while a direct reading waits to be confirmed.
+- **Service restarts.** A facade says when its process started (`started_at`). Failed loads from before that do not count.
+
+`recheck` runs the detectors now, and once more when one more reading decides. It feeds the same `observe`, so it cannot
+heal. Rounds are 2 s apart; callers that wait for the same round share it; more than eight get 429.
+
+A change goes out as `POST /harmony/faults/changed {"host": <me>}` to each linked broker, which then reads `GET /peers` from
+the address it has for that name. The message carries no state, so it cannot be forged into one, and its order does not
+matter. A `/peers` answer that was asked for before a newer one is dropped. The five-second link round is the fallback.
+The change also wakes the reconcile loop, exclusive waiters, and `GET /harmony/faults/wait?rev=`, on which `gpu_run` waits.
+Adverts are rebuilt if the record changed since the last plan. In a fleet plan a host's fresh advert outranks what that
+host published earlier.
+
+Caches that can outlive a fault, outside this change: the LLM router's fleet view (refreshed every 5 s) and the speech
+router's target cooldown (45 s, by design: it steers to another node and never refuses the last one).
 
 ## What each fence takes out
 

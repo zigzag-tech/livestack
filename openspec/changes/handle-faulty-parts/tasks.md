@@ -3,4 +3,5 @@
 - [x] 3. Disk, memory, services that fail their loads
 - [x] 4. Bad job against bad node, for loads and `gpu_run` programs
 - [x] 5. HARMONY.md
-- [ ] 6. Deploy (owner's yes needed), then run the sustained proof once on a healthy, leased card to qualify it
+- [x] 6. How faults end: rules per kind, lifetimes, `recheck`, change messages, waiters, `next read` in the views
+- [ ] 7. Deploy (owner's yes needed), then run the sustained proof once on a healthy, leased card to qualify it

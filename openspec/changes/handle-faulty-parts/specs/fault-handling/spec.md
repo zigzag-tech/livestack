@@ -67,3 +67,35 @@ Failures of a job that failed on two parts and succeeded on none SHALL count aga
 #### Scenario: One bad job tours the fleet
 - **WHEN** the same job fails on every card
 - **THEN** no card is fenced
+
+### Requirement: A fault ends when its cause is measurably gone
+
+Each kind of fault SHALL name the evidence that clears it and the lifetime of that evidence. Expired evidence SHALL make the part `unknown` and be read again, never count as healthy or stay as broken without saying so. A direct measurement past its return mark SHALL need one confirming reading, whatever happened earlier. Kinds that need a person SHALL say so.
+
+#### Scenario: A disk is cleaned
+- **WHEN** a host is out for a full disk and its free space passes the return mark
+- **THEN** a waiting job is placed there within 30 seconds, or within 10 when the cleaner calls `recheck`
+
+#### Scenario: A disk is cleaned a little
+- **WHEN** free space passes the fencing mark but not the return mark
+- **THEN** the host stays out and the answer says how much more is needed
+
+#### Scenario: The broker restarts
+- **WHEN** a broker starts with a recorded fault
+- **THEN** the part is `unknown` until the first reading, which decides
+
+### Requirement: Asking for a measurement cannot declare health
+
+`recheck` SHALL only cause readings, SHALL be limited in rate, and SHALL answer with the resulting state and what is missing.
+
+#### Scenario: A recheck of a retired card
+- **WHEN** any program calls `recheck` on it
+- **THEN** it stays retired
+
+### Requirement: A change is told, and a lost message is survived
+
+A broker SHALL tell the others when its record changes, and they SHALL read it from its own address. A broker that missed the message SHALL learn of the change in its next link round.
+
+#### Scenario: The message is lost
+- **WHEN** a part returns and the other brokers get no message
+- **THEN** a job waiting at another broker is placed within 30 seconds

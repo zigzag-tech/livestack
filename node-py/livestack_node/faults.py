@@ -6,6 +6,7 @@ See openspec `handle-faulty-parts` for the rules and why they are what they are.
 
     python -m livestack_node.faults list
     python -m livestack_node.faults retire device:zz-dragon/1a2b3c4d --by me --why "given up on"
+    python -m livestack_node.faults recheck [<part>]       # measure again now; for whatever has just been repaired
     python -m livestack_node.faults repair|reboot|return|prove|work|report <part> ...
 
 Fencing changes where NEW work goes. Nothing here kills, resets, reboots, deletes or reruns.
@@ -16,7 +17,7 @@ import json
 import os
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional
 
 HEALTHY, SUSPECT, FENCED, PROVING = "healthy", "suspect", "fenced", "proving"
 RETIRED, REPAIR, REBOOT = "retired", "repair", "reboot"
@@ -24,10 +25,42 @@ ACTIONS = {"retire": RETIRED, "repair": REPAIR, "reboot": REBOOT, "return": None
 STRIKES = 3
 DAY_S = 86400.0
 FLAPS = 4                       # this many fences in a day wait for a person
-PROVE_S = {"device": 300.0, "host": 120.0, "service": 120.0}
+SCOPES = ("device", "host", "service")
+UNKNOWN = "unknown"             # out, on evidence nobody has read again within its lifetime
+RETURNED_S = 15.0               # the watch after a person returned a part
+LINK_LIVES_S = 90.0
+
+
+class Rule(NamedTuple):
+    """How a kind of fault ends. ``steady_s``: good readings for this long clear it, doubling when it
+    comes back within a day. ``direct``: an exact measurement with a return mark of its own, which one
+    more reading confirms and nothing holds back. ``lives_s``: older evidence is `unknown`."""
+    back: str
+    steady_s: float = 60.0
+    direct: bool = False
+    lives_s: float = 60.0
+    person: bool = False
+    proof: bool = True              # a card also owes one small known-answer product
+
+
+RULES = {
+    "disk": Rule("more free space", 3.0, direct=True),
+    "disk-write": Rule("a write that succeeds", 15.0),
+    "memory": Rule("available memory, and programs that no longer wait for it", 30.0),
+    "driver-hung": Rule("a driver that answers"),
+    "driver-failed": Rule("a driver that answers"),
+    "driver-replaced": Rule("the new driver loaded, usually by a reboot", 5.0, direct=True),
+    "not-read": Rule("one reading of it", 3.0, direct=True, proof=False),
+    "unreachable": Rule("an answer from it", 30.0, lives_s=LINK_LIVES_S),
+    "broker-down": Rule("an answer from its broker", 10.0, lives_s=LINK_LIVES_S),
+    "broker-hung": Rule("an answer from its broker", 30.0, lives_s=LINK_LIVES_S),
+    "jobs-fail-here": Rule("a restart of that service, or time to try it again", 5.0),
+    **{k: Rule("a person: prove it, then return it", person=True) for k in
+       ("card-gone", "reset-required", "xid", "wrong-result", "proof-failed")},
+}
 REBOOT_S = 900.0                # a reboot that names no return time
 KEEP = 20
-LOADS_ONLY = ("disk", "memory", "driver-replaced")  # what is loaded still serves; nothing new is loaded or started
+LOADS_ONLY = ("disk", "disk-write", "memory", "driver-replaced")  # what is loaded still serves; nothing new is loaded or started
 WINDOW_S = 48 * 3600.0          # work before a hard fault that its owner may want to recheck
 PROOF_VALID_S = DAY_S
 
@@ -37,7 +70,7 @@ def scope(part: str) -> str:
 
 
 def valid_part(part) -> bool:
-    return (isinstance(part, str) and len(part) <= 240 and scope(part) in PROVE_S
+    return (isinstance(part, str) and len(part) <= 240 and scope(part) in SCOPES
             and len(part.split(":", 1)[1:]) == 1 and bool(part.split(":", 1)[1].strip()))
 
 
@@ -47,6 +80,17 @@ def state_is(rec: dict, *states: str) -> bool:
 
 def stamp(at: Optional[float]) -> str:
     return "?" if at is None else time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at))
+
+
+def rule(kind: Optional[str]) -> Rule:
+    return RULES.get(kind or "", Rule("good readings"))
+
+
+def ago(at: Optional[float]) -> str:
+    if at is None:
+        return ""
+    s = time.time() - at
+    return f"{s:.0f} s ago" if s >= 0 else f"in {-s:.0f} s"
 
 
 class Refused(ValueError):
@@ -65,6 +109,10 @@ class FaultBook:
         self.boot_ids: Dict[str, str] = {host: boot_id} if boot_id else {}
         self.fenced_elsewhere: Callable[[str], int] = lambda _scope: 0
         self.fleet_size: Callable[[str], int] = lambda _scope: 0
+        # What the watch knows: does a detector here read this part, and when does it look next?
+        self.reads: Callable[[str], bool] = lambda _part: False
+        self.next_read: Callable[[str], Optional[float]] = lambda _part: None
+        self.changed: Callable[[str], None] = lambda _part: None        # called with the lock held: be quick
         self.recheck: Callable[[str, float], List[dict]] = lambda _part, _since: []
         self.lock = threading.RLock()
         self.parts: Dict[str, dict] = {}
@@ -109,19 +157,23 @@ class FaultBook:
             raise Refused("a part is device:<id>, service:<host>/<name> or host:<id>")
         return self.parts.setdefault(part, {
             "state": HEALTHY, "since": self.clock(), "set_by": None, "kind": None, "reason": None, "hard": False,
-            "evidence": {}, "fences": [], "held_back": None, "person": None, "proof": None, "ok_since": None,
+            "evidence": {}, "kinds": [], "read_at": None, "fences": [], "repeats": [], "held_back": None, "person": None, "proof": None, "ok_since": None,
             "history": [], "recheck": []})
 
     def observe(self, part: str, detector: str, ok: Optional[bool], kind: str = "", detail: str = "", *,
-                sure: bool = False, hard: bool = False, confirm_s: float = 20.0, hold: Optional[str] = None) -> str:
+                sure: bool = False, hard: bool = False, confirm_s: float = 20.0, hold: Optional[str] = None,
+                needs: str = "") -> str:
         """One reading. ``ok=None``: could not tell, which neither accuses nor clears. ``hold``: why
-        this must be seen and not acted on (the part is the last that can do its work)."""
+        this must be seen and not acted on (the part is the last that can do its work). ``needs``: what
+        exactly is missing."""
         with self.lock:
             now = self.clock()
             if ok is not False and part not in self.parts:
                 return HEALTHY                  # nothing to record about a part that is well
             rec = self._rec(part)
             seen = rec["evidence"].get(detector)
+            if ok is not None and detector != "freshness":
+                rec["read_at"] = now
             if ok is None:
                 if seen is not None:
                     seen["unknown"] = detail[:240]
@@ -131,7 +183,7 @@ class FaultBook:
                 if seen is None:
                     seen = rec["evidence"][detector] = {"since": now, "n": 0, "sure": False, "hard": False}
                 seen.pop("unknown", None)
-                seen.update(at=now, n=seen["n"] + 1, kind=kind, detail=detail[:240], confirm_s=confirm_s,
+                seen.update(at=now, n=seen["n"] + 1, kind=kind, detail=detail[:240], confirm_s=confirm_s, needs=needs[:240],
                             sure=seen["sure"] or sure, hard=seen["hard"] or hard, hold=hold)
             self._settle(part, rec, now)
             return self.state(part)
@@ -167,8 +219,11 @@ class FaultBook:
         if due and not ripe and state_is(rec, HEALTHY, SUSPECT) and rec["held_back"] != due[0]["hold"]:
             rec["held_back"] = due[0]["hold"]
             self._move(part, rec, SUSPECT, f"{due[0]['kind']}: {due[0]['detail']}", now, due[0]["kind"], force=True)
-        rec["fences"] = [t for t in rec["fences"] if now - t < DAY_S]
+        for name in ("fences", "repeats"):
+            rec[name] = [t for t in rec[name] if now - t < DAY_S]
         state = rec["state"]
+        if ripe and state in (FENCED, PROVING):
+            rec["kinds"] = sorted({*rec["kinds"], *(e["kind"] for e in ripe)})
         if ripe and state != FENCED:
             worst = next((e for e in ripe if e["hard"]), ripe[0])
             # One being watched is out already: the limit is on taking more out, not on keeping it.
@@ -180,8 +235,11 @@ class FaultBook:
                 return
             rec["held_back"] = None
             rec["fences"].append(now)
+            rec["kinds"] = sorted({*(rec["kinds"] if state == PROVING else ()), *(e["kind"] for e in ripe)})
+            if not all(rule(e["kind"]).direct for e in ripe):
+                rec["repeats"].append(now)
             rec["hard"] = rec["hard"] or any(e["hard"] for e in ripe)
-            rec["flapping"] = rec.get("flapping") or len(rec["fences"]) >= FLAPS
+            rec["flapping"] = rec.get("flapping") or len(rec["repeats"]) >= FLAPS
             rec["proof"] = None
             if rec["hard"]:                     # reading the ledger takes a while; placement does not wait for it
                 threading.Thread(target=self._list_work, args=(part, rec, now - WINDOW_S), daemon=True).start()
@@ -202,9 +260,11 @@ class FaultBook:
             rec["held_back"] = None
             self._move(part, rec, HEALTHY, "the evidence went away", now, None)
         elif not bad and state == PROVING and now - (rec["ok_since"] or now) >= self.prove_s(part, rec):
+            if self.reads(part) and (rec["read_at"] or 0) <= rec["ok_since"]:
+                return                          # time alone clears nothing: it has to be read again
             if self.needs_proof(part, rec):
                 return                          # steady, but nothing has been computed on it yet
-            rec["hard"] = False
+            rec.update(hard=False, kinds=[])
             self._move(part, rec, HEALTHY, "steady for its proving time", now, None)
 
     def _list_work(self, part: str, rec: dict, since: float) -> None:
@@ -224,6 +284,8 @@ class FaultBook:
             return False
         if (rec.get("person") or {}).get("action") == "return" and not rec["fences"]:
             return False                        # a person answered for it
+        if rec["kinds"] and not any(rule(k).proof for k in rec["kinds"]):
+            return False
         return not (rec.get("proof") or {}).get("ok")
 
     def needs_person(self, rec: dict) -> bool:
@@ -231,7 +293,17 @@ class FaultBook:
 
     @staticmethod
     def prove_s(part: str, rec: dict) -> float:
-        return PROVE_S[scope(part)] * 2 ** max(0, min(len(rec["fences"]), FLAPS) - 1)
+        again = 2 ** max(0, min(len(rec["repeats"]), FLAPS) - 1)
+        return max((rule(k).steady_s * (1 if rule(k).direct else again) for k in rec["kinds"]), default=RETURNED_S)
+
+    def stale(self, part: str) -> bool:
+        """Is ``part`` out on evidence that nobody has read again within its lifetime?"""
+        rec, now = self.parts.get(part), self.clock()
+        if rec is None or rec["state"] not in (FENCED, PROVING) or self.needs_person(rec) or self._planned(rec, now):
+            return False
+        if rec["evidence"]:
+            return any(now - e["at"] > rule(e["kind"]).lives_s for e in rec["evidence"].values())
+        return self.reads(part) and now - max(rec["read_at"] or 0, rec["ok_since"] or 0) > max((rule(k).lives_s for k in rec["kinds"]), default=60.0)
 
     def _over_limit(self, part: str) -> Optional[str]:
         kind = scope(part)
@@ -253,6 +325,7 @@ class FaultBook:
         self.log(f"[faults] {part} {self.state(part)} ({rec['set_by']}): {reason}"
                  + (f" -- HELD BACK: {rec['held_back']}" if rec["held_back"] else ""))
         self.save()
+        self.changed(part)
         if self.notify and (state == FENCED or rec["held_back"] or state == HEALTHY and by is None and kind is None
                             and any(h["state"] == FENCED for h in rec["history"][-4:-1])):
             try:
@@ -317,7 +390,7 @@ class FaultBook:
         if person["action"] == "return" and rec["fences"] and rec["fences"][-1] > person["at"]:
             return                              # it broke again after that word was given
         if person["action"] == "return":
-            rec.update(hard=False, flapping=False, evidence={}, fences=[], held_back=None, ok_since=person["at"])
+            rec.update(hard=False, flapping=False, evidence={}, fences=[], repeats=[], kinds=[], held_back=None, ok_since=person["at"])
             self._move(part, rec, PROVING, person["why"], self.clock(), None, by=person["by"], force=True)
         else:
             self._move(part, rec, rec["state"], person["why"], self.clock(), rec["kind"], by=person["by"], force=True)
@@ -343,7 +416,7 @@ class FaultBook:
             person = (rec or {}).get("person") or {}
             if person.get("action") == "reboot" and boot_id and person.get("boot_id") not in (None, boot_id):
                 rec["person"] = {**person, "action": "return", "at": self.clock(), "why": "back from: " + person["why"]}
-                rec.update(evidence={}, ok_since=self.clock())
+                rec.update(evidence={}, kinds=[], ok_since=self.clock())
                 self._move(f"host:{host}", rec, PROVING, "back from a planned reboot", self.clock(), None, by=person["by"], force=True)
 
     def note_proof(self, part: str, ok: Optional[bool], detail: str, *, by: str, long: bool) -> None:
@@ -358,7 +431,7 @@ class FaultBook:
     # -- what everyone else reads --------------------------------------------
     def state(self, part: str) -> str:
         rec = self.parts.get(part)
-        return HEALTHY if rec is None else self._planned(rec, self.clock()) or rec["state"]
+        return HEALTHY if rec is None else self._planned(rec, self.clock()) or (UNKNOWN if self.stale(part) else rec["state"])
 
     def out(self, part: str) -> Optional[str]:
         """Why ``part`` takes no new work, or None."""
@@ -374,13 +447,17 @@ class FaultBook:
                 late = person.get("until") is not None and person["until"] <= self.clock()
                 return (f"{state} by {person['by']} since {stamp(person['at'])}: {person['why']}"
                         + (f"; expected back {stamp(person['until'])}" if person.get("until") else "") + (" (overdue)" if late else ""))
+            if state == UNKNOWN:
+                return (f"unknown: last read {stamp(rec['read_at'])} ({rec['reason']}) and not since; being read again; "
+                        + self.clears(part))
             return f"out of service since {stamp(rec['since'])}: {rec['reason']}; {self.clears(part)}"
 
     def loads_only(self, part: str) -> bool:
         """Out only for new loads and jobs: what is resident there may go on answering."""
         with self.lock:
             rec = self.parts.get(part)
-            return bool(rec) and self.state(part) in (FENCED, PROVING) and rec["kind"] in LOADS_ONLY
+            return (bool(rec) and rec["state"] in (FENCED, PROVING) and not self._planned(rec, self.clock())
+                    and bool(rec["kinds"]) and set(rec["kinds"]) <= set(LOADS_ONLY))
 
     def comes_back(self, part: str) -> bool:
         """Could ``part`` take work again without a person doing something?"""
@@ -398,10 +475,14 @@ class FaultBook:
             return "until it answers from a new boot"
         if rec["hard"]:
             return "waits for a person: prove it, then return it"
-        if state == FENCED:
-            return (f"waits for a person: it failed {FLAPS} times in a day" if self.needs_person(rec)
-                    else f"returns after {self.prove_s(part, rec):.0f} s of good readings")
-        if state == PROVING:
+        if rec["state"] == FENCED and self.needs_person(rec):
+            return f"waits for a person: it failed {FLAPS} times in a day"
+        if rec["state"] in (FENCED, PROVING) and rec["evidence"]:
+            missing = sorted({e.get("needs") or rule(e["kind"]).back for e in rec["evidence"].values()})
+            return f"needs {' and '.join(missing)}; returns {self.prove_s(part, rec):.0f} s after that"
+        if rec["state"] == FENCED:
+            return f"returns after {self.prove_s(part, rec):.0f} s of good readings"
+        if rec["state"] == PROVING:
             if rec["proof"] and rec["proof"]["ok"] is None and self.needs_proof(part, rec):
                 return f"waits for a person: it cannot be proved here ({rec['proof']['detail']})"
             return f"being watched for {self.prove_s(part, rec):.0f} s"
@@ -410,7 +491,11 @@ class FaultBook:
     def view_one(self, part: str) -> dict:
         rec = self.parts[part]
         return {"part": part, **rec, "state": self.state(part), "auto": self._planned(rec, self.clock()) is None and rec["state"] in (FENCED, PROVING),
-                "clears": self.clears(part), "out": self.out(part)}
+                "clears": self.clears(part), "out": self.out(part), "next_read_at": self._next(part)}
+
+    def _next(self, part: str) -> Optional[float]:
+        """When it is looked at next; None where only a person's word or proof counts."""
+        return self.next_read(part) if self.comes_back(part) else None
 
     def view(self) -> List[dict]:
         with self.lock:
@@ -420,7 +505,8 @@ class FaultBook:
     def published(self) -> Dict[str, dict]:
         """For the other brokers: what is out, and everything a person said."""
         with self.lock:
-            return {p: {"state": self.state(p), "auto": self.view_one(p)["auto"], "out": self.out(p), "person": r["person"]}
+            return {p: {"state": self.state(p), "auto": self.view_one(p)["auto"], "out": self.out(p), "person": r["person"],
+                        "since": r["since"], "read_at": r["read_at"], "next_read_at": self._next(p), "clears": self.clears(p)}
                     for p, r in self.parts.items() if r["person"] or self.state(p) != HEALTHY}
 
 
@@ -447,7 +533,7 @@ def main() -> None:
     import urllib.error
     import urllib.request
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=["list", "work", "prove", "report", "note", *ACTIONS])
+    p.add_argument("action", choices=["list", "recheck", "work", "prove", "report", "note", *ACTIONS])
     p.add_argument("part", nargs="?")
     p.add_argument("--by", default=os.environ.get("LIVESTACK_CLAIM_OWNER"))
     p.add_argument("--why")
@@ -458,12 +544,14 @@ def main() -> None:
     p.add_argument("--minutes", type=float, default=10, help="with prove: how long the card computes at full load")
     p.add_argument("--broker", default="http://127.0.0.1:8799", help="for a host that is down, any other broker")
     a = p.parse_args()
-    if a.action != "list" and not a.part:
+    if a.action not in ("list", "recheck") and not a.part:
         p.error("name a part, as `list` prints it")
     url, body = a.broker.rstrip("/") + "/harmony/faults", None
     if a.action == "work":
         import urllib.parse
         url += "/work?part=" + urllib.parse.quote(a.part, safe="")
+    elif a.action == "recheck":
+        url, body = url + "/recheck", {"part": a.part} if a.part else {}
     elif a.action != "list":
         body = {k: v for k, v in dict(action=a.action, part=a.part, by=a.by, why=a.why, take_over=a.take_over or None,
                 without_proof=a.without_proof or None, at=a.at, minutes=a.minutes if a.action == "prove" else None,
@@ -471,7 +559,7 @@ def main() -> None:
     request = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as r:
             doc = json.load(r)
     except urllib.error.HTTPError as e:
         print(f"refused: {e.read(4096).decode(errors='replace')}", file=sys.stderr)
@@ -479,14 +567,16 @@ def main() -> None:
     except OSError as e:
         print(f"the broker did not answer: {e}", file=sys.stderr)
         raise SystemExit(1)
-    if a.action == "list":
+    if a.action in ("list", "recheck"):
         for row in doc["parts"]:
             past = row.get("history") or []
             said = row["out"] or (row["reason"] if row["state"] != HEALTHY or not past
                                   else f"in service; last: {stamp(past[-1]['at'])} {past[-1]['by']}: {past[-1]['reason']}")
             print(f"{row['state']:9} {row['part']}: {said}" + (f"  HELD BACK: {row['held_back']}" if row["held_back"] else ""))
+            if row["state"] != HEALTHY:
+                print(" " * 10 + f"last read {ago(row.get('read_at')) or 'never here'}, next {ago(row.get('next_read_at')) or 'by a person'}")
         if not doc["parts"]:
-            print("nothing is recorded as faulty here")
+            print("nothing is recorded as faulty here" if a.action == "list" else "measured again: nothing is out of service")
         return
     print(json.dumps(doc, indent=2))
 

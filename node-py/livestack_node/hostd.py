@@ -1149,10 +1149,57 @@ def build_app(broker: HostBroker):
             back = payload.get("back_in_s")
             if back is not None and (isinstance(back, bool) or not isinstance(back, (int, float))):
                 raise Refused("back_in_s is a number of seconds")
-            return broker.faults.act(part, action, by, why, until=None if back is None else time.time() + back,
-                                     take_over=payload.get("take_over") is True, without_proof=payload.get("without_proof") is True)
+            row = broker.faults.act(part, action, by, why, until=None if back is None else time.time() + back,
+                                    take_over=payload.get("take_over") is True, without_proof=payload.get("without_proof") is True)
+            if action == "return" and broker.fault_watch is not None:
+                broker.fault_watch.due.clear()      # its watch begins with a reading
+            return row
         except Refused as e:
             raise HTTPException(409, str(e))
+
+    @app.post("/harmony/faults/recheck")
+    def faults_recheck(payload: Optional[dict] = Body(default=None)):
+        """Measure ``part`` (or everything here) again now, and answer with what was found: whatever
+        has just repaired something calls this. It only looks, so anyone may call it."""
+        from .faults import Refused, valid_part
+        part = (payload or {}).get("part")
+        if part is not None and not valid_part(part):
+            raise HTTPException(400, "a part is device:<id>, service:<device>/<model> or host:<id>")
+        if getattr(broker, "fault_watch", None) is None:
+            raise HTTPException(409, "this broker runs no fault watch")
+        host = part.split(":", 1)[1].split("/", 1)[0] if part else None
+        base = next((e.split("=", 1)[1] for e in broker.link_peers if e.split("=", 1)[0] == host), None)
+        if base and not part.endswith("/harmony-broker") and not (payload or {}).get("asked_by"):
+            try:                        # only its own broker can measure it
+                got = _post_json(base.rstrip("/") + "/harmony/faults/recheck", {"part": part, "asked_by": broker.host_id})
+                broker.measure_links(only={host})
+                return got
+            except Exception:
+                pass                    # it does not answer: then the link is what there is to measure
+        try:
+            rows = broker.fault_watch.recheck(part)
+        except Refused as e:
+            raise HTTPException(429, str(e))
+        return {"host": broker.host_id, "parts": rows}
+
+    @app.post("/harmony/faults/changed")
+    def faults_changed(payload: dict = Body(...)):
+        """Another broker's record has changed: read it again now. The body is only its name."""
+        host = payload.get("host")
+        known = isinstance(host, str) and host in {e.split("=", 1)[0] for e in broker.link_peers}
+        if known and hasattr(broker, "fault_hints"):
+            broker.fault_hints.add(host)
+            broker.fault_hinted.set()
+        return {"ok": known}
+
+    @app.get("/harmony/faults/wait")
+    async def faults_wait(rev: int, timeout: float = 25.0):
+        """Answers when anything known here has changed since ``rev``, or after ``timeout``."""
+        import asyncio
+        until = time.monotonic() + min(max(timeout, 0.0), 30.0)
+        while getattr(broker, "fault_rev", 0) == rev and time.monotonic() < until:
+            await asyncio.sleep(0.2)
+        return {"rev": getattr(broker, "fault_rev", 0)}
 
     # `:path`: a device id names its host (`node-d/2aef6b61`), so a bare
     # `{device_id}` 404s on every real card.
@@ -1807,10 +1854,11 @@ def build_app(broker: HostBroker):
         before the fault record (zz-tower0 stays on one) cannot say that somebody claimed its host."""
         if not hasattr(broker, "faults"):
             return ad
-        ad["out"] = ad.get("out") or broker.part_out(f"host:{ad.get('host')}")
+        # Its own word about its own cards has just been read; what it said earlier does not count.
+        ad["out"] = ad.get("out") or broker.faults.out(f"host:{ad.get('host')}")
         for card in ad.get("cards") or []:
             if not card.get("out"):
-                why = broker.part_out(f"device:{card['device']}")
+                why = broker.faults.out(f"device:{card['device']}")
                 if why:
                     card.update(out=why, returns=broker.faults.comes_back(f"device:{card['device']}"))
         return ad
@@ -1891,13 +1939,15 @@ def build_app(broker: HostBroker):
         capability = payload.get("capability")
         if capability is not None and (not isinstance(capability, str) or not capability):
             raise HTTPException(400, "capability must be a name")
+        rev = getattr(broker, "fault_rev", 0)       # before looking: a change meanwhile wakes the caller at once
         caps = capacity(scope="fleet")
+        silent = {g["host"] for g in caps["unreachable"]}
         facts, bases = {broker.host_id: host_facts(need["paths"], _known_gpus())}, {broker.host_id: None}
         gaps = list(caps["unreachable"])
         for entry in broker.link_peers:
             named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
             base = base.rstrip("/")
-            if _host_gone(named):
+            if _host_gone(named) or named in silent:
                 continue                # already named among the gaps by `capacity`
             try:
                 got = _post_json(base + "/harmony/gpu/facts", {"paths": need["paths"]})
@@ -1912,7 +1962,7 @@ def build_app(broker: HostBroker):
                 row.update(broker=bases.get(row["host"]), runner=facts[row["host"]]["runner"])
         print(f"[gpu] plan for {owner}: " + (f"{best['device']} evicts={best['evicts']}" if best
               else "no card fits now"), flush=True)
-        return {"need": need, "owner": owner, "capability": capability, "chosen": best, "ranked": ranked, "unreachable": gaps}
+        return {"rev": rev, "need": need, "owner": owner, "capability": capability, "chosen": best, "ranked": ranked, "unreachable": gaps}
 
     @app.post("/harmony/units")
     def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
@@ -2559,7 +2609,12 @@ def build_app(broker: HostBroker):
 
         def _reconcile_loop():
             while True:
-                time.sleep(interval)
+                if hasattr(broker, "replan"):       # a part has come back or gone: plan now
+                    if broker.replan.wait(interval):
+                        time.sleep(0.2)             # several changes come together
+                        broker.replan.clear()
+                else:
+                    time.sleep(interval)
                 try:
                     if hasattr(broker, "reconcile_exclusive"):
                         broker.reconcile_exclusive()
@@ -2601,12 +2656,31 @@ def build_app(broker: HostBroker):
             not measured from here, and how a dead host is noticed. On its own thread, because
             a dead host costs a timeout and the plan loop must not pay it."""
             while True:
-                time.sleep(interval)
                 try:
                     broker.measure_links()
                 except Exception as e:
                     print(f"[harmony] links error: {e}", flush=True)
+                time.sleep(interval)
         threading.Thread(target=_links_loop, name="harmony-links", daemon=True).start()
+
+        def _on(event, act):
+            def loop():
+                while True:
+                    event.wait()
+                    event.clear()
+                    try:
+                        act()
+                    except Exception as e:
+                        print(f"[harmony] fault news error: {e}", flush=True)
+                    time.sleep(0.3)         # changes in a burst are one message
+            threading.Thread(target=loop, name="harmony-fault-news", daemon=True).start()
+
+        def _read_hinted():
+            hosts, broker.fault_hints = broker.fault_hints, set()
+            broker.measure_links(only=hosts)
+        if hasattr(broker, "fault_changed"):
+            _on(broker.fault_changed, broker.tell_faults)
+            _on(broker.fault_hinted, _read_hinted)
         if getattr(broker, "fault_watch", None) is not None:
             broker.fault_watch.start()
 
@@ -2625,7 +2699,8 @@ def watch_faults(broker, *, path=None, log=lambda m: print(m, flush=True)):
     broker.faults = book
     broker.outcomes = fd.Outcomes(
         book, elsewhere=lambda: [r for doc in list(broker.peer_faults.values()) for r in doc.get("outcomes") or []],
-        other_copy=lambda part, job: _served_elsewhere(broker, part, job.split(":", 1)[-1]))
+        other_copy=lambda part, job: _served_elsewhere(broker, part, job.split(":", 1)[-1]),
+        started=lambda part: _node_started(broker, part))
 
     def elsewhere(scope):
         return len({p for doc in list(broker.peer_faults.values()) for p, row in (doc.get("faults") or {}).items()
@@ -2637,6 +2712,7 @@ def watch_faults(broker, *, path=None, log=lambda m: print(m, flush=True)):
         "device": len(book.cards) + sum(doc["cards"] for doc in list(broker.peer_faults.values()) if isinstance(doc.get("cards"), int)),
         "service": len(broker.peer_units)}[scope]
     book.recheck = broker.work_done
+    book.changed = broker.fault_moved
     book.host_is_back(host, current_boot_id())      # a planned reboot of this host ends here
     detectors = [fd.HostDetector(book, lambda: [e.split("=", 1)[0] for e in broker.link_peers if "=" in e],
                                  lambda: dict(broker.reach),
@@ -2651,7 +2727,19 @@ def watch_faults(broker, *, path=None, log=lambda m: print(m, flush=True)):
         book, detectors, log=log,
         busy=lambda d: next((l["owner"] for l in [*broker.exclusive_store.active(d),
                                                   *broker.reservations.shares_on(d, broker._now())]), None))
+    broker.fault_watch.before_look = lambda part: (
+        broker.measure_links(only=None if not part else {part.split(":", 1)[1].split("/", 1)[0]})
+        if not part.startswith("device:") else None)
     return broker.fault_watch
+
+
+def _node_started(broker, part: str) -> float:
+    """When the process that serves ``service:<device>/<model>`` started, or 0 when it does not say."""
+    device, _, kind = part.split(":", 1)[-1].rpartition("/")
+    times = [((getattr(p, "_snap", None) or {}).get("started_at") or 0.0) for p in broker.peers
+             if (getattr(p, "_snap", None) or {}).get("device_id") == device
+             and any(u.get("kind") == kind for u in (p._snap.get("units") or []))]
+    return max((t for t in times if isinstance(t, (int, float))), default=0.0)
 
 
 def _machine_name() -> str:

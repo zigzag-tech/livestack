@@ -132,7 +132,7 @@ def test_flapping_doubles_the_watch_and_then_waits_for_a_person(book, clock):
         clock.t += watched[-1] + 1
         book.tick()
         assert book.state(P0) == "healthy"
-    assert watched == [300, 600, 1200, 2400] and book.state(P0) == "fenced" and "4 times in a day" in book.out(P0)
+    assert watched == [60, 120, 240, 480] and book.state(P0) == "fenced" and "4 times in a day" in book.out(P0)
     clock.t += 3 * 86400                            # a quiet week is no proof either
     book.observe(P0, "driver", True)
     assert book.state(P0) == "fenced"
@@ -613,3 +613,186 @@ def test_the_small_proof_waits_for_a_lease_and_is_tried_again_when_it_could_not_
     holder.clear()
     turns(10)
     assert len(seen) == 2 and "OutOfMemoryError" in book.out(P0)
+
+
+# -- how a fault ends -----------------------------------------------------------------
+GB = 2 ** 30
+
+
+def disk_watch(book, clock, tmp_path, free):
+    """A watch over a simulated disk of ``free["gb"]``; all clocks are the test's."""
+    d = fd.DiskDetector(book, "box", str(tmp_path), run=lambda *_: (0, "", ""), usage=lambda _p: type("U", (), {"free": free["gb"] * GB}))
+    return fd.FaultWatch(book, [d], clock=clock)
+
+
+def seconds_until(watch, clock, done, limit=600):
+    for s in range(limit):
+        if done():
+            return s
+        clock.t += 1
+        watch.once()
+    raise AssertionError("it never happened")
+
+
+def test_every_kind_a_detector_reports_says_how_it_ends():
+    source = open(fd.__file__).read() + open(faults.__file__).read()
+    for kind in __import__("re").findall(r'"((?:driver|broker|card|reset|disk|jobs|not)-[a-z-]+|unreachable|memory|disk|xid|wrong-result|proof-failed)"', source):
+        if kind not in ("disk-cleanup", "driver-", "broker-"):
+            assert kind in faults.RULES, kind
+
+
+def test_a_cleaned_disk_returns_in_seconds_without_anyone_telling(book, clock, tmp_path):
+    free = {"gb": 50}
+    w = disk_watch(book, clock, tmp_path, free)
+    w.once()
+    free["gb"] = 0.5
+    assert seconds_until(w, clock, lambda: book.out("host:box")) <= 45       # both directions
+    assert "needs 4.5 GiB more free" in book.out("host:box")
+    row = book.view()[0]
+    assert clock.t - row["read_at"] <= 5 and 0 < row["next_read_at"] - clock.t <= 5
+    free["gb"] = 3                          # cleaned a little: over the fencing mark, under the return mark
+    for _ in range(60):
+        clock.t += 1; w.once()
+    assert "needs 2.0 GiB more free" in book.out("host:box")
+    free["gb"] = 6
+    assert seconds_until(w, clock, lambda: not book.out("host:box")) <= 9
+
+
+def test_a_disk_that_fills_again_at_once_is_not_let_back_and_never_needs_a_person(book, clock, tmp_path):
+    free = {"gb": 0.5}
+    w = disk_watch(book, clock, tmp_path, free)
+    seconds_until(w, clock, lambda: book.out("host:box"))
+    free["gb"] = 6
+    seconds_until(w, clock, lambda: book.state("host:box") == "proving")
+    free["gb"] = 0.5
+    for _ in range(30):
+        clock.t += 1; w.once()
+        assert book.out("host:box")
+    for _ in range(7):                      # seven times in a day, and still a matter of seconds
+        free["gb"] = 6
+        assert seconds_until(w, clock, lambda: not book.out("host:box")) <= 9
+        free["gb"] = 0.5
+        seconds_until(w, clock, lambda: book.out("host:box"))
+
+
+def test_a_restart_reads_again_what_was_out_and_finds_it_healed(tmp_path, clock):
+    path, free = str(tmp_path / "f.json"), {"gb": 0.5}
+    book = FaultBook(path, clock=clock, host="box")
+    seconds_until(disk_watch(book, clock, tmp_path, free), clock, lambda: book.out("host:box"))
+    for healed in (False, True):
+        free["gb"] = 6 if healed else 0.5
+        clock.t += 7200                     # down for two hours
+        again = FaultBook(path, clock=clock, host="box")
+        w = disk_watch(again, clock, tmp_path, free)
+        assert again.state("host:box") == "unknown" and "being read again" in again.out("host:box")
+        w.once()
+        assert again.state("host:box") == ("proving" if healed else "fenced")
+        if healed:
+            assert seconds_until(w, clock, lambda: not again.out("host:box")) <= 4
+
+
+def test_evidence_nobody_reads_again_becomes_unknown_and_a_persons_word_does_not(book, clock):
+    bad(book, clock, P0)
+    book.act("host:far", "retire", "me", "sold")
+    book.observe(P1, "xid", False, "xid", "Xid 120", sure=True, hard=True)
+    clock.t += 3600
+    assert book.state(P0) == "unknown" and "unknown: last read" in book.out(P0) and book.comes_back(P0)
+    assert book.state("host:far") == "retired" and book.state(P1) == "fenced"
+    assert "waits for a person" in book.out(P1)
+    book.observe(P0, "driver", False, "driver-hung", "no answer")
+    assert book.state(P0) == "fenced"
+
+
+def test_a_card_that_nothing_reads_any_more_takes_no_work(book, clock):
+    book.cards = {D0: {"uuid": UUIDS[0], "pci": "x"}}
+    g = fd.GpuDetector(book, "box", run=smi({UUIDS[0]: "None"}), clock=clock)
+    w = fd.FaultWatch(book, [g], clock=clock)
+    w.once()
+    check, g.check = g.check, lambda: (_ for _ in ()).throw(RuntimeError("stuck"))
+    assert 60 < seconds_until(w, clock, lambda: book.out(P0)) < 120
+    assert "nothing has read this card" in book.out(P0)
+    g.check = check
+    assert seconds_until(w, clock, lambda: not book.out(P0)) <= 15
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setitem(faults.RULES, "disk", faults.RULES["disk"]._replace(steady_s=0.05))
+    monkeypatch.setattr(fd.FaultWatch, "GAP_S", 0.3)
+
+
+def test_recheck_answers_with_the_new_state_or_what_is_missing(tmp_path, quick):
+    book, free = FaultBook(host="box"), {"gb": 0.5}
+    w = disk_watch(book, time.monotonic, tmp_path, free)
+    book.observe("host:box", "disk", False, "disk", "0.5 GiB free", sure=True)
+    free["gb"] = 2
+    assert "needs 3.0 GiB more free" in w.recheck("host:box")[0]["out"]
+    free["gb"] = 6
+    began = time.monotonic()
+    assert w.recheck("host:box")[0]["state"] == "healthy" and time.monotonic() - began < 2
+    assert w.recheck() == []
+
+
+def test_recheck_never_heals_what_waits_for_a_person(book, clock, monkeypatch):
+    monkeypatch.setattr(fd.FaultWatch, "GAP_S", 0.0)
+    book.cards = {D0: {"uuid": UUIDS[0], "pci": "x"}}
+    w = fd.FaultWatch(book, [fd.GpuDetector(book, "box", run=smi({UUIDS[0]: "None"}), clock=clock)], clock=clock)
+    book.observe(P0, "xid", False, "xid", "Xid 120", sure=True, hard=True)
+    book.act("host:box", "retire", "me", "sold")
+    for _ in range(5):
+        clock.t += 5
+        rows = {r["part"]: r for r in w.recheck()}
+    assert "waits for a person" in rows[P0]["out"] and rows["host:box"]["state"] == "retired"
+    assert rows[P0]["next_read_at"] is None
+
+
+def test_rechecks_that_come_together_are_one_measurement(tmp_path, quick):
+    book, looks = FaultBook(host="box"), []
+    d = fd.DiskDetector(book, "box", str(tmp_path), run=lambda *_: looks.append(time.monotonic()) or (0, "", ""),
+                        usage=lambda _p: type("U", (), {"free": 9 * GB}))
+    w, refused = fd.FaultWatch(book, [d]), []
+
+    def ask():
+        try:
+            w.recheck()
+        except Refused as e:
+            refused.append(str(e))
+    threads = [threading.Thread(target=ask) for _ in range(20)]
+    [t.start() for t in threads]; [t.join() for t in threads]
+    assert len(looks) <= 3 and len(refused) >= 1
+    ask(); ask()
+    assert min(b - a for a, b in zip(looks, looks[1:])) >= 0.28
+
+
+def test_a_restarted_service_is_tried_at_once(book, clock):
+    part, began = f"service:{D0}/llm", {}
+    o = fd.Outcomes(book, clock, other_copy=lambda *_: True, started=lambda p: began.get(p, 0.0))
+    w = fd.FaultWatch(book, [o], clock=clock)
+    for _ in range(3):
+        o.add("load:llm", part, False, "HTTP 500")
+    w.once()
+    assert "a restart of that service, or" in book.out(part)
+    clock.t += 10
+    began[part] = clock.t
+    assert seconds_until(w, clock, lambda: not book.out(part)) <= 12
+
+
+def test_failures_forgotten_in_a_restart_do_not_keep_a_card_out_for_ever(tmp_path, clock):
+    path, part = str(tmp_path / "f.json"), f"service:{D0}/llm"
+    FaultBook(path, clock=clock).observe(part, "outcomes", False, "jobs-fail-here", "3 failures", sure=True)
+    book = FaultBook(path, clock=clock)
+    w = fd.FaultWatch(book, [fd.Outcomes(book, clock)], clock=clock)
+    assert book.out(part)
+    assert seconds_until(w, clock, lambda: not book.out(part)) <= 10
+
+
+def test_one_answer_of_a_host_is_one_reading(book, clock):
+    reach = {"b": {"how": "ok", "at": 1}, "c": {"how": "refused", "at": 1}}
+    w = fd.HostDetector(book, lambda: ["b", "c"], lambda: reach, lambda: {})
+    for _ in range(20):
+        w.check()
+        clock.t += 15
+    assert not book.out("service:c/harmony-broker")
+    w.hosts = lambda: ["b"]                 # c was taken off the fleet list
+    w.check()
+    assert book.state("service:c/harmony-broker") == "healthy"

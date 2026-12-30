@@ -532,6 +532,7 @@ function drawFoot(fleet){
 }
 
 let last = 0, lastFleet = null;
+const when = s => new Date(s * 1000).toLocaleTimeString();
 function render(fleet){
   lastFleet = fleet; last = Date.now();
   const machines = model(fleet);
@@ -541,7 +542,9 @@ function render(fleet){
   // What is out of service and why, first: a dead card may have no node left to say it.
   for (const f of fleet.faults || []) if (f.state !== "healthy")
     main.appendChild(el("div", "chip " + (f.out ? "bad" : "warn"),
-      f.part + " — " + (f.out || (f.state + ": " + f.reason)) + (f.held_back ? " — not taken out: " + f.held_back : "")));
+      f.part + " — " + (f.out || (f.state + ": " + f.reason)) +
+      (f.since ? " · since " + when(f.since) : "") + (f.read_at ? " · last read " + when(f.read_at) : "") +
+      (f.next_read_at ? " · next " + when(f.next_read_at) : f.out ? " · waits for a person" : "") + (f.held_back ? " — not taken out: " + f.held_back : "")));
   for (const m of machines) main.appendChild(drawMachine(m));
   drawStats(fleet, machines);
   drawLegend(machines);
