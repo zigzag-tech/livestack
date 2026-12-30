@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from livestack_node import hostview
 from livestack_node.workloads.archive import capture
 from livestack_node.workloads.client import WorkloadClient
 from livestack_node.workloads.http import Principal, WorkloadServer
@@ -33,6 +34,14 @@ def fleet(tmp_path, monkeypatch):
     # These tests exercise worker execution and reconciliation, not placement
     # under the developer host's incidental load.
     monkeypatch.setattr('livestack_node.workloads.worker.os.getloadavg', lambda: (0, 0, 0))
+    read_psi = hostview.psi
+
+    def idle_memory(resource, proc='/proc'):
+        if resource == 'memory':
+            return dict(some_avg10=0.0, some_avg60=0.0, full_avg10=0.0, full_avg60=0.0)
+        return read_psi(resource, proc)
+
+    monkeypatch.setattr(hostview, 'psi', idle_memory)
     if subprocess.run(['systemctl', '--user', 'show'], capture_output=True).returncode:
         pytest.skip('requires Linux systemd user manager and cgroup v2')
     authority_path = tmp_path/'authority/jobs.db'
@@ -2099,10 +2108,16 @@ def test_receipt_resources_move_by_the_known_amount_and_say_where_they_came_from
         assert 0.7e6 <= loaded['cpu_usage_usec'] <= 2.5e6 and quiet['cpu_usage_usec'] < 0.6e6
         assert 32*1024**2 <= loaded['memory_peak_bytes'] <= 32*1024**2+64*1024**2
         assert loaded['memory_peak_bytes'] > quiet['memory_peak_bytes'] + 20*1024**2
-        # filesystem delta: an upper bound (other writers on the filesystem count too)
-        assert loaded['disk_delta_bytes'] >= 0.9*24*1024**2
-        # no idle upper bound: the delta is filesystem-wide, so concurrent writers inflate it
-        assert isinstance(quiet['disk_delta_bytes'], int)
+
+        # Other writers can push the volume delta past the limit. A completed
+        # review preserves that measurement separately from workspace usage.
+        def volume_delta(usage):
+            if usage.get('disk_review') == 'below_limit':
+                return usage['filesystem_delta_bytes']
+            return usage['disk_delta_bytes']
+
+        assert volume_delta(loaded) >= 0.9*24*1024**2
+        assert isinstance(volume_delta(quiet), int)
     finally:
         worker.close()
 
