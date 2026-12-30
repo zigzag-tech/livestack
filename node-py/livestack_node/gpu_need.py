@@ -89,12 +89,13 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
     cards: Dict[str, tuple] = {}
     for ad in adverts:
         for card in ad.get("cards") or []:
+            # A card out of service is a row with its reason, and holds no copy of anything.
             # A host's own advert outranks another broker's copy of the same card.
             if card["device"] not in cards or card.get("host") == ad.get("host"):
                 cards[card["device"]] = (ad, card)
     copies: Dict[str, set] = {}
     for device, (_ad, card) in cards.items():
-        if card.get("leased") in (None, "shared"):
+        if card.get("leased") in (None, "shared") and not card.get("out"):
             for kind in card.get("residents") or []:
                 # By HOST: one unit split over a host's two cards (FLUX depth) is one copy.
                 copies.setdefault(kind, set()).add(card.get("host"))
@@ -104,6 +105,10 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
         host = card.get("host")
         row = {"device": device, "host": host, "fits": False, "evicts": []}
         out.append(row)
+        broken = card.get("out") or ad.get("out")
+        if broken:
+            row.update(why_not=str(broken), out=True, **({"waits": True} if card.get("returns") else {}))
+            continue
         kept = reservations.get(device)
         capacity, free = _vram(card.get("capacity")), _vram(card.get("measured_free"))
         ram = ((ad.get("hosts") or {}).get(host) or {}).get("ram_bytes")
@@ -160,18 +165,18 @@ def _gpus() -> dict:
     """Card id suffix -> CUDA device name on this host. The suffix is the one `facade.resolve_device_id`
     gives a card: sha256 of the UUID as torch reports it, without its `GPU-` prefix."""
     import hashlib
-    import subprocess
+    from .meters import bounded_run
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=10, check=True).stdout
-    except (OSError, subprocess.SubprocessError):
+        _status, out, _err = bounded_run(["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], timeout=10)
+    except OSError:
         return {}
     uuids = [line.strip() for line in out.splitlines() if line.strip().startswith("GPU-")]
     return {hashlib.sha256(u[4:].encode()).hexdigest()[:8]: u for u in uuids}
 
 
-def host_facts(paths=()) -> dict:
-    """What THIS host can say about itself. Read now; a fact it cannot read is absent."""
+def host_facts(paths=(), gpus=None) -> dict:
+    """What THIS host can say about itself. Read now; a fact it cannot read is absent.
+    ``gpus``: the cards the caller already knows (`hostd`), instead of asking the driver."""
     import os
     import platform
     import shutil
@@ -180,7 +185,7 @@ def host_facts(paths=()) -> dict:
     home = os.path.expanduser("~")
     return {"os": platform.system().lower(), "arch": platform.machine().lower(),
             "ram_total_bytes": (host_mem() or {}).get("total_bytes"),
-            "cpus": os.cpu_count(), "gpus": _gpus(), "disk_free_bytes": shutil.disk_usage(home).free,
+            "cpus": os.cpu_count(), "gpus": _gpus() if gpus is None else gpus, "disk_free_bytes": shutil.disk_usage(home).free,
             "paths": {p: os.path.exists(os.path.expanduser(p)) for p in paths},
             # How to start a program under this broker's own livestack release.
             "runner": {"python": sys.executable,

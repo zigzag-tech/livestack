@@ -18,8 +18,8 @@ def smi(monkeypatch, out="24576, 20480\n"):
         calls.append(argv)
         if isinstance(out, Exception):
             raise out
-        return out
-    monkeypatch.setattr(subprocess, "check_output", fake)
+        return 0, out, ""
+    monkeypatch.setattr(meters, "bounded_run", fake)
     return calls
 
 

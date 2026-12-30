@@ -1,7 +1,9 @@
 """Acquire, drain, supervise a local GPU command, and release on exit."""
 import argparse
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,6 +16,9 @@ from .heartbeat_renewal import renew
 
 # the host broker's longest wait_s on POST /admit (keep in step with hostd.ADMIT_WAIT_MAX_S)
 ADMIT_WAIT_MAX_S = 3600.0
+# Exit status when the card failed under the program (75: the lease was refused or lost).
+DEVICE_LOST = 76
+FAULT_SETTLE_S = 2.0
 
 
 class AcquisitionCancelled(BaseException):
@@ -50,6 +55,32 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
     stopped = []
     handlers = {}
     started = time.monotonic()
+    fault = {}
+
+    def heard(answer):
+        """The broker fenced this card while the program runs. Told, not stopped."""
+        if isinstance(answer.get('device_fault'), dict) and not fault:
+            fault.update(answer['device_fault'])
+            print(json.dumps({'state': 'device-fault', **fault}), file=sys.stderr, flush=True)
+
+    def ended(status):
+        """The program's own status, or DEVICE_LOST when its card failed under it."""
+        if status and not fault:
+            time.sleep(FAULT_SETTLE_S)      # the program often dies before the broker has read why
+            try:
+                heard(_post(root + '/heartbeat', {}))
+            except OSError:
+                pass
+        if not fault:
+            _tell(authority, {'action': 'outcome', 'part': f'device:{device_id}', 'job': job_name(owner, command), 'ok': status == 0,
+                              'detail': f'exit {status}'})
+            return status
+        if status == 0 and not fault.get('hard'):
+            return 0
+        print(json.dumps({'state': 'device-lost', **fault, 'program_exit': status,
+                          'note': ('the program ended well, but this card may have given wrong results: recheck them'
+                                   if status == 0 else 'the card failed under the program')}), file=sys.stderr, flush=True)
+        return DEVICE_LOST
 
     def interrupt(number, _frame):
         stopped.append(number)
@@ -94,9 +125,10 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
                     cancelled=lambda: bool(stopped))
                 if beat.get('ok') is not True:
                     raise LeaseLost('lease heartbeat refused; stopping owned GPU process group')
+                heard(beat)
                 next_beat = time.monotonic() + heartbeat_seconds
             time.sleep(.2)
-        return child.returncode
+        return ended(child.returncode)
     except InterruptedError:
         if stopped:
             return 128 + stopped[0]
@@ -116,6 +148,21 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         elif pending:
             # Durable cancellation also covers cancellation racing server begin.
             _post(broker.rstrip('/') + '/device-requests/' + request_id + '/cancel', {'owner': owner})
+
+
+def job_name(owner, command):
+    """The same program with the same arguments is the same job, wherever it runs."""
+    # A caller's own start marker is new on each try (`gpu_run.remote_script`).
+    text = re.sub(r'harmony-gpu-started-\S+', '', '\0'.join(command))
+    return f'run:{owner}:' + hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _tell(broker, body):
+    """Best effort: a broker without the endpoint, or none, changes nothing for the program."""
+    try:
+        _post(broker.rstrip('/') + '/harmony/faults', body)
+    except Exception:
+        pass
 
 
 def _has_fd9():

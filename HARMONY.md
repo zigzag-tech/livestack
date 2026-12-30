@@ -109,6 +109,65 @@ An exclusive lease is held by a live process. To reserve a card for work Harmony
 
 The device id is the one the peers report (`GET /status`). A hold does not stop unmanaged processes, and it does not evict what is already resident: drain first (or hold before the peers load).
 
+A hold is a reservation, not a fault. For something broken, or a machine in repair, use the next section.
+
+## Broken cards, hosts and services (2026-12-30)
+
+Each broker keeps one record of what is broken: `device:<id>`, `service:<card>/<model>`, `host:<id>`. Placement,
+leases, `gpu_run` plans, node readiness and the page read that record, so nobody has to choose another card by hand.
+
+    python -m livestack_node.faults list
+    python -m livestack_node.faults repair host:zz-dragon --by <who> --why "replacing the driver"
+    python -m livestack_node.faults reboot host:zz-dragon --by <who> --why "new kernel" --back-in-minutes 15
+    python -m livestack_node.faults return host:zz-dragon --by <who> --why "driver 595 is in"
+    python -m livestack_node.faults retire device:<id> --by <who> --why "given up on"
+    python -m livestack_node.faults report device:<id> --by <who> --why "wrong product; right on another card"
+    python -m livestack_node.faults work   device:<id>          # what it did in the last 48 hours
+    python -m livestack_node.faults prove  device:<id> --by <who> --minutes 10
+
+`--broker` names another broker, for a host that is down: what a person says reaches every broker, and the newest word
+wins. `report`, `work` and `prove` go to the card's own host.
+
+**Before you repair or reboot a machine, claim it** (`repair`, `reboot`). The second claimant is refused with the first
+one's name and reason. A host that is down before its stated return is shown as planned; after that it is a fault.
+
+| Fault | Noticed by | Within about | Taken out | Returns |
+|---|---|---|---|---|
+| Fatal Xid | kernel log | 1 s (45 s through `nvidia-smi` where hostd may not read the log) | that card | a person: `prove`, then `return` |
+| Card gone, or driver asks for a reset | `nvidia-smi` | 1 min | that card | the same |
+| Wrong result | `report`, `prove` | when it is reported | that card | the same |
+| Driver hangs or fails | `nvidia-smi`, 10 s limit | 1 min | that card, or all cards when it names none | by itself: 5 min steady and a small known-answer product |
+| Driver replaced under running programs | `nvidia-smi` | 1 min | new loads and jobs on the card | the same, after the reboot |
+| Host unreachable | links, and a second broker that agrees | 3 min | the host | by itself: 2 min steady |
+| Broker down or hung | links | 2 min | calls to that broker | the same |
+| Disk full or read-only | 4 KB write, free space | 1 min | new loads and jobs on the host | the same |
+| Memory gone and stalled | `/proc` | 3 min | the same | the same |
+| Model that fails to load | three failed loads in a row | the third | that model on that card, unless it is the only one | tried again after 30 min |
+| Card on which good jobs fail | two jobs in a row that worked elsewhere | the second | that card | tried again after 30 min, with the small product |
+
+- **One bad reading takes nothing out.** The part is `suspect` and still works. Each fence within a day doubles the time
+  it is watched; the fourth waits for a person.
+- **Waiting jobs move.** A request waiting for the card is refused at once with the reason, and `gpu_run` plans again.
+- **Running programs are not stopped.** When the program ends, `exclusive_run` says `device-lost` and exits 76. `gpu_run` runs it again on
+  another card only with `--repeatable`. After a lost connection (255) it never does: the program may still be running.
+- **Not everything at once.** At most a third of the fleet's cards (or hosts), and at least two, are taken out
+  automatically. Past that the part stays in, marked as held back. Alerts go to `LIVESTACK_FAULT_NOTIFY_CMD` (one JSON
+  document on stdin).
+- **A broker that lost its own network accuses nobody.** It must reach more than half of the other hosts, one of them
+  must agree, and none may disagree.
+- **A bad job does not take cards out.** A program that has worked nowhere counts against no card.
+
+`prove` multiplies matrices with a known answer at full load. zz-dragon's card passed a short check and then gave a wrong
+answer after a minute, so it runs 5 minutes or more. It can crash a bad card and its host, which is why it runs only when
+asked, on a card that is out of service and not leased. Silent errors on a card in service are not looked for: a
+consumer card has no memory error counters, and only sustained load finds them. A job that can check its own answer
+should `report`.
+
+hostd's user must be able to read the kernel log (group `systemd-journal`); `GET /harmony/faults` says under `watch`
+whether it can. The proof needs torch in hostd's Python, or `LIVESTACK_PROOF_PYTHON`. The record is
+`faults-<host>.json` in the ledger directory. The workload authority's `host-hold` is separate: it stops workload jobs,
+and a person retiring a whole host sets both.
+
 ## Two brains, two layers
 
 - **`planner.py` — placement** (cross-process): given the whole world (every unit's
@@ -2564,6 +2623,8 @@ Broker (`hostd`, default `:8799`):
 - `POST /admit {"kind": "align"}` → `{granted, device_id, plan}` — make room *before* a load.
 - `GET /status` → per-node residence snapshot + last-evicted bookkeeping.
 - `GET /plan` → dry-run desired plan, no dispatch.
+- `GET /harmony/faults`, `POST /harmony/faults`, `GET /harmony/faults/work?part=` → what is broken, claims on it, and
+  what a card did before it failed. See "Broken cards, hosts and services".
 - `GET /peers` → membership: per-peer state, how long unseen, last probe error.
 - `GET /fleet` → the whole-fleet view (fleet broker; a host broker answers it
   too, for the nodes it knows).
@@ -3155,7 +3216,7 @@ name; an old broker build therefore drops out of every plan until it is upgraded
 
 The job starts on the chosen host as a transient user unit under `fenced_exclusive_run`,
 so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
-between the plan and the lease sends the job to the next one. Code and data are the caller's:
+between the plan and the lease sends the job to the next one, with its whole standard input again. Code and data are the caller's:
 `--path` limits the choice to hosts that already have them; `--before CMD` runs on your machine once
 a card is chosen and before it is leased (`HARMONY_HOST`, `HARMONY_ADDRESS`), to copy code and build its
 environment without holding a card; `--after CMD` fetches results. It may run again for another host,

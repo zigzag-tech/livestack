@@ -58,7 +58,7 @@ def rank_hosts(need, reports):
             continue
         advert, facts = report
         ram = ((advert.get('hosts') or {}).get(host) or {}).get('ram_bytes')
-        why = _host_refusal(need, ram, facts)
+        why = advert.get('out') or _host_refusal(need, ram, facts)
         if why:
             row['why_not'] = why
         else:

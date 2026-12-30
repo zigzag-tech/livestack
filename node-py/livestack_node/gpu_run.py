@@ -16,6 +16,11 @@ limits the choice to hosts that have them, `--before`/`--after` move what change
 host is known. `--before` runs before the lease is asked for, so copying, installing and
 downloading hold no card.
 
+Standard input is kept and given whole to every attempt, so a card that refuses the job does
+not swallow it. A card that fails is taken out of service by its broker: a job still waiting is
+planned again, and one that was running ends with status 76 ("device-lost") unless `--repeatable`
+says that running it a second time from the start is safe.
+
 Any broker can answer for the whole fleet: this machine's own is asked first, then those in
 the fleet list, so a machine without a broker needs no address either.
 """
@@ -26,6 +31,8 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +40,7 @@ import urllib.request
 import uuid
 
 REFUSED = 75          # exclusive_run's exit status when the lease is refused or lost
+DEVICE_LOST = 76      # and when the card failed under the program
 CARD_WAIT_S = 120.0   # how long one chosen card may take to drain before the fleet is asked again
 REPLAN_S = 30.0
 
@@ -95,19 +103,84 @@ def _argv(address, script):
             address, script]
 
 
-def attempt(choice, broker, **job):
+class KeptInput:
+    """This command's standard input, given whole to each attempt.
+
+    The first attempt used to inherit it: ssh read it to the end, the card refused the job, and the
+    next card's program got nothing (histo's score generator, 2026-12-30). It is copied to a file as
+    it arrives, never read ahead of the start, so an input that never ends still works."""
+
+    def __init__(self, source=0):
+        self.source, self.file = source, tempfile.TemporaryFile()
+        self.size, self.ended, self.reader = 0, False, None
+        self.news = threading.Condition()
+
+    def _read(self):
+        try:
+            while True:
+                data = os.read(self.source, 1 << 16)
+                if not data:
+                    break
+                sent = 0
+                while sent < len(data):
+                    sent += os.pwrite(self.file.fileno(), data[sent:], self.size + sent)
+                with self.news:
+                    self.size += len(data)
+                    self.news.notify_all()
+        except OSError as error:
+            # Half an input is not the job that was asked for: stop it, as an interrupt does.
+            print(f'the input could not be kept: {error}', file=sys.stderr, flush=True)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+        with self.news:
+            self.ended = True
+            self.news.notify_all()
+
+    def feed(self, child):
+        """Write everything to `child`'s input from the beginning, on a thread of its own."""
+        if self.reader is None:
+            self.reader = threading.Thread(target=self._read, daemon=True)
+            self.reader.start()
+
+        def write():
+            at = 0
+            try:
+                while True:
+                    with self.news:
+                        while at >= self.size and not self.ended and child.poll() is None:
+                            self.news.wait(0.5)
+                        if at >= self.size:
+                            break
+                    data = os.pread(self.file.fileno(), 1 << 16, at)
+                    child.stdin.write(data)
+                    child.stdin.flush()
+                    at += len(data)
+            except (BrokenPipeError, ValueError):
+                pass                            # it ended without reading all of it
+            finally:
+                try:
+                    child.stdin.close()
+                except OSError:
+                    pass
+        threading.Thread(target=write, daemon=True).start()
+
+
+def attempt(choice, broker, kept=None, **job):
     """(started, status) of one try on one card."""
     unit = 'harmony-gpu-' + uuid.uuid4().hex[:12]
     marker = 'harmony-gpu-started-' + unit
     address = _address(choice, broker)
     return supervise(_argv(address, remote_script(choice, unit, marker=marker, **job)), marker,
-                     _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'))
+                     _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'),
+                     **({'stdin': subprocess.PIPE, 'kept': kept} if kept else {}))
 
 
-def supervise(argv, marker, stop_argv, stdin=None):
+def supervise(argv, marker, stop_argv, stdin=None, kept=None):
     """(started, status) of a remote unit: `marker` on its stderr means the job itself began; a signal here runs
     `stop_argv`."""
     child = subprocess.Popen(argv, stdin=stdin, stderr=subprocess.PIPE, start_new_session=True)
+    if kept:
+        kept.feed(child)
     stopping = []
 
     def stop(number, _frame):
@@ -140,7 +213,7 @@ def here(command, host, address):
 
 
 def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=here, planner=plan, attempter=attempt,
-        sleep=time.sleep, clock=time.monotonic, **job):
+        sleep=time.sleep, clock=time.monotonic, repeatable=False, **job):
     deadline = clock() + wait_seconds
     tried = set()
     while True:
@@ -160,7 +233,18 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
                 print(f"the --before command failed for {choice['device']}; asking again", file=sys.stderr, flush=True)
             else:
                 started, status = attempter(choice, broker, owner=owner, vram_gib=need['vram_gib'], **job)
+                if started and status == DEVICE_LOST and repeatable and clock() < deadline:
+                    # Its card is out of service now, so the next plan leaves it out.
+                    print(f"{choice['device']} failed under the job; running it again from the start", file=sys.stderr, flush=True)
+                    continue
                 if started:
+                    if status == DEVICE_LOST:
+                        print(f"{choice['device']} failed under the job. It was not run again: say --repeatable if that is safe",
+                              file=sys.stderr, flush=True)
+                    elif status == 255:
+                        # ssh's own status. Unreachable is not stopped, so never a second copy.
+                        print(f"exit 255: if the connection to {choice.get('host')} was lost, the job may still be running there",
+                              file=sys.stderr, flush=True)
                     if after and here(after, *at):
                         print(f'the --after command failed; the program itself ended {status}', file=sys.stderr)
                         return status or 1
@@ -204,6 +288,8 @@ def main():
     parser.add_argument('--before', metavar='CMD', help='run here once a card is chosen and before it is leased '
                         '(HARMONY_HOST, HARMONY_ADDRESS): copy code, build its environment')
     parser.add_argument('--after', metavar='CMD', help='run here when the program has ended, passed or not: fetch its results')
+    parser.add_argument('--repeatable', action='store_true', help='if the card fails under the job, run it again from the '
+                        'start on another card: only for a job that may safely run twice')
     parser.add_argument('--plan', action='store_true', help='print the ranking; run nothing')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -220,6 +306,7 @@ def main():
         if not command or not args.max_seconds or args.max_seconds <= 0:
             parser.error('a command and --max-seconds are required')
         status = run(brokers, args.owner, need, wait_seconds=args.wait_seconds, before=args.before, after=args.after,
+                     repeatable=args.repeatable, kept=None if sys.stdin is None or sys.stdin.isatty() else KeptInput(),
                      workdir=args.workdir, max_seconds=args.max_seconds, command=command)
     except (OSError, ValueError) as exc:
         print(f'Harmony GPU run failed: {exc}', file=sys.stderr)
