@@ -1,0 +1,306 @@
+diff -urN a/scripts/reconstruction/lib/flight-playback.mts b/scripts/reconstruction/lib/flight-playback.mts
+--- a/scripts/reconstruction/lib/flight-playback.mts	2026-12-29 15:42:43.905138880 +0000
++++ b/scripts/reconstruction/lib/flight-playback.mts	2026-12-29 15:48:45.642932446 +0000
+@@ -4,6 +4,12 @@
+ import {homedir} from 'node:os';
+ import {mediaInterruptions,playbackAudit,type MediaEvent,type Sample} from '../../lib/playback-audit.mts';
+ 
++/** The models that worked on the card while the film played, as the shared runner reports them on its last line. */
++export function company(stderr:string):string[] {
++  const line=stderr.split('\n').find(l=>l.startsWith('{"state": "shared-ended"'));
++  return line?JSON.parse(line).beside_busy:[];
++}
++
+ // Use the same clock audit on hosts whose software WebGL cannot sustain real time.
+ export async function harmonyPlayback(url:string,duration:number,wait=180){
+   const host=new URL(url);
+@@ -14,9 +20,14 @@
+   const runner=process.env.HARMONY_NODE_PY??homedir()+'/livestack/node-py';
+   const broker=process.env.HARMONY_GPU_BROKER;
+   const script=readFileSync(new URL('./flight-playback.py',import.meta.url),'utf8');
+-  const {stdout:output}=await promisify(execFile)('python3',['-m','livestack_node.gpu_run','--owner','histo-player-qa',
++  // The browser needs 3 GiB, so it shares a card. A card qualifies by opening this script's browser and drawing on it.
++  const quote=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
++  const browser=['--capability','browser-webgl','--proof','python3 -u -c '+quote(script)+' --prove',
++    '--proof-of','/usr/bin/chromium','--proof-of','/usr/bin/google-chrome'];
++  const play=async(share:boolean)=>{
++  const {stdout:output,stderr}=await promisify(execFile)('python3',['-m','livestack_node.gpu_run',...(share?['--share']:[]),'--owner','histo-player-qa',
+     ...(broker?['--broker',broker]:[]),'--os','linux','--vram-gib','3','--ram-gib','5','--cpus','3',
+-    '--disk-gib','1','--path','/usr/bin/chromium','--max-seconds',String(Math.ceil(300+duration*1.5)),
++    '--disk-gib','1',...browser,'--max-seconds',String(Math.ceil(300+duration*1.5)),
+     '--wait-seconds',String(wait),'--','python3','-u','-c',script,url],
+     {cwd:runner,encoding:'utf8',maxBuffer:16<<20}).catch((e:{code?:number;stderr?:string})=>{
+       // 75: Harmony had no card to give. The film was never played, which says nothing about it.
+@@ -29,5 +40,11 @@
+   const audit=playbackAudit(result.rows,duration);
+   audit.issues.push(...mediaInterruptions(result.events,duration));
+   if(Math.abs(result.duration-duration)>.1) audit.issues.push('Unexpected player duration');
+-  return {...audit,renderer:result.renderer,events:result.events};
++  return {...audit,renderer:result.renderer,events:result.events,beside:company(stderr)};
++  };
++  const first=await play(true);
++  if(!first.issues.length||!first.beside.length)return first;
++  // A model at work can only slow the drawing. A clean run beside one stands; a stop beside one proves nothing about the film.
++  console.log('Stops beside '+first.beside.join(', ')+'; playing again on a card of its own: '+first.issues.join('; '));
++  return play(false);
+ }
+diff -urN a/scripts/reconstruction/lib/flight-playback.py b/scripts/reconstruction/lib/flight-playback.py
+--- a/scripts/reconstruction/lib/flight-playback.py	2026-12-29 15:42:43.932138593 +0000
++++ b/scripts/reconstruction/lib/flight-playback.py	2026-12-29 15:52:05.230756460 +0000
+@@ -7,49 +7,123 @@
+ import sys
+ import tempfile
+ import time
++import xml.etree.ElementTree as ET
+ from pathlib import Path
+ 
+-if len(sp.check_output(["nvidia-smi", "-L"]).splitlines()) != 1:
+-    raise RuntimeError("Expected one GPU in the browser lease")
+-r, w = os.pipe()
+-a, b = os.pipe()
++
++def cards():
++    return ET.fromstring(sp.check_output(["nvidia-smi", "-q", "-x"])).findall("gpu")
++
++
++# Vulkan ignores CUDA_VISIBLE_DEVICES and would draw on the machine's first card, whichever was leased.
++# Where there are several, the browser runs with every other card's device file covered.
++only = []
++leased = os.environ.get("CUDA_VISIBLE_DEVICES", "")
++if len(cards()) > 1:
++    others = [c for c in cards() if c.findtext("uuid") != leased]
++    if len(others) != len(cards()) - 1 or not shutil.which("bwrap"):
++        raise RuntimeError(f"Cannot keep the browser to the leased card {leased or '(none named)'}")
++    only = ["bwrap", "--dev-bind", "/", "/", "--die-with-parent"]
++    for c in others:
++        only += ["--dev-bind", "/dev/null", "/dev/nvidia" + c.findtext("minor_number")]
++    seen = sp.check_output([*only, "nvidia-smi", "-L"], text=True)
++    if leased not in seen or any(c.findtext("uuid") in seen for c in others):
++        raise RuntimeError("The other cards are still in reach of the browser: " + seen)
++
++
++def card_in_use(profile):
++    """The cards this browser's GPU process holds memory on, as the driver reports them."""
++    ours = set()
++    for proc in Path("/proc").glob("[0-9]*"):
++        try:
++            line = (proc / "cmdline").read_bytes().decode(errors="replace")
++        except OSError:
++            continue
++        if profile in line and "--type=gpu-process" in line:
++            ours.add(proc.name)
++    return {c.findtext("uuid") for c in cards() for p in c.iter("process_info") if p.findtext("pid") in ours}
++
++
+ # The browser's profile and temporary files stay on the disk: a full /tmp ends the browser without a word.
+ # Chromium from a snap may write only to its own data folder.
+ snap = Path.home() / "snap" / "chromium" / "common"
+ home = (snap if snap.is_dir() else Path.home() / ".cache") / "histo-playback"
+ home.mkdir(parents=True, exist_ok=True)
+-d = tempfile.mkdtemp(dir=home)
+-# Hand the browser only its own ends of the two pipes.
+-with Path(d, "err").open("w") as log:
+-    p = sp.Popen(
+-        [
+-            "bash",
+-            "-c",
+-            f'exec "$@" 3<&{r} 4>&{b}',
+-            "gpu-browser",
+-            "chromium",
+-            "--headless=new",
+-            "--user-data-dir=" + d,
+-            "--no-sandbox",
+-            "--disable-dev-shm-usage",
+-            "--no-proxy-server",
+-            "--enable-gpu",
+-            "--use-angle=vulkan",
+-            "--ignore-gpu-blocklist",
+-            "--enable-features=Vulkan",
+-            "--disable-vulkan-surface",
+-            "--remote-debugging-pipe",
+-            "about:blank",
+-        ],
+-        pass_fds=(r, b),
+-        stderr=log,
+-        env={**os.environ, "TMPDIR": d},
+-    )
+-os.close(r)
+-os.close(b)
+-buf = b""
+-session = None
+-i = 0
++
++
++def start(browser):
++    """Open one browser on the leased card, its control pipes and its page."""
++    global p, d, w, a, buf, session, i
++    buf, session, i = b"", None, 0
++    r, w = os.pipe()
++    a, b = os.pipe()
++    d = tempfile.mkdtemp(dir=home)
++    # Hand the browser only its own ends of the two pipes.
++    with Path(d, "err").open("w") as log:
++        p = sp.Popen(
++            [
++                "bash",
++                "-c",
++                f'exec "$@" 3<&{r} 4>&{b}',
++                "gpu-browser",
++                *only,
++                browser,
++                "--headless=new",
++                "--user-data-dir=" + d,
++                "--no-sandbox",
++                "--disable-dev-shm-usage",
++                "--no-proxy-server",
++                "--enable-gpu",
++                "--use-angle=vulkan",
++                "--ignore-gpu-blocklist",
++                "--enable-features=Vulkan",
++                "--disable-vulkan-surface",
++                "--remote-debugging-pipe",
++                "about:blank",
++            ],
++            pass_fds=(r, b),
++            stderr=log,
++            env={**os.environ, "TMPDIR": d},
++        )
++    os.close(r)
++    os.close(b)
++    target = call("Target.createTarget", url="about:blank")["targetId"]
++    session = call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
++
++
++def stop():
++    global session
++    session = None
++    try:
++        call("Browser.close")
++        p.wait(timeout=10)
++    except (RuntimeError, OSError, sp.TimeoutExpired):
++        p.terminate()
++        try:
++            p.wait(timeout=10)
++        except sp.TimeoutExpired:
++            p.kill()
++            p.wait()
++    os.close(w)
++    os.close(a)
++    # Its last processes may still be writing the profile as they end.
++    for _ in range(20):
++        shutil.rmtree(d, ignore_errors=True)
++        if not os.path.exists(d):
++            break
++        time.sleep(0.5)
++
++
++def prove():
++    """This browser draws WebGL on the leased card: the renderer it names, a pixel read back, and the driver's own
++    record of the card its GPU process is on."""
++    renderer, pixel = js("""(()=>{const g=document.createElement('canvas').getContext('webgl2');if(!g)return ['no WebGL',0];
++      g.clearColor(1,0,0,1);g.clear(g.COLOR_BUFFER_BIT);const x=new Uint8Array(4);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,x);
++      return [g.getParameter(g.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL),x[0]]})()""")
++    if "NVIDIA" not in renderer or pixel != 255:
++        raise RuntimeError(f"{renderer}, red reads back as {pixel}")
++    if only and card_in_use(d) != {leased}:
++        raise RuntimeError(f"it draws on {sorted(card_in_use(d)) or 'no card'}, not on the leased {leased}")
+ 
+ 
+ def call(method, **params):
+@@ -80,9 +154,23 @@
+     return v["result"].get("value")
+ 
+ 
++# The first installed browser that proves it can draw on this card plays the film.
++failures = []
++for browser in filter(shutil.which, ["chromium", "google-chrome"]):
++    try:
++        start(browser)
++        prove()
++        break
++    except (RuntimeError, OSError) as error:
++        failures.append(f"{browser}: {error}")
++        stop()
++else:
++    raise RuntimeError("No browser here can draw on the leased card. " + ("; ".join(failures) or "None is installed"))
++if sys.argv[1] == "--prove":
++    stop()
++    raise SystemExit
++
+ try:
+-    target = call("Target.createTarget", url="about:blank")["targetId"]
+-    session = call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+     call(
+         "Emulation.setDeviceMetricsOverride",
+         width=390,
+@@ -143,6 +231,8 @@
+     )
+     if "NVIDIA" not in renderer:
+         raise RuntimeError(renderer)
++    if only and card_in_use(d) != {leased}:
++        raise RuntimeError(f"The browser draws on {sorted(card_in_use(d)) or 'no card'}, not on the leased {leased}")
+     for event in ["mousePressed", "mouseReleased"]:
+         call(
+             "Input.dispatchMouseEvent",
+@@ -160,11 +250,9 @@
+     print(
+         "PLAYBACK "
+         + json.dumps(
+-            {"duration": duration, "renderer": renderer, "rows": js("rows"), "events": js("events")},
++            {"duration": duration, "renderer": renderer, "browser": browser, "card": sorted(card_in_use(d)), "rows": js("rows"), "events": js("events")},
+             separators=(",", ":"),
+         )
+     )
+ finally:
+-    p.terminate()
+-    p.wait(timeout=10)
+-    shutil.rmtree(d, ignore_errors=True)
++    stop()
+diff -urN a/tests/unit/reconstruction/flightPlayback.test.ts b/tests/unit/reconstruction/flightPlayback.test.ts
+--- a/tests/unit/reconstruction/flightPlayback.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/unit/reconstruction/flightPlayback.test.ts	2026-12-29 15:54:13.116947107 +0000
+@@ -0,0 +1,44 @@
++import {expect,it} from 'vitest';
++import {execFileSync} from 'node:child_process';
++import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
++import {tmpdir} from 'node:os';
++import {join} from 'node:path';
++import {harmonyPlayback} from '../../../scripts/reconstruction/lib/flight-playback.mts';
++
++/** A stand-in for Harmony's runner: beside a model the film stops once, on a card of its own it plays through. */
++const fake=(busy:string[])=>`import json,sys
++shared='--share' in sys.argv
++open(sys.argv[0]+'.argv','w').write(json.dumps(sys.argv))
++open(sys.argv[0]+'.calls','a').write('shared\\n' if shared else 'whole\\n')
++gap=1.0 if ${JSON.stringify(busy)} and shared else .1
++rows=[[i*.1+(gap if i>50 else 0),i*.1,i*.1,True] for i in range(101)]
++print('PLAYBACK '+json.dumps(dict(duration=10,renderer='NVIDIA',rows=rows,events=[['playing',0,0,False,False,4]])))
++if shared: print(json.dumps({'state':'shared-ended','device_id':'h/0','beside_busy':${JSON.stringify(busy)}}),file=sys.stderr)
++`;
++async function played(busy:string[]){
++  const home=mkdtempSync(join(tmpdir(),'playback-')),file=join(home,'livestack_node/gpu_run.py'),old=process.env.HARMONY_NODE_PY;
++  mkdirSync(join(home,'livestack_node'));
++  writeFileSync(file,fake(busy));
++  process.env.HARMONY_NODE_PY=home;
++  try{
++    const result=await harmonyPlayback('http://100.64.0.8:4000/?quality=full',10);
++    return {issues:result.issues,calls:readFileSync(file+'.calls','utf8').trim().split('\n'),
++      argv:JSON.parse(readFileSync(file+'.argv','utf8')) as string[]};
++  }finally{
++    if(old===undefined)delete process.env.HARMONY_NODE_PY;else process.env.HARMONY_NODE_PY=old;
++    rmSync(home,{recursive:true,force:true});
++  }
++}
++it('accepts a clean run beside an idle model',async()=>{
++  expect(await played([])).toMatchObject({issues:[],calls:['shared']});
++});
++it('plays a stop seen beside a working model again on a card of its own',async()=>{
++  expect(await played(['llm'])).toMatchObject({issues:[],calls:['shared','whole']});
++});
++it('asks for a proved browser, not a path',async()=>{
++  const {argv}=await played([]);
++  expect(argv).not.toContain('--path');
++  expect(argv[argv.indexOf('--capability')+1]).toBe('browser-webgl');
++  expect(execFileSync('sh',['-c','python3(){ printf %s "$3"; }; '+argv[argv.indexOf('--proof')+1]],{encoding:'utf8'}))
++    .toBe(readFileSync('scripts/reconstruction/lib/flight-playback.py','utf8'));
++});

@@ -250,7 +250,7 @@ def test_a_host_out_of_service_takes_no_host_run():
 
 
 # -- links -------------------------------------------------------------------
-def test_the_ways_a_broker_does_not_answer_are_told_apart():
+def test_the_ways_a_broker_does_not_answer_are_told_apart(monkeypatch):
     import socket
     from livestack_node.hostbroker import _http
     closed = socket.socket(); closed.bind(("127.0.0.1", 0)); port = closed.getsockname()[1]; closed.close()
@@ -258,13 +258,13 @@ def test_the_ways_a_broker_does_not_answer_are_told_apart():
     def how(url):
         with pytest.raises(Exception) as e:
             _http(url, timeout=0.5)
-        return _how_unreached(e.value)
+        return _how_unreached(e.value, url)
     assert how(f"http://127.0.0.1:{port}/peers") == "refused"
     assert how(f"http://127.0.0.1:{silent.getsockname()[1]}/peers") == "hung"
     silent.close()
-    from livestack_node import transport
-    assert _how_unreached(transport.URLError(TimeoutError("timed out"))) == "unreachable"
-    assert _how_unreached(transport.URLError(OSError(113, "No route to host"))) == "unreachable"
+    # A dead host's connect times out with the same bare TimeoutError as a stuck broker's read.
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")))
+    assert _how_unreached(TimeoutError("timed out"), "http://10.0.0.9:8799") == "unreachable"
 
 
 def test_a_host_found_down_costs_a_plan_nothing(web, monkeypatch):
@@ -312,7 +312,7 @@ def remote(choice, unit, *, marker, command, **_):
     if choice['device'] == 'b/0': return 'head -c 10 >/dev/null; exit 75'
     return 'echo ' + marker + ' >&2; exec ' + command[0]
 gpu_run.remote_script = remote
-gpu_run.plan = lambda *a: {'ranked': [dict(device=d, host='h', fits=True, evicts=[]) for d in ('a/0', 'b/0', 'c/0')], 'asked': 'http://127.0.0.1:1'}
+gpu_run.plan = lambda *a, **k: {'ranked': [dict(device=d, host='h', fits=True, evicts=[]) for d in ('a/0', 'b/0', 'c/0')], 'asked': 'http://127.0.0.1:1'}
 gpu_run.run.__kwdefaults__['planner'] = gpu_run.plan
 sys.argv = ['gpu_run', '--owner', 'me', '--vram-gib', '1', '--max-seconds', '9', '--broker', 'x', '--', *sys.argv[1:]]
 gpu_run.main()
@@ -432,10 +432,10 @@ def test_a_claim_on_a_host_with_an_old_broker_is_written_into_new_plans(web, mon
     monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5: json.loads(json.dumps(big)))
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0: {"host": "old", "os": "linux", "gpus": {"0": "GPU-o"}, "runner": {}})
     ask = {"owner": "me", "need": {"vram_gib": 23}}
-    assert client.post("/harmony/gpu/plan", json=ask).json()["chosen"]["device"] == "old/0"
+    row = lambda: next(r for r in client.post("/harmony/gpu/plan", json=ask).json()["ranked"] if r["device"] == "old/0")
+    assert row()["fits"]
     client.post("/harmony/faults", json={"action": "repair", "part": "host:old", "by": "ada", "why": "fan"})
-    doc = client.post("/harmony/gpu/plan", json=ask).json()
-    assert "repair by ada" in next(r for r in doc["ranked"] if r["device"] == "old/0")["why_not"]
+    assert not row()["fits"] and "repair by ada" in row()["why_not"]
     mine = client.get("/harmony/capacity").json()
     rows = host_run.rank_hosts({"ram_gib": 1, "cpus": 1, "paths": []}, {"box": (mine, {"cpus": 1, "runner": {}}), "old": (big, {"cpus": 9, "runner": {}})})
     assert "ada" in next(r for r in rows if r["host"] == "old")["why_not"]
@@ -482,5 +482,5 @@ def test_a_note_is_history_and_changes_nothing(web):
     body = {"action": "note", "part": f"device:{A}", "by": "me", "why": "halted on driver 620; 10 min test passed on 595", "at": 1798570000}
     got = client.post(url, json=body).json()
     assert got["state"] == "healthy" and got["out"] is None and not b.device_out(A)
-    assert client.get(url).json()["parts"] == [] and b.faults.view()[0]["history"][0]["at"] == 1798570000
+    assert client.get(url).json()["parts"][0]["state"] == "healthy" and b.faults.view()[0]["history"][0]["at"] == 1798570000
     assert client.post(url, json={**body, "at": 9e12}).status_code == 409

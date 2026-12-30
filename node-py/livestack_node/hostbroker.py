@@ -21,6 +21,7 @@ import math
 import os
 import threading
 import time
+import urllib.parse
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -3172,7 +3173,7 @@ class HostBroker:
         for named, base, doc, ms in answers:
             if ms is None:
                 self._last_probe_error[base] = str(doc)
-                reach[named or base] = {"how": _how_unreached(doc), "at": time.time(), "error": str(doc)[:160]}
+                reach[named or base] = {"how": _how_unreached(doc, base), "at": time.time(), "error": str(doc)[:160]}
                 continue
             hid = doc.get("host_id") or named or base
             prev = self.link_ms.get(hid)
@@ -3544,17 +3545,24 @@ def _definite_failure(exc: BaseException) -> bool:
             and status not in _NO_ANSWER_STATUSES)
 
 
-def _how_unreached(exc: BaseException) -> str:
-    """`refused`: the machine answered that nothing listens. `hung`: it was connected and never
-    answered, or answered nonsense. `unreachable`: not even that."""
-    reason = getattr(exc, "reason", None)
-    chain = [e for e in (exc, reason, exc.__cause__, exc.__context__) if isinstance(e, BaseException)]
+def _how_unreached(exc: BaseException, base: str) -> str:
+    """`refused`: the machine answered that nothing listens. `hung`: something accepts connections and
+    does not answer, or answers nonsense. `unreachable`: not even that. A timeout alone does not say
+    which (a dead host's connect and a stuck broker's read both raise it), so the port is tried."""
+    import socket
+    chain = [e for e in (exc, getattr(exc, "reason", None), exc.__cause__, exc.__context__) if isinstance(e, BaseException)]
     if any(isinstance(e, ConnectionRefusedError) for e in chain):
         return "refused"
-    if isinstance(exc, transport.HTTPError) or isinstance(exc, (ValueError, ConnectionResetError)):
+    if isinstance(exc, (transport.HTTPError, ValueError)):
         return "hung"
-    # urllib wraps a failure to CONNECT in URLError; a read that times out arrives bare.
-    return "hung" if isinstance(exc, TimeoutError) and reason is None else "unreachable"
+    try:
+        target = urllib.parse.urlsplit(base)
+        socket.create_connection((target.hostname, target.port or 80), timeout=3).close()
+        return "hung"
+    except ConnectionRefusedError:
+        return "refused"
+    except (OSError, ValueError):
+        return "unreachable"
 
 
 def _no_answer_in_time(exc: BaseException) -> bool:

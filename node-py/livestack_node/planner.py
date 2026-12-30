@@ -2028,7 +2028,9 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                 elif _host_dims(_admission_need(u)):
                     reason = _host_pool_reason(W, u) or reason
             elif u is not None and _host_dims(_admission_need(u)):
-                reason = _host_pool_reason(W, u) or _refusal_by_card(W, req, u, pol, e, kind)
+                # Which card and why first, for callers that cut the text; the arithmetic after it.
+                reason = _host_pool_reason(W, u) or (_refusal_by_card(W, req, u, pol, e, kind) + " | "
+                                                     + _device_fit_reason(W, u, pol, e, kind))
             # Say WHY when the why is a residency floor: a young load that
             # would otherwise be the victim is protected, and the caller
             # should wait for the floor, not give up on the request.
