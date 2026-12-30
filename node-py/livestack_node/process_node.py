@@ -2188,7 +2188,7 @@ def create_app(node):
             # Not 200: a prober that reads /health must not rank a node that
             # would refuse every session ahead of one that would serve it.
             from fastapi.responses import JSONResponse
-            return JSONResponse({**body,'status':'device_busy','detail':c['detail']},status_code=503)
+            return JSONResponse({**body,'status':'device_busy','detail':c['detail'],'degraded':bool(node.last_error)},status_code=503)
         return body
 
     @app.get('/voices')

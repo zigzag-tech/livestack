@@ -10,11 +10,13 @@ which self-manages residence. Uses only the stdlib so consumers need no deps.
 """
 from __future__ import annotations
 
+import functools
 import json
 import threading
 import time
 import urllib.error
 import urllib.parse
+import uuid
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
@@ -161,7 +163,59 @@ def _admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "
            min_free_bytes: Optional[int] = None, wait_timeout_s: Optional[float] = None,
            request_id: Optional[str] = None, device_id: Optional[str] = None,
            queue_wait_s: Optional[float] = None,
-           cancel: Optional[transport.Cancel] = None) -> tuple:
+           cancel: Optional[transport.Cancel] = None, on_hold=None) -> tuple:
+    """One admission; `(answer, broker)`.
+
+    A caller that can wait for a whole card outlives the broker's restart: told that new work is
+    held back, or cut off by the restart, it asks again under the same id until `queue_wait_s` is
+    over, and the broker keeps its place in line. `on_hold(answer)` hears each such answer."""
+    ask = functools.partial(
+        _admit_once, kind, requires=requires, owner_id=owner_id, token=token, owner_asserted=owner_asserted, brokers=brokers,
+        exclusive_device=exclusive_device, device_lease_id=device_lease_id, device_lease_ids=device_lease_ids,
+        min_free_bytes=min_free_bytes, wait_timeout_s=wait_timeout_s, device_id=device_id, cancel=cancel)
+    if not (exclusive_device and queue_wait_s):
+        return ask(timeout=timeout, request_id=request_id, queue_wait_s=queue_wait_s)
+    request_id = request_id or f"exclusive-{uuid.uuid4().hex}"
+    began = heard = time.monotonic()
+    away = False        # the broker said it would be, or cut a line we stood in
+    while True:
+        left = queue_wait_s - (time.monotonic() - began)
+        try:
+            res, base = ask(timeout=max(5.0, timeout - (time.monotonic() - began)), request_id=request_id,
+                            queue_wait_s=max(1.0, left), asks_again=True)
+        except LeaseLost as e:
+            cut = isinstance(e.__cause__, ConnectionError)
+            gone = away and not isinstance(e.__cause__, urllib.error.HTTPError)
+            if e.__cause__ is None or not (cut or gone) or left <= 0 or (not cut and time.monotonic() - heard > AWAY_S):
+                raise
+            heard = time.monotonic() if cut else heard
+            away, pause = True, 1.0
+        else:
+            if res.get("granted") is True or not res.get("retry_after_s") or left <= 0:
+                return res, base
+            away, heard, pause = True, time.monotonic(), float(res["retry_after_s"])
+            if on_hold is not None:
+                on_hold(res)
+        end = time.monotonic() + min(pause, 30.0, max(0.0, left))
+        while time.monotonic() < end:
+            if cancel is not None and cancel.cancelled:
+                raise transport.Cancelled("cancelled")
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+
+
+# How long a broker that restarts may stay silent before a caller gives it up.
+AWAY_S = 180.0
+
+
+def _admit_once(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "node",
+                token: Optional[str] = None, owner_asserted: bool = False,
+                timeout: float = 240.0, brokers: Optional[list] = None,
+                exclusive_device: bool = False, device_lease_id: Optional[str] = None,
+                device_lease_ids: Optional[list] = None,
+                min_free_bytes: Optional[int] = None, wait_timeout_s: Optional[float] = None,
+                request_id: Optional[str] = None, device_id: Optional[str] = None,
+                queue_wait_s: Optional[float] = None,
+                cancel: Optional[transport.Cancel] = None, asks_again: bool = False) -> tuple:
     from .announce import broker_urls
     if device_lease_ids is not None:
         if device_lease_id is not None:
@@ -192,6 +246,8 @@ def _admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "
         body["wait_timeout_s"] = wait_timeout_s
     if queue_wait_s:
         body["wait_s"] = queue_wait_s
+    if asks_again:
+        body["asks_again"] = True
     if request_id is not None:
         body["id"] = request_id
 
@@ -227,7 +283,7 @@ def _admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "
     res = {"granted": True, "device_id": None,
            "degraded": f"no broker answered ({last})"}
     if exclusive_device or device_lease_id is not None:
-        raise LeaseLost(res["degraded"])
+        raise LeaseLost(res["degraded"]) from last
     return res, None
 
 

@@ -575,6 +575,8 @@ def main() -> None:
             print(f"{row['state']:9} {row['part']}: {said}" + (f"  HELD BACK: {row['held_back']}" if row["held_back"] else ""))
             if row["state"] != HEALTHY:
                 print(" " * 10 + f"last read {ago(row.get('read_at')) or 'never here'}, next {ago(row.get('next_read_at')) or 'by a person'}")
+        for row in doc.get("restarts") or []:
+            print(f"{'restart':9} {row['says']}")
         if not doc["parts"]:
             print("nothing is recorded as faulty here" if a.action == "list" else "measured again: nothing is out of service")
         return

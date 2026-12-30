@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import uuid
 
@@ -54,6 +55,25 @@ def share(broker, device_id, owner, vram_bytes):
     return json.loads(raw), broker.rstrip('/')
 
 
+def _share_in_time(broker, device_id, owner, vram_bytes, wait_seconds, held):
+    """`share`, asked again while a restart of the broker holds new work back."""
+    end, away = time.monotonic() + wait_seconds, False
+    while True:
+        try:
+            grant, authority = share(broker, device_id, owner, vram_bytes)
+        except urllib.error.HTTPError:
+            raise
+        except OSError:
+            if not away or time.monotonic() >= end:
+                raise
+        else:
+            if grant.get('held') is not True or time.monotonic() >= end:
+                return grant, authority
+            away = True
+            held(grant)
+        time.sleep(min(5.0, max(0.1, end - time.monotonic())))
+
+
 def run(command, *, device_id, owner, broker, min_free_bytes,
         wait_seconds=7200, max_seconds=None, heartbeat_seconds=20, shared=False):
     if not command or heartbeat_seconds <= 0 or heartbeat_seconds >= 60:
@@ -72,9 +92,21 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
     handlers = {}
     started = time.monotonic()
     fault = {}
+    told = set()
+
+    def held(answer):
+        """New work is held back for a restart of the broker: said once, then waited out."""
+        if answer.get('restart_id') not in told:
+            told.add(answer.get('restart_id'))
+            print(json.dumps({'state': 'held', **{k: answer.get(k) for k in ('restart_id', 'about_s', 'at_most_s', 'reason')}}),
+                  file=sys.stderr, flush=True)
 
     def heard(answer):
-        """The broker fenced this card while the program runs. Told, not stopped."""
+        """The broker fenced this card while the program runs, or would like to restart. Told, not stopped."""
+        wanted = answer.get('restart_wanted')
+        if isinstance(wanted, dict) and wanted.get('id') not in told:
+            told.add(wanted.get('id'))
+            print(json.dumps({'state': 'restart-wanted', **wanted}), file=sys.stderr, flush=True)
         if isinstance(answer.get('device_fault'), dict) and not fault:
             fault.update(answer['device_fault'])
             print(json.dumps({'state': 'device-fault', **fault}), file=sys.stderr, flush=True)
@@ -110,13 +142,13 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, interrupt)
         pending = not shared
-        grant, authority = share(broker, device_id, owner, min_free_bytes) if shared else _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
+        grant, authority = _share_in_time(broker, device_id, owner, min_free_bytes, wait_seconds, held) if shared else _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
             device_id=device_id, min_free_bytes=min_free_bytes, wait_timeout_s=wait_seconds,
             # wait_seconds also covers waiting in line: without queue_wait_s the broker refuses at once
             # whenever another request (a model load that arrived first, say) is ahead in the device's line.
             # The host broker answers 400 to a wait_s above its ADMIT_WAIT_MAX_S, so cap it there.
             queue_wait_s=min(wait_seconds, ADMIT_WAIT_MAX_S), timeout=2 * wait_seconds + 30,
-            request_id=request_id)
+            request_id=request_id, on_hold=held)
         pending = False
         if not grant.get('granted') or grant.get('device_id') != device_id or not grant.get('lease_id'):
             raise LeaseLost(f"{'shared' if shared else 'exclusive'} admission refused: {grant}")

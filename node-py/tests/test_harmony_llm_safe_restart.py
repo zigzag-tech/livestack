@@ -47,7 +47,7 @@ def node():
                 self.end_headers()
                 return
             raw = json.dumps(b).encode()
-            self.send_response(200)
+            self.send_response(503 if b.get("status") == "device_busy" else 200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -265,7 +265,7 @@ def linked(node, monkeypatch, tmp_path):
 
     case = SimpleNamespace(events=[], pid=101, linked=True, down_after=False,
                            port=urlsplit(node.base).port, busy_after_drain=False, fail=False,
-                           marker=tmp_path / "restarted", changed=False)
+                           marker=tmp_path / "restarted", changed=False, leases=[], out={})
     read = sr._get
     original = node.body
     node.body = lambda path: {"status": "ok", **original(path)} if path == "/health" else original(path)
@@ -278,6 +278,8 @@ def linked(node, monkeypatch, tmp_path):
                 return {"state": "drained", "drain_id": "owned-drain"}
             if path == "/harmony/admissions":
                 return {"in_progress": 0, "drains": []}
+            if path == "/harmony/device-leases":
+                return {"device_leases": case.leases, "out_of_service": case.out}
             raise AssertionError(path)
         if case.down_after and case.marker.exists():
             raise TimeoutError("dependency is unavailable")
@@ -455,7 +457,9 @@ def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
     def advance(seconds):
         clock[0] += seconds
 
-    def probe(current):
+    monkeypatch.setattr(sr, "leased_cards", lambda _: [])
+
+    def probe(current, _broker):
         assert current == deps
         if not times:
             advance(1.0)
@@ -469,8 +473,8 @@ def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
     assert sr._idle_dependencies(args, deadline=0) == deps
     assert times == [1.0, 1.125, 1.25]
 
-    def late_busy(_):
-        return ["in flight"] if len(times) > 3 else probe(deps)
+    def late_busy(_, broker):
+        return ["in flight"] if len(times) > 3 else probe(deps, broker)
 
     monkeypatch.setattr(sr, "_dependent_activity", late_busy)
     with pytest.raises(BlockingIOError, match="in flight"):
@@ -650,3 +654,61 @@ def test_both_ways_a_worker_says_it_is_healthy(monkeypatch, health, ok):
     else:
         with pytest.raises(RuntimeError, match="health is not ok"):
             sr.activity("http://worker", strict=True)
+
+
+LEASE = {"device_id": "h/gpu0", "owner": "train", "state": "exclusive"}
+
+
+def _facade_of_a_leased_card(node, **more):
+    original = node.body
+    node.body = lambda path: ({"status": "device_busy", "detail": "device held exclusively by train", **more} if path == "/health"
+                              else {**original(path), "device_id": "h/gpu0"} if path == "/livestack/capability" else original(path))
+
+
+def test_a_leased_card_is_known_to_be_busy_and_the_broker_can_take_over(linked, node, monkeypatch, capsys):
+    """zz-whitby, 2026-12-30: the facades answered 503 while a training held the card, and the guard
+    called them unreadable."""
+    _facade_of_a_leased_card(node)
+    linked.leases = [LEASE]
+    assert linked.run() == 3
+    said = capsys.readouterr().err
+    assert "leased whole by train" in said and "--when-done" in said
+    asked = []
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: asked.append((b, p, body)) or {"id": "restart-1", "says": "waits"})
+    assert linked.run("--when-done", "new release", "--by", "me") == 4
+    assert asked == [("http://broker", "/harmony/restarts", {"by": "me", "why": "new release"})]
+    assert not linked.marker.exists() and linked.events == []
+
+
+def test_a_job_on_a_card_no_facade_watches_is_seen_too(linked):
+    linked.linked, linked.leases = False, [LEASE]
+    assert linked.run() == 3 and not linked.marker.exists()
+    linked.leases = []
+    assert linked.run() == 0
+
+
+def test_a_busy_card_nobody_vouches_for_stays_unreadable(linked, node, monkeypatch):
+    monkeypatch.setattr(sr.time, "sleep", lambda s: None)
+    _facade_of_a_leased_card(node, degraded=True)
+    assert linked.run() == 2                                    # no lease, no fault
+    linked.out = {"h/gpu0": "off the bus"}
+    assert linked.run() == 2                                    # a fault, and the facade is ill itself
+    linked.leases = [{**LEASE, "device_id": "h/gpu1"}]
+    with monkeypatch.context() as m:
+        m.setattr(sr, "leased_cards", lambda b: [])
+        assert linked.run() == 2                                # the lease is on another card
+    assert not linked.marker.exists() and linked.events == []
+
+
+def test_a_well_facade_of_a_card_that_is_out_does_not_block(linked, node):
+    _facade_of_a_leased_card(node, degraded=False)
+    linked.out = {"h/gpu0": "off the bus"}
+    assert linked.run() == 0
+
+
+def test_a_service_restarts_while_another_job_has_its_card(node, tmp_path, monkeypatch, capsys):
+    _facade_of_a_leased_card(node)
+    read = sr._get
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"device_leases": [LEASE]} if p == "/harmony/device-leases" else read(b, p, t))
+    assert _run(node, tmp_path) == (0, True)
+    assert "leased whole by train; the service itself is idle" in capsys.readouterr().out

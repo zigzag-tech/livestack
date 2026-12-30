@@ -545,6 +545,7 @@ function render(fleet){
       f.part + " — " + (f.out || (f.state + ": " + f.reason)) +
       (f.since ? " · since " + when(f.since) : "") + (f.read_at ? " · last read " + when(f.read_at) : "") +
       (f.next_read_at ? " · next " + when(f.next_read_at) : f.out ? " · waits for a person" : "") + (f.held_back ? " — not taken out: " + f.held_back : "")));
+  for (const r of fleet.restarts || []) main.appendChild(el("div", "chip warn", r.says));
   for (const m of machines) main.appendChild(drawMachine(m));
   drawStats(fleet, machines);
   drawLegend(machines);

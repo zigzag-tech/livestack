@@ -71,7 +71,7 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
                          "in_progress": 1, "reason": body["reason"]})
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states),
                                                      "in_progress": 1}
-                        if p.startswith("/harmony/drain/") else {"in_progress": 0, "drains": []})
+                        if p.startswith("/harmony/drain/") else {"in_progress": 0, "drains": [], "device_leases": []})
     ran = []
     monkeypatch.setattr(sr.subprocess, "run", lambda cmd: ran.append(cmd) or
                         type("R", (), {"returncode": 0})())
