@@ -477,6 +477,205 @@ def test_four_embedding_nodes_renew_while_the_proof_is_still_valid(facades, monk
     assert facades.reads == {i: 1 for i in range(4)}
 
 
+@pytest.mark.parametrize('failed', [False, True])
+def test_live_renewal_during_a_full_window_of_silent_descriptors(facades, monkeypatch, failed):
+    """Real facade replies must be visible while other HTTP calls are still blocked."""
+    import time
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    from fleet_embed import embed_nodes, pick_all
+
+    peers = facades.peers[:9]
+    facades.embedding.update(range(3))
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.capability_ttl_s = 6
+    broker.snapshot()
+    need = {'class': 'embed', 'model': 'test-vectors'}
+    assert len(pick_all(need, embed_nodes([broker.fleet_view()]))) == 3
+
+    facades.reads.clear()
+    facades.high = 0
+    facades.stalled.update(range(3, 9))
+    if failed:
+        facades.failed.add(1)
+    for p in peers[3:]:
+        broker.probe_ms.pop(p.base)
+        broker._capability_at[p.base] -= 7
+    # The three verified peers will become due 350 ms into the blocked round.
+    start = time.time()
+    for p in peers[:3]:
+        broker._capability_at[p.base] = start - 3.65
+    with ThreadPoolExecutor(2) as worker:
+        owner = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(1)
+            before = worker.submit(broker.fleet_view).result(timeout=1)
+            assert len(pick_all(need, embed_nodes([before]))) == 3
+            limit = time.monotonic() + 1.6
+            while any(broker._capability_at[p.base] < start for p in peers[:3]):
+                assert time.monotonic() < limit, 'live descriptors were blocked by unrelated timeouts'
+                facades.release.wait(.01)
+            assert all(broker._capability_at[p.base] >= start + .34 for p in peers[:3])
+            assert not owner.done()
+            overlap = worker.submit(broker.fleet_view).result(timeout=1)
+            assert len(pick_all(need, embed_nodes([overlap]))) == (2 if failed else 3)
+            if failed:
+                assert readiness(overlap)[peers[1].base]['detail'] == 'capability_failed'
+            assert facades.high <= 6
+        finally:
+            facades.release.set()
+        final = owner.result(timeout=4)
+    assert len(pick_all(need, embed_nodes([final]))) == (2 if failed else 3)
+    assert facades.reads == {i: 1 for i in range(9)}
+    assert facades.live == 0
+
+
+def test_later_readers_can_renew_again_without_repeating_slow_or_negative_reads(facades):
+    import time
+
+    peers = facades.peers[:4]
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.snapshot()
+    facades.unready.add(2)
+    broker.capability_ttl_s = 1.5
+    broker.probe_ms.pop(peers[3].base)
+    facades.stalled.add(3)
+    facades.reads.clear()
+    facades.fast.clear()
+    with ThreadPoolExecutor(1) as worker:
+        owner = worker.submit(broker.fleet_view)
+        try:
+            assert facades.fast.wait(1)
+            assert facades.pending.wait(1)
+            cutoff = time.monotonic() + 1.75
+            while time.monotonic() < cutoff:
+                view = readiness(broker.fleet_view())
+                assert not view[peers[3].base]['ready']
+                facades.release.wait(.06)
+            assert not owner.done()
+            assert all(view[p.base]['ready'] for p in peers[:2])
+            assert not view[peers[2].base]['ready']
+            assert facades.reads == {0: 2, 1: 2, 2: 1, 3: 1}
+        finally:
+            facades.release.set()
+        owner.result(timeout=4)
+    assert not [t for t in threading.enumerate() if t.name.startswith('fleet-read')]
+
+
+@pytest.mark.parametrize('demand', [False, True])
+def test_idle_owner_renews_only_after_new_interest_even_past_the_window_start(facades, demand):
+    import time
+
+    peers = facades.peers[:3]
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.snapshot()
+    broker.capability_ttl_s = 2.1
+    broker.probe_ms.pop(peers[2].base)
+    facades.stalled.add(2)
+    facades.reads.clear()
+    with ThreadPoolExecutor(1) as worker:
+        owner = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(1)
+            limit = time.monotonic() + 1
+            while any(p.base not in broker._capability_at for p in peers[:2]):
+                assert time.monotonic() < limit
+                facades.release.wait(.01)
+            # No demand until 250 ms into the 700 ms renewal window.
+            facades.release.wait(1.65)
+            assert facades.reads == {0: 1, 1: 1, 2: 1}
+            if demand:
+                view = readiness(broker.fleet_view())
+                assert all(view[p.base]['ready'] for p in peers[:2])
+            facades.release.wait(.65)
+            assert not owner.done()
+            assert facades.reads == {0: 1 + demand, 1: 1 + demand, 2: 1}
+        finally:
+            facades.release.set()
+        final = readiness(owner.result(timeout=3))
+    assert all(final[p.base]['ready'] is demand for p in peers[:2])
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_http_refresh_over_budget_keeps_one_owner_and_publishes_completion(facades, monkeypatch, cached):
+    from concurrent.futures import TimeoutError
+    from livestack_node import fleet_probes
+
+    monkeypatch.setattr(fleet_probes, 'VIEW_WAIT_S', .32)
+    peers = facades.peers[:9]
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.capability_ttl_s = 15 if cached else 0
+    broker.snapshot()
+    facades.reads.clear()
+    facades.high = 0
+    facades.fast.clear()
+    facades.stalled.update(range(2, 9))
+    with fleet_client(monkeypatch, broker) as client, ThreadPoolExecutor(2) as worker:
+        first = worker.submit(client.get, '/fleet')
+        try:
+            assert facades.pending.wait(1)
+            assert facades.fast.wait(1)
+            if cached:
+                returned = readiness(first.result(timeout=1.2).json())
+                for _ in range(3):
+                    current = readiness(worker.submit(client.get, '/fleet').result(timeout=1).json())
+                    for view in (returned, current):
+                        assert all(view[p.base]['ready'] for p in peers[:2])
+                        assert all(view[p.base]['detail'] == 'capability_pending' for p in peers[2:])
+                assert max(facades.reads.values()) == 1
+            else:
+                with pytest.raises(TimeoutError):
+                    first.result(timeout=.7)
+            assert facades.high <= 6
+        finally:
+            facades.release.set()
+        if cached:
+            pause = threading.Event()
+            for _ in range(200):
+                if all(p.base in broker._capability_at for p in peers):
+                    break
+                pause.wait(.01)
+            assert all(p.base in broker._capability_at for p in peers)
+            final = client.get('/fleet')
+        else:
+            final = first.result(timeout=2)
+        assert all(v['ready'] for v in readiness(final.json()).values())
+        assert facades.reads == {i: 1 for i in range(len(peers))}
+
+
+def test_late_owner_fault_is_reported_once_and_does_not_wedge_refresh(facades, monkeypatch, caplog):
+    # HTTP errors are descriptor values. Only a coordinator fault can
+    # exercise propagation of an exception after the response was sent.
+    from livestack_node import fleet_probes
+
+    monkeypatch.setattr(fleet_probes, 'VIEW_WAIT_S', .25)
+    peer = facades.peers[0]
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.snapshot()
+    facades.stalled.add(0)
+    read = fleet_probes._descriptor
+
+    def broken(item):
+        assert read(item)['ready'] is True
+        raise RuntimeError('test coordinator fault')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet_probes, '_descriptor', broken)
+        try:
+            assert readiness(broker.fleet_view())[peer.base]['detail'] == 'capability_pending'
+            assert facades.pending.is_set()
+            tail = broker._view_demand.scan
+            assert tail and not tail.done()
+        finally:
+            facades.release.set()
+        assert isinstance(tail.exception(timeout=2), RuntimeError)
+    with pytest.raises(RuntimeError, match='test coordinator fault'):
+        broker.fleet_view()
+    assert readiness(broker.fleet_view())[peer.base]['ready']
+    assert 'fleet capability scan failed: RuntimeError' in caplog.text
+    assert 'test coordinator fault' not in caplog.text
+
+
 def test_early_capability_failure_supersedes_positive_immediately(facades):
     peer = facades.peers[0]
     broker = HostBroker(peers=[peer], dispatch=False)
