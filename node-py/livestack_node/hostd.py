@@ -1890,7 +1890,8 @@ def build_app(broker: HostBroker):
         for each plan would open a crashed card each time. None: no watch, ask the driver."""
         if getattr(broker, "fault_watch", None) is None or not broker.faults.cards:
             return None
-        return {d.rsplit("/", 1)[-1]: c["uuid"] for d, c in broker.faults.cards.items() if not broker.faults.out(f"device:{d}")}
+        return {d.rsplit("/", 1)[-1]: c["uuid"] for d, c in broker.faults.cards.items()
+                if not broker.faults.out(f"device:{d}") or broker.faults.comes_back(f"device:{d}")}
 
     @app.post("/harmony/gpu/facts")
     def gpu_facts(payload: dict = Body(...)):

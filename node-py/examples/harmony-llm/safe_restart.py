@@ -325,6 +325,16 @@ def _has_admissions(broker: str) -> bool:
         return False
 
 
+def _tell_broker(broker: str) -> None:
+    """A model taken off a card for failed loads is tried again once its service was restarted: have
+    the broker look now. Best effort; it looks by itself within seconds."""
+    try:
+        urllib.request.urlopen(urllib.request.Request(broker.rstrip("/") + "/harmony/faults/recheck", data=b"{}",
+                               headers={"Content-Type": "application/json"}), timeout=15).close()
+    except Exception:
+        pass
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="http://127.0.0.1:8188", help="the node's own address")
@@ -432,6 +442,7 @@ def _restart_node(a) -> int:
         try:
             _get(a.base, "/health", 3.0)
             print(f"safe-restart: restarted; /health answers after {time.monotonic() - started:.0f}s")
+            _tell_broker(a.broker or "http://127.0.0.1:8799")
             return 0
         except Exception:
             time.sleep(1.0)

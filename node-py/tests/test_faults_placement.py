@@ -595,3 +595,15 @@ def test_recheck_over_http(web, monkeypatch, tmp_path):
         assert client.post("/harmony/faults/recheck", json={"part": "rm -rf"}).status_code == 400
     finally:
         b.fault_watch = None
+
+
+def test_a_broker_that_does_not_know_out_waits_for_a_card_that_will_be_back(web):
+    """What an older `rank` reads: size, then `leased`. "Not measured" would end the job there."""
+    b, client = web
+    b.plan_and_apply([])
+    client.get("/harmony/capacity")
+    b.faults.observe(f"device:{A}", "driver", False, "driver-hung", "x", sure=True)
+    hard(b, B)
+    rows = {c["device"]: c for c in client.get("/harmony/capacity").json()["cards"]}
+    assert rows[A]["capacity"]["vram_bytes"] == 24 * GB and rows[A]["leased"] and rows[A]["measured_free"] == {"vram_bytes": 0.0}
+    assert rows[B]["leased"] is None and not rows[B]["returns"]

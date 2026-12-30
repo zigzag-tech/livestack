@@ -484,6 +484,7 @@ class HostBroker:
         self.reach: Dict[str, dict] = {}            # host -> {how, at, boot_id, error}: this broker's own links
         self.peer_faults: Dict[str, dict] = {}      # host -> {faults, reach, outcomes, cards}
         self.fault_rev = 0                          # grows with every change known here; `gpu_run` waits on it
+        self._card_sizes: Dict[str, dict] = {}      # device -> capacity when it was last seen
         self.fault_moves = self._world_moves = 0    # of this broker's own record, and those the last plan saw
         self.fault_changed = threading.Event()      # a change of our own, to be told to the others
         self.fault_hints: set = set()               # brokers that said they have changed
@@ -2543,15 +2544,24 @@ class HostBroker:
                 self._plan_lock.release()
         world = getattr(self, "_last_world", None)
         host_out = self.part_out(f"host:{self.host_id}")
-        gone = [{"device": d, "host": self.host_id, "out": why, "returns": self.faults.comes_back(f"device:{d}")
-                 and self.faults.comes_back(f"host:{self.host_id}"), "capacity": {}, "residents": [], "leased": None}
-                for d in sorted(self.faults.cards) for why in [self.device_out(d)] if why]
+        gone = []
+        for d in sorted(self.faults.cards):
+            why = self.device_out(d)
+            if why:
+                back = self.faults.comes_back(f"device:{d}") and self.faults.comes_back(f"host:{self.host_id}")
+                size = self._card_sizes.get(d)
+                # To a broker that does not know `out`, a card that will be back is one that is taken for now.
+                gone.append({"device": d, "host": self.host_id, "out": why, "returns": back, "residents": [], "capacity": size or {},
+                             **({"leased": "out of service", "leased_by": why, "measured_free": {"vram_bytes": 0.0}}
+                                if back and size else {"leased": None})})
         if world is None:
             return {"host": self.host_id, "as_of": None, "cards": gone, "hosts": {}, "out": host_out,
                     "claimed": self.claimed_hosts()}
         w = _World(world)
         cards = []
         for d in world.devices:
+            if not d.hosted:
+                self._card_sizes[d.id] = dict(d.capacity)
             if d.hosted or self.device_out(d.id):
                 continue
             cards.append({

@@ -143,7 +143,7 @@ one's name and reason. A host that is down before its stated return is shown as 
 | Card not read for 90 s | the watch itself | 90 s | that card | it is read | about 10 s |
 | Host unreachable | links, and a second broker that agrees | 3 min | the host | it answers for 30 s | about 40 s |
 | Broker down or hung | links | 2 min | calls to that broker | it answers for 10 s, or 30 s if it hung | about 20 s or 40 s |
-| Disk full | free space under 1 GiB | 20 s | new loads and jobs on the host | 5 GiB are free, read twice | 5 s with `recheck`, 10 s without |
+| Disk full | free space under 1 GiB | 45 s | new loads and jobs on the host | 5 GiB are free, read twice | 5 s with `recheck`, 10 s without |
 | Disk that cannot be written | 4 KB write | 1 min | the same | it is written for 15 s | about 20 s |
 | Memory gone and stalled | `/proc` | 3 min | the same | 6% available, or programs hardly waiting for it, for 30 s | about 35 s |
 | Model that fails to load | three failed loads in a row | the third | that model on that card, unless it is the only one | its service was restarted, or 30 min passed | about 10 s |
