@@ -49,7 +49,7 @@ def retry_transient(call, what, *, budget, keep_going=lambda: True, first_delay=
 
 
 class LeaseKeeper:
-    def __init__(self, client, assignment, path, *, interval=10, progress_path=None, log_dirs=(), start_retry_seconds=15):
+    def __init__(self, client, assignment, path, *, interval=10, progress_path=None, log_dirs=(), start_retry_seconds=30):
         # Renewals ride a connection of their own, opened by the initial grant
         # in start(): never queued behind the worker's claim/report/complete,
         # and no new handshake per renewal (openspec/changes/worker-control-keepalive).
@@ -58,6 +58,7 @@ class LeaseKeeper:
         self._deadline_lock = Lock()
         self._execution_stopped = False
         self.interval = interval
+        # Leave room for a retry after a full 15-second control request timeout.
         self.start_retry_seconds = start_retry_seconds
         self._noted = None
         self.progress_path = Path(progress_path) if progress_path is not None else None

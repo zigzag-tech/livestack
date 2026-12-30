@@ -40,6 +40,54 @@ class LeaseClient:
         return {'lease_remaining': reply}
 
 
+def test_initial_grant_retries_after_a_full_control_timeout(tmp_path, monkeypatch):
+    # A control request can spend 15 seconds before the first transient error.
+    from types import SimpleNamespace
+    from urllib.error import URLError
+
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr('livestack_node.workloads.lease.time',
+                        SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    client = LeaseClient([URLError(TimeoutError('timed out')), 120])
+    request = client.request
+    path = tmp_path/'lease'
+
+    def heartbeat(route, body):
+        assert route == 'worker/heartbeat'
+        assert not path.exists()
+        if not client.calls:
+            advance(15)
+        return request(route, body)
+
+    monkeypatch.setattr(client, 'request', heartbeat)
+    lease = LeaseKeeper(client, {'boot':'b', 'attempt_id':'a', 'fence':1}, path)
+    try:
+        lease.start()
+        assert client.calls == 2
+        assert float(path.read_text()) > now
+    finally:
+        lease.close()
+
+
+@pytest.mark.parametrize('failure,budget', [(WorkloadError('fenced', 409), 30), (TimeoutError(), 0)])
+def test_initial_grant_fails_closed_without_a_retry(tmp_path, failure, budget):
+    client = LeaseClient([failure, 120])
+    path = tmp_path/'lease'
+    lease = LeaseKeeper(client, {'boot':'b', 'attempt_id':'a', 'fence':1}, path, start_retry_seconds=budget)
+    try:
+        with pytest.raises(type(failure)):
+            lease.start()
+        assert client.calls == 1
+        assert not path.exists()
+    finally:
+        lease.close()
+
+
 def test_transient_renewal_retries_within_the_existing_lease(tmp_path):
     client = LeaseClient([.6, TimeoutError(), .6, .6])
     lease = LeaseKeeper(client, {'boot':'b', 'attempt_id':'a', 'fence':1},
