@@ -492,7 +492,7 @@ again (zz-tower2: 2608cb91). `faults-<host>.json` may stay; older releases do no
 ## Deployed: the GPU that is really in the host, with the fault record (`agent/faults-with-gpu-identity` at d97ecc67), 2026-12-30
 
 On zz-leaky (no card) and zz-dragon only. Release = main 7dd3b823 + `agent/faults-and-shared-cards` up to 762d06e2. "Restart when
-you are done" (25b5b1b1) is not in it. The other hosts keep 6c77db53.
+you are done" (25b5b1b1) is not in it; see the next section. The other hosts keep 6c77db53.
 
 - hostd: release `hostd-main-7dd3b823-faults-d97ecc67`, same drop-in name as above, same `EXTRA` on zz-dragon.
 - Every `process_node.py` service and harmony-llm: drop-in `z…z-gpu-identity.conf` (60 z), which changes only the path.
@@ -503,13 +503,21 @@ uuid in both of its files; it logged the switch and made images on the present c
 
 Undo, per host: write the former path in the hostd drop-in, delete the `gpu-identity` drop-ins, `daemon-reload`, `safe_restart.py`.
 
-## Prepared, NOT deployed: "restart when you are done with this", 2026-12-30
+## "Restart when you are done with this" (main at 53add56b), 2026-12-30
 
-The same branch, later commit. It needs the owner's yes. Same commands as in the section above, with the new `$S`, the same
-`EXTRA` and the same drop-in name, so the undo is to write the former path back. No new setting.
-**zz-tower0 stays out** (2608cb91), xc-mac-studio too.
+The owner approved it on 2026-12-30. zz-leaky runs `hostd-main-53add56b`: one request as a trial, then the move to this release by a
+request of its own, each done in 2 s. zz-dragon still runs d97ecc67:
+its drop-in names the new release, but no 3 s gap came in 33 min of steady language-model and speech requests. The next restart of
+livestack-hostd there, or a reboot, starts the new release.
+The hosts below that are not named here still have 6c77db53 or older. **zz-tower0 stays out** (2608cb91), xc-mac-studio too.
 
-Order: zz-joe (canary), zz-tower2, xc-tower-ubuntu, zz-whitby, zz-leaky, zz-dragon when its card is back.
+53add56b also lets the guard follow a socket to the service it starts. Without it every restart on a host with
+`harmony-cosyvoice.socket` is refused ("unrecognized restart dependency").
+
+For the other hosts: same commands as in the fault record section, with the new `$S`, the same `EXTRA` and the same drop-in name, so
+the undo is to write the former path back. No new setting.
+
+Order for the rest: zz-joe (canary), zz-tower2, xc-tower-ubuntu, zz-whitby.
 
 This rollout is the last one that needs a gap: 6c77db53 does not know the request (404). Use the `safe_restart.py` of the
 new release. It refuses while any job holds a whole card, on every host.
