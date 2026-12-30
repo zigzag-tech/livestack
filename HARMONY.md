@@ -595,7 +595,7 @@ That peerless case needed three additions, all generic:
 
 A **build broker** is then just a peerless `hostd` (`LIVESTACK_PEERS=none` — the explicit
 opt-out from the localhost GPU seeds). The live one runs on node-e as systemd unit
-`livestack-buildd` (port 8800, env in `~/livestack/node-py/buildd.env`, log
+`livestack-buildd` (port 8800, env in `/etc/livestack/buildd.env`, log
 `~/livestack/node-py/buildd.log`), declaring each lodestar build host as a hosted device
 whose id equals its key in lodestar's `deploy/build-hosts.json`:
 
@@ -606,6 +606,13 @@ LIVESTACK_DEVICES={"node-e": {"hosted": true, "concurrency": 1, "cost_bias": 0,
                    "node-c":  {"hosted": true, "concurrency": 1, "cost_bias": 2,
                                   "labels": {"arch": "linux/amd64"}}}
 ```
+
+The tracked `node-py/buildd.env` is an example with placeholder host names; never run a live
+broker on it. A systemd drop-in (`livestack-buildd.service.d/10-host.conf`) points the live
+unit at `/etc/livestack/buildd.env` and at a pinned, detached checkout
+(`~/.local/share/livestack-buildd/src`), so a sync or edit of the shared `~/livestack` cannot
+change it. It sets its own `LIVESTACK_LEDGER_DIR`: without one it shares ledger files with the
+`livestack-hostd` on the same host. To update, check out the new commit there and restart.
 
 The unit's source is `node-py/deploy/livestack-buildd.service`; it runs `node-py/.venv`,
 which `node-py/scripts/setup-venv.sh` creates or repairs. The unit refuses to start on a
