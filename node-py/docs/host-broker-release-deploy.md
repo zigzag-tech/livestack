@@ -506,9 +506,9 @@ Undo, per host: write the former path in the hostd drop-in, delete the `gpu-iden
 ## "Restart when you are done with this" (main at 53add56b), 2026-12-30
 
 The owner approved it on 2026-12-30. zz-leaky runs `hostd-main-53add56b`: one request as a trial, then the move to this release by a
-request of its own, each done in 2 s. zz-dragon still runs d97ecc67:
-its drop-in names the new release, but no 3 s gap came in 33 min of steady language-model and speech requests. The next restart of
-livestack-hostd there, or a reboot, starts the new release.
+request of its own, each done in 2 s. zz-dragon runs it since
+2026-12-31 07:35, moved with `safe_restart.py --quiet-s 3` (the evening before, 33 min of steady requests left no gap). A MiniMax H3
+job ran on through the restart. No standing request has been tried there yet.
 The hosts below that are not named here still have 6c77db53 or older. **zz-tower0 stays out** (2608cb91), xc-mac-studio too.
 
 53add56b also lets the guard follow a socket to the service it starts. Without it every restart on a host with
