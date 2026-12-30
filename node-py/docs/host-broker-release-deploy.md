@@ -478,6 +478,10 @@ From a machine that has the branch, one host at a time, `H` = its address in `/e
   fatal Xid would be noticed after 45 s and not after 1 s.
 - zz-dragon: `EXTRA='Environment=LIVESTACK_PROOF_PYTHON=/home/ubuntu/harmony/venv/bin/python\n'`. hostd's own Python has no torch.
 
+On zz-leaky use this branch's `safe_restart.py` (`ssh $H python3 - --broker … < safe_restart.py`), not the one in 6c77db53.
+That one refuses while CosyVoice (a sidecar of polytts that announces nothing) runs, and it does not read SenseNova's
+`{"ok": true}` as healthy. A host whose card is leased whole is refused until the lease ends: its speech services answer 503.
+
 Check: `curl -s http://$H:8799/harmony/faults` answers with `watch.running` true and `watch.kernel_log` "read".
 
 Undo, per host: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. The host is then on share-c11d88b0

@@ -120,7 +120,8 @@ def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[
         if int(q.get("in_flight") or 0) or int(q.get("waiting") or 0):
             busy.append(f"{u.get('kind')}: {q.get('in_flight')} in flight, {q.get('waiting')} waiting")
     health = _get(base, "/health", timeout)
-    if strict and health.get("status") != "ok":
+    # The SenseNova image worker answers {"ok": true} and has no "status".
+    if strict and (health["status"] != "ok" if "status" in health else health.get("ok") is not True):
         raise RuntimeError("facade health is not ok")
     if "requests_open" in load or "requests_open" in health:
         samples = (load.get("requests_open"), health.get("requests_open"))
@@ -541,7 +542,7 @@ def _dependent_services():
     return active
 
 
-def _local_ports():
+def _local_ports(addresses=("0.0.0.0", "127.0.0.1", "*", "[::]")):
     # A port number alone is not a service identity. Shared sockets or a
     # hidden owner must not allow an unrelated process to vouch for a facade.
     raw = subprocess.check_output(["ss", "-Hltpn"], text=True, timeout=5)
@@ -551,10 +552,25 @@ def _local_ports():
         if len(fields) < 5 or fields[0] != "LISTEN":
             continue
         address, _, port = fields[3].rpartition(":")
-        if address in ("0.0.0.0", "127.0.0.1", "*", "[::]") and port.isdecimal():
+        if address in addresses and port.isdecimal():
             owners = {int(pid) for pid in re.findall(r"\bpid=(\d+)", line)}
             table.setdefault(int(port), set()).update(owners or {None})
     return table
+
+
+def _sidecar_port(name, pid, parents, owners):
+    """The port of a helper that only a verified facade's service uses, or None.
+
+    A sidecar (CosyVoice under polytts) announces nothing to the broker. It counts as one
+    only when it is PartOf a service already verified here and has a single listener, on
+    loopback. Its own open connections then say whether it is working (`local_clients`)."""
+    if not parents or not any(name in row["ConsistsOf"].split()
+                              for row in _service_info(parents).values()):
+        return None
+    ports = [p for p, who in owners.items() if pid in who]
+    if len(ports) != 1 or _local_ports(("127.0.0.1",)).get(ports[0]) != {pid}:
+        return None
+    return ports[0]
 
 
 def _dependencies(broker):
@@ -569,12 +585,19 @@ def _dependencies(broker):
         if url.scheme == "http" and url.path.rstrip("/") == "/livestack" and url.port:
             registered.add(url.port)
     owners = _local_ports()
-    result = {}
+    result, unmatched = {}, {}
     for name, pid in services.items():
         ports = [p for p in registered if owners.get(p) == {pid}]
-        if len(ports) != 1:
+        if len(ports) == 1:
+            result[name] = (pid, f"http://127.0.0.1:{ports[0]}")
+        else:
+            unmatched[name] = pid
+    facades = set(result)
+    for name, pid in unmatched.items():
+        port = _sidecar_port(name, pid, facades, owners)
+        if port is None:
             raise RuntimeError(f"no unique registered local listener for {name}")
-        result[name] = (pid, f"http://127.0.0.1:{ports[0]}")
+        result[name] = (pid, f"sidecar://127.0.0.1:{port}")
     return result
 
 
@@ -582,6 +605,10 @@ def _dependent_activity(deps):
     busy = []
     for name, (_, url) in deps.items():
         try:
+            if url.startswith("sidecar:"):
+                if local_clients(url):
+                    busy.append(f"{name}: open connection")
+                continue
             busy.extend(f"{name}: {why}" for why in activity(url, timeout=3, strict=True))
         except Exception as e:
             raise RuntimeError(f"{name} activity unreadable: {e}") from e
