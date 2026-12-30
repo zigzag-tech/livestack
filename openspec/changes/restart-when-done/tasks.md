@@ -3,4 +3,4 @@
 - [x] Heartbeat, fleet page, `faults list`, admissions
 - [x] Guard: `device_busy`, leased cards, `--when-done`
 - [x] Tests, and a trial with real processes and systemd on one machine beside releases c11d88b0 and 6c77db53
-- [ ] Deployment (approved 2026-12-30; zz-leaky and zz-dragon done, other hosts open)
+- [x] Deployment (approved 2026-12-30; all hosts but zz-tower0 and xc-mac-studio, which stay on older releases)

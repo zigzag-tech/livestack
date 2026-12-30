@@ -509,27 +509,18 @@ The owner approved it on 2026-12-30. zz-leaky runs `hostd-main-53add56b`: one re
 request of its own, each done in 2 s. zz-dragon runs it since
 2026-12-31 07:35, moved with `safe_restart.py --quiet-s 3` (the evening before, 33 min of steady requests left no gap). A MiniMax H3
 job ran on through the restart. No standing request has been tried there yet.
-The hosts below that are not named here still have 6c77db53 or older. **zz-tower0 stays out** (2608cb91), xc-mac-studio too.
+zz-joe, zz-tower2, xc-tower-ubuntu and zz-whitby followed the same day (18:46 to 18:49 EST on the 30th). A trial request ended
+"done" on zz-joe (it first waited for a video job on one of the two cards), xc-tower-ubuntu and zz-whitby. zz-tower2 only observes
+and answers 409 to such a request: restart it with `safe_restart.py`.
+**zz-tower0 stays out** (2608cb91), xc-mac-studio too.
 
 53add56b also lets the guard follow a socket to the service it starts. Without it every restart on a host with
 `harmony-cosyvoice.socket` is refused ("unrecognized restart dependency").
 
-For the other hosts: same commands as in the fault record section, with the new `$S`, the same `EXTRA` and the same drop-in name, so
-the undo is to write the former path back. No new setting.
+Each host moved with the commands of the fault record section, the new `$S`, the same `EXTRA` and the same drop-in name. The former
+drop-in is in `~/hostd-undo-53add56b/` on those four hosts.
 
-Order for the rest: zz-joe (canary), zz-tower2, xc-tower-ubuntu, zz-whitby.
-
-This rollout is the last one that needs a gap: 6c77db53 does not know the request (404). Use the `safe_restart.py` of the
-new release. It refuses while any job holds a whole card, on every host.
-
-Check on zz-joe before the next host:
-
-    P="PYTHONPATH=/home/ubuntu/$R/node-py python3 -m livestack_node.restarts"
-    ssh $H "$P ask --by YOU --why 'trial of the standing request'"      # with nothing running: held and restarted within a minute
-    sleep 90; ssh $H "$P list --all"                                    # done, runs from .../hostd-main-...-$S/node-py
-    curl -s http://$H:8799/harmony/admissions                           # draining null, restarts []
-
-From then on, for any later release: write the drop-in, `daemon-reload`, `restarts ask`. First on the canary, then on the others
+For any later release: write the drop-in, `daemon-reload`, `restarts ask`. First on the canary, then on the others
 without watching for gaps. `list` names what each host still waits for.
 
 Facades keep their releases. A facade from before this one does not say whether it is ill when its card is out of service, so the
