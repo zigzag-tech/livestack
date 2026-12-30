@@ -367,6 +367,12 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
     audio stream. A failed refresh keeps the last good view (bounded by
     STALE_MAX_S, exactly as `fleet_view` does)."""
     stop = threading.Event()
+    # One client for the life of the loop. `httpx.get` builds a client, and loads the whole
+    # CA store, on every call; the discarded ones are reference cycles holding memory the
+    # garbage collector does not count. Python 3.14.0-3.14.4 let them pile up: a router held
+    # 1.1 GB (2026-12-30). No keep-alive: the broker drops an idle connection at about
+    # `every_s`, and reusing one it has just closed would fail the refresh.
+    client = httpx.Client(timeout=timeout_s, limits=httpx.Limits(max_keepalive_connections=0))
     with _lock:
         _refreshed[url] = _refreshed.get(url, 0) + 1
 
@@ -375,7 +381,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
         while not stop.is_set():
             began = time.monotonic()
             try:
-                response = httpx.get(f"{url.rstrip('/')}/fleet", timeout=timeout_s)
+                response = client.get(f"{url.rstrip('/')}/fleet")
                 response.raise_for_status()
                 view = response.json()
                 if not isinstance(view, dict) or not isinstance(view.get("hosts"), dict):
@@ -397,6 +403,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
                     notify = None
             stop.wait(max(0.0, every_s - (time.monotonic() - began)))
 
+        client.close()
         with _lock:
             if _refreshed[url] == 1:
                 del _refreshed[url]
