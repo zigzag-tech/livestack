@@ -86,6 +86,25 @@ def route_object(handler, principal, method, parts):
     return True
 
 
+class _Counted:
+    """A request body that knows how much of it was read. Closing a socket with unread bytes resets the
+    connection, so the sender sees `Broken pipe` and never the refusal; a bounded chunk is read out first."""
+    def __init__(self, stream):
+        self.stream, self.taken = stream, 0
+
+    def read(self, size):
+        part = self.stream.read(size)
+        self.taken += len(part)
+        return part
+
+    def drain(self, length):
+        try:
+            while self.taken < length and self.read(min(1024*1024, length-self.taken)):
+                pass
+        except OSError:
+            pass  # the sender is gone; there is nobody left to tell
+
+
 CONTENT_RANGE = re.compile(r'bytes ([0-9]{1,15})-([0-9]{1,15})/([0-9]{1,15})')
 
 
@@ -116,14 +135,19 @@ def route_resumable_upload(handler, principal, method, digest):
     first, last, total = map(int, match.groups())
     if length != last-first+1:
         raise WorkloadError('content length must equal the range', 400)
-    previous = handler.connection.gettimeout()
+    previous, body = handler.connection.gettimeout(), None
     handler.connection.settimeout(OBJECT_UPLOAD_IDLE_TIMEOUT_SECONDS)
     try:
         chunk_digest = handler.headers.get('X-Chunk-Digest')
         if chunk_digest is not None and not re.fullmatch('[0-9a-f]{64}', chunk_digest):
             raise WorkloadError('invalid chunk digest', 400)
-        result = blobs.put_range(owner, digest, total, first, length, handler.rfile, chunk_digest)
+        body = _Counted(handler.rfile)
+        result = blobs.put_range(owner, digest, total, first, length, body, chunk_digest)
     except WorkloadError as error:
+        if body is not None:
+            logging.warning('upload %s chunk at %d of %d refused (%s): %s', digest[:12], first, total, error.status, error)
+            if length <= blobs.MAX_CHUNK_BYTES:
+                body.drain(length)
         if hasattr(error, 'offset'):
             handler.respond(409, {'error': str(error), 'offset': error.offset})
             return True

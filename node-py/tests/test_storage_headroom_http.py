@@ -66,6 +66,17 @@ def test_status_plan_and_roster_surfaces(api):
     assert roster['storage']['state'] == 'refusing'
 
 
+def test_a_refused_chunk_reaches_the_sender_as_its_reason_not_a_broken_pipe(api):
+    _, server, free, _ = api
+    free[0] = 520
+    data = b'x'*(16*1024*1024)
+    connection = __import__('http.client').client.HTTPConnection('127.0.0.1', server.server_port, timeout=20)
+    connection.request('PUT', f'/v1/workloads/objects/{hashlib.sha256(data).hexdigest()}/upload', body=data, headers={
+        'Authorization': 'Bearer '+'a'*32, 'Content-Range': f'bytes 0-{len(data)-1}/{len(data)}'})
+    response = connection.getresponse()
+    assert response.status == 507 and 'storage_headroom' in json.load(response)['error']
+
+
 def test_object_put_below_the_floor_is_507_and_names_it(api):
     call, server, free, _ = api
     free[0] = 520

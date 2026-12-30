@@ -42,6 +42,11 @@ echoed) and reload on SIGHUP with the principals.
 
 - Job windows (>= 1 h) per terminal outcome (`expired` shares `cancelled`); an unset tier keeps the
   flat `limits.terminal_seconds`. `limits.terminal_jobs` still bounds the count.
+- `jobs.retained_seconds` bounds jobs submitted with `retain: true`; unset keeps them, and every object
+  they name, forever. Set it: on 2026-12-30 514 kept jobs filled a 110 GiB store, every upload was
+  refused, and finished work was lost when leases ran out while results could not be stored.
+- A refused resumable chunk is read out (at most 64 MiB) before the answer, so the sender gets the
+  status and reason; the authority logs `upload <digest> chunk at N of M refused (<status>)`.
 - A reference rule matches `owner` and name `prefix` (longest prefix wins). A reference is removed
   only when it is beyond the newest `keep_newest` of its rule AND older than `ttl_seconds` (age =
   last `replace`; legacy rows start their clock at the upgrade). `ttl_seconds: null` needs

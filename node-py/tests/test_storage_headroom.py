@@ -181,6 +181,20 @@ def test_failed_jobs_outlive_succeeded_and_plan_deletes_nothing(tmp_path):
     assert left == {'j1', 'j3'}   # failed@5d and cancelled@5d (flat 14 d) survive
 
 
+@pytest.mark.parametrize('kept_seconds,left', [(None, {'j1', 'j2'}), (36*3600, {'j1'})])
+def test_kept_jobs_outlive_their_outcome_window_and_end_at_their_own(tmp_path, kept_seconds, left):
+    now, hour = [1_000_000.0], 3600
+    store = WorkloadStore(tmp_path/'jobs.db', handlers={'test.v1'}, clock=lambda: now[0], limits=Limits())
+    windows = dict(succeeded_seconds=6*hour, **({} if kept_seconds is None else dict(retained_seconds=kept_seconds)))
+    store.retention_tiers = RetentionTiers.validate(dict(jobs=windows))
+    job_rows(store, now[0], [('succeeded', 7*hour), ('succeeded', 30*hour), ('succeeded', 40*hour)])
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET retain=1 WHERE id IN ('j1','j2')")
+    store.sweep()
+    with store.transaction() as db:
+        assert {r[0] for r in db.execute('SELECT id FROM jobs')} == left
+
+
 def test_release_references_keep_newest_and_ttl_and_unbounded_report(tmp_path):
     store, blobs, fs, now, mono = make(tmp_path, total=10**9)
     refs = BlobReferences(blobs)

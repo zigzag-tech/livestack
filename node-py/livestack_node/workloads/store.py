@@ -1894,7 +1894,10 @@ class WorkloadStore:
 
     def _prune_candidates(self, db, now):
         """Terminal jobs a retention pass deletes: beyond the count bound, or older than the window of
-        their outcome tier. A tier with no window (flat window unset) deletes nothing by age."""
+        their outcome tier. A tier with no window (flat window unset) deletes nothing by age.
+        A `retain` job outlives its outcome tier and the count bound, and goes only past
+        `retention_tiers.jobs.retained_seconds`, when that is set."""
+        kept = self.retention_tiers.retained_window() if self.retention_tiers is not None else None
         rows = db.execute("SELECT id,state,updated,retain FROM jobs WHERE state IN ('succeeded','failed','cancelled','expired') "
                           "AND NOT EXISTS (SELECT 1 FROM attempts WHERE job=jobs.id AND state IN ('running','cleanup')) "
                           "AND NOT EXISTS (SELECT 1 FROM github_remote_jobs WHERE job=jobs.id "
@@ -1902,8 +1905,12 @@ class WorkloadStore:
                           "ORDER BY updated DESC").fetchall()
         doomed = []
         for index, row in enumerate(rows):
+            if row["retain"]:
+                if kept is not None and now-row["updated"] > kept:
+                    doomed.append(row)
+                continue
             window = self._job_window(row["state"])
-            if window is not None and not row["retain"] and (
+            if window is not None and (
                     index >= self.limits.terminal_jobs or now-row["updated"] > window):
                 doomed.append(row)
         return doomed
