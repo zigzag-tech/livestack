@@ -1,0 +1,472 @@
+{
+  "schema_version": 1,
+  "task": "5.9 surviving Livestack users inventory",
+  "packages_moved_to_yakgrid_or_zzops": [
+    "node-py/livestack_node compute broker/workloads -> yakgrid; @livestack/fleetd -> ZZOps optional fleet-supervisor"
+  ],
+  "families_policy": "Only explicitly cut-over job families route to YakGrid. All other families stay on the single existing Livestack gateway with no competing gateway started.",
+  "packages": {
+    "@livestack/aliyun": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/_plans/portable-project-compute.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/package.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 3
+    },
+    "@livestack/client": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/core": {
+      "code_files": [
+        {
+          "repo": "unchain",
+          "path": "attune/scripts/assert-authoring-hub-worker-free.mjs"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/scripts/testing/assert-authoring-core-worker-free.mjs"
+        }
+      ],
+      "doc_or_other_files": [
+        {
+          "repo": "benchday",
+          "path": "docs/capability-mesh-architecture.md"
+        },
+        {
+          "repo": "benchday",
+          "path": "docs/livestack-integration.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "attune/docs/revival-plan.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/package.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/tsconfig.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/package.json"
+        }
+      ],
+      "code_file_count": 2,
+      "doc_file_count": 7
+    },
+    "@livestack/fleetd": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/gateway": {
+      "code_files": [
+        {
+          "repo": "jingway",
+          "path": "src/adapters/jobfabric/protocol.ts"
+        }
+      ],
+      "doc_or_other_files": [
+        {
+          "repo": "benchday",
+          "path": "docs/livestack-integration.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/package.json"
+        },
+        {
+          "repo": "jingway",
+          "path": "docs/compute_offload_port.md"
+        }
+      ],
+      "code_file_count": 1,
+      "doc_file_count": 4
+    },
+    "@livestack/lab-internal-common": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/lab-internal-server": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "benchday",
+          "path": "docs/livestack-integration.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 2
+    },
+    "@livestack/llm-utils": {
+      "code_files": [
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/event-processor.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/fact-processor.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/graph-research/database/IKnowledgeGraphDAO.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/graph-research/database/sqlite-dao.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/graph-research/utils/text_utils.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/knowledge-graph-constructor.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/relationship-generator.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/semantic-search/index.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/spec-chat/src/server/image-processor.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/spec-chat/src/server/test-simple-prompt.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/zz-images/src/server/images/batch-vectorize-images.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/zz-images/src/server/images/keyword-generator.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/client/components/PromptBox.tsx"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/api/autocomplete-handler.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/api/routes/media-manager-routes.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/images/findImagesForSrt.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/images/guessWhereToAnchorImage.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/translation/translation-service.ts"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/utils/text_matching_utils.ts"
+        }
+      ],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/package.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/knowledge-graph/src/graph-research/README.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "packages/spec-utils/package.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/docs/failover-to-another-machine.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/package.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "video-gen/src/server/images/README.md"
+        }
+      ],
+      "code_file_count": 19,
+      "doc_file_count": 7
+    },
+    "@livestack/replicate": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/runpod": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/shared": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/shared-wasm": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/storage-cas": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "benchday",
+          "path": "docs/livestack-integration.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/_plans/portable-project-compute.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/docs/failover-to-another-machine.md"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 4
+    },
+    "@livestack/storage-gcloud": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/storage-oss": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/_plans/portable-project-compute.md"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 2
+    },
+    "@livestack/storage-s3": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/summarizer": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        },
+        {
+          "repo": "unchain",
+          "path": "unchain/docs/failover-to-another-machine.md"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 2
+    },
+    "@livestack/tests-internal": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/transcribe": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/translate-server": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "benchday",
+          "path": "docs/livestack-integration.md"
+        },
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 2
+    },
+    "@livestack/tutorials": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/vault-client": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/vault-dev-server": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/vault-interface": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    },
+    "@livestack/viz": {
+      "code_files": [],
+      "doc_or_other_files": [
+        {
+          "repo": "unchain",
+          "path": "package-lock.json"
+        }
+      ],
+      "code_file_count": 0,
+      "doc_file_count": 1
+    }
+  }
+}
