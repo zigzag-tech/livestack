@@ -35,7 +35,8 @@ Config via env:
                          {"host-a/gpu0": {"hold": "histo training"}}
     LIVESTACK_UNITS      kinds no peer reports, e.g. {"build": {"priority": 20}}
     LIVESTACK_DEVICE_METERS JSON device ID -> logical CUDA index for local devices
-                         without a model facade; supplies lease memory measurements
+                         without a model facade; supplies lease memory measurements.
+                         Checked against the driver at start (gpu_identity.py)
     LIVESTACK_PROBES     health probes for hosted devices:
                          {"buildhost-a": {"cmd": "docker info", "interval_s": 60}}
     LIVESTACK_LEASE_TTL_S hosted-lease expiry without heartbeats (default 120)
@@ -1191,6 +1192,7 @@ def build_app(broker: HostBroker):
                 "last_evicted_at": state["last_evicted_at"], "hosted": hosted,
                 "host_id": broker.host_id,
                 "host_health": broker.host_health.read(),
+                "local_gpus": gpus.view() if (gpus := getattr(broker, "local_gpus", None)) else None,
                 "meshlink": meshlink_runtime.probe(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()},
                 # Active exclusive device leases: a provider facade defers its own model
@@ -2766,6 +2768,14 @@ def main():
           f", fair-share penalty {fleet_policy.fair_share_penalty_s:.0f}s",
           flush=True)
     node_control_token = _node_control_token_from_env()
+    device_meters = json.loads(os.environ.get("LIVESTACK_DEVICE_METERS", "{}"))
+    local_gpus = None
+    if dispatch:            # a fleet broker plans other machines' cards, not its own
+        from .gpu_identity import LocalGpus, machine_names
+        local_gpus = LocalGpus(machine_names(host_id), log=lambda m: print(m, flush=True))
+        print(f"[harmony] NVIDIA cards here: {local_gpus.view()}", flush=True)
+        device_meters = local_gpus.meters(device_meters)
+        local_gpus.watch()
     broker = build_broker(
         peer_urls, device_config=device_config,
         default_vram_gb=float(os.environ.get("LIVESTACK_VRAM_GB", "24")),
@@ -2774,8 +2784,9 @@ def main():
         extra_units=extra_units,
         dispatch=dispatch, ledger=ledger, emitter_id=emitter_id,
         node_control_token=node_control_token,
-        device_meters=json.loads(os.environ.get("LIVESTACK_DEVICE_METERS", "{}")),
+        device_meters=device_meters,
     )
+    broker.local_gpus = local_gpus
     broker.node_control_token = node_control_token
     for url in guessed_peers:
         # Defaults, not configuration: one that never answers is forgotten once mia.

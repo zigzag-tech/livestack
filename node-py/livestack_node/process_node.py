@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import statistics
@@ -134,6 +135,102 @@ def lift_env_revisions(rows, env):
                 found.add(str(value))
         if len(found) == 1:
             row['attributes'] = {**attrs, 'revision': found.pop()}
+
+
+# --- shared with gpu_identity.py: keep both copies identical ---
+NO_GPU = 'no-gpu'       # the device id suffix of a GPU node on a host that has no card for it
+_GPU_UUID = re.compile(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+_stuck_smi = []         # an nvidia-smi that outlived its timeout (a hung driver ignores SIGKILL)
+
+
+def card_suffix(gpu_uuid):
+    return hashlib.sha256(gpu_uuid[4:].encode()).hexdigest()[:8]
+
+
+def pci_nvidia_cards():
+    """NVIDIA display controllers on the PCI bus, or None where that cannot be read."""
+    root, count = '/sys/bus/pci/devices', 0
+    if os.path.exists('/dev/dxg'):      # WSL: the card is not on the guest's bus
+        return None
+    try:
+        for slot in os.listdir(root):
+            with open(f'{root}/{slot}/vendor') as fh:
+                vendor = fh.read().strip()
+            with open(f'{root}/{slot}/class') as fh:
+                count += vendor == '0x10de' and fh.read().startswith('0x03')
+    except OSError:
+        return None
+    return count
+
+
+def read_cards(timeout=10):
+    """`(state, {id suffix: uuid}, detail)`; state is "ok", "none" or "unreadable".
+
+    The PCI bus is asked first. With no card on it nvidia-smi is not run at all: each call makes
+    the kernel load the driver again and log "No NVIDIA GPU found" (zz-leaky, 2026-12-30)."""
+    on_bus = pci_nvidia_cards()
+    if on_bus == 0:
+        return 'none', {}, 'no NVIDIA card on the PCI bus'
+    if _stuck_smi and _stuck_smi[0].poll() is None:
+        return 'unreadable', {}, 'an earlier nvidia-smi is still hung'
+    del _stuck_smi[:]
+    lines, clean = [], False
+    try:
+        proc = subprocess.Popen(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            out = proc.communicate(timeout=timeout)[0]
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            clean = proc.returncode == 0
+            detail = f"nvidia-smi exit {proc.returncode}: {' | '.join(lines)[:200]}"
+        except subprocess.TimeoutExpired:
+            proc.kill()                 # and no wait(): a hung driver would hang this process too
+            _stuck_smi.append(proc)
+            detail = f'nvidia-smi did not answer in {timeout} s'
+    except FileNotFoundError:
+        detail = 'nvidia-smi is not installed'
+        if sys.platform == 'darwin':
+            return 'none', {}, detail
+    except OSError as error:
+        detail = f'nvidia-smi did not run: {type(error).__name__}'
+    cards = {card_suffix(line): line for line in lines if _GPU_UUID.fullmatch(line)}
+    if cards and clean and len(cards) == len(lines) and (on_bus is None or on_bus <= len(cards)):
+        return 'ok', cards, detail
+    return 'unreadable', cards, f'{detail}; NVIDIA cards on the PCI bus: {on_bus}'
+
+
+def settle_card(device_id, gpu_uuid, machines):
+    """The card a configuration really means: `(device_id, gpu_uuid, problem, note)`.
+
+    A configured card that is present is returned unchanged, and so is an id that names no
+    NVIDIA card of this host (`mac/mlx0`, `host/cpu`, another machine's), without reading the
+    driver. `machines`: this machine's names, its own first. Otherwise `note` says what was configured and what was found, and the answer is the
+    present card if the id or the uuid still names one, or the host's only card under its own
+    id. `problem` (no GPU work may start) is set when there is no such card, and when the driver
+    cannot be read: then the configured id is kept, because nothing says it is gone."""
+    prefix, _, suffix = (device_id or '').rpartition('/')
+    if gpu_uuid and not _GPU_UUID.fullmatch(gpu_uuid):
+        return device_id, gpu_uuid, None, None
+    by_id = bool(re.fullmatch('[0-9a-f]{8}', suffix)) and (bool(gpu_uuid) or prefix in machines)
+    if not by_id and not gpu_uuid:
+        return device_id, gpu_uuid, None, None
+    state, cards, detail = read_cards()
+    id_here, uuid_here = by_id and suffix in cards, gpu_uuid in cards.values()
+    if (id_here or not by_id) and (uuid_here or not gpu_uuid):
+        return device_id, gpu_uuid, None, None
+    prefix = prefix or next(iter(machines))
+    found = ', '.join(f'{prefix}/{s} ({u})' for s, u in sorted(cards.items())) or 'no card'
+    named = f"configured card {device_id or ''} ({gpu_uuid or 'no uuid'})"
+    if id_here or uuid_here or (state == 'ok' and len(cards) == 1):
+        use = suffix if id_here else card_suffix(gpu_uuid) if uuid_here else next(iter(cards))
+        return (f'{prefix}/{use}', cards[use], None,
+                f'{named} does not match this host; found {found}; using {prefix}/{use}')
+    if state == 'unreadable':
+        problem = f'NVIDIA driver cannot be read ({detail})'
+        return device_id, gpu_uuid, problem, f'{named}: {problem}; no GPU work until it reads'
+    problem = f'{named} is not in this host; found {found}'
+    return f'{prefix}/{NO_GPU}', None, problem, f'{problem}; no GPU device advertised'
+# --- end shared ---
 
 
 def gpu_inventory(machine):
@@ -401,7 +498,13 @@ FOOTPRINT_MAX_LINES = 2000
 
 
 class FootprintStore:
-    def __init__(self, path, window: int = FOOTPRINT_WINDOW, max_lines: int = FOOTPRINT_MAX_LINES):
+    def __init__(self, path, window: int = FOOTPRINT_WINDOW, max_lines: int = FOOTPRINT_MAX_LINES,
+                 cards: Iterable[str] = (), replaced: Optional[str] = None):
+        """``cards``: the devices this node has now; a sample taken only on others is not used.
+        ``replaced``: the device its configuration still names but the host no longer has. Samples
+        from before samples named their card were that card's, so the file is set aside once
+        (`<name>.<card>.jsonl`) and learning starts over."""
+        cards, unnamed = set(cards), 0
         self.path = Path(path)
         self.window = max(1, int(window))
         self.max_lines = max_lines
@@ -414,21 +517,31 @@ class FootprintStore:
                     self._lines += 1
                     try:
                         s = json.loads(line)
+                        on = s.get("devices")
+                        if replaced and not on:
+                            unnamed += 1
+                            continue
+                        if cards and on and cards.isdisjoint(on):
+                            continue
                         self._samples[(str(s["unit"]), int(s["shape"]))].append(s)
                     except (ValueError, KeyError, TypeError):
                         continue
+            if unnamed:
+                os.replace(self.path, self.path.with_suffix(f".{replaced.rpartition('/')[2]}.jsonl"))
+                self._compact()
         except OSError:
             pass
 
     def append(self, unit: str, shape: int, *, vram_bytes: int = 0, per_card: Optional[Iterable[int]] = None,
                ram_bytes: int = 0, pinned_bytes: int = 0, source: str = "measured-load",
-               declared: Optional[int] = None) -> bool:
+               declared: Optional[int] = None, devices: Iterable[str] = ()) -> bool:
         """Record one sample; returns whether the unit's figure for this shape changed.
         ``declared`` is the footprint the unit was declared with when the sample was taken:
         a new declaration starts the unit's learning over (see `figure`)."""
         s = {"at": time.time(), "unit": unit, "shape": int(shape), "vram_bytes": int(vram_bytes),
              "per_card": [int(b) for b in (per_card or [])], "ram_bytes": int(ram_bytes),
-             "pinned_bytes": int(pinned_bytes), "source": source, "declared": declared}
+             "pinned_bytes": int(pinned_bytes), "source": source, "declared": declared,
+             **({"devices": list(devices)} if devices else {})}
         with self._lock:
             before = self.figure(unit, shape, declared)
             self._samples[(unit, int(shape))].append(s)
@@ -637,6 +750,7 @@ def with_need(row, needed, source='worker-need'):
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
+        self.card_problem = self._identify()
         self.refusal_delay_s = int(os.environ.get('LIVESTACK_REFUSAL_DELAY_S', '0'))
         self.refused_until = {}
         self.rows = {row['kind']: copy.deepcopy(row) for row in config['units']}
@@ -654,7 +768,7 @@ class ProcessNode:
         # said it needs when it refused a grant (`footprints.py`). Samples taken under an
         # older declaration do not count against a new one.
         self.declared = {kind: declared_vram(row) for kind, row in self.rows.items()}
-        self.store = FootprintStore(footprints_path(self.config))
+        self._load_footprints()
         self._migrate_needs()
         for kind in self.rows:
             self._apply_learned(kind)
@@ -701,25 +815,85 @@ class ProcessNode:
         self._busy = (-10.0, None)
         self._closed = False
         self.sessions = {}
+        # The cards the running worker was started on (primary first), and what
+        # the plan charged on each.
+        self.devices = (self.config.get('device_id'),)
+        self.shares = {}
+
+    def _identify(self):
+        """Settle which card(s) this node speaks for, from the driver (`settle_card`).
+
+        Returns why no GPU work may start here (the card is gone, or the driver cannot be read),
+        or None: `card_problem`, which `hold` reads and which is set only once the rest is.
+        `renamed` maps a replaced card's id and uuid to the present card's, for the worker's
+        environment. While the driver is unreadable `recheck_card` asks again."""
+        config, machine = self.config, machine_name()
+        problem, unreadable, renamed, replaced, cards, note = None, False, {}, None, None, None
         # A node that starts its worker on whichever of its cards the plan names
         # (`device_candidates`: "auto" = every card nvidia-smi sees, or a list of
         # {"id", "uuid"}). The plan, not this config, chooses the cards: no
         # CUDA_VISIBLE_DEVICES, no device_id. A node without it is pinned to its
         # one `device_id`, as before.
-        self.cards = None
-        if config.get('device_candidates'):
+        declared = config.get('device_candidates')
+        if declared:
             if 'CUDA_VISIBLE_DEVICES' in config.get('env', {}):
                 raise ValueError('process_node_device_candidates_with_pinned_cuda_devices')
-            declared = config['device_candidates']
-            self.cards = ({c['id']: c for c in gpu_inventory(machine_name())}
-                          if declared == 'auto' else {c['id']: dict(c) for c in declared})
-            if not self.cards:
+        if declared and declared != 'auto':
+            cards = {c['id']: dict(c) for c in declared}
+            if not cards:
                 raise ValueError('process_node_no_candidate_devices')
-            self.config.setdefault('device_id', next(iter(self.cards)))
-        # The cards the running worker was started on (primary first), and what
-        # the plan charged on each.
+            config.setdefault('device_id', next(iter(cards)))
+        elif declared:
+            state, found, detail = read_cards()
+            if found:                   # else a hung driver would hang the inventory too
+                try:
+                    cards = {c['id']: c for c in gpu_inventory(machine)}
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = f'inventory failed: {type(error).__name__}'
+            if cards:
+                if config.get('device_id') not in cards:
+                    config['device_id'] = next(iter(cards))
+            else:
+                unreadable = state != 'none'
+                problem = (f'NVIDIA driver cannot be read ({detail})' if unreadable
+                           else 'no NVIDIA card in this host')
+                config['device_id'] = f'{machine}/{NO_GPU}'
+                note = f'{problem}; no GPU device advertised'
+        else:
+            old = config.get('device_id'), config.get('gpu_uuid')
+            device, card, problem, note = settle_card(*old, (machine, machine.split('.')[0]))
+            unreadable = bool(problem) and device == old[0]
+            if note and not unreadable:
+                config.update(device_id=device, gpu_uuid=card)
+            if card and not problem:
+                renamed = {k: v for k, v in zip(old, (device, card)) if k and k != v}
+                replaced = old[0] if device != old[0] else None
+        self.cards, self.renamed, self.replaced = cards, renamed, replaced
+        self.card_unreadable = unreadable
+        if note and note != getattr(self, '_card_note', None):
+            log.warning('%s', note)
+        self._card_note = note
+        return problem
+
+    def recheck_card(self):
+        """Ask again after an unreadable driver (it may only have been slow at boot)."""
+        problem = self._identify()
         self.devices = (self.config.get('device_id'),)
-        self.shares = {}
+        if problem is None:
+            if self.replaced:           # nothing learned on the old card
+                self.rows = {row['kind']: copy.deepcopy(row) for row in self.config['units']}
+                lift_env_revisions(self.rows.values(), {**os.environ, **self.config.get('env', {})})
+            self._load_footprints()
+            for kind in self.rows:
+                self._apply_learned(kind)
+            log.warning('NVIDIA driver reads again; serving on %s', self.devices[0])
+        self.card_problem = problem
+
+    def _load_footprints(self):
+        """What was measured on the cards this node has now (never on one it had before)."""
+        self.store = FootprintStore(footprints_path(self.config),
+                                    cards=self.cards or [self.config.get('device_id')],
+                                    replaced=self.replaced)
 
     def session(self, ident, resume=False):
         now=time.monotonic()
@@ -935,6 +1109,7 @@ class ProcessNode:
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
                'POLYASR_WARM_ON_START': '0', 'POLYTTS_WARM_ON_START': '0',
                'HARMONY_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
+        env = {k: self.renamed.get(v, v) for k, v in env.items()}
         preexec = None
         if self.config.get('require_cgroup'):
             if sys.platform != 'linux':
@@ -1089,10 +1264,10 @@ class ProcessNode:
 
     def hold(self):
         """Why this node must admit nothing now: the operator's static `admission_hold`, else the
-        host's durable health gate. None admits."""
+        host's durable health gate, else a card that is gone or cannot be read. None admits."""
         return self.config.get('admission_hold') or host_health_hold(
             self.config.get('host_health_file') or os.environ.get('LIVESTACK_HOST_HEALTH_FILE')
-            or '/etc/harmony/host-health.json')
+            or '/etc/harmony/host-health.json') or self.card_problem
 
     def owns(self, devices):
         """Can this node start its worker on `devices`?"""
@@ -1246,7 +1421,8 @@ class ProcessNode:
         self.store.append(unit, cards, vram_bytes=vram,
                           per_card=sorted(ep['peak'].values(), reverse=True),
                           ram_bytes=ep['ram'], pinned_bytes=ep['pinned'],
-                          source='measured-load', declared=self.declared[unit])
+                          source='measured-load', declared=self.declared[unit],
+                          devices=ep['key'][1])
         self._apply_learned(unit)
 
     def _apply_learned(self, unit):
@@ -1300,7 +1476,7 @@ class ProcessNode:
         if needed <= declared_vram(self.rows[unit]):
             return False
         self.store.append(unit, len(self.devices), vram_bytes=needed, source=source,
-                          declared=self.declared[unit])
+                          declared=self.declared[unit], devices=self.devices)
         self._apply_learned(unit)
         self.need_learned_at = time.monotonic()
         log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
@@ -1832,7 +2008,9 @@ class ProcessNode:
             self._end_episode()
             self.held_now = None
         rows=[]
-        for name, original in self.rows.items():
+        # A node whose card is gone offers no unit: a broker must find nothing to place here.
+        no_gpu = str(self.devices[0]).endswith('/' + NO_GPU)
+        for name, original in ({} if no_gpu else self.rows).items():
             row = copy.deepcopy(original)
             figs = self.store.shapes(name, self.declared[name])
             with_host_ram(row, max((int(f.get('ram_bytes') or 0) for f in figs.values()), default=0))
@@ -1914,7 +2092,7 @@ class ProcessNode:
         hold=self.hold()
         return dict(kind=self.config['kind'],host_id=self.config['host_id'],node_id=self.config['node_id'],
                     device_id=self.devices[0],device_candidates=self.candidates(),
-                    region=self.config.get('region'),units=list(self.rows),resident=sorted(self.resident),
+                    region=self.config.get('region'),units=[r['kind'] for r in report['units']],resident=sorted(self.resident),
                     identity={'state':'present'},
                     ready=not hold and not busy,
                     detail=hold or busy or 'Harmony process-managed provider',
@@ -1941,8 +2119,13 @@ class ProcessNode:
 
 def create_app(node):
     async def maintain():
+        card_check=time.monotonic()+30
         while True:
             await asyncio.sleep(2)
+            if node.card_unreadable and time.monotonic()>=card_check:
+                try: await asyncio.get_running_loop().run_in_executor(None,node.recheck_card)
+                except Exception as error: node.last_error=type(error).__name__
+                card_check=time.monotonic()+30
             try: await node.sweep()
             except Exception as error: node.last_error=type(error).__name__
 

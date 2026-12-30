@@ -159,15 +159,8 @@ def rank(need: Mapping, adverts: List[Mapping], facts: Mapping[str, Mapping], ow
 def _gpus() -> dict:
     """Card id suffix -> CUDA device name on this host. The suffix is the one `facade.resolve_device_id`
     gives a card: sha256 of the UUID as torch reports it, without its `GPU-` prefix."""
-    import hashlib
-    import subprocess
-    try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=10, check=True).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    uuids = [line.strip() for line in out.splitlines() if line.strip().startswith("GPU-")]
-    return {hashlib.sha256(u[4:].encode()).hexdigest()[:8]: u for u in uuids}
+    from .gpu_identity import read_cards
+    return read_cards()[1]
 
 
 def host_facts(paths=()) -> dict:

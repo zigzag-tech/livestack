@@ -36,6 +36,7 @@ from .fleet_probes import FailedProbe, observations, observe_capabilities, obser
 from .reservations import ReservationLedger
 from .ledger import Candidate, Decision, JsonlLedger
 from .device_leases import DeviceLeaseStore
+from .gpu_identity import NO_GPU
 from .host_health import HostHealthFile
 
 
@@ -318,15 +319,18 @@ class Peer:
 
 
 class LocalDeviceMeterPeer(Peer):
-    """A broker-local CUDA meter for a device with no model-server facade."""
-    def __init__(self, host_id: str, device_id: str, logical_device: int):
-        if type(logical_device) is not int or logical_device < 0:
+    """A broker-local meter for a device with no model-server facade: a CUDA index, or the
+    card's uuid (read through nvidia-smi) when the host's cards changed under the indexes."""
+    def __init__(self, host_id: str, device_id: str, logical_device):
+        by_uuid = isinstance(logical_device, str)
+        if not by_uuid and (type(logical_device) is not int or logical_device < 0):
             raise ValueError("logical_device must be a nonnegative CUDA index")
-        from .meters import cuda_meter
+        from .meters import cuda_meter, nvidia_smi_meter
         self.base = f"local-meter://{device_id}"
         self.host_id = host_id
         self.device_id = device_id
-        self._meter = cuda_meter(logical_device)
+        self._meter = (nvidia_smi_meter(logical_device, device_id) if by_uuid
+                       else cuda_meter(logical_device))
 
     def units(self):
         return {}
@@ -465,6 +469,9 @@ class HostBroker:
         # whatever RAM or VRAM it measures. A file, so a restart, a reboot or a
         # capacity change cannot lift it; read per plan, so no restart applies it.
         self.host_health = HostHealthFile()
+        # Which NVIDIA cards this machine has (gpu_identity.LocalGpus), set by hostd on a
+        # dispatching host broker: an id naming a card that is not here is never planned on.
+        self.local_gpus = None
         # Kinds no peer will ever report (e.g. "build" on a peerless BUILD-host
         # broker). Without them, admit() for such a kind defers "unknown kind".
         self.extra_units: Dict[str, Unit] = dict(extra_units or {})
@@ -643,6 +650,10 @@ class HostBroker:
             # nothing else has to know it exists (placements a peer still reports
             # on it are already ignored for an unknown device).
             if host_held or self.device_holds.get(did) or self.device_config.get(did, {}).get("hold"):
+                continue
+            # No card behind it: a GPU node on a host without one, or a card that was removed,
+            # replaced, or sits behind a driver that cannot be read.
+            if did.endswith("/" + NO_GPU) or (self.local_gpus and self.local_gpus.refuses(did)):
                 continue
             # Capacity precedence: explicit device_config (operator intent) > MEASURED
             # (the device's real total / recommended working set) > default guess. So a

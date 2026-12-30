@@ -124,6 +124,29 @@ The HTTP routes are `POST /v1/workloads/hosts/<host>/health/hold|release` and
 - Writing or removing the file takes effect without a restart, **once hostd and the facades run a
   release with this change**. An older release ignores the file.
 
+## A GPU is swapped, removed or added
+
+A device id is `<machine>/<sha256(gpu uuid)[:8]>`: it names one physical card. At start, hostd and
+the process-node facades check the cards their configuration names against the ones that are here
+(`gpu_identity.py`). Reboot, or restart both, after changing a card; no configuration edit is needed
+on a host with one card.
+
+| What is found | What happens |
+|---|---|
+| the configured card | as configured |
+| another card, the only one | used under its own id; one log line names both. The worker's environment follows. Holds, leases and measured footprints stay with the old id |
+| other cards, more than one | nothing is guessed: that node offers nothing, and its log line lists the cards found |
+| no NVIDIA card on the PCI bus | the node starts as `<machine>/no-gpu` with no units and `ready: false`; hostd drops the card. nvidia-smi is not run again |
+| a card on the bus, but nvidia-smi fails, hangs or does not list it | **not** "no card": GPU admission is refused (`NVIDIA driver cannot be read`), and it is asked again every 30 s |
+
+- hostd plans on no id of its own machine whose card is absent, whichever node or release reports it.
+  `/status.local_gpus` shows what it found. A fleet broker (`observe`) does not check: it trusts the
+  nodes, so a node on an older release still shows its old card there.
+- A host health hold is separate and stays until a person clears the file.
+- `"device_candidates": "auto"` needs no card id at all, on any number of cards. A listed set of
+  candidates is used as written.
+- `LIVESTACK_VRAM_GB` is only the size assumed for a card nobody measures.
+
 ## Tests
 
 - `tests/test_workload_host_health_capacity.py`: RAM increase and decrease, stale heartbeat,
@@ -133,3 +156,4 @@ The HTTP routes are `POST /v1/workloads/hosts/<host>/health/hold|release` and
 - `tests/test_host_health_gate.py`: fail-closed file rules, the facade copy agreeing with the
   canonical reader, hostd placing nothing and evicting nothing while held, release without a restart,
   measured capacity never reading as health, and the facade reporting `ready: false`.
+- `tests/test_gpu_identity.py`: swapped, removed, unreadable, unchanged and multiple cards.

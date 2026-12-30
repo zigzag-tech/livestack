@@ -86,7 +86,12 @@ def resolve_device_id(host_id: str, explicit: Optional[str] = None,
         return explicit
     env = (os.environ.get("LIVESTACK_DEVICE_ID") or "").strip()
     if env:
-        return env
+        # Unless it names a card of this machine that is no longer here (gpu_identity.py).
+        try:
+            from .gpu_identity import machine_names, settle_env
+            return settle_env(machine_names(), log=lambda m: print(m, flush=True))
+        except Exception:
+            return env
     machine = _machine_name(host_id)
     if backend == "cpu":
         return f"{machine}/cpu"
