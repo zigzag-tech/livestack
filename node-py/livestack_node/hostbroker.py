@@ -21,7 +21,10 @@ import math
 import os
 import threading
 import time
+import urllib.parse
+import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from dataclasses import replace
@@ -38,6 +41,7 @@ from .ledger import Candidate, Decision, JsonlLedger
 from .device_leases import DeviceLeaseStore
 from .gpu_identity import NO_GPU
 from .host_health import HostHealthFile
+from .faults import FaultBook
 
 
 class _UnitTelemetry:
@@ -301,7 +305,7 @@ _EPS_TIME = 1e-9
 # Exclusive-drain blockers that clear on their own: a tenant finishing its
 # work, loading, just granted to a waiting caller, or under its residency
 # floor. A drain held only by these waits within the caller's window.
-SELF_CLEARING_BLOCKERS = frozenset({"busy", "in_flight", "granted", "residency_floor"})
+SELF_CLEARING_BLOCKERS = frozenset({"busy", "in_flight", "granted", "residency_floor", "shared_job"})
 
 
 class Peer:
@@ -331,6 +335,8 @@ class LocalDeviceMeterPeer(Peer):
         self.device_id = device_id
         self._meter = (nvidia_smi_meter(logical_device, device_id) if by_uuid
                        else cuda_meter(logical_device))
+        self.quiet: Callable[[str], bool] = lambda _device: False   # out of service: do not open it
+        self._reading: Optional[threading.Thread] = None
 
     def units(self):
         return {}
@@ -339,8 +345,14 @@ class LocalDeviceMeterPeer(Peer):
         return []
 
     def _read(self, key):
-        value = self._meter()
-        return value.get(key) if value else None
+        """On a side thread: a driver that hangs must not hold the plan that asked."""
+        if self.quiet(self.device_id) or (self._reading is not None and self._reading.is_alive()):
+            return None
+        got: list = []
+        self._reading = threading.Thread(target=lambda: got.append(self._meter()), daemon=True)
+        self._reading.start()
+        self._reading.join(5.0)
+        return got[0].get(key) if got and got[0] else None
 
     def device_memory(self):
         return self._read("free")
@@ -472,6 +484,19 @@ class HostBroker:
         # Which NVIDIA cards this machine has (gpu_identity.LocalGpus), set by hostd on a
         # dispatching host broker: an id naming a card that is not here is never planned on.
         self.local_gpus = None
+        # What is broken (`faults.py`), and what the other brokers published about theirs.
+        self.faults = FaultBook()
+        self.fault_watch = None
+        self.outcomes = None
+        self.reach: Dict[str, dict] = {}            # host -> {how, at, boot_id, error}: this broker's own links
+        self.peer_faults: Dict[str, dict] = {}      # host -> {faults, reach, outcomes, cards}
+        self.fault_rev = 0                          # grows with every change known here; `gpu_run` waits on it
+        self._card_sizes: Dict[str, dict] = {}      # device -> capacity when it was last seen
+        self.fault_moves = self._world_moves = 0    # of this broker's own record, and those the last plan saw
+        self.fault_changed = threading.Event()      # a change of our own, to be told to the others
+        self.fault_hints: set = set()               # brokers that said they have changed
+        self.fault_hinted = threading.Event()
+        self.replan = threading.Event()             # plan now and not at the next tick
         # Kinds no peer will ever report (e.g. "build" on a peerless BUILD-host
         # broker). Without them, admit() for such a kind defers "unknown kind".
         self.extra_units: Dict[str, Unit] = dict(extra_units or {})
@@ -655,6 +680,10 @@ class HostBroker:
             # replaced, or sits behind a driver that cannot be read.
             if did.endswith("/" + NO_GPU) or (self.local_gpus and self.local_gpus.refuses(did)):
                 continue
+            # A card that is out of service, or whose host is, is no more in the world
+            # than a held one: nothing is placed there and its residents are no copies.
+            if self.device_out(did, loads=False) or self._stand_in(did):
+                continue
             # Capacity precedence: explicit device_config (operator intent) > MEASURED
             # (the device's real total / recommended working set) > default guess. So a
             # node that reports its true size auto-sizes its budget instead of being
@@ -674,6 +703,115 @@ class HostBroker:
                               reserved={"vram_bytes": reserved}))
         out.extend(self._hosted_devices())
         return out
+
+    # -- faults (faults.py) --------------------------------------------------
+    def part_out(self, part: str) -> Optional[str]:
+        """Why ``part`` takes no new work: this broker's record, else what its own host published."""
+        why = self.faults.out(part)
+        host = part.split(":", 1)[-1].split("/", 1)[0]
+        if why is None and host != self.host_id:
+            row = ((self.peer_faults.get(host) or {}).get("faults") or {}).get(part)
+            why = row.get("out") if isinstance(row, dict) and isinstance(row.get("out"), str) else None
+            heard = (self.reach.get(host) or {})
+            if why and heard.get("how") != "ok":
+                why += "; its host has not answered since it said so"
+        return why
+
+    def fault_moved(self, _part: str) -> None:
+        """`FaultBook.changed`: called with the book locked, so it only sets flags."""
+        self.fault_rev += 1
+        self.fault_moves += 1
+        self.fault_changed.set()
+        self.replan.set()
+
+    def tell_faults(self) -> None:
+        """Wake what waits here, and tell every other broker to read this one again. They are only
+        told to look: what they then believe is what this broker answers. One that is missed, or
+        too old to know the call, reads it at its next round."""
+        with self._exclusive_condition:
+            self._exclusive_condition.notify_all()
+        self.roster.probe_soon()
+
+        def one(entry):
+            base = entry.split("=", 1)[-1].rstrip("/")
+            try:
+                _http(f"{base}/harmony/faults/changed", {"host": self.host_id}, timeout=3)
+            except Exception:
+                pass
+        entries = [e for e in self.link_peers if (self.reach.get(e.split("=", 1)[0]) or {}).get("how") in (None, "ok")]
+        if entries:
+            with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
+                list(pool.map(one, entries))
+
+    def device_out(self, device_id: str, loads: bool = True) -> Optional[str]:
+        """The same for a card, which is also out while its host is. ``loads=False``: may what is resident
+        there still answer? (Yes when only disk, memory or a replaced driver stop new loads.)"""
+        host = f"host:{self._host_of(device_id)}"
+        why = None if not loads and self.faults.loads_only(f"device:{device_id}") else self.part_out(f"device:{device_id}")
+        if why is None and (loads or not self.faults.loads_only(host)):
+            why = self.part_out(host)
+        return why
+
+    def _host_of(self, device_id: str) -> str:
+        """A card's id begins with its machine's name; this broker may go by another (`LIVESTACK_HOST_ID`)."""
+        return self.host_id if self.host_id and device_id in self.faults.cards else device_id.rsplit("/", 1)[0]
+
+    def _stand_in(self, device_id: str) -> bool:
+        """A node that starts beside a dead card cannot read its id and calls it `<host>/gpu0`
+        (`facade.resolve_device_id`): the fenced card again, under a name with no fence."""
+        host, _, name = device_id.rpartition("/")
+        return (name == "gpu0" and device_id not in self.faults.cards and device_id not in self.device_config
+                and any(d.rsplit("/", 1)[0] == host and self.faults.out(f"device:{d}") for d in self.faults.cards))
+
+    def _without_faulty_services(self, units: Dict[str, Unit], placements) -> Dict[str, Unit]:
+        """Take each unit off the cards where it may not be started: its service there is fenced, or
+        the host takes no new loads and the unit is not resident."""
+        resident = {(p.kind, p.device_id) for p in placements if not p.loading}
+        out = {}
+        for kind, unit in units.items():
+            kept = frozenset(
+                d for d in unit.servable_on
+                if not self.faults.out(f"service:{d}/{kind}")
+                and ((kind, d) in resident or not (self.faults.loads_only(f"device:{d}")
+                                                   or self.faults.loads_only(f"host:{self._host_of(d)}"))))
+            # Empty means "anywhere" to the planner, so nowhere needs a name of its own.
+            out[kind] = unit if kept == unit.servable_on else replace(unit, servable_on=kept or frozenset({"(out of service)"}))
+        return out
+
+    def claimed_hosts(self) -> Dict[str, str]:
+        """Hosts a person took out. Said for them, because one on an older release cannot say it."""
+        return {part.split(":", 1)[1]: why for part, rec in list(self.faults.parts.items())
+                if part.startswith("host:") and rec["person"] for why in [self.faults.out(part)] if why}
+
+    def service_out(self, kind: str, requires: Mapping) -> Optional[str]:
+        """Why no card can serve this request: every one that has a node for it is out. None while one can."""
+        from .planner import _unit_satisfies
+        reasons = []
+        for (unit_kind, key), unit in list(self.peer_units.items()):
+            if not (unit_kind == kind if kind else (requires and _unit_satisfies(unit, requires))):
+                continue
+            for device in self._peer_candidates.get(key) or (self._peer_device.get(key),):
+                why = device and (self.device_out(device, loads=False) or self.part_out(f"service:{device}/{unit_kind}"))
+                if not why:
+                    return None
+                reasons.append(f"{device}: {why}")
+        return "; ".join(sorted(set(reasons))) or None
+
+    def work_done(self, part: str, since: float) -> List[dict]:
+        """What ran on a card from ``since`` (wall time) on: its exclusive jobs and the models that
+        answered or were loaded there. For their owners to recheck; nothing here acts on it."""
+        device = part.split(":", 1)[1]
+        rows = [{"what": "job", "owner": l["owner"], "request_id": l["request_id"], "from": l["began"], "to": l["ended"],
+                 "state": l["state"]} for l in self.exclusive_store.history(device, since, self._now(), time.time())]
+        served: Dict[tuple, dict] = {}
+        for rec in (self.ledger.read(since=since, limit=100000) if self.ledger is not None else []):
+            if device not in str(rec.get("chosen") or ""):
+                continue
+            key = (rec.get("kind"), rec.get("decision"), (rec.get("request") or {}).get("owner"))
+            row = served.setdefault(key, {"what": rec.get("decision"), "model": rec.get("kind"), "owner": key[2],
+                                          "from": rec["ts"], "to": rec["ts"], "times": 0})
+            row["to"], row["times"] = rec["ts"], row["times"] + 1
+        return sorted(rows + list(served.values()), key=lambda r: r["to"] or r["from"], reverse=True)
 
     def _hosted_devices(self) -> list:
         """Hosted backends declared by the operator, appended to the discovered
@@ -1516,6 +1654,7 @@ class HostBroker:
         # Peers stay authoritative for the kinds they DO report.
         for kind, u in self.extra_units.items():
             units.setdefault(kind, u)
+        units = self._without_faulty_services(units, placements)
         # A hosted device has no peer reporting placements either — the broker's
         # own ledger is the only account of how full it is.
         placements.extend(self._hosted_placements(now))
@@ -1956,6 +2095,9 @@ class HostBroker:
         if record["state"] in {"released", "failed", "timeout"}:
             return record
         now = self._now()
+        out = record["state"] == "draining" and self.device_out(record["device_id"])
+        if out:
+            return self._exclusive_block(record, [{"type": "device_fault", "detail": out}], terminal=True)
         if record["state"] == "draining" and record["expires_at"] <= now:
             blockers = record.get("blockers") or [{"type": "timeout", "detail": "exclusive acquisition timed out"}]
             return self._exclusive_block(record, blockers, terminal=True, terminal_state="timeout")
@@ -1964,7 +2106,10 @@ class HostBroker:
         world = self.snapshot()
         device_id = record["device_id"]
         placements = [p for p in world.placements if p.device_id == device_id]
-        blockers = []
+        # Read after the lease is in the store: `share_card` claims first and then looks for
+        # a lease, so one of the two always sees the other.
+        blockers = [{"type": "shared_job", "owner": job["owner"]}
+                    for job in self.reservations.shares_on(device_id, now)]
         victims = []
         for placement in placements:
             unit = world.units.get(placement.kind)
@@ -2069,6 +2214,14 @@ class HostBroker:
         if (isinstance(queue_wait_s, bool) or not isinstance(queue_wait_s, (int, float))
                 or not 0 <= queue_wait_s <= 86400):
             raise ValueError("queue_wait_s must be between 0 and 86400 seconds")
+        def refused_for_fault(why):
+            # At once, not at the end of the wait: the caller plans again and lands elsewhere.
+            return {"granted": False, "exclusive_device": True, "device_id": device_id, "lease_id": None,
+                    "request_id": request.id, "state": "failed", "free_bytes": None, "min_free_bytes": min_free_bytes,
+                    "blockers": [{"type": "device_fault", "detail": why}], "reason": f"device_fault: {why}"}
+        out = self.device_out(device_id)
+        if out:
+            return refused_for_fault(out)
         world = self.snapshot()
         device = next((d for d in world.devices if d.id == device_id), None)
         if device is None or device.hosted:
@@ -2094,6 +2247,9 @@ class HostBroker:
         free_since = None
         try:
             while True:
+                out = self.device_out(device_id)
+                if out:
+                    return refused_for_fault(out)
                 self._lapse_dead_exclusive(device_id)
                 with self._exclusive_condition:
                     line = self._exclusive_waiters[device_id]
@@ -2283,6 +2439,85 @@ class HostBroker:
             except Exception as exc:
                 self.exclusive_store.blockers(record["request_id"], [{"type": "internal_error", "detail": str(exc)[:500]}], self._now())
 
+    def share_card(self, device_id: str, owner: str, vram_bytes: int, ttl_s: float = 120.0) -> dict:
+        """Let ``owner``'s program use ``vram_bytes`` of a card beside whatever is resident.
+
+        Nothing is evicted, drained or waited for: the room is there now or the answer says
+        what is in the way. The claim is held in the reservation ledger, so no plan spends it.
+        Before this, a 3 GiB browser took an exclusive lease on a whole card, and behind a
+        busy model it held that card in `draining` for two minutes and got nothing
+        (zz-leaky 2026-12-29: 34 of the last 40 leases ended so)."""
+        from .planner import _World
+        if not self.dispatch:
+            raise ValueError("sharing a card requires a dispatching host broker")
+        with self._plan_lock:       # a load planned meanwhile must see the claim, and it the load
+            world = self.snapshot()
+            device = next((d for d in world.devices if d.id == device_id), None)
+            if device is None or device.hosted:
+                raise ValueError("sharing requires a local non-hosted device")
+            now = self._now()
+            why = self._share_refusal(device_id, world.device_leases.get(device_id))
+            if why is None:
+                shares = self.reservations.shares_on(device_id, now)
+                measured = (world.measured_free.get(device_id) or {}).get("vram_bytes")
+                if measured is None:
+                    why = "card memory is not measured"
+                else:
+                    # A claim may not show in the reading yet: take the smaller figure.
+                    room = min(_World(world).free(device_id).get("vram_bytes", 0.0),
+                               measured - sum(s["vram_bytes"] for s in shares))
+                    if room < vram_bytes:
+                        why = (f"{max(room, 0) / 2**30:.1f} GiB free beside what is on the card, "
+                               f"the job needs {vram_bytes / 2**30:.1f}")
+            if why is None:
+                lease_id = f"shared-lease-{uuid.uuid4().hex}"
+                if self._claim_share(lease_id, device_id, owner, vram_bytes, ttl_s):
+                    self._log(f"[hostbroker] {owner} shares {device_id}: {vram_bytes / 2**30:.1f} GiB")
+                    # A shared claim leaves no lease row: this is how `work_done` finds it after a fault.
+                    self._emit(Decision(emitter=self.emitter, emitter_id=self.emitter_id, decision="share",
+                                        chosen=device_id, request={"owner": owner, "vram_bytes": vram_bytes}))
+                    return {"granted": True, "device_id": device_id, "lease_id": lease_id,
+                            "busy": self._busy_on(world, device_id)}
+                why = "leased while it was being asked for"
+        return {"granted": False, "device_id": device_id, "lease_id": None, "reason": why}
+
+    def _share_refusal(self, device_id: str, lease: Optional[Mapping]) -> Optional[str]:
+        if lease:
+            return f"leased by {lease.get('owner') or 'another job'} ({lease.get('state')})"
+        with self._exclusive_condition:
+            if self._exclusive_waiters.get(device_id):
+                return "another job is in line for the whole card"
+        return None
+
+    def _claim_share(self, lease_id, device_id, owner, vram_bytes, ttl_s) -> bool:
+        """Claim, then look for a lease (see `_drive_exclusive`)."""
+        self.reservations.share(lease_id, device_id, owner, {"vram_bytes": vram_bytes}, self._now() + ttl_s)
+        if self.exclusive_store.active(device_id):
+            self.reservations.unshare(lease_id)
+            return False
+        return True
+
+    @staticmethod
+    def _busy_on(world, device_id: str) -> list:
+        return sorted({p.kind for p in getattr(world, "placements", ()) if p.device_id == device_id and p.busy})
+
+    def share_heartbeat(self, lease_id: str, ttl_s: float = 120.0, claim: Optional[Mapping] = None) -> dict:
+        """Renew a shared claim. One this broker does not know (it restarted) is taken up again
+        from ``claim``, unless the card has been leased since. ``busy`` names the models working
+        on the card as of the last plan, so a timing check can tell whether it had company."""
+        now = self._now()
+        ok = self.reservations.renew_share(lease_id, now + ttl_s, now)
+        if not ok and claim:
+            ok = self._claim_share(lease_id, claim["device_id"], claim["owner"], claim["vram_bytes"], ttl_s)
+        device = (self.reservations.shared.get(lease_id) or {}).get("device")
+        return {"ok": ok, "busy": self._busy_on(getattr(self, "_last_world", None), device)}
+
+    def share_release(self, lease_id: str) -> bool:
+        gone = self.reservations.unshare(lease_id)
+        with self._exclusive_condition:
+            self._exclusive_condition.notify_all()
+        return gone
+
     def exclusive_heartbeat(self, lease_id: str, ttl_s=120.0) -> bool:
         accepted = self.exclusive_store.heartbeat(lease_id, ttl_s, self._now())
         if accepted:
@@ -2311,13 +2546,34 @@ class HostBroker:
         plan's snapshot (``as_of``), so an advert costs no probe. Nothing places from it
         until the ranker and its refusals exist."""
         from .planner import _World, _device_dims
+        if getattr(self, "_last_world", None) is not None and self._world_moves != self.fault_moves and self._plan_lock.acquire(timeout=3.0):
+            # A part has gone or come back since that plan: its card must not be missing from this.
+            try:
+                moves = self.fault_moves
+                self._last_world, self._world_moves = self.snapshot(), moves
+            finally:
+                self._plan_lock.release()
         world = getattr(self, "_last_world", None)
+        host_out = self.part_out(f"host:{self.host_id}")
+        gone = []
+        for d in sorted(self.faults.cards):
+            why = self.device_out(d)
+            if why:
+                back = self.faults.comes_back(f"device:{d}") and self.faults.comes_back(f"host:{self.host_id}")
+                size = self._card_sizes.get(d)
+                # To a broker that does not know `out`, a card that will be back is one that is taken for now.
+                gone.append({"device": d, "host": self.host_id, "out": why, "returns": back, "residents": [], "capacity": size or {},
+                             **({"leased": "out of service", "leased_by": why, "measured_free": {"vram_bytes": 0.0}}
+                                if back and size else {"leased": None})})
         if world is None:
-            return {"host": self.host_id, "as_of": None, "cards": [], "hosts": {}}
+            return {"host": self.host_id, "as_of": None, "cards": gone, "hosts": {}, "out": host_out,
+                    "claimed": self.claimed_hosts()}
         w = _World(world)
         cards = []
         for d in world.devices:
-            if d.hosted:
+            if not d.hosted:
+                self._card_sizes[d.id] = dict(d.capacity)
+            if d.hosted or self.device_out(d.id):
                 continue
             cards.append({
                 "device": d.id, "host": d.host_id,
@@ -2326,14 +2582,17 @@ class HostBroker:
                 "foreign": w.foreign(d.id), "free": _device_dims(w.free(d.id)),
                 "measured_free": dict((world.measured_free or {}).get(d.id) or {}),
                 "residents": sorted({p.kind for p in world.placements if p.device_id == d.id}),
-                "busy_residents": sorted({p.kind for p in world.placements
-                                          if p.device_id == d.id and p.busy}),
+                # Two names for one list while releases with either are in the fleet.
+                "busy": self._busy_on(world, d.id),
+                "busy_residents": self._busy_on(world, d.id),
+                "shared": self.reservations.shares_on(d.id, self._now()),
                 "leased": (world.device_leases or {}).get(d.id, {}).get("state"),
                 "leased_by": (world.device_leases or {}).get(d.id, {}).get("owner"),
             })
         engines = sorted({u.engine for u in world.units.values() if u.engine})
         return {"host": self.host_id, "as_of": world.now, "wall_time": time.time(),
-                "cards": cards, "hosts": {h: dict(v) for h, v in (world.hosts or {}).items()},
+                "fault_rev": self.fault_rev, "cards": cards + gone, "out": host_out, "claimed": self.claimed_hosts(),
+                "hosts": {h: dict(v) for h, v in (world.hosts or {}).items()},
                 "host_reserve": {h: dict(v) for h, v in (world.host_reserve or {}).items()},
                 "engines": engines, "load_s": dict(self.reservations.load_s)}
 
@@ -2408,8 +2667,9 @@ class HostBroker:
         evictions) happen under `_plan_lock`, so the next plan sees them; the
         calls to the peers happen after it is released."""
         with self._plan_lock:
+            moves = self.fault_moves
             world = self.snapshot(requests, last_evicted_at, device_lease_id)
-            self._last_world = world               # what `capacity_advert` reads
+            self._last_world, self._world_moves = world, moves      # what `capacity_advert` reads
             p = plan(world, self.policy)
             requested_ids = {r.id for r in (requests or [])}
             semantic = {r.id: r for r in world.requests if not r.kind}
@@ -2587,7 +2847,10 @@ class HostBroker:
                 else:
                     peer.warm(ld.kind, device=ld.device_id,
                               budget=dict(getattr(ld, "budget", {}) or {}))
+                self._load_ended(ld, True)
             except Exception as e:
+                if _definite_failure(e) and e.code >= 500:      # a 4xx is a refusal, not a failed load
+                    self._load_ended(ld, False, f"HTTP {e.code}: {e}")
                 if getattr(e, "dispatched", True) is False:
                     # The dial died BEFORE the request reached the node (relay
                     # door refused, quota, tunnel down at connect — MeshPeer
@@ -2623,6 +2886,11 @@ class HostBroker:
                               f"confirm ({type(e).__name__}: {e}) — treating it as "
                               f"in flight")
 
+
+    def _load_ended(self, ld, ok: bool, detail: str = "") -> None:
+        if self.outcomes is not None:
+            for part in (f"service:{ld.device_id}/{ld.kind}", f"device:{ld.device_id}"):
+                self.outcomes.add(f"load:{ld.kind}", part, ok, detail)
 
     # -- distance ------------------------------------------------------------
     def _record_probe_ms(self, key: str, ms: float) -> None:
@@ -2856,6 +3124,10 @@ class HostBroker:
             if rep.get("at"):
                 node["snapshot_age_s"] = round(max(0.0, now - rep["at"]), 1)
             host = (cap or {}).get("host_id") or row.get("host_id") or "unknown"
+            cards = node.get("device_candidates") or [node.get("device_id")]
+            faults = [why for d in cards for why in [d and self.device_out(d, loads=False)] if why]
+            if faults and len(faults) == len(cards):
+                node.update(ready=False, fault=faults[0], detail=faults[0])
             rows_by_host.setdefault(host, []).append(node)
         matrix = self.links_view()
         pol = getattr(self, "fleet_policy", None)
@@ -2900,6 +3172,7 @@ class HostBroker:
             # nodes state theirs (`ready` false, `detail` naming the hold).
             "vantage_host_health": self.host_health.read(),
             "device_leases": self.exclusive_store.active(),
+            "faults": self.faults_view(),
             "hosts": {
                 h: ({"nodes": sorted(n, key=lambda r: r["peer"])}
                     | ({"links": matrix[h]} if h in matrix else {}))
@@ -2909,8 +3182,24 @@ class HostBroker:
         return out
 
 
+    def faults_view(self) -> List[dict]:
+        """Every part anybody records as not healthy: this broker's records whole, the others' in short."""
+        rows = {r["part"]: r for r in self.faults.view()}
+        for host, doc in self.peer_faults.items():
+            for part, row in (doc.get("faults") or {}).items():
+                if isinstance(row, dict) and part not in rows and row.get("state") != "healthy":
+                    rows[part] = {"part": part, "state": row.get("state"), "out": row.get("out"), "reason": None,
+                                  "held_back": None, "person": row.get("person"), "said_by": host,
+                                  **{k: row.get(k) for k in ("since", "read_at", "next_read_at", "clears")}}
+        gate = self.host_health.read()
+        if gate["held"]:
+            rows.setdefault(f"host:{self.host_id}", {
+                "part": f"host:{self.host_id}", "state": "held", "out": f"held in {self.host_health.path}: {gate.get('reason')}",
+                "reason": gate.get("reason"), "held_back": None, "person": None})
+        return [rows[k] for k in sorted(rows)]
+
     # -- links (Phase 2: from a star to a matrix) ----------------------------
-    def measure_links(self, now: Optional[float] = None) -> Dict[str, float]:
+    def measure_links(self, now: Optional[float] = None, only: Optional[set] = None) -> Dict[str, float]:
         """Time a cheap call to each peer BROKER and learn its own link row.
 
         `/peers` and not `/status`, deliberately: `/status` refreshes every node
@@ -2923,7 +3212,9 @@ class HostBroker:
         the correct answer for a pair we failed to measure, and a zero would
         read as "adjacent".
         """
-        for entry in self.link_peers:
+        # All at once: each dead host costs its whole timeout, and asked in turn three of them
+        # made every other reading 15 s late.
+        def one(entry):
             # `url` or `host_id=url`. The explicit form exists because a broker
             # too old to report its own host_id would otherwise key the matrix by
             # URL, and `vantage=host:<id>` could never resolve it — so the
@@ -2933,11 +3224,26 @@ class HostBroker:
             base = base.rstrip("/")
             started = time.monotonic()
             try:
-                doc = _http(f"{base}/peers", timeout=5)
+                return named, base, _http(f"{base}/peers", timeout=5), (time.monotonic() - started) * 1000.0, started
             except Exception as e:
-                self._last_probe_error[base] = str(e)
+                return named, base, e, None, started
+
+        entries = [e for e in self.link_peers if only is None or e.split("=", 1)[0] in only]
+        if not entries:
+            return dict(self.link_ms)
+        with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
+            answers = list(pool.map(one, entries))
+        reach = self.__dict__.setdefault("reach", {})
+        peer_faults = self.__dict__.setdefault("peer_faults", {})
+        asked = self.__dict__.setdefault("_links_asked", {})
+        for named, base, doc, ms, started in answers:
+            if started < asked.get(base, 0.0):
+                continue                # an answer asked for later is already in: this one is old
+            asked[base] = started
+            if ms is None:
+                self._last_probe_error[base] = str(doc)
+                reach[named or base] = {"how": _how_unreached(doc, base), "at": time.time(), "error": str(doc)[:160]}
                 continue
-            ms = (time.monotonic() - started) * 1000.0
             hid = doc.get("host_id") or named or base
             prev = self.link_ms.get(hid)
             self.link_ms[hid] = ms if prev is None else prev * 0.7 + ms * 0.3
@@ -2945,6 +3251,15 @@ class HostBroker:
             if isinstance(links, dict):
                 self.peer_links[hid] = {k: float(v) for k, v in links.items()
                                         if isinstance(v, (int, float))}
+            reach[hid] = {"how": "ok", "at": time.time(), "boot_id": doc.get("boot_id")}
+            before = (peer_faults.get(hid) or {}).get("faults")
+            peer_faults[hid] = {k: doc[k] for k in ("faults", "reach", "outcomes", "cards")
+                                if isinstance(doc.get(k), (dict, list, int))}
+            if isinstance(doc.get("faults"), dict) and getattr(self, "faults", None) is not None:
+                self.faults.adopt(doc["faults"])
+                if _outs(before) != _outs(doc["faults"]):
+                    self.fault_rev += 1
+                    self.replan.set()
         return dict(self.link_ms)
 
     def links_view(self) -> Dict[str, Dict[str, float]]:
@@ -3301,6 +3616,30 @@ def _definite_failure(exc: BaseException) -> bool:
     status = getattr(exc, "code", None)
     return (isinstance(exc, transport.HTTPError) and isinstance(status, int)
             and status not in _NO_ANSWER_STATUSES)
+
+
+def _outs(faults: Optional[Mapping]) -> dict:
+    return {p: (r.get("state"), bool(r.get("out"))) for p, r in (faults or {}).items() if isinstance(r, dict)}
+
+
+def _how_unreached(exc: BaseException, base: str) -> str:
+    """`refused`: the machine answered that nothing listens. `hung`: something accepts connections and
+    does not answer, or answers nonsense. `unreachable`: not even that. A timeout alone does not say
+    which (a dead host's connect and a stuck broker's read both raise it), so the port is tried."""
+    import socket
+    chain = [e for e in (exc, getattr(exc, "reason", None), exc.__cause__, exc.__context__) if isinstance(e, BaseException)]
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "refused"
+    if isinstance(exc, (transport.HTTPError, ValueError)):
+        return "hung"
+    try:
+        target = urllib.parse.urlsplit(base)
+        socket.create_connection((target.hostname, target.port or 80), timeout=3).close()
+        return "hung"
+    except ConnectionRefusedError:
+        return "refused"
+    except (OSError, ValueError):
+        return "unreachable"
 
 
 def _no_answer_in_time(exc: BaseException) -> bool:

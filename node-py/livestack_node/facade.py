@@ -18,6 +18,9 @@ from .lease import Capability
 from .coordinator import ActiveConsumerLeaseError, ActiveUnitRequestError
 
 
+STARTED_AT = time.time()
+
+
 def _machine_name(fallback: str) -> str:
     """The MACHINE a device belongs to — the hostname, not a node's chosen name.
 
@@ -680,6 +683,7 @@ def build_router(manager, coordinator, capability: Capability,
                # already have, reached by another URL", which is what a broker
                # holding both a localhost seed and an announced address needs.
                "node_id": node_id,
+               "started_at": STARTED_AT,        # loads that failed before this are not this process's
                "device_id": device_id,
                # Where this node COULD place a unit, not just where it is. The
                # planner needs the choice to have a choice.

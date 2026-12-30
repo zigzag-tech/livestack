@@ -608,3 +608,45 @@ def test_new_reader_while_proving_reload_prevents_dispatch(reload_node, tmp_path
     node.during = lambda: setattr(node, "facade_in_flight", 1)
     assert _run(node, tmp_path, *node.flags) == (3, False)
     assert [r["state"] for r in node.store.records.values()] == ["cancelled"]
+
+
+@pytest.mark.parametrize("flaw", [None, "not part of a facade", "mesh listener", "second listener", "foreign owner"])
+def test_a_sidecar_is_verified_by_its_owner_and_its_connections(monkeypatch, flaw):
+    """zz-leaky 2026-12-30: CosyVoice is PartOf polytts and announces nothing, so every broker
+    restart was refused while it ran."""
+    facade, sidecar = "polytts.service", "harmony-cosyvoice.service"
+    monkeypatch.setattr(sr, "_dependent_services", lambda: {sidecar: 102, facade: 101})
+    monkeypatch.setattr(sr, "_get", lambda *_: {"peers": [{"peer": "http://100.64.0.8:8220/livestack"}]})
+    monkeypatch.setattr(sr, "_service_info", lambda names: {
+        n: {"ConsistsOf": "" if flaw == "not part of a facade" else sidecar} for n in names})
+    table = {8220: {101}, 8101: {102, 103} if flaw == "foreign owner" else {102}}
+    if flaw == "second listener":
+        table[8102] = {102}
+
+    def ports(addresses=None):
+        return {} if addresses and flaw == "mesh listener" else table
+    monkeypatch.setattr(sr, "_local_ports", ports)
+    if flaw:
+        with pytest.raises(RuntimeError, match="no unique registered local listener for " + sidecar):
+            sr._dependencies("http://broker")
+        return
+    deps = sr._dependencies("http://broker")
+    assert deps == {facade: (101, "http://127.0.0.1:8220"), sidecar: (102, "sidecar://127.0.0.1:8101")}
+    monkeypatch.setattr(sr, "activity", lambda *_, **__: [])
+    monkeypatch.setattr(sr, "local_clients", lambda url: url.endswith(":8101"))
+    assert sr._dependent_activity(deps) == [sidecar + ": open connection"]
+    monkeypatch.setattr(sr, "local_clients", lambda url: False)
+    assert sr._dependent_activity(deps) == []
+
+
+@pytest.mark.parametrize("health,ok", [({"status": "ok"}, True), ({"ok": True}, True), ({}, False), ({"ok": 1}, False),
+                                       ({"ok": False}, False), ({"ok": True, "status": "device_busy"}, False)])
+def test_both_ways_a_worker_says_it_is_healthy(monkeypatch, health, ok):
+    answers = {"/livestack/capability": {"load": {"in_flight": 0, "in_flight_source": "server"}},
+               "/livestack/residence": {"units": [{"kind": "image", "busy": False}]}, "/health": health}
+    monkeypatch.setattr(sr, "_get", lambda _base, path, _timeout: answers[path])
+    if ok:
+        assert sr.activity("http://worker", strict=True) == []
+    else:
+        with pytest.raises(RuntimeError, match="health is not ok"):
+            sr.activity("http://worker", strict=True)
