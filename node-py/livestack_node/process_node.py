@@ -934,7 +934,10 @@ class ProcessNode:
         the device ids and what it may use on each, so the worker sizes itself
         to the grant instead of a hand-written per-card budget."""
         if self.cards is None:
-            return {}
+            # Pinned, but its card was replaced: a worker whose own config file still names
+            # the old one (imagegen) takes these over it.
+            return {'LIVESTACK_DEVICE_ID': devices[0],
+                    'LIVESTACK_DEVICE_IDS': json.dumps(list(devices))} if self.renamed else {}
         return {'CUDA_VISIBLE_DEVICES': ','.join(self.cards[d]['uuid'] for d in devices),
                 'LIVESTACK_DEVICE_ID': devices[0],
                 'LIVESTACK_DEVICE_IDS': json.dumps(list(devices)),

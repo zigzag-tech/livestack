@@ -157,6 +157,8 @@ def test_swapped_card(driver, caplog):
     assert (node.devices, node.config['gpu_uuid'], node.hold()) == ((NEW_ID,), NEW, None)
     assert node.owns((NEW_ID,)) and not node.owns((OLD_ID,))
     assert node.renamed == {OLD_ID: NEW_ID, OLD: NEW}       # for the worker's environment
+    assert node.card_env(node.devices, None) == {
+        'LIVESTACK_DEVICE_ID': NEW_ID, 'LIVESTACK_DEVICE_IDS': json.dumps([NEW_ID])}
     [record] = caplog.records
     assert OLD_ID in record.getMessage() and NEW_ID in record.getMessage()
 
