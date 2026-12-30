@@ -136,7 +136,8 @@ def test_device_leases_has_its_own_cheap_route(ledger, monkeypatch):
                                                                       "owner": "trainer"}]})()
     c = _client(monkeypatch, broker)
     assert c.get("/harmony/device-leases").json() == {
-        "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}]}
+        "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}],
+        "out_of_service": {}}
 
 
 def test_a_node_drain_also_finds_kinds_the_catalog_does_not_hold(ledger, monkeypatch):

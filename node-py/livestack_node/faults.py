@@ -171,7 +171,8 @@ class FaultBook:
         state = rec["state"]
         if ripe and state != FENCED:
             worst = next((e for e in ripe if e["hard"]), ripe[0])
-            over = self._over_limit(part)
+            # One being watched is out already: the limit is on taking more out, not on keeping it.
+            over = None if state == PROVING else self._over_limit(part)
             if over:
                 if rec["held_back"] != over:
                     rec["held_back"] = over
@@ -180,12 +181,10 @@ class FaultBook:
             rec["held_back"] = None
             rec["fences"].append(now)
             rec["hard"] = rec["hard"] or any(e["hard"] for e in ripe)
+            rec["flapping"] = rec.get("flapping") or len(rec["fences"]) >= FLAPS
             rec["proof"] = None
-            if rec["hard"]:
-                try:
-                    rec["recheck"] = self.recheck(part, now - WINDOW_S)[:200]
-                except Exception as e:          # the list is a courtesy; the fence is not
-                    self.log(f"[faults] could not list the work done on {part}: {type(e).__name__}: {e}")
+            if rec["hard"]:                     # reading the ledger takes a while; placement does not wait for it
+                threading.Thread(target=self._list_work, args=(part, rec, now - WINDOW_S), daemon=True).start()
             self._move(part, rec, FENCED, f"{worst['kind']}: {worst['detail']}", now, worst["kind"])
         elif state == FENCED:
             if ripe and any(e["hard"] for e in ripe) and not rec["hard"]:
@@ -208,6 +207,16 @@ class FaultBook:
             rec["hard"] = False
             self._move(part, rec, HEALTHY, "steady for its proving time", now, None)
 
+    def _list_work(self, part: str, rec: dict, since: float) -> None:
+        try:
+            work = self.recheck(part, since)[:200]
+        except Exception as e:
+            self.log(f"[faults] could not list the work done on {part}: {type(e).__name__}: {e}")
+            return
+        with self.lock:
+            rec["recheck"] = work
+            self.save()
+
     def needs_proof(self, part: str, rec: Optional[dict] = None) -> bool:
         """A card that came back by itself still owes one small known-answer computation."""
         rec = rec or self.parts.get(part) or {}
@@ -218,7 +227,7 @@ class FaultBook:
         return not (rec.get("proof") or {}).get("ok")
 
     def needs_person(self, rec: dict) -> bool:
-        return bool(rec["hard"]) or len(rec["fences"]) >= FLAPS
+        return bool(rec["hard"] or rec.get("flapping"))
 
     @staticmethod
     def prove_s(part: str, rec: dict) -> float:
@@ -292,7 +301,7 @@ class FaultBook:
         if person["action"] == "return" and rec["fences"] and rec["fences"][-1] > person["at"]:
             return                              # it broke again after that word was given
         if person["action"] == "return":
-            rec.update(hard=False, evidence={}, fences=[], held_back=None, ok_since=person["at"])
+            rec.update(hard=False, flapping=False, evidence={}, fences=[], held_back=None, ok_since=person["at"])
             self._move(part, rec, PROVING, person["why"], self.clock(), None, by=person["by"], force=True)
         else:
             self._move(part, rec, rec["state"], person["why"], self.clock(), rec["kind"], by=person["by"], force=True)
@@ -374,7 +383,7 @@ class FaultBook:
         if rec["hard"]:
             return "waits for a person: prove it, then return it"
         if state == FENCED:
-            return ("waits for a person: it failed " + str(len(rec["fences"])) + " times in a day" if self.needs_person(rec)
+            return (f"waits for a person: it failed {FLAPS} times in a day" if self.needs_person(rec)
                     else f"returns after {self.prove_s(part, rec):.0f} s of good readings")
         if state == PROVING:
             if rec["proof"] and rec["proof"]["ok"] is None and self.needs_proof(part, rec):

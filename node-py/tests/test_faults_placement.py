@@ -171,7 +171,11 @@ def test_the_work_a_card_did_before_its_fault_is_listed(web):
     b.exclusive_release(got["lease_id"])
     b.faults.recheck = b.work_done
     hard(b, B)
-    doc = client.get("/harmony/faults/work", params={"part": f"device:{B}"}).json()
+    for _ in range(100):
+        doc = client.get("/harmony/faults/work", params={"part": f"device:{B}"}).json()
+        if doc["at_fence"]:
+            break
+        time.sleep(0.02)
     assert [(w["owner"], w["request_id"]) for w in doc["work"]] == [("training", "job-1")] and doc["at_fence"]
     assert abs(doc["work"][0]["from"] - time.time()) < 60
 

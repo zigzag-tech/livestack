@@ -133,6 +133,21 @@ def test_flapping_doubles_the_watch_and_then_waits_for_a_person(book, clock):
         book.tick()
         assert book.state(P0) == "healthy"
     assert watched == [300, 600, 1200, 2400] and book.state(P0) == "fenced" and "4 times in a day" in book.out(P0)
+    clock.t += 3 * 86400                            # a quiet week is no proof either
+    book.observe(P0, "driver", True)
+    assert book.state(P0) == "fenced"
+    book.act(P0, "return", "me", "new cable")
+    assert book.state(P0) == "proving"
+
+
+def test_the_limit_never_puts_a_watched_part_back_into_service(clock):
+    book = FaultBook(clock=clock, host="box")
+    bad(book, clock, P0)
+    book.observe(P0, "driver", True)
+    assert book.state(P0) == "proving"
+    book.fenced_elsewhere = lambda _s: 9
+    bad(book, clock, P0, times=4)
+    assert book.state(P0) == "fenced"
 
 
 def test_what_a_person_retired_stays_out_across_restarts_and_good_readings(tmp_path, clock):
