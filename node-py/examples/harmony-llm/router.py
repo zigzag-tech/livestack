@@ -58,6 +58,7 @@ from fleet_embed import (AmbiguousEmbedder, NetDistance, embed_nodes,  # noqa: E
                          seed_embed_nodes, pick_all as pick_embed_all)
 from request_language import derived_requirements, requirement_from  # noqa: E402
 from livestack_node import request_log as _request_log  # noqa: E402
+from livestack_node.embedding import QUERY_MAX_INPUTS  # noqa: E402
 from livestack_node.demand_log import demand_log_from_env, owner_namespace, requirement_hash  # noqa: E402
 from livestack_node.fleet_auth import (AuthError, bearer_token, effective_regions,  # noqa: E402
                                        principal_for, principals_from_env, resolve_owner)
@@ -934,7 +935,8 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     or answers 5xx, passes the request to the next nearest one. Before this the router
     tried only the nearest, and callers (the Benchday hub) kept their own node picker
     to step around a dead one instead of stating the need here. The order is this
-    router's own measured distance (fleet_embed.NetDistance), not the broker's.
+    router's own measured distance (fleet_embed.NetDistance). Bulk requests
+    prefer a warm accelerator over a shared CPU with comparable measurements.
 
     HARMONY_EMBED_SEED_PEERS adds this router's own unregistered seed nodes (read
     from their own `/livestack` endpoints, never from a shared broker); when any
@@ -952,8 +954,12 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
         merged = list(seeds) + [n for n in fleet_nodes if n["base"] not in bases]
     else:
         merged = embed_nodes([_view()])
+    payload = body if isinstance(body, dict) else {}
+    inputs, workload = payload.get("input"), payload.get("workload")
+    bulk = workload == "bulk" or (workload is None and isinstance(inputs, list) and len(inputs) > QUERY_MAX_INPUTS)
     try:
-        nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, merged, owner=owner))
+        matches = pick_embed_all(requirement or {"class": "embed"}, merged, owner=owner)
+        nodes = EMBED_DISTANCE.order(matches, bulk=bulk)
         _measure_embed_nodes(nodes)
     except AmbiguousEmbedder as e:
         raise HTTPException(status_code=400, detail=f"harmony: {e}")

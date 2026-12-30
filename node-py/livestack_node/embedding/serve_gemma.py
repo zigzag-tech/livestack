@@ -52,12 +52,12 @@ import numpy as np
 from starlette.requests import Request
 
 from livestack_node import attach, counting
+from livestack_node.embedding import QUERY_MAX_INPUTS
 from livestack_node.facade import _machine_name
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
 DIMS = (128, 256, 512, 768)
 MAX_INPUTS = 64
-QUERY_MAX_INPUTS = 8
 MAX_TEXT_CHARS = 32768
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_BODY_BYTES = 32 * 1024 * 1024

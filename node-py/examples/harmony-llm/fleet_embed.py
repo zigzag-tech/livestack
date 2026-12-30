@@ -159,20 +159,29 @@ class NetDistance:
         ewma = sample if prev is None else prev[0] + self.alpha * (sample - prev[0])
         self.samples[base] = (ewma, self.clock())
 
-    def order(self, nodes: "list[dict]") -> "list[dict]":
-        """Resident before cold, measured (nearest first) before unmeasured
-        (broker order). Measuring a cold node costs a load (12 s seen), and
+    def order(self, nodes: "list[dict]", *, bulk: bool = False) -> "list[dict]":
+        """Resident before cold, measured before unmeasured. Within each
+        warm group, large batches try shared CPUs last. Use distance for
+        measured peers and broker order to break ties.
+        Measuring a cold node costs a load (12 s seen), and
         exploring with a real request cost that request 1.5-6 s on 2026-12-21,
         so unmeasured nodes are measured by `unmeasured()` pings instead and
         serve only when no measured one answers."""
         now = self.clock()
         for base in [b for b, (_, at) in self.samples.items() if now - at > self.ttl]:
             del self.samples[base]
-        out = []
-        for group in ([n for n in nodes if n.get("resident", True)], [n for n in nodes if not n.get("resident", True)]):
-            out += sorted((n for n in group if n["base"] in self.samples), key=lambda n: self.samples[n["base"]][0])
-            out += [n for n in group if n["base"] not in self.samples]
-        return out
+
+        def rank(node):
+            sample = self.samples.get(node["base"])
+            warm = node.get("resident", True)
+            # Network time excludes compute. A nearby CPU took 10 s for 16
+            # passages against a 3.9 s deadline. Keep it as a warm fallback
+            # and preserve the caller's private seed and explicit selectors.
+            defer_cpu = (bulk and warm and not node.get("seed")
+                         and (node.get("attrs") or {}).get("backend") == "cpu")
+            return not warm, sample is None, defer_cpu, sample[0] if sample else 0
+
+        return sorted(nodes, key=rank)
 
     def unmeasured(self, nodes: "list[dict]") -> "list[str]":
         """Resident nodes with no live sample: what the caller should ping."""

@@ -211,6 +211,38 @@ def test_unregistered_loopback_seed_serves_when_broker_view_is_unavailable(route
         seed.close()
 
 
+def test_bulk_embedding_prefers_warm_accelerator_and_keeps_cpu_fallback(router, monkeypatch):
+    cpu, gpu = _EmbedStub(), _EmbedStub()
+    try:
+        rows = [_fleet_row(cpu.base), _fleet_row(gpu.base)]
+        for row, backend in zip(rows, ("cpu", "vulkan")):
+            row["units"][0]["attributes"]["backend"] = backend
+        monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: _fleet_view(*rows))
+        router.EMBED_DISTANCE.record(cpu.base, 30.0, 0)
+        router.EMBED_DISTANCE.record(gpu.base, 180.0, 0)
+        client = TestClient(router.app)
+
+        def run(count, **options):
+            body = {"model": "require:class=embed", "input": ["passage"] * count, **options}
+            assert client.post("/v1/embeddings", json=body).status_code == 200
+
+        run(8)
+        assert len(cpu.got) == 1 and not gpu.got
+        run(16)
+        assert len(cpu.got) == 1 and len(gpu.got) == 1
+        run(16, workload="query")
+        run(1, workload="bulk")
+        run(16, model="require:class=embed,backend=cpu")
+        assert len(cpu.got) == 3 and len(gpu.got) == 2
+        gpu.post_status = 503
+        run(16)
+        assert len(gpu.got) == 3 and len(cpu.got) == 4
+        assert gpu.got[-1] == cpu.got[-1]
+    finally:
+        cpu.close()
+        gpu.close()
+
+
 def test_router_prefers_local_seed_then_falls_back_to_fleet_when_it_cannot_serve(router, monkeypatch):
     seed = _EmbedStub(model="m1")
     fleet_node = _EmbedStub(model="m1")

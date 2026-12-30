@@ -271,6 +271,21 @@ def test_net_distance_tries_resident_nodes_before_cold_ones():
     assert fe.embed_nodes([_fleet(1)])[0]["resident"] is True
 
 
+def test_bulk_order_preserves_residency_measurement_and_private_seeds():
+    d = fe.NetDistance()
+    cpu = {"base": "cpu", "attrs": {"backend": "cpu"}}
+    gpu = {"base": "gpu", "attrs": {"backend": "metal"}}
+    d.record("cpu", 10, 0)
+    assert d.order([gpu, cpu], bulk=True) == [cpu, gpu]  # no live GPU sample
+    d.record("gpu", 100, 0)
+    cold = dict(gpu, resident=False)
+    assert d.order([cold, cpu], bulk=True) == [cpu, cold]
+    seed = dict(cpu, seed=True)
+    assert d.order([gpu, seed], bulk=True) == [seed, gpu]
+    assert d.order([gpu, cpu]) == [cpu, gpu]
+    assert d.order([cpu, gpu], bulk=True) == [gpu, cpu]
+
+
 class _Refuses(_Node):
     """The process-node facade's answer when the planner has no room: a 503 with no error type."""
     calls = 0
