@@ -486,3 +486,17 @@ Check: `curl -s http://$H:8799/harmony/faults` answers with `watch.running` true
 
 Undo, per host: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. The host is then on share-c11d88b0
 again (zz-tower2: 2608cb91). `faults-<host>.json` may stay; older releases do not read it.
+
+## Deployed: the GPU that is really in the host, with the fault record (`agent/faults-with-gpu-identity` at d97ecc67), 2026-12-30
+
+On zz-leaky (no card) and zz-dragon only. Release = main 7dd3b823 + `agent/faults-and-shared-cards` up to 762d06e2. "Restart when
+you are done" (25b5b1b1) is not in it. The other hosts keep 6c77db53.
+
+- hostd: release `hostd-main-7dd3b823-faults-d97ecc67`, same drop-in name as above, same `EXTRA` on zz-dragon.
+- Every `process_node.py` service and harmony-llm: drop-in `z…z-gpu-identity.conf` (60 z), which changes only the path.
+- On zz-leaky those services are installed but disabled, and its host hold stays, until a new card has passed a load test.
+
+Checked: sam21 and klein started on zz-leaky and offered no card. On zz-dragon klein was started with the removed card's id and
+uuid in both of its files; it logged the switch and made images on the present card. Not updated: `harmony-sensenova-0`.
+
+Undo, per host: write the former path in the hostd drop-in, delete the `gpu-identity` drop-ins, `daemon-reload`, `safe_restart.py`.
