@@ -219,6 +219,50 @@ def test_early_client_disconnect_while_uploading_returns_to_idle(srv, node, tmp_
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/classifier"])
+def test_stalled_upload_cannot_hold_a_drain(path, srv, node, tmp_path, monkeypatch):
+    _local(srv, node, tmp_path, monkeypatch)
+    monkeypatch.setattr(srv, "_BODY_IDLE_TIMEOUT_S", 0.2)
+
+    async def exercise():
+        async with _listener(srv.app) as base:
+            r, w = await asyncio.open_connection("127.0.0.1", int(base.rsplit(":", 1)[1]))
+            try:
+                w.write(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{{".encode())
+                await w.drain()
+                await _until(lambda: srv._requests_open() == 1, "upload never counted")
+                headers = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 2)
+                assert b" 408 " in headers and b"connection: close" in headers.lower()
+                await asyncio.wait_for(r.read(), 2)  # the socket must close too
+                await _until(lambda: not srv._requests_open(), "upload timeout held drain")
+                assert srv._busy() == 0 and not node["admit"]
+            finally:
+                w.close()
+                await w.wait_closed()
+
+    asyncio.run(exercise())
+
+
+def test_upload_timeout_resets_with_progress_and_ends_at_last_chunk(srv, monkeypatch):
+    monkeypatch.setattr(srv, "_BODY_IDLE_TIMEOUT_S", 0.3)
+    events = [{"type": "http.request", "body": b"x", "more_body": i < 3} for i in range(4)]
+
+    async def receive():
+        if events:
+            await asyncio.sleep(0.1)
+            return events.pop(0)
+        await asyncio.sleep(0.4)  # a stream can wait for disconnect indefinitely
+        return {"type": "http.disconnect"}
+
+    async def app(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+        assert (await receive())["type"] == "http.disconnect"
+
+    asyncio.run(srv._CountRequests(app)({"type": "http", "path": "/v1/chat/completions"}, receive, None))
+    assert not srv._requests_open()
+
+
 def test_transport_check_refuses_unknown_listener():
     with pytest.raises(RuntimeError, match="loopback"):
         sr.local_clients("http://example.invalid:8188")

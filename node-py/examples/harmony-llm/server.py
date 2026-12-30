@@ -1078,6 +1078,9 @@ _busy = counting()
 # Engine occupancy omits clients uploading the body or waiting on the broker.
 # Track them for node drains independently of placement and slot ownership.
 _requests_open = counting()
+# Uvicorn's keep-alive timer only applies between requests. A vanished
+# uploader can otherwise hold a node drain indefinitely without a slot.
+_BODY_IDLE_TIMEOUT_S = 120.0
 
 
 class _CountRequests:
@@ -1087,11 +1090,28 @@ class _CountRequests:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope.get("path", "").startswith("/v1/"):
             return await self.app(scope, receive, send)
+
+        pending = True
+
+        async def read():
+            nonlocal pending
+            # Once the upload ends, streaming responses may still listen for
+            # disconnects. Never impose an upload deadline on generation.
+            if not pending:
+                return await receive()
+            try:
+                message = await asyncio.wait_for(receive(), timeout=_BODY_IDLE_TIMEOUT_S)
+            except asyncio.TimeoutError as exc:
+                raise HTTPException(status_code=408, detail="Timed out receiving request body",
+                                    headers={"Connection": "close"}) from exc
+            pending = message.get("more_body", False)
+            return message
+
         # ASGI includes the final response body and preserves disconnects.
         # A classifier and its internal chat can both be open. Only zero
         # means the facade has no outstanding HTTP work.
         with _requests_open:
-            return await self.app(scope, receive, send)
+            return await self.app(scope, read, send)
 
 
 app.add_middleware(_CountRequests)
@@ -2056,6 +2076,8 @@ async def classifier(request: Request):
     """Simple Jev v1 scoring through this node's normal resident-model route."""
     try:
         payload = await request.json()
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail="classifier body must be JSON") from exc
     # Admission belongs to the classifier request, outside the prompt. Each
