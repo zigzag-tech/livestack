@@ -6,6 +6,7 @@ import os
 import stat
 from pathlib import Path
 import sys
+import time
 
 from .launch_contract import MAX_BYTES, PEER_EXITED, REGISTRY, environment_request, verify_launch
 from .compilation_policy import CLASSES
@@ -70,6 +71,39 @@ def write_current_receipt(output, compilation_class, value):
             if temporary.exists():temporary.unlink()
 
 
+# The verifier asks the authority over the network, and each try has five seconds. One slow answer
+# refused a whole Windows build (2026-12-30), and a relay stall has lasted 90 s. No answer is not a
+# refusal, so it is asked again within this budget; a build is still admitted only by a verified receipt.
+SLOW_ANSWER_BUDGET_SECONDS = 120
+SLOW_ANSWER_PAUSE_SECONDS = 2
+
+
+def _no_answer_in_time(error):
+    reason = str(error)
+    return (reason == 'compilation_verification_deadline' or
+            reason.startswith('compilation_verification_unavailable: TimeoutError'))
+
+
+def _verify(request, registry_path, compilation_classes):
+    give_up = time.monotonic()+SLOW_ANSWER_BUDGET_SECONDS
+    peer_retried = False
+    while True:
+        try:
+            return verify_launch(request, registry_path=registry_path)
+        except WorkloadError as error:
+            # PEER_EXITED: the verifier's peer vanished mid-verification (e.g. a
+            # launcher child exiting while its host shuts down). Exactly one
+            # retry. A real refusal is final, and a gone peer is never verified.
+            if str(error) == PEER_EXITED and not peer_retried:
+                peer_retried = True
+            elif _no_answer_in_time(error) and time.monotonic() < give_up:
+                time.sleep(SLOW_ANSWER_PAUSE_SECONDS)
+            else:
+                raise
+            logging.warning('compilation_launch_retry: reason=%s classes=%s',
+                            str(error)[:200], ','.join(compilation_classes))
+
+
 def require_compilation(compilation_class, *, registry_path=REGISTRY):
     return require_compilations([compilation_class], registry_path=registry_path)
 
@@ -86,18 +120,7 @@ def require_compilations(compilation_classes, *, registry_path=REGISTRY):
     output = os.environ.get('HARMONY_OUTPUT')
     try:
         request = environment_request(compilation_class)
-        try:
-            receipt = verify_launch(request, registry_path=registry_path)
-        except WorkloadError as error:
-            # The verifier's peer vanished mid-verification (e.g. a launcher
-            # child exiting while its host shuts down). Exactly one retry; the
-            # second answer, whatever it is, is final. A real verification
-            # failure is never retried, and a gone peer is never verified.
-            if str(error) != PEER_EXITED:
-                raise
-            logging.warning('compilation_launch_retry: reason=%s classes=%s',
-                            PEER_EXITED, ','.join(compilation_classes))
-            receipt = verify_launch(request, registry_path=registry_path)
+        receipt = _verify(request, registry_path, compilation_classes)
         if any(item not in receipt.get('classes', []) for item in compilation_classes):
             raise WorkloadError('compilation_class_not_reserved', 403)
         for item in compilation_classes:
