@@ -455,3 +455,30 @@ polytts still needs that release.
 After all hosts: apply `histo-playback-share.patch` in each Histo worktree, and point `HARMONY_NODE_PY` at the new
 release's `node-py` (the `~/livestack` checkout is older). Only then undo zz-joe's Chromium diversion: the old script,
 still in other worktrees, asks for `/usr/bin/chromium` and fails on two cards.
+
+## Prepared, NOT deployed: fault record with shared cards (`agent/faults-and-shared-cards`), 2026-12-30
+
+Release = main 7629512c + shared cards and quiet runs + the fault record. It replaces `share-c11d88b0`.
+**zz-tower0 stays on 2608cb91**: its histo-reader launcher refuses any other broker. xc-mac-studio (5896c833) stays too.
+Both are tested beside this release: never judged faulty for being old, and no obstacle to calling a third host down.
+
+Order: zz-tower2 (observes only, no card), zz-joe (canary), zz-whitby, xc-tower-ubuntu, zz-leaky, zz-dragon.
+From a machine that has the branch, one host at a time, `H` = its address in `/etc/livestack/fleet-brokers`:
+
+    S=$(git -C ~/livestack rev-parse --short=8 agent/faults-and-shared-cards); R=.local/share/livestack-releases/hostd-main-7629512c-faults-$S
+    git -C ~/livestack archive $S node-py | ssh $H "mkdir -p $R && tar -x -C $R"
+    ssh $H "printf '[Service]\nWorkingDirectory=/home/ubuntu/$R/node-py\nEnvironment=PYTHONPATH=/home/ubuntu/$R/node-py\n$EXTRA' \
+      | sudo tee /etc/systemd/system/livestack-hostd.service.d/zzzzzzzzzzzzz-faults.conf && sudo systemctl daemon-reload"
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --check --wait-s 60"    # is anybody using it?
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600"
+
+`EXTRA`, set before the third line, is part of the release on these hosts and empty on the others:
+
+- zz-whitby, zz-joe: `EXTRA='SupplementaryGroups=systemd-journal\n'`. hostd's user may not read the kernel log there, and a
+  fatal Xid would be noticed after 45 s and not after 1 s.
+- zz-dragon: `EXTRA='Environment=LIVESTACK_PROOF_PYTHON=/home/ubuntu/harmony/venv/bin/python\n'`. hostd's own Python has no torch.
+
+Check: `curl -s http://$H:8799/harmony/faults` answers with `watch.running` true and `watch.kernel_log` "read".
+
+Undo, per host: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. The host is then on share-c11d88b0
+again (zz-tower2: 2608cb91). `faults-<host>.json` may stay; older releases do not read it.
