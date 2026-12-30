@@ -17,7 +17,41 @@ import hashlib
 import os
 import re
 import subprocess
-from typing import Callable, Optional
+import time
+from typing import Callable, Dict, Optional, Tuple
+
+_STUCK: Dict[tuple, subprocess.Popen] = {}
+
+
+def bounded_run(argv, timeout: float) -> Tuple[Optional[int], str, str]:
+    """(exit status, stdout, stderr), or (None, "", why) when it did not end in ``timeout``.
+
+    ``subprocess.run(timeout=)`` kills the child and then waits for it. A child stuck inside a
+    failed GPU driver cannot be killed (zz-dragon, 2026-12-30), so that wait never ends and takes
+    its caller with it. Here the child is left behind, and the same command is not started again
+    until it has gone, so a stuck driver collects one process and not one per probe."""
+    import tempfile
+    key = tuple(argv)
+    old = _STUCK.get(key)
+    if old is not None:
+        if old.poll() is None:
+            return None, "", f"an earlier {argv[0]} is still stuck in the driver"
+        _STUCK.pop(key, None)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        end = time.monotonic() + timeout
+        while child.poll() is None:
+            if time.monotonic() >= end:
+                child.kill()
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    _STUCK[key] = child
+                return None, "", f"{argv[0]} did not answer in {timeout:g} s"
+            time.sleep(0.02)
+        out.seek(0)
+        err.seek(0)
+        return child.returncode, out.read(1 << 20).decode(errors="replace"), err.read(1 << 16).decode(errors="replace")
 
 
 def nvidia_smi_meter(gpu_uuid: str, device_id: Optional[str] = None) -> Callable[[], Optional[dict]]:
@@ -40,10 +74,9 @@ def nvidia_smi_meter(gpu_uuid: str, device_id: Optional[str] = None) -> Callable
         if not matches:
             return None
         try:
-            raw = subprocess.check_output(
+            _status, raw, _err = bounded_run(
                 ["nvidia-smi", "-i", gpu_uuid, "--query-gpu=memory.total,memory.free",
-                 "--format=csv,noheader,nounits"],
-                text=True, timeout=3, stderr=subprocess.DEVNULL)
+                 "--format=csv,noheader,nounits"], timeout=3)
             total, free = (int(v) for v in raw.strip().split(","))
             if total <= 0 or not 0 <= free <= total:
                 return None

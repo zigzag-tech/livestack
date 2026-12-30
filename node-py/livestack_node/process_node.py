@@ -1384,6 +1384,9 @@ class ProcessNode:
                 if r.status_code == 404:   # a broker older than the endpoint
                     r = await self.http.get(broker+'/fleet', headers=self._broker_headers(), timeout=3)
                 r.raise_for_status()
+                out = r.json().get('out_of_service') or {}
+                if self.devices and all(d in out for d in self.devices):
+                    value = f"device {out[self.devices[0]]}"
                 for lease in r.json().get('device_leases', []):
                     if (lease.get('device_id') in self.devices and
                             lease.get('state') in ('draining', 'exclusive', 'expired_draining')):

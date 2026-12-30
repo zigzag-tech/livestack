@@ -84,7 +84,12 @@ def rank(row: Mapping, adverts: List[Mapping], link_ms: Optional[Mapping[str, fl
             who = _reserved_for(c, reservations)
             if who:
                 owners[c["device"]] = who
-        open_cards = [c for c in ad.get("cards") or [] if c["device"] not in owners]
+        broken = {c["device"]: str(ad.get("out") or c["out"]) for c in ad.get("cards") or [] if ad.get("out") or c.get("out")}
+        open_cards = [c for c in ad.get("cards") or [] if c["device"] not in owners and c["device"] not in broken]
+        if broken and not open_cards:
+            entry["why_not"] = "; ".join(sorted(f"{d}: {why}" for d, why in broken.items()))
+            out.append(entry)
+            continue
         if owners and not open_cards:
             # Every card here is kept for someone's on-demand or exclusive work.
             entry.update(room=False, reserved=owners,

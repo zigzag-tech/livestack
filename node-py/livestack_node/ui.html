@@ -538,6 +538,10 @@ function render(fleet){
   const main = document.getElementById("fleet");
   main.textContent = "";
   if (!machines.length) main.appendChild(el("div","chip","no nodes — this broker knows no peers"));
+  // What is out of service and why, first: a dead card may have no node left to say it.
+  for (const f of fleet.faults || []) if (f.state !== "healthy")
+    main.appendChild(el("div", "chip " + (f.out ? "bad" : "warn"),
+      f.part + " — " + (f.out || (f.state + ": " + f.reason)) + (f.held_back ? " — not taken out: " + f.held_back : "")));
   for (const m of machines) main.appendChild(drawMachine(m));
   drawStats(fleet, machines);
   drawLegend(machines);

@@ -196,6 +196,23 @@ class DeviceLeaseStore:
         with self._lock:
             return [_record(row) for row in self._db.execute(sql, params).fetchall()]
 
+    def history(self, device_id: str, since: float, now: float, wall: float) -> List[Dict[str, Any]]:
+        """Leases that held ``device_id`` after wall time ``since``, as wall times. Stored times are
+        this boot's monotonic clock; a lease of an earlier boot has no wall time and says so."""
+        with self._lock:
+            rows = [_record(r) for r in self._db.execute(
+                "SELECT * FROM device_leases WHERE device_id = ? AND free_bytes IS NOT NULL ORDER BY rowid DESC LIMIT 500",
+                (device_id,))]
+        out = []
+        for r in rows:
+            here = r["boot_id"] == self._boot_id
+            began, ended = ((r[k] - now + wall if here else None) for k in ("created_at", "updated_at"))
+            if ended is not None and ended < since:
+                continue
+            out.append({**{k: r[k] for k in ("owner", "request_id", "state")}, "began": began,
+                        "ended": None if r["state"] == "exclusive" else ended})
+        return out
+
     def cancel_request(self, request_id: str, owner: str, now: float) -> bool:
         """Cancel an exclusive request by its id, durably: one still draining is released,
         and one not begun yet is refused when it arrives (a runner cancelled while its admit

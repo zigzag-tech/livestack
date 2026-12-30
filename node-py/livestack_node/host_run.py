@@ -50,6 +50,7 @@ def brokers(path=FLEET_FILE):
 def rank_hosts(need, reports):
     """Every host, best first. `reports`: host -> (capacity advert, facts) or the error text."""
     out = []
+    claimed = {h: why for r in reports.values() if not isinstance(r, str) for h, why in (r[0].get('claimed') or {}).items()}
     for host, report in reports.items():
         row = {'host': host, 'fits': False}
         out.append(row)
@@ -58,7 +59,7 @@ def rank_hosts(need, reports):
             continue
         advert, facts = report
         ram = ((advert.get('hosts') or {}).get(host) or {}).get('ram_bytes')
-        why = _host_refusal(need, ram, facts)
+        why = advert.get('out') or claimed.get(host) or _host_refusal(need, ram, facts)
         if why:
             row['why_not'] = why
         else:

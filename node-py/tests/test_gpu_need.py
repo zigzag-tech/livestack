@@ -79,10 +79,8 @@ def test_the_job_is_pointed_at_its_own_card_and_an_unidentified_card_is_no_room(
 
 
 def test_a_card_id_is_the_one_the_nodes_use(monkeypatch):
-    import subprocess
-    from livestack_node import gpu_need
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
-        a, 0, stdout="GPU-47a5f0db-5be3-6256-3b6f-14f1ff8742d8\n"))
+    from livestack_node import gpu_need, meters
+    monkeypatch.setattr(meters, "bounded_run", lambda *a, **k: (0, "GPU-47a5f0db-5be3-6256-3b6f-14f1ff8742d8\n", ""))
     assert list(gpu_need._gpus()) == ["4bac2869"]     # xc-tower-ubuntu/4bac2869
 
 

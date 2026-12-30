@@ -1,0 +1,6 @@
+- [x] 1. State, record, limits, person actions; placement, leases, adverts and fleet view read it; GPU detector; device-lost; stdin replay
+- [x] 2. Hosts and brokers: witnesses, planned reboot, repair claims, gossip
+- [x] 3. Disk, memory, services that fail their loads
+- [x] 4. Bad job against bad node, for loads and `gpu_run` programs
+- [x] 5. HARMONY.md
+- [ ] 6. Deploy (owner's yes needed), then run the sustained proof once on a healthy, leased card to qualify it
