@@ -105,12 +105,18 @@ def node():
     for var in ("HARMONY_GEMMA_BIN", "HARMONY_GEMMA_MODEL", "HARMONY_GEMMA_MMPROJ"):
         if not os.environ.get(var):
             pytest.skip(f"{var} not set: no real EmbeddingGemma engine on this host")
-    os.environ.setdefault("LIVESTACK_REGISTER", "0")
-    os.environ.setdefault("LIVESTACK_MACHINE_ID", "box")
-    os.environ.setdefault("HARMONY_GEMMA_UPSTREAM_PORT", "8251")
-    app = serve_gemma.create_app(port=None)
-    yield app
-    app.state.embed_manager.unload_now()
+    # A leaked "box" makes the next test resolve its synthetic card
+    # against the real machine's PCI inventory.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("LIVESTACK_REGISTER", "0")
+        env.setenv("LIVESTACK_MACHINE_ID", "box")
+        if "HARMONY_GEMMA_UPSTREAM_PORT" not in os.environ:
+            env.setenv("HARMONY_GEMMA_UPSTREAM_PORT", "8251")
+        app = serve_gemma.create_app(port=None)
+        try:
+            yield app
+        finally:
+            app.state.embed_manager.unload_now()
 
 
 def post(app, body):
