@@ -22,6 +22,7 @@ import sys
 import time
 
 from . import darwin_proc
+from .control_plane import retry_timed_out_read
 from .model import WorkloadError, encode
 
 LABEL_PREFIX = 'io.livestack.harmony-work.'
@@ -70,7 +71,7 @@ class LaunchdExecutor:
 
     def inspect(self, attempt_id):
         """The SystemdExecutor shape: LoadState/ActiveState, plus MainPID."""
-        job = launchd_job(self.domain, self.unit(attempt_id))
+        job = retry_timed_out_read(lambda: launchd_job(self.domain, self.unit(attempt_id)))
         if job is None:
             return {'LoadState': 'not-found', 'ActiveState': 'inactive'}
         running = job['state'] == 'running' and job['pid'] is not None
