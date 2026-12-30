@@ -39,6 +39,25 @@ HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authoriz
                'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length'}
 
 
+async def voice_upload_engine(body, content_type):
+    """Warm the uploaded voice's engine. Keep the original multipart body for the worker."""
+    from starlette.datastructures import Headers
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    async def chunks():
+        for start in range(0, len(body), 65536):
+            yield bytes(body[start:start + 65536])
+
+    try:
+        form = await MultiPartParser(Headers({'content-type': content_type}), chunks()).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(400, 'invalid voice upload') from None
+    try:
+        return form.get('engine')
+    finally:
+        await form.close()
+
+
 class UnknownUnitError(Exception):
     def __init__(self, unit):
         super().__init__(f'unknown unit: {unit!r}')
@@ -1747,24 +1766,32 @@ class ProcessNode:
             if not isinstance(requested, str) or requested not in self.rows:
                 raise UnknownUnitError(requested)
             return requested
-        if self.config['kind']=='polytts' and 'json' in content_type:
-            try:
-                data = json.loads(body)
-                engine = data.get('engine')
-                if not engine and data.get('voice_id'):
-                    engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
-                if engine:
-                    # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
-                    # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
-                    # facade refused every take with 400 'unknown speech engine'; the facade it
-                    # replaced had this rule and it was never landed. A row may name its engine;
-                    # a one-unit node serves whatever its worker serves, so the worker judges.
-                    if engine in self.rows: return engine
-                    named = [k for k, row in self.rows.items() if (row or {}).get('engine') == engine]
-                    if len(named) == 1: return named[0]
-                    if len(self.rows) == 1: return self.config['default_unit']
-                    raise HTTPException(400,'unknown speech engine')
-            except (ValueError,AttributeError): raise HTTPException(400,'invalid inference JSON') from None
+        if self.config['kind']=='polytts':
+            engine = None
+            media_type = content_type.partition(';')[0].strip().lower()
+            if 'json' in media_type:
+                try:
+                    data = json.loads(body)
+                    engine = data.get('engine')
+                    if not engine and data.get('voice_id'):
+                        engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
+                except (ValueError,AttributeError):
+                    raise HTTPException(400,'invalid inference JSON') from None
+            elif path.rstrip('/') == '/voices' and media_type == 'multipart/form-data':
+                engine = await voice_upload_engine(body, content_type)
+            if engine is not None and not isinstance(engine, str):
+                raise HTTPException(400,'invalid speech engine')
+            if engine:
+                # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
+                # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
+                # facade refused every take with 400 'unknown speech engine'; the facade it
+                # replaced had this rule and it was never landed. A row may name its engine;
+                # a one-unit node serves whatever its worker serves, so the worker judges.
+                if engine in self.rows: return engine
+                named = [k for k, row in self.rows.items() if (row or {}).get('engine') == engine]
+                if len(named) == 1: return named[0]
+                if len(self.rows) == 1: return self.config['default_unit']
+                raise HTTPException(400,'unknown speech engine')
         return self.config['default_unit']
 
     async def memory(self):
