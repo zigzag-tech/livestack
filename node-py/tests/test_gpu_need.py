@@ -79,10 +79,14 @@ def test_the_job_is_pointed_at_its_own_card_and_an_unidentified_card_is_no_room(
 
 
 def test_a_card_id_is_the_one_the_nodes_use(monkeypatch):
-    import subprocess
-    from livestack_node import gpu_need
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
-        a, 0, stdout="GPU-47a5f0db-5be3-6256-3b6f-14f1ff8742d8\n"))
+    from livestack_node import gpu_identity, gpu_need
+
+    class Smi:
+        returncode = 0
+        def __init__(self, *a, **k): pass
+        def communicate(self, timeout): return "GPU-47a5f0db-5be3-6256-3b6f-14f1ff8742d8\n", None
+    monkeypatch.setattr(gpu_identity.subprocess, "Popen", Smi)
+    monkeypatch.setattr(gpu_identity, "pci_nvidia_cards", lambda: 1)
     assert list(gpu_need._gpus()) == ["4bac2869"]     # xc-tower-ubuntu/4bac2869
 
 
@@ -168,6 +172,39 @@ def test_the_plan_endpoint_asks_each_host_and_names_the_ones_it_cannot_see(monke
     assert client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"device_id": "b/0"}}).status_code == 400
 
 
+def test_ram_can_return_before_the_gpu_wait_deadline():
+    need = {"vram_gib": 18, "ram_gib": 30}
+    hosts = {"a": facts(ram_total_bytes=64*GIB)}
+    busy, _ = order(need, [advert("a", card("a/0"), ram=25)], hosts)
+    ready, _ = order(need, [advert("a", card("a/0"), ram=32)], hosts)
+    assert not busy[0]["fits"] and "25.0 ram_gib" in busy[0]["why_not"]
+    assert drive([busy, ready], {"a/0": (True, 0)}) == (0, ["a/0"])
+    assert drive([busy]*9, {}) == (75, [])
+
+
+@pytest.mark.parametrize("host,cap", [
+    (facts(ram_total_bytes=16*GIB, paths={"~/data": True}), 24),
+    (facts(ram_total_bytes=64*GIB, paths={"~/data": False}), 24),
+    (facts(ram_total_bytes=64*GIB, paths={"~/data": True}), 8),
+])
+def test_low_ram_must_not_hide_a_permanent_mismatch(host, cap):
+    rows, _ = order({"vram_gib": 18, "ram_gib": 30, "paths":["~/data"]},
+                    [advert("a", card("a/0",cap=cap), ram=5)], {"a":host})
+    assert not rows[0]["fits"] and not rows[0].get("waits")
+
+
+def test_busy_tenant_delays_exclusive_job_even_with_enough_free_vram():
+    busy = card("a/0", cap=32, free=20, residents=["llm"], placed=12)
+    busy["busy_residents"] = ["llm"]
+    idle = card("b/0", free=4, residents=["llm"], placed=20)
+    rows, by = order({"vram_gib": 16}, [advert("a", busy), advert("b", idle)])
+    assert not by["a/0"]["fits"] and by["a/0"]["waits"]
+    assert "busy" in by["a/0"]["why_not"] and "llm" in by["a/0"]["why_not"]
+    assert rows[0]["device"] == "b/0" and rows[0]["fits"]
+    busy["busy_residents"] = []
+    rows, _ = order({"vram_gib": 16}, [advert("a", busy), advert("b", idle)])
+    assert rows[0]["device"] == "a/0" and rows[0]["fits"]
+
 def test_the_caller_moves_its_code_before_the_lease_and_fetches_after():
     did = []
     rows = [row("a/0", host="a", broker="http://10.0.0.1:8799"), row("b/0", host="b", broker=None)]
@@ -220,3 +257,12 @@ def test_a_machine_without_a_broker_asks_the_fleet_list(tmp_path, monkeypatch):
     assert gpu_run.default_brokers() == ["http://127.0.0.1:8799"]
     (tmp_path / "fleet").write_text("# fleet\na=http://a:8799\nb=http://b:8799\n")
     assert gpu_run.default_brokers() == ["http://127.0.0.1:8799", "http://a:8799", "http://b:8799"]
+
+
+def test_memory_in_use_now_is_waited_for_and_a_machine_too_small_is_not():
+    """2026-12-29: a compile left zz-whitby 0.9 GiB for a moment and the job gave up as if no card could ever take it."""
+    ads = [advert("a", card("a/0"), ram=1)]
+    for total, waits in ((62, True), (4, None), (None, True)):
+        host = facts() if total is None else {**facts(), "ram_total_bytes": total * GIB}
+        _, by = order({"vram_gib": 20, "ram_gib": 5}, ads, {"a": host})
+        assert not by["a/0"]["fits"] and by["a/0"].get("waits") is waits

@@ -182,7 +182,8 @@ def main():
                                 github_remote=github_remote,
                                 handler_release_policy=config.get('handler_release_policy'),
                                 public_base_url=config.get('public_base_url'),
-                                identity_authority_id=config.get('identity_authority_id'))
+                                identity_authority_id=config.get('identity_authority_id'),
+                                worker_releases_max_bundles=config.get('worker_releases_max_bundles'))
         if config.get('max_connections') is not None:
             server.max_connections = config['max_connections']
         server.blobs.recover()

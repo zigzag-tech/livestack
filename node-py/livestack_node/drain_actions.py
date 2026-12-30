@@ -41,6 +41,12 @@ def systemctl(args: List[str]) -> subprocess.CompletedProcess:
     return subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True, timeout=120)
 
 
+def ordered(done) -> bool:
+    """Whether systemd took the order to restart this very process. It stops the whole service at
+    once, and its SIGTERM can end the `systemctl` that gave the order before that one returns."""
+    return done.returncode in (0, -15, 143)
+
+
 def _dropin_dir(unit: str) -> str:
     u = user_unit(unit)
     if u:
@@ -74,15 +80,20 @@ def probe(node_url: str, timeout: float = 5.0) -> Optional[dict]:
     base = node_url.rstrip("/")
     root = base[: -len("/livestack")] if base.endswith("/livestack") else base
     try:
-        with urllib.request.urlopen(root + "/health", timeout=timeout):
-            pass
+        try:
+            with urllib.request.urlopen(root + "/health", timeout=timeout):
+                pass
+        except urllib.error.HTTPError as e:
+            # A facade whose card another job has leased whole says so with 503. It is up.
+            if e.code != 503 or json.loads(e.read()).get("status") != "device_busy":
+                raise
         with urllib.request.urlopen(base + "/capability", timeout=timeout) as r:
             cap = json.loads(r.read())
         # `ready: false` with "no unit resident" is a node that is up and idle (a facade's
         # `ready` means warm), not one that failed: a cold-started harmony-llm never warms on
         # its own, and xc-tower-ubuntu's switch-release was rolled back for it (2026-12-04).
         idle = cap.get("detail") == "no unit resident"
-        return cap if cap.get("ready", True) or idle else None
+        return cap if cap.get("ready", True) or idle or cap.get("device_busy") else None
     except Exception:
         return None
 
@@ -290,6 +301,16 @@ def node_busy(node_url: str, timeout: float = 5.0) -> List[str]:
         if u.get("busy") or int(q.get("in_flight") or 0) or int(q.get("waiting") or 0) or u.get("loading"):
             busy.append(f"{u.get('kind')} busy")
     return busy
+
+
+def own_service() -> Optional[str]:
+    """The systemd service this process runs as, or None."""
+    try:
+        with open("/proc/self/cgroup") as fh:
+            last = fh.read().strip().splitlines()[-1].split("/")[-1]
+        return last if valid_unit(last) else None
+    except OSError:
+        return None
 
 
 def valid_unit(name: str) -> bool:

@@ -34,6 +34,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections import Counter
+from urllib.parse import parse_qsl, urlencode
 
 import httpx
 from bounded_text import bounded_text
@@ -49,8 +51,9 @@ if _HERE not in sys.path:
 
 import fleet_route as fr  # noqa: E402
 from livestack_node import placement  # noqa: E402
-from livestack_node.decisions.simple_jev import MAX_QUESTIONS  # noqa: E402
+from livestack_node.decisions.simple_jev import MAX_QUESTIONS, branch_chat  # noqa: E402
 from own_sends import OwnSends  # noqa: E402
+import requester_listener  # noqa: E402
 from fleet_embed import (AmbiguousEmbedder, NetDistance, embed_nodes,  # noqa: E402
                          seed_embed_nodes, pick_all as pick_embed_all)
 from request_language import derived_requirements, requirement_from  # noqa: E402
@@ -60,6 +63,7 @@ from livestack_node.fleet_auth import (AuthError, bearer_token, effective_region
                                        principal_for, principals_from_env, resolve_owner)
 from livestack_node.client import satisfies as inventory_satisfies  # noqa: E402
 from livestack_node.preferences import (PreferenceError, parse_preference_list)  # noqa: E402
+from livestack_node.requirements import split_key  # noqa: E402
 
 ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
 FLEET_URL = os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
@@ -74,24 +78,40 @@ ACTIVE_FLEET_URL = (_fleet_urls() or [""])[0]
 _fleet_state = {"active": None, "lost": ()}
 
 
+VIEW_STICK_MAX_S = float(os.environ.get("HARMONY_ROUTER_VIEW_STICK_MAX_S", "30") or 30)
+
+
 def _active_view():
-    """(url, view) from the first fleet source with a usable view, or (None, None).
-    A change of source, or a source lost or regained, is logged once as a named
-    `router_fleet_source` event, never silently."""
+    """(url, view) from the first fresh fleet source in configured order, or (None, None).
+    Two brokers in different regions mark cross-ocean probes `suspect` differently:
+    switching to whichever cached view is 0.2s newer flips node eligibility on every
+    refresh and logs `router_fleet_source` each time. Stick to configured order while
+    that source's view age is <= VIEW_STICK_MAX_S; only then pick the freshest fallback.
+    A change of source or lost set is logged once as `router_fleet_source`, never silently."""
     global ACTIVE_FLEET_URL
-    chosen, view, lost = None, None, []
-    for url in _fleet_urls():
-        v = fr.fleet_view(url)
-        if v is not None and chosen is None:
-            chosen, view = url, v
-        elif v is None:
-            lost.append(url)
-    state = (chosen, tuple(lost))
-    if state != (_fleet_state["active"], _fleet_state["lost"]):
-        _fleet_state.update(active=chosen, lost=tuple(lost))
-        print(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
+    urls = _fleet_urls()
+    pairs = [(url, fr.fleet_view(url)) for url in urls]
+    lost = [url for url, v in pairs if v is None]
+    usable = [(url, v) for url, v in pairs if v is not None]
+    ages = {url: fr.view_age_s(url) for url, _ in usable}
+    fresh = [(url, v) for url, v in usable if ages[url] is not None and ages[url] <= VIEW_STICK_MAX_S]
+    if fresh:
+        chosen, view = fresh[0]
+        age = ages[chosen]
+    elif usable:
+        chosen, view = min(usable, key=lambda p: (
+            ages[p[0]] if ages[p[0]] is not None else float("inf"), urls.index(p[0])))
+        age = ages[chosen]
+    else:
+        chosen, view, age = None, None, None
+    stale = bool(age is None or age > VIEW_STICK_MAX_S)
+    state = (chosen, tuple(lost), stale)
+    if state != (_fleet_state["active"], _fleet_state["lost"], _fleet_state.get("stale")):
+        _fleet_state.update(active=chosen, lost=tuple(lost), stale=stale)
+        fr.log_line(json.dumps({"event": "router_fleet_source", "router_id": ROUTER_ID,
                           "state": ("ok" if not lost else "degraded" if chosen else "no_fleet_view"),
-                          "active": chosen, "lost": lost}), flush=True)
+                          "active": chosen, "lost": lost,
+                          "view_age_s": round(age, 1) if age is not None else None, "stale": stale}))
     if chosen:
         ACTIVE_FLEET_URL = chosen
     return chosen, view
@@ -101,7 +121,7 @@ PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
 # No node of this process is ever a target: a base URL no ranked row can equal.
 SELF_BASE = f"router://{ROUTER_ID}"
 OWN = OwnSends()        # what this router has running where (own_sends.py)
-ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=lambda m: print(m, flush=True))
+ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=fr.log_line)
 
 app = FastAPI(title="harmony-router", version="1.0.0")
 # Refresh the fleet view off the request path (see fleet_route.start_refresher); 0 turns it off.
@@ -167,9 +187,9 @@ def _log_public_error(request_id: str, surface: str, status: int, code: str, det
         text = detail if isinstance(detail, str) else json.dumps(detail, default=str)
     except Exception:
         text = repr(detail)
-    print(json.dumps({"event": "router_public_error", "router_id": ROUTER_ID,
+    fr.log_line(json.dumps({"event": "router_public_error", "router_id": ROUTER_ID,
                       "request_id": request_id, "surface": surface, "status": status,
-                      "code": code, "detail": text[:2000]}), flush=True)
+                      "code": code, "detail": text[:2000]}))
 
 
 def _retry_after_s(headers) -> int:
@@ -314,7 +334,7 @@ def _revision() -> str:
 
 
 REVISION = _revision()
-_PRINCIPALS = principals_from_env(log=lambda m: print(m, flush=True))
+_PRINCIPALS = principals_from_env(log=fr.log_line)
 
 
 # When set (e.g. `polyasr`), /health answers "can this router place that kind NOW":
@@ -324,6 +344,33 @@ _PRINCIPALS = principals_from_env(log=lambda m: print(m, flush=True))
 HEALTH_KIND = os.environ.get("HARMONY_ROUTER_HEALTH_KIND", "").strip()
 
 
+def _unit_kind_for_kind(kind):
+    return "asr_first_speaker" if kind in ("polyasr_first_speaker", "asr_first_speaker") else kind
+
+
+def _dictation_unit():
+    return "asr_first_speaker" if _unit_kind_for_kind(DICTATION_KIND) == "asr_first_speaker" else None
+
+
+_health_log_state = {"at": 0.0, "sig": None}
+
+
+def _log_health_unavailable(kind, reason, rec=None):
+    reasons = Counter(str(c.get("reason") or "unknown") for c in ((rec or {}).get("filtered") or [])
+                      if isinstance(c, dict))
+    top = reasons.most_common(5)
+    sig = tuple(name for name, _ in top)
+    now = time.monotonic()
+    if _health_log_state["at"] and now - _health_log_state["at"] < 60.0 and sig == _health_log_state["sig"]:
+        return
+    _health_log_state.update(at=now, sig=sig)
+    fr.log_line(json.dumps({"event": "router_health_unavailable", "kind": kind,
+                            "unit_kind": _unit_kind_for_kind(kind), "reason": str(reason)[:200],
+                            "top_reasons": [[name, count] for name, count in top],
+                            "filtered_total": sum(reasons.values()),
+                            "view_ages_s": {u: fr.view_age_s(u) for u in _fleet_urls()}}))
+
+
 @app.get("/health")
 def health():
     """Version, region and fleet URL: what a rollout checks. `units` is empty on
@@ -331,6 +378,8 @@ def health():
     body = {"status": "ok", "role": "router", "router_id": ROUTER_ID,
             "revision": REVISION, "contract": fr.ROUTE_CONTRACT, "region": REGION or None,
             "fleet_url": FLEET_URL or None, "units": {}}
+    if requester_listener.active:
+        body["listener_handoff"] = requester_listener.PROTOCOL
     if PUBLIC_ALL:
         # What a probe behind a public edge may read: up or not. The router id,
         # region and fleet URL name the fleet; the revision stays for rollout readback.
@@ -344,6 +393,7 @@ def health():
         body["fleet_source"] = _fleet_state["active"]
         body["fleet_sources_lost"] = list(_fleet_state["lost"])
     if view is None:
+        _log_health_unavailable(HEALTH_KIND or "health", "no fleet view")
         if PUBLIC_ALL:
             _log_public_error("health", "health", 503, "unavailable", "no fleet view (unreachable or stale)")
             return JSONResponse({"error": "unavailable"}, status_code=503,
@@ -352,8 +402,9 @@ def health():
                              "detail": "no fleet view (unreachable or stale)"}, status_code=503)
     if not HEALTH_KIND:
         return body
-    target, rec = fr.choose(view, None, [], SELF_BASE, kind=HEALTH_KIND)
+    target, rec = fr.choose(view, None, [], SELF_BASE, kind=_unit_kind_for_kind(HEALTH_KIND))
     if not target:
+        _log_health_unavailable(HEALTH_KIND, rec.get("reason"), rec)
         if PUBLIC_ALL:
             _log_public_error("health", "health", 503, "unavailable", str(rec.get("reason")))
             return JSONResponse({"error": "unavailable"}, status_code=503,
@@ -388,6 +439,9 @@ def _embed_owner(request: Request) -> "str | None":
         raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
 
 
+MIN_DECODE_TOK_S = float(os.environ.get("HARMONY_ROUTER_MIN_DECODE_TOK_S", "0") or 0)
+
+
 def _plan(path: str, body):
     """(requirement, prefer, kind) for a request."""
     if path in SPEECH_PATHS:
@@ -412,6 +466,10 @@ def _plan(path: str, body):
         derived = {"class": "llm"}
     requirement = {**(requirement or {}), **derived} if (requirement or derived) else None
     kind = "embed" if (derived or {}).get("class") == "embed" else "llm"
+    # A caller that states no floor gets the operator's. Background work has time.
+    if (kind == "llm" and MIN_DECODE_TOK_S > 0 and parsed.get("harmony_urgency") != "background"
+            and not any(split_key(k)[0] == "decode_tok_s" for k in requirement or {})):
+        requirement = {**(requirement or {"class": "llm"}), "decode_tok_s>=": MIN_DECODE_TOK_S}
     return requirement, prefer, kind
 
 
@@ -466,7 +524,45 @@ def _explicit_wait(kind, body):
     return None
 
 
-def _request_view(kind, body, path="chat/completions"):
+# Bound work on the router before expanding a prompt. The engine queue
+# independently applies its text byte limit to the rendered chat.
+_CLASSIFIER_PREVIEW_BYTES = 16 * 1024
+_SIMPLE_FIELDS = frozenset({"model", "state", "questions", "harmony_urgency", "harmony_max_wait_s",
+                            "harmony_prefer", "harmony_requires", "harmony_regions"})
+
+
+def _short_classifier(body, wire_bytes):
+    """Only an ordinary one-branch state request can use the chat offer."""
+    if not (0 < wire_bytes <= _CLASSIFIER_PREVIEW_BYTES and isinstance(body, dict)
+            and "state" in body and body.keys() <= _SIMPLE_FIELDS):
+        return False
+    questions = body.get("questions")
+    if not isinstance(questions, dict) or len(questions) != 1:
+        return False
+    state = body["state"]
+    evidence = state.get("evidence") if isinstance(state, dict) else None
+    if isinstance(evidence, list) and any(isinstance(item, dict) and "image" in item for item in evidence):
+        return False
+    try:
+        chat, _ = branch_chat(body, next(iter(questions)))
+    except (ValueError, RecursionError):
+        # An invalid request cannot establish eligibility. The serving
+        # classifier owns the public validation response, as before.
+        return False
+    return bounded_text(chat)
+
+
+def _bounded_generation(path, body):
+    return (path == "chat/completions" and isinstance(body, dict)
+            and body.get("max_tokens") == 200 and bounded_text(body))
+
+
+def _single_classifier(path, body):
+    return (path == "classifier" and isinstance(body, dict) and
+            isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
+
+
+def _request_view(kind, body, path="chat/completions", *, wire_bytes=0):
     if kind != "llm":
         return _view()
     try:
@@ -474,8 +570,12 @@ def _request_view(kind, body, path="chat/completions"):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     # Price sends newer than the sample against the slots this caller can use.
-    short = path == "chat/completions" and bounded_text(body)
-    return OWN.correct(view_for_urgency(_view(), urgency, short))
+    short = ((path == "chat/completions" and bounded_text(body)) or
+             (path == "classifier" and _short_classifier(body, wire_bytes)))
+    view = view_for_urgency(_view(), urgency, short)
+    if _single_classifier(path, body):
+        return OWN.correct(view, single_classifier=True)
+    return OWN.correct(view)
 
 
 @app.post("/harmony/route")
@@ -492,7 +592,8 @@ async def route_explain(request: Request):
     await _wait_for_initial_view()
     _tgt, rec = fr.choose(_request_view(kind, body), requirement, prefer, SELF_BASE, kind=kind,
                           expected_tokens=_expected_tokens(body), regions=regions,
-                          max_wait_s=_explicit_wait(kind, body))
+                          max_wait_s=_explicit_wait(kind, body),
+                          bounded_generation=_bounded_generation("chat/completions", body))
     ctx = {"request_id": request.headers.get("x-request-id") or fr.new_request_id()}
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     return JSONResponse({"router": ROUTER_ID, "revision": REVISION, "requirement": requirement,
@@ -543,12 +644,12 @@ def _prewarm_gate(target: str) -> "str | None":
 
 
 def _prewarm_event(rid: str, target: str, outcome: str, t0: float, **extra) -> None:
-    print(json.dumps({"event": "router_prewarm", "router_id": ROUTER_ID, "request_id": rid,
+    fr.log_line(json.dumps({"event": "router_prewarm", "router_id": ROUTER_ID, "request_id": rid,
                       "target": target, "outcome": outcome,
-                      "ms": round((time.time() - t0) * 1000, 1), **extra}), flush=True)
+                      "ms": round((time.time() - t0) * 1000, 1), **extra}))
 
 
-async def _prewarm_one(rid: str, target: str, query: str) -> None:
+async def _prewarm_one(rid: str, target: str, query: str, unit: "str | None" = None) -> None:
     import asyncio
     import websockets
     t0 = time.time()
@@ -558,8 +659,12 @@ async def _prewarm_one(rid: str, target: str, query: str) -> None:
     outcome, saw = "settled", 0
     try:
         url = target.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + WS_PATH
-        up = await asyncio.wait_for(websockets.connect(url + (f"?{query}" if query else ""), max_size=None), 5)
-        await up.send(json.dumps({"type": "start", "protocol": 1, "sessionId": f"warm-{rid[:32]}"}))
+        up = await asyncio.wait_for(_upstream_ws_connect(url, query, unit), 5) if unit else \
+            await asyncio.wait_for(websockets.connect(url + (f"?{query}" if query else ""), max_size=None), 5)
+        start_frame = {"type": "start", "protocol": 1, "sessionId": f"warm-{rid[:32]}"}
+        if unit:
+            start_frame["unit"] = unit
+        await up.send(json.dumps(start_frame))
         while True:
             left = PREWARM_MAX_S - (time.time() - t0)
             if left <= 0:
@@ -621,7 +726,7 @@ async def audio_warm(request: Request):
         if why_not:
             _prewarm_event(rid, target, "skipped", time.time(), why=why_not)
             continue
-        task = asyncio.create_task(_prewarm_one(rid, target, request.url.query))
+        task = asyncio.create_task(_prewarm_one(rid, target, request.url.query, unit=_dictation_unit()))
         _prewarm_tasks.add(task)
         task.add_done_callback(_prewarm_tasks.discard)
         started.append(target)
@@ -770,18 +875,17 @@ async def tts_proxy(request: Request, path: str = ""):
         outcome = "abandoned" if e.status_code == 499 else "refused"
         ROUTES.record(**fr.route_row(ctx, ROUTER_ID, outcome, e.status_code, cause=_refusal_text(e.detail)))
         raise
-# The one node kind that serves dictation (/ws/transcribe and audio/transcriptions).
-# `polyasr_first_speaker` writes only the person who speaks first: right for one person
-# dictating, wrong for a meeting, so it is an own node kind nothing else can match, and
-# only a router whose callers are all dictation (the Benchday relay door) names it. There
-# is no fallback to another kind: an ordinary engine would write everybody it hears.
+# The dictation placement kind. `polyasr_first_speaker` writes only the person who
+# speaks first and places onto the `asr_first_speaker` unit: either a dedicated
+# first-speaker node or a co-unit polyasr node carrying that unit row. It never
+# falls back to an ordinary `asr` unit, which would write everybody it hears.
 DICTATION_KIND = os.environ.get("HARMONY_ROUTER_DICTATION_KIND", "").strip() or "polyasr"
 
 
 def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
     """fr.choose for one dictation: engines of DICTATION_KIND only."""
     return fr.choose(view, None, WS_DEFAULT_PREFER if prefer is None else prefer, SELF_BASE,
-                     kind=DICTATION_KIND, exclude=exclude, **kw)
+                     kind=_unit_kind_for_kind(DICTATION_KIND), exclude=exclude, **kw)
 
 
 # Optional operator override of the placement attempt policy for speech (the
@@ -870,8 +974,11 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
         out.pop("harmony_regions", None)
         started = time.monotonic()
         try:
-            resp = await _upstream().post(f"{node['base']}/v1/embeddings", json=out, headers=headers,
-                                          timeout=timeout)
+            resp = await fr.post_embedding(request, _upstream(), f"{node['base']}/v1/embeddings",
+                                           json=out, headers=headers, timeout=timeout)
+        except fr.CallerGone as exc:
+            # The outer handler records a single abandoned route.
+            raise HTTPException(status_code=499, detail="caller left during embedding") from exc
         except Exception as e:
             failures.append(f"{node['base']}: {type(e).__name__}: {e or '(no message)'}")
             ROUTES.record(**fr.route_row(ctx, ROUTER_ID, "failed", 502))
@@ -930,13 +1037,13 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     if kind == "embed":
         return await _route_embeddings(request, raw, body, requirement, ctx)
     regions, source = _regions(request, body)
-    view = _request_view(kind, body, path)
+    view = _request_view(kind, body, path, wire_bytes=len(raw))
     if is_tts:
         voice_id = str(body.get("voice_id") or "").strip() if isinstance(body, dict) else ""
         view = _tts_view(view, voice_id)
     tokens = _expected_tokens(body, path)
-    single = (path == "classifier" and isinstance(body, dict) and
-              isinstance(body.get("questions"), dict) and len(body["questions"]) == 1)
+    single = _single_classifier(path, body)
+    bounded = _bounded_generation(path, body)
     queue_limit = _explicit_wait(kind, body)
 
     def choose(exclude=()):
@@ -945,7 +1052,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
                                      max_wait_s=queue_limit)
         return fr.choose(view, requirement, prefer, SELF_BASE, kind=kind, expected_tokens=tokens,
                          regions=regions, exclude=exclude, max_wait_s=queue_limit,
-                         single_classifier=single)
+                         single_classifier=single, bounded_generation=bounded)
 
     target, rec = choose()
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
@@ -962,27 +1069,37 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         tgt, r = choose(tried)
         return tgt, (r.get("expect") or "cold")
 
+    def spare(tried):
+        return fr.spare_target(choose(tried)[1], tried)
+
     # Caller headers travel as they came: credentials and owner assertions are the
     # caller's, never replaced or supplemented by anything of ours.
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
+    params = dict(request.query_params)
+    if path == "audio/transcriptions" and _dictation_unit():
+        headers["x-harmony-unit"] = _dictation_unit()
+        params["unit"] = _dictation_unit()
     if speech and SPEECH_ADMIT_WAIT_S and "x-harmony-wait-s" not in headers:
         headers["x-harmony-wait-s"] = SPEECH_ADMIT_WAIT_S
     timeout_s = (float(os.environ.get("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "300")) if speech
                  else budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
     timeout = httpx.Timeout(timeout_s)
-    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single)
+    own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single,
+                    warm_view=view if single and rec.get("expect") == "warm" else None, attempts=attempts)
     try:
         send = fr.send_routed(
             first=(target, rec.get("expect") or "cold"), rechoose=rechoose,
             router_id=ROUTER_ID, request_id=ctx["request_id"], method=request.method,
-            path=path, body=raw, headers=headers, params=dict(request.query_params),
+            path=path, body=raw, headers=headers, params=params,
             timeout=timeout, attempts=attempts,
             on_stale=lambda t: fr.mark_cold(ACTIVE_FLEET_URL, t),
             on_busy=lambda t: fr.mark_busy(ACTIVE_FLEET_URL, t),
             max_attempts=((SPEECH_ATTEMPTS if speech and SPEECH_ATTEMPTS > 0 else None)
                           or rec["placement"]["attempt_policy"]["max_attempts"]),
-            retry_unavailable=speech, client=_upstream(), url_prefix=mount)
+            retry_unavailable=speech, spare=spare if kind == "llm" else None,
+            client=_upstream(), url_prefix=mount,
+            wait_until=time.monotonic() + queue_limit if queue_limit else None)
         if speech:
             resp, _ = await send
         else:
@@ -1067,6 +1184,8 @@ WS_DEFAULT_PREFER: list = []
 # only bounds an endless warming stream.
 SPEECH_COLD_ADMISSION_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_COLD_ADMISSION_TIMEOUT_S", "45"))
 SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
+SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S = max(0.1, float(os.environ.get(
+    "HARMONY_SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S", "20") or 20))
 # With partials already shown the client's own coverage deadline is 20s: allow slow
 # seals up to 12s. With NO partial seen the client gives up at 5s, so bail at 4s first.
 SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "12"))
@@ -1214,7 +1333,7 @@ def _upstream_headers_kwarg():
     return None
 
 
-def _upstream_ws_connect(url: str, query: str):
+def _upstream_ws_connect(url: str, query: str, unit: "str | None" = None):
     import websockets
     headers = {}
     if SPEECH_ADMIT_WAIT_S:
@@ -1223,6 +1342,11 @@ def _upstream_ws_connect(url: str, query: str):
             headers["X-Harmony-Wait-S"] = str(int(val) if val == int(val) else val)
         except ValueError:
             pass
+    if unit:
+        headers["X-Harmony-Unit"] = unit
+        pairs = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if k != "unit"]
+        pairs.append(("unit", unit))
+        query = urlencode(pairs)
     kwargs = {"max_size": None}
     if headers:
         param = _upstream_headers_kwarg()
@@ -1231,7 +1355,7 @@ def _upstream_ws_connect(url: str, query: str):
     return websockets.connect(url + (f"?{query}" if query else ""), **kwargs)
 
 
-async def _write_speech_frame(up, frame) -> bool:
+async def _write_speech_frame(up, frame, unit: "str | None" = None) -> bool:
     """Whether to take another client frame for this provider.
 
     A closed WebSocket can still have a refusal, partial or final waiting
@@ -1240,8 +1364,16 @@ async def _write_speech_frame(up, frame) -> bool:
     """
     from websockets.exceptions import ConnectionClosed
 
+    payload = frame["bytes"] if frame.get("bytes") is not None else frame["text"]
+    if unit and frame.get("text") is not None:
+        try:
+            data = json.loads(frame["text"])
+            if isinstance(data, dict) and data.get("type") in ("start", "resume"):
+                payload = json.dumps({**data, "unit": unit})
+        except Exception:
+            pass
     try:
-        await up.send(frame["bytes"] if frame.get("bytes") is not None else frame["text"])
+        await up.send(payload)
     except ConnectionClosed:
         return False
     return True
@@ -1295,21 +1427,77 @@ def _client_frame(msg):
     return typ, json.dumps({k: d[k] for k in keep if k in d})
 
 
-def _target_cold(view: dict, target: str) -> bool:
-    """True when the fleet view says the speech node at `target` holds its `asr`
-    unit non-resident, i.e. a session placed there pays a model load. The ranker
-    cannot say so for speech: it judges warmth only for units that declare a
-    `class` (LLMs), so `rec["expect"]` is "warm" for every speech target. Unknown
-    (no such node or unit in the view) is not cold: absence of evidence is not a
-    load."""
+def _target_cold(view: dict, target: str, unit_kind: "str | None" = None) -> bool:
+    """True when the fleet view says the speech node at `target` holds its serving
+    ASR unit non-resident, i.e. a session placed there pays a model load. `unit_kind`
+    restricts the check to the selected unit (e.g. `asr_first_speaker` on a co-unit
+    node whose ordinary `asr` is already warm). Unknown is not cold."""
     for host in (view.get("hosts") or {}).values():
         for node in host.get("nodes") or []:
             peer = str(node.get("peer") or "")
             if (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/") != target.rstrip("/"):
                 continue
-            asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")]
+            if unit_kind:
+                asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") == unit_kind]
+            else:
+                asr = [u for u in node.get("units") or [] if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")]
             return bool(asr) and not any(u.get("resident") for u in asr)
     return False
+
+
+def _same_device_targets(view: dict, target: str) -> "set[str]":
+    """Base URLs of every target on the same physical `device_id` as `target`
+    (including `target` itself). A facade node per port on one card shares its
+    admission queue and exclusive-lease fence: refusing for the device on one
+    port says nothing good about another port on the same card."""
+    t = target.rstrip("/")
+    out = {t}
+
+    def base(node):
+        p = str(node.get("peer") or "")
+        return (p[:-len("/livestack")] if p.endswith("/livestack") else p).rstrip("/")
+
+    did = None
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            if base(node) == t:
+                did = node.get("device_id")
+                break
+    if not did:
+        return out
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            if str(node.get("device_id") or "") == str(did) and base(node):
+                out.add(base(node))
+    return out
+
+
+def _is_device_admission_refusal(reason: str) -> bool:
+    r = (reason or "").lower()
+    return any(w in r for w in ("did not grant", "device_busy", "held exclusively", "device held"))
+
+
+def _target_cold_load_ms(view: dict, target: str, unit_kind: "str | None" = None) -> "int | None":
+    """Measured cold-load estimate (ms) for a speech target's ASR unit kind from
+    fleet `load.cold_start_s` telemetry, or None when unmeasured. A hint for
+    `expectedMs` on a router `warming` frame, never a deadline."""
+    for host in (view.get("hosts") or {}).values():
+        for node in host.get("nodes") or []:
+            peer = str(node.get("peer") or "")
+            if (peer[: -len("/livestack")] if peer.endswith("/livestack") else peer).rstrip("/") != target.rstrip("/"):
+                continue
+            kinds = sorted({u.get("kind") for u in (node.get("units") or [])
+                            if isinstance(u, dict) and u.get("kind") in ("asr", "asr_first_speaker")})
+            if unit_kind:
+                kinds = [k for k in kinds if k == unit_kind]
+            measured = (node.get("load") or {}).get("cold_start_s") or {}
+            for kind in kinds:
+                sample = measured.get(kind) or {}
+                val = sample.get("value") if isinstance(sample, dict) else None
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    return int(max(1000, min(val * 1000, 120000)))
+            return None
+    return None
 
 
 def _warming_frame(session_id, t0: float, expected_ms=None) -> dict:
@@ -1379,18 +1567,21 @@ async def ws_transcribe(ws: WebSocket):
     final_cause = None       # why this session ended unserved (ROUTE log only)
     warned = 0               # router-origin `warming` frames sent on this session
     owe_warming = None       # why a `warming` frame is owed once the client holds `started`
+    last_client_warming_at = 0.0
 
     async def send_warming(why):
-        """One router-origin `warming` frame per placement that may wait for a load.
+        """Router-origin `warming` for a placement that may wait for a load.
         The cause (`why`) stays in the journal; the client sees only the frame."""
-        nonlocal warned, owe_warming
+        nonlocal warned, owe_warming, last_client_warming_at
         owe_warming = None
         warned += 1
-        print(json.dumps({"event": "router_warming", "router_id": ROUTER_ID,
+        last_client_warming_at = time.time()
+        fr.log_line(json.dumps({"event": "router_warming", "router_id": ROUTER_ID,
                           "request_id": ctx["request_id"], "why": why, "n": warned,
-                          "after_ms": round((time.time() - t0) * 1000, 1)}), flush=True)
+                          "after_ms": round((time.time() - t0) * 1000, 1)}))
         try:
-            await ws.send_json(_warming_frame(_session_id_of(sent[0]) if sent else None, t0))
+            await ws.send_json(_warming_frame(_session_id_of(sent[0]) if sent else None, t0,
+                                              expected_ms=_target_cold_load_ms(view, target, _dictation_unit())))
         except Exception:
             pass
 
@@ -1422,6 +1613,8 @@ async def ws_transcribe(ws: WebSocket):
         await _wait_for_initial_view()
         view = _view()
         max_attempts = SPEECH_ATTEMPTS if SPEECH_ATTEMPTS > 0 else None
+        unit_sel = _dictation_unit()
+        last_refusal_detail = ""
         n = 0
         while True:
             target, rec = _choose_speech_target(view, regions, session_id, tried)
@@ -1431,35 +1624,40 @@ async def ws_transcribe(ws: WebSocket):
                 ctx["fleet_route"] = rec
                 rec["attempts"] = attempts
             if not target:
-                reason = (attempts[-1]["result"] if attempts else f"no {DICTATION_KIND} target: {rec.get('reason')}")
+                reason = (f"{last_refusal_detail} | no further fresh target after {len(tried)} tried: "
+                          f"{rec.get('reason')}" if attempts else f"no {DICTATION_KIND} target: {rec.get('reason')}")
                 break
             n += 1
             tried.append(target)
+            attempt_expect = rec.get("expect")
+            attempt_is_cold = bool(attempt_expect == "cold" or _target_cold(view, target, unit_sel))
             # One operator-log line per placement: which engine serves this session.
             # Ids and counts only, no audio; lets "which engine heard this?" be a grep.
             top = (rec.get("targets") or [{}])[0]
-            print(json.dumps({"event": "router_engine_chosen", "router_id": ROUTER_ID,
+            fr.log_line(json.dumps({"event": "router_engine_chosen", "router_id": ROUTER_ID,
                               "request_id": ctx["request_id"],
                               "session_id": _session_id_of(first),
                               "target": target, "engine_id": top.get("target_id"),
-                              "host_id": top.get("host_id"), "attempt": n}), flush=True)
+                              "host_id": top.get("host_id"), "attempt": n,
+                              "fleet_url": ACTIVE_FLEET_URL,
+                              "view_age_s": fr.view_age_s(ACTIVE_FLEET_URL),
+                              "cold": attempt_is_cold}))
             # A cold provider, or a re-placement after a refusal, may hold the client
-            # past its no-partial watchdog: say so now, not when a node first speaks.
+            # past its no-partial watchdog: say so at once and keep saying so while quiet.
             why_cold = ("re-placed after a refusal" if n > 1
-                        else "ranked cold" if rec.get("expect") == "cold" or _target_cold(view, target) else None)
+                        else "ranked cold" if attempt_is_cold else None)
             if why_cold:
-                if acked:
-                    await send_warming(why_cold)
-                else:
-                    owe_warming = why_cold      # sent the moment the client holds `started`
+                await send_warming(why_cold)
             url = target.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + WS_PATH
             q = ws.url.query
             refused = None
             active_target = target
             try:
-                up = await asyncio.wait_for(_upstream_ws_connect(url, q), 5)
+                up = (await asyncio.wait_for(_upstream_ws_connect(url, q, unit_sel), 5) if unit_sel
+                      else await asyncio.wait_for(_upstream_ws_connect(url, q), 5))
                 for m in sent:
-                    if not await _write_speech_frame(up, m):
+                    if not await (_write_speech_frame(up, m, unit_sel) if unit_sel
+                                  else _write_speech_frame(up, m)):
                         t_client = None
                         break
                 else:
@@ -1501,7 +1699,8 @@ async def ws_transcribe(ws: WebSocket):
                                         client_final_captured = int(fcs)
                             except Exception:
                                 pass
-                        writing = await _write_speech_frame(up, m)
+                        writing = await (_write_speech_frame(up, m, unit_sel) if unit_sel
+                                         else _write_speech_frame(up, m))
                         t_client = asyncio.create_task(inbox.get()) if writing else None
                     if t_up in done:
                         try:
@@ -1616,10 +1815,27 @@ async def ws_transcribe(ws: WebSocket):
                         t_up = asyncio.create_task(up.recv())
                     if refused is None and not got_final:
                         now_u = time.time()
+                        if (not committed and not got_partial and (n > 1 or attempt_is_cold)
+                                and now_u - last_client_warming_at >= 3.0):
+                            await send_warming("still warming")
+                        warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
                         stop_budget = (SPEECH_STOP_FINAL_TIMEOUT_S if got_partial
                                        else min(SPEECH_STOP_FINAL_TIMEOUT_S, SPEECH_NO_PARTIAL_STOP_TIMEOUT_S))
-                        if stop_sent_at is not None and now_u - stop_sent_at > stop_budget:
-                            report_target_failure(target, session_id)
+                        # A warming heartbeat is progress, not post-stop silence: measure
+                        # from the last heartbeat and never cut off an active load inside
+                        # the cold ceiling. Once heartbeats cease, one full stop budget of
+                        # silence applies from the last heartbeat.
+                        stop_since = stop_sent_at
+                        if stop_since is not None and not got_partial and last_warming_at:
+                            stop_since = max(stop_since, last_warming_at)
+                        warming_load_active = (warming_active and not got_partial
+                                               and now_u - attempt_t0 <= SPEECH_COLD_ADMISSION_TIMEOUT_S)
+                        if (stop_since is not None and now_u - stop_since > stop_budget
+                                and not warming_load_active):
+                            # A slow cold load is not an unhealthy target: only cool a
+                            # target that stalled without ever reporting load progress.
+                            if not last_warming_at:
+                                report_target_failure(target, session_id)
                             if not committed and replayable and (max_attempts is None or n < max_attempts):
                                 refused = "upstream_final_timeout"
                                 break
@@ -1637,17 +1853,21 @@ async def ws_transcribe(ws: WebSocket):
                                 pass
                             return
                         if not got_partial:
-                            warming_active = bool(last_warming_at and now_u - last_warming_at < 2.5)
                             cold_ceiling = now_u - attempt_t0 > SPEECH_COLD_ADMISSION_TIMEOUT_S
+                            idle_budget = (SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S if attempt_is_cold
+                                           else SPEECH_PRE_PARTIAL_TIMEOUT_S)
                             idle_stall = (audio_frames_up > 0
-                                          and now_u - last_signal_at > SPEECH_PRE_PARTIAL_TIMEOUT_S)
-                            no_partial_cap = (audio_frames_up > 0 and not warming_active
+                                          and now_u - last_signal_at > idle_budget)
+                            no_partial_cap = (audio_frames_up > 0 and not attempt_is_cold and not warming_active
                                               and now_u - (last_started_at or attempt_t0) > SPEECH_NO_PARTIAL_MAX_S)
                             if cold_ceiling or idle_stall or no_partial_cap:
                                 stall_cause = ("upstream_cold_admission_timeout" if cold_ceiling
                                                else "upstream_no_partial_cap" if no_partial_cap
                                                else "upstream_partial_stall")
-                                report_target_failure(target, session_id)
+                                recent_cold_warming = bool(attempt_is_cold and last_warming_at
+                                                          and now_u - last_warming_at < 3.0)
+                                if cold_ceiling or not recent_cold_warming:
+                                    report_target_failure(target, session_id)
                                 refused = stall_cause
                                 break
                 if t_client is not None:
@@ -1659,14 +1879,24 @@ async def ws_transcribe(ws: WebSocket):
                 refused = f"{type(e).__name__}: {e or '(no message)'}"
             if up is not None:
                 try:
-                    await up.close()
+                    await asyncio.wait_for(up.close(), timeout=1.5)
                 except Exception:
                     pass
                 up = None
-            attempts.append({"target": target, "expect": "cold", "result": f"refused: {str(refused)[:160]}"})
+            attempts.append({"target": target, "expect": attempt_expect,
+                             "attempt_is_cold": attempt_is_cold,
+                             "result": f"refused: {str(refused)[:160]}"})
             reason = str(refused)
+            last_refusal_detail = f"refused: {reason}"
             if any(w in reason.lower() for w in ("did not grant", "busy", "held")):
                 fr.mark_busy(ACTIVE_FLEET_URL, target)
+                view = _view()
+            if _is_device_admission_refusal(reason):
+                # Spend the next attempt on another card, not another port of the
+                # same card's admission queue (zz-dragon:8766 -> :8767 while an
+                # exclusive lease fenced the whole device, 2026-12-30).
+                for sibling in sorted(_same_device_targets(view, target) - set(tried)):
+                    tried.append(sibling)
             if committed and not replayable:
                 break
             if n >= max_attempts:
@@ -1702,7 +1932,7 @@ async def ws_transcribe(ws: WebSocket):
         reader.cancel()
         if up is not None:
             try:
-                await asyncio.wait_for(up.close(), timeout=2.0)
+                await asyncio.wait_for(up.close(), timeout=1.5)
             except Exception:
                 pass
 
@@ -1747,10 +1977,14 @@ def server_config(host=None):
 
 if __name__ == "__main__":
     import uvicorn
-    print(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
-          f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}", flush=True)
+    fr.log_line(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
+          f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}")
     _hosts = bind_hosts(BIND_HOST)
-    if len(_hosts) == 1:
+    _archive = requester_listener.managed(_hosts, PUBLIC_ALL, REVISION)
+    if _archive:
+        requester_listener.run(uvicorn.Server(server_config(_hosts[0])), _archive, REVISION,
+                               lambda: bind_sockets(_hosts, PORT)[0])
+    elif len(_hosts) == 1:
         uvicorn.Server(server_config(_hosts[0])).run()
     else:
         uvicorn.Server(server_config()).run(sockets=bind_sockets(_hosts, PORT))

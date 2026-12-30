@@ -17,8 +17,9 @@ import sys
 import time
 
 from .model import WorkloadError, encode
+from .fsutil import fsync_dir
 from . import docker_runtime
-from .control_plane import HostCommandFailed
+from .control_plane import HostCommandFailed, retry_timed_out_read
 if sys.platform == 'win32':
     import msvcrt
 else:
@@ -68,14 +69,7 @@ class WorkerJournal:
         self._sync()
 
     def _sync(self):
-        if sys.platform == 'win32':
-            # No directory handles through os.open; NTFS journals the rename.
-            return
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        fsync_dir(self.root)
 
     def close(self):
         self.lock.close()
@@ -99,8 +93,8 @@ class SystemdExecutor:
             raise HostCommandFailed(error) from error
 
     def _inspect_manager(self, manager, unit):
-        reply = self.command('systemctl', manager, 'show', unit,
-                             '--property=LoadState,ActiveState,SubState,Result,ControlGroup,OOMKills,MemoryPeak,CPUUsageNSec,ExecMainStatus')
+        reply = retry_timed_out_read(lambda: self.command('systemctl', manager, 'show', unit,
+            '--property=LoadState,ActiveState,SubState,Result,ControlGroup,OOMKills,MemoryPeak,CPUUsageNSec,ExecMainStatus'))
         state = dict(line.split('=', 1) for line in reply.stdout.splitlines() if '=' in line)
         state['UnitManager'] = manager
         return state

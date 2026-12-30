@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from unit_queue import DEFAULT_MAX_WAITING, Queues, QueueFull, UnitQueue
+from unit_queue import DEFAULT_MAX_WAITING, Queues, QueueFull, QueueReceipt, UnitQueue
 
 HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
 
@@ -205,12 +205,16 @@ def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, m
     monkeypatch.setattr(srv, "_QUEUES", Queues())
     held = srv._QUEUES.acquire("llm_serial", 1, service_s=12)
     body = {"harmony_max_wait_s": 15, "harmony_urgency": "background"}
-    context = {"broker_wait_ms": 9000}
+    context = {"broker_wait_ms": 9000, "t0_mono": time.monotonic() - 9}
     try:
         with pytest.raises(HTTPException) as refused:
             asyncio.run(srv._queue_admit("llm_serial", body, context))
         assert refused.value.status_code == 429
         assert refused.value.detail["max_wait_s"] == 6
+        refused_row = context["queue_receipt"].snapshot()
+        assert refused_row["budget_s"] == 6
+        assert refused_row["decision"] == "wait_budget_exceeded"
+        assert refused_row["release_us"] is None
         # public-tokyo 2026-12-22: 429s without this were retried every 0.15 s for hours.
         wait = refused.value.detail["estimated_wait_s"]
         assert refused.value.headers == {"Retry-After": str(math.ceil(wait - 6))}
@@ -219,8 +223,13 @@ def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, m
     slot = asyncio.run(srv._queue_admit("llm_serial", body, context))
     try:
         assert context["queue_ms"] == 9000 + slot.queue_ms
+        during = context["queue_receipt"].snapshot()
+        assert during["release_us"] is None and during["arrival_us"] >= 9_000_000
     finally:
         slot.release()
+    done = context["queue_receipt"].snapshot()
+    assert done["decision_us"] >= done["arrival_us"] and done["release_us"] >= done["decision_us"]
+    assert during["release_us"] is None and refused_row["release_us"] is None
 
 
 @pytest.mark.parametrize("wait,budget,expected", [(0.0, 300.0, "1"), (72.2, 10.0, "63"), (9000, 0, "300")])
@@ -243,13 +252,18 @@ def test_admission_and_deadline_are_independent_of_the_default_executor():
             await asyncio.sleep(.005)
         # The normal request used to occupy the only executor thread.
         # The new request remained invisible even beyond its deadline.
-        fast = asyncio.create_task(q.acquire_async(urgency="interactive", max_wait_s=.05))
+        receipt = QueueReceipt(time.monotonic())
+        fast = asyncio.create_task(q.acquire_async(urgency="interactive", max_wait_s=.05, receipt=receipt))
         try:
             done, _ = await asyncio.wait([fast], timeout=.5)
             assert fast in done, "expired request still waiting for executor admission"
             with pytest.raises(QueueFull) as expired:
                 fast.result()
             assert expired.value.detail["error"] == "queue_deadline_exceeded"
+            trace = receipt.snapshot()
+            assert trace["decision"] == "queue_deadline_exceeded" and trace["release_us"] is None
+            assert trace["decision_us"] - trace["arrival_us"] >= 50_000
+            assert trace["ahead"] == 0 and trace["waiting"] == 1
             assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "broker"), .5) == "broker"
             assert q.status()["waiting"] == 1
         finally:
@@ -704,6 +718,23 @@ def test_short_background_checks_can_wait_for_observed_capacity(srv, upstream, m
     assert success["used"] and success["samples"] == 20
     assert success["estimate_s"] > 2 and 0 < success["observed_s"] <= 1.75
     assert rows[3]["queue_ms"] is not None and srv._QUEUES.status(name, 3)["waiting"] == 0
+    early_slot, witness, full, granted = [r["local_queue"] for r in rows]
+    assert early_slot["decision"] == full["decision"] == "wait_budget_exceeded"
+    assert early_slot["budget_s"] == 2 and early_slot["urgency"] == "background"
+    assert early_slot["capacity"] == 3 and early_slot["active"] == 2
+    assert early_slot["ahead"] == early_slot["waiting"] == 0
+    assert early_slot["arrival_us"] <= early_slot["decision_us"]
+    assert early_slot["release_us"] is None
+    assert witness["decision"] == "immediate"
+    assert witness["estimate_s"] == witness["effective_s"] == 0
+    assert witness["arrival_us"] <= witness["decision_us"] < witness["release_us"]
+    assert granted["decision"] == "queued"
+    assert granted["arrival_us"] < granted["decision_us"] < granted["release_us"]
+    assert granted["estimate_s"] == success["estimate_s"]
+    assert granted["effective_s"] == success["observed_s"]
+    assert granted["release_us"] - granted["decision_us"] >= 200_000
+    assert rows[3]["queue_ms"] == pytest.approx((granted["decision_us"] - granted["arrival_us"]) / 1000, abs=1)
+    assert "local_queue" not in response.json()
 
 
 def test_two_requests_share_one_engine_slot_and_one_waits(srv, upstream, monkeypatch):
@@ -764,6 +795,10 @@ def test_the_overflow_is_a_429_naming_the_queue_state(srv, upstream, monkeypatch
                     json={"model": "local", "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 429
     assert r.json()["detail"]["error"] == "queue_full"
+    srv.DEMAND.flush()
+    row = json.loads(Path(srv.DEMAND.path).read_text().splitlines()[-1])["local_queue"]
+    assert row["decision"] == "queue_full" and row["release_us"] is None
+    assert row["ahead"] == row["waiting"] == row["active"] == row["capacity"] == 1
     held.release()
     blocker.join(5)
 

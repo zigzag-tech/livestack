@@ -423,3 +423,116 @@ zz-leaky `polyasr` only. Release `~/.local/share/harmony-process-node/releases/m
 Proof: a waited align (`X-Harmony-Wait-S: 600`) from zz-tower0 returned 200 in 80 s, with qwen4_35b moved aside.
 Other facades keep their releases. The change matters wherever one worker serves several units that evict each
 other (polyasr's single executor). Roll back: delete the drop-in, daemon-reload, restart polyasr.
+
+## Deployed: shared cards, proved capabilities, a reason per card, 2026-12-29
+
+On zz-whitby, zz-dragon, zz-leaky, zz-joe and xc-tower-ubuntu. Release = `agent/share-idle-card-room-on-e7ae1dcc` at c11d88b0: the release leaky, whitby, dragon and
+xc-tower ran (e7ae1dcc) plus 2b2859aa (gpu_run `--before/--after`) and this change, nothing else from main. zz-joe
+ran 5896c833 + 6ab92fb6, so it also got what e7ae1dcc added (a busy unit yields to a more important request).
+Replayed on zz-leaky: 4861 plans, 0 differences.
+
+From zz-leaky, one host at a time (`H` = 127.0.0.1's own address or the ssh name):
+
+    S=c11d88b0; R=.local/share/livestack-releases/hostd-main-e7ae1dcc-share-$S
+    git -C ~/livestack archive $S node-py | ssh $H "mkdir -p $R && tar -x -C $R"
+    ssh $H "printf '[Service]\nWorkingDirectory=/home/ubuntu/$R/node-py\nEnvironment=PYTHONPATH=/home/ubuntu/$R/node-py\n' \
+      | sudo tee /etc/systemd/system/livestack-hostd.service.d/zzzzzzzzzzzz-share-$S.conf && sudo systemctl daemon-reload"
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600"
+    curl -s http://$H:8799/harmony/gpu/facts -H 'content-type: application/json' -d '{"paths":[]}'   # shares_cards: true
+
+Interrupts: new admissions on that host wait while it drains and restarts. systemd also restarts polyasr, polytts and
+the first-speaker service there, on zz-dragon harmony-llm too; the script waits until they are idle. A program under a
+whole-card lease keeps running if the broker answers again before its lease lapses.
+
+Undo: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. Mixed releases are safe: a host on the
+old one gives a `--share` job a whole card and is skipped by `--capability`.
+
+zz-joe would not drain for over an hour: its polytts facade (release fbac0514) counted three finished requests as in flight. There was no
+client connection, no new request and no CPU use, so polytts was restarted and the count went to 0. That facade ends a request only inside
+its stream, which never runs when the caller leaves before the first byte. Main's facade already ends it in the response itself; zz-joe's
+polytts still needs that release.
+
+After all hosts: apply `histo-playback-share.patch` in each Histo worktree, and point `HARMONY_NODE_PY` at the new
+release's `node-py` (the `~/livestack` checkout is older). Only then undo zz-joe's Chromium diversion: the old script,
+still in other worktrees, asks for `/usr/bin/chromium` and fails on two cards.
+
+## Fault record with shared cards (`agent/faults-and-shared-cards` at 6c77db53), 2026-12-30
+
+State at 09:50 UTC: on zz-tower2, zz-joe, xc-tower-ubuntu and zz-leaky. zz-whitby waits for a training to end.
+
+Release = main 7629512c + shared cards and quiet runs + the fault record. It replaces `share-c11d88b0`.
+**zz-tower0 stays on 2608cb91**: its histo-reader launcher refuses any other broker. xc-mac-studio (5896c833) stays too.
+Both are tested beside this release: never judged faulty for being old, and no obstacle to calling a third host down.
+
+Order: zz-tower2 (observes only, no card), zz-joe (canary), zz-whitby, xc-tower-ubuntu, zz-leaky, zz-dragon.
+From a machine that has the branch, one host at a time, `H` = its address in `/etc/livestack/fleet-brokers`:
+
+    S=$(git -C ~/livestack rev-parse --short=8 agent/faults-and-shared-cards); R=.local/share/livestack-releases/hostd-main-7629512c-faults-$S
+    git -C ~/livestack archive $S node-py | ssh $H "mkdir -p $R && tar -x -C $R"
+    ssh $H "printf '[Service]\nWorkingDirectory=/home/ubuntu/$R/node-py\nEnvironment=PYTHONPATH=/home/ubuntu/$R/node-py\n$EXTRA' \
+      | sudo tee /etc/systemd/system/livestack-hostd.service.d/zzzzzzzzzzzzz-faults.conf && sudo systemctl daemon-reload"
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --check --wait-s 60"    # is anybody using it?
+    ssh $H "python3 $R/node-py/examples/harmony-llm/safe_restart.py --broker http://127.0.0.1:8799 --wait-s 600"
+
+`EXTRA`, set before the third line, is part of the release on these hosts and empty on the others:
+
+- zz-whitby, zz-joe: `EXTRA='SupplementaryGroups=systemd-journal\n'`. hostd's user may not read the kernel log there, and a
+  fatal Xid would be noticed after 45 s and not after 1 s.
+- zz-dragon: `EXTRA='Environment=LIVESTACK_PROOF_PYTHON=/home/ubuntu/harmony/venv/bin/python\n'`. hostd's own Python has no torch.
+
+On zz-leaky use this branch's `safe_restart.py` (`ssh $H python3 - --broker … < safe_restart.py`), not the one in 6c77db53.
+That one refuses while CosyVoice (a sidecar of polytts that announces nothing) runs, and it does not read SenseNova's
+`{"ok": true}` as healthy. A host whose card is leased whole is refused until the lease ends: its speech services answer 503.
+
+Check: `curl -s http://$H:8799/harmony/faults` answers with `watch.running` true and `watch.kernel_log` "read".
+
+Undo, per host: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. The host is then on share-c11d88b0
+again (zz-tower2: 2608cb91). `faults-<host>.json` may stay; older releases do not read it.
+
+## Deployed: the GPU that is really in the host, with the fault record (`agent/faults-with-gpu-identity` at d97ecc67), 2026-12-30
+
+On zz-leaky (no card) and zz-dragon only. Release = main 7dd3b823 + `agent/faults-and-shared-cards` up to 762d06e2. "Restart when
+you are done" (25b5b1b1) is not in it; see the next section. The other hosts keep 6c77db53.
+
+- hostd: release `hostd-main-7dd3b823-faults-d97ecc67`, same drop-in name as above, same `EXTRA` on zz-dragon.
+- Every `process_node.py` service and harmony-llm: drop-in `z…z-gpu-identity.conf` (60 z), which changes only the path.
+- On zz-leaky those services are installed but disabled, and its host hold stays, until a new card has passed a load test.
+
+Checked: sam21 and klein started on zz-leaky and offered no card. On zz-dragon klein was started with the removed card's id and
+uuid in both of its files; it logged the switch and made images on the present card. Not updated: `harmony-sensenova-0`.
+
+Undo, per host: write the former path in the hostd drop-in, delete the `gpu-identity` drop-ins, `daemon-reload`, `safe_restart.py`.
+
+## "Restart when you are done with this" (main at 53add56b), 2026-12-30
+
+The owner approved it on 2026-12-30. zz-leaky runs `hostd-main-53add56b`: one request as a trial, then the move to this release by a
+request of its own, each done in 2 s. zz-dragon still runs d97ecc67:
+its drop-in names the new release, but no 3 s gap came in 33 min of steady language-model and speech requests. The next restart of
+livestack-hostd there, or a reboot, starts the new release.
+The hosts below that are not named here still have 6c77db53 or older. **zz-tower0 stays out** (2608cb91), xc-mac-studio too.
+
+53add56b also lets the guard follow a socket to the service it starts. Without it every restart on a host with
+`harmony-cosyvoice.socket` is refused ("unrecognized restart dependency").
+
+For the other hosts: same commands as in the fault record section, with the new `$S`, the same `EXTRA` and the same drop-in name, so
+the undo is to write the former path back. No new setting.
+
+Order for the rest: zz-joe (canary), zz-tower2, xc-tower-ubuntu, zz-whitby.
+
+This rollout is the last one that needs a gap: 6c77db53 does not know the request (404). Use the `safe_restart.py` of the
+new release. It refuses while any job holds a whole card, on every host.
+
+Check on zz-joe before the next host:
+
+    P="PYTHONPATH=/home/ubuntu/$R/node-py python3 -m livestack_node.restarts"
+    ssh $H "$P ask --by YOU --why 'trial of the standing request'"      # with nothing running: held and restarted within a minute
+    sleep 90; ssh $H "$P list --all"                                    # done, runs from .../hostd-main-...-$S/node-py
+    curl -s http://$H:8799/harmony/admissions                           # draining null, restarts []
+
+From then on, for any later release: write the drop-in, `daemon-reload`, `restarts ask`. First on the canary, then on the others
+without watching for gaps. `list` names what each host still waits for.
+
+Facades keep their releases. A facade from before this one does not say whether it is ill when its card is out of service, so the
+guard goes on refusing there until that facade is updated.
+
+Undo: the former path in the drop-in, `daemon-reload`, `safe_restart.py`. `restart-requests.json` may stay; older releases do not read it.

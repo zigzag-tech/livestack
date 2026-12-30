@@ -9,6 +9,7 @@ processes that hold the sockets when the cause is connection exhaustion.
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -48,6 +49,23 @@ def top_socket_holders(limit=3, proc=Path('/proc'), uid=None):
         if count:
             found.append((count, int(entry.name), command[:80]))
     return sorted(found, reverse=True)[:limit]
+
+
+def retry_timed_out_read(read, tries=3):
+    """Run a READ-ONLY service-manager query again when it times out, `tries` times in all.
+
+    2026-12-30: one `systemctl show` over its 30 s on a host at load 90 on 32 cores ended an attempt
+    whose 16-minute build had already succeeded. Never for start/stop: a timed-out command may have
+    taken effect.
+    """
+    for left in reversed(range(tries)):
+        try:
+            return read()
+        except subprocess.TimeoutExpired as error:
+            if not left:
+                raise
+            logging.warning('service manager did not answer in %ss; asking again (%d left): %s',
+                            error.timeout, left, str(error.cmd)[:200])
 
 
 class HostCommandFailed(subprocess.CalledProcessError):

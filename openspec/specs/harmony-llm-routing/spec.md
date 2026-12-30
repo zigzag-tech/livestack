@@ -468,3 +468,110 @@ An observe-only broker configured with startup service classes SHALL publish its
 
 - **WHEN** the broker dispatches work or no startup classes are configured
 - **THEN** it keeps the usual first inventory behavior
+
+### Requirement: Active model warming protects a stopped dictation from post-stop timeout
+
+While an upstream speech node on a dictation session reports fresh `warming` heartbeats, the router SHALL treat that load progress as activity rather than post-stop silence and SHALL NOT expire the session on the no-partial post-stop budget solely because wall time since stop exceeded it. This protection SHALL be bounded by the configured cold admission ceiling from attempt start; after heartbeats stop, any remaining post-stop budget SHALL be measured from the last heartbeat or from stop, whichever is later.
+
+#### Scenario: User stops speaking during a cold load that is still heartbeating
+
+- **WHEN** a client stops capture with no partial received yet and the upstream sends `warming` heartbeats at least every 2.5 s within the cold admission ceiling
+- **THEN** the router keeps the same upstream session and stop alive until it serves a final or the cold ceiling is exceeded
+- **AND** the router delivers the covered `final` from the same upstream placement instead of refusing with `upstream_final_timeout` after 4 s
+
+#### Scenario: Heartbeats cease without producing a final
+
+- **WHEN** an upstream that sent `warming` stops sending heartbeats and produces no partial
+- **THEN** once the no-partial post-stop budget has elapsed since the last heartbeat, the session fails with `upstream_final_timeout` under the existing bounded policy
+
+### Requirement: Slow cold-load warming is not gossiped as target failure
+
+When a dictation session ends in a post-stop final timeout on an upstream that reported `warming` during that attempt, the router SHALL record the unsuccessful outcome in its route ledger and exclude that target for the remainder of the session, but SHALL NOT record a cross-session or peer-gossiped target failure cooldown for the warming event alone.
+
+#### Scenario: Only target is still loading when budget expires
+
+- **WHEN** a session's sole remaining target reported `warming` and a post-stop budget check expires past the cold ceiling or after heartbeats ceased
+- **THEN** the route record carries the failure cause for diagnosis
+- **AND** `_TARGET_COOLDOWNS`, `_SESSION_FAILURES` and peer `/harmony/speech-cooldown` gossip are not populated by that timeout
+
+#### Scenario: Genuine non-warming stall still cools a target
+
+- **WHEN** a target never reported `warming` on the attempt and fails a post-stop budget or stall check
+- **THEN** the existing `report_target_failure` cooldown and gossip behavior applies unchanged
+
+### Requirement: Router warming frames carry measured load estimate when known
+
+Router-originated `warming` frames SHALL include `expectedMs` derived from the chosen node's measured fleet `cold_start_s` telemetry for its ASR unit kind when a positive measured value is available, and SHALL omit `expectedMs` when no such measurement exists.
+
+#### Scenario: Cold target has measured cold-start telemetry
+
+- **WHEN** the router places a session on a target that `_target_cold` reports non-resident and fleet `load.cold_start_s` holds a positive sample for its unit kind
+- **THEN** the router-origin `warming` frame sent after `started` includes `expectedMs` in milliseconds matching that measured estimate (bounded to a sane positive range)
+
+#### Scenario: Cold target has no telemetry
+
+- **WHEN** the target is non-resident but fleet view has no `cold_start_s` sample for its kind
+- **THEN** the router-origin `warming` frame omits `expectedMs` rather than fabricating one
+
+### Requirement: Measured warm service for bounded generation
+
+An LLM serving node MAY publish a 90th-percentile elapsed service estimate for bounded text chat with an output allowance of exactly 200 tokens. It SHALL use only locally completed warm routed requests of that shape, with successful status and a verified positive completion count within the limit. An observation SHALL represent 12 through 96 samples from the last hour in one serving process, expire before any included sample leaves that hour and no later than 15 minutes after its last sample, and carry its cohort and revision. The group SHALL share the existing 64-group bound.
+
+#### Scenario: A short response finishes well before the allowed maximum
+
+- **WHEN** an existing finish comparison prices a matching bounded request against a warm target with valid measurements for the same model revision
+- **AND** twice its observed 90th percentile is strictly less than first token plus decode time
+- **THEN** ranking may use that duration as service in place of first token plus decode, independently of measured queue wait
+- **AND** the route and replay evidence identify the observation and the charge without storing content or changing the request
+
+#### Scenario: Uncertain or ineligible observations
+
+- **WHEN** an observation is missing, expired, mismatched, malformed, too small a sample, or derived from an interrupted, cold, remote or unbounded request
+- **THEN** it cannot qualify for this service adjustment
+- **AND** different requests, cold targets, classifiers and ordinary work retain their prices, eligibility, budgets and attempt limits
+
+### Requirement: Short background waits may use observed remaining service
+
+For validated bounded text arriving at an occupied unit the local queue MAY revise an excessive wait estimate using earlier completed service at that same unit. A revision SHALL be limited to a background request with a positive remaining budget of at most ten seconds, a multi-slot engine without a reserved subpool, no pending tickets and explicit active estimates. It SHALL retain the final interactive slot and at least one eighth of the caller's remaining allowance as forecast margin. The ticket SHALL use the original deadline, capacity and urgency order. Any comparison SHALL be observable with the original and revised waits in the request's demand record.
+
+#### Scenario: Output allowance exceeds measured service
+
+- **WHEN** two long requests are running on three slots and the predicted time to two free slots exceeds a short background request's ten-second allowance
+- **AND** sufficient earlier service evidence supports two vacancies within 8.75 seconds
+- **THEN** the request can wait once, consumes no slot until eligible, and starts only when two real slots are free
+
+#### Scenario: Evidence belongs to other jobs
+
+- **WHEN** a previous response was incomplete, forwarded, failed, from another unit, over an hour old or shorter than the elapsed time on the occupied slot
+- **THEN** it supplies no support for reducing that slot's remaining wait
+- **AND** a cohort holds at most 96 completions, with at least twenty applicable observations required for a reduction
+
+#### Scenario: A forecast does not authorize execution
+
+- **WHEN** another arrival keeps a waiting background request from starting until its deadline
+- **THEN** the queue records the expiry, releases its pending place and starts no inference
+- **AND** cancellation before the deadline also returns the place without a dispatch
+
+#### Scenario: Unchanged refusal
+
+- **WHEN** the caller has no wait budget, another ticket is queued, the work lacks bounded text proof or the revised estimate leaves insufficient margin
+- **THEN** the existing refusal stands and no further attempt is made
+
+### Requirement: LLM placement respects observed device reservations
+
+The capability of a locally brokered LLM node SHALL report a placement hold when all candidate devices are held in draining, exclusive or expired draining states. The observation SHALL use only a bounded read of the configured local lease endpoint. It SHALL preserve readiness evidence, residency and in-flight counters, disclose no lease identity, and distinguish an unverifiable read from a verified free card. Load and reservation authority SHALL remain with the host broker.
+
+#### Scenario: Only a reserved unloaded device matches
+- **WHEN** the host reports an active reservation on the worker's only device
+- **THEN** the fleet ranker excludes it even when it would otherwise be eligible to load
+- **AND** after a verified release the worker becomes eligible under normal rules
+
+#### Scenario: Reserved resident and unrelated devices
+- **WHEN** the worker's device starts draining while its model is resident
+- **THEN** the capability reports the hold while preserving load and residency evidence
+- **AND** a reservation on a different device alone does not block this worker
+
+#### Scenario: The local lease read fails
+- **WHEN** the local lease endpoint is unavailable, slow or produces an unverifiable active set
+- **THEN** discovery exposes an explicit unverified hold within its deadline
+- **AND** simultaneous probes do not multiply outstanding lease reads or recurse through fleet discovery

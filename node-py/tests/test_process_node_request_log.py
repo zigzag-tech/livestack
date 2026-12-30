@@ -102,7 +102,8 @@ async def test_a_worker_only_a_probe_started_is_released_at_the_floor(tmp_path):
     assert time.monotonic() - n.last_used < 5 and n.keep_warm_window() == 60
 
 
-def test_no_age_window_writes_nothing(tmp_path):
+def test_no_age_window_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv("HARMONY_DEMAND_LOG_AGE_DAYS", raising=False)
     n = node(tmp_path, demand_log_age_days=None)
     n.demand.record(ts=1)
     assert n.demand.status() == {"enabled": False, "written": 0, "failed": 0}

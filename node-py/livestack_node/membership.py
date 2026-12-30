@@ -387,6 +387,13 @@ class PeerRoster:
                                   override_s=rec.probe_override_s)
         return (now - rec.last_probe) >= interval
 
+    def probe_soon(self) -> None:
+        """Something has changed on this host: ask the silent nodes at the next pass, whatever their turn."""
+        now = self._clock()
+        for rec in list(self._records.values()):
+            if rec.state(now, self.policy) != FRESH:
+                rec.last_probe = float("-inf")
+
     def state_of(self, key: str) -> str:
         rec = self._records.get(key)
         if rec is None:

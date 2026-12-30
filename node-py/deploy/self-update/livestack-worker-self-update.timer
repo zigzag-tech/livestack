@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic pull self-update for Livestack workload worker
+
+[Timer]
+OnBootSec=7min
+OnUnitActiveSec=15min
+RandomizedDelaySec=180s
+Unit=livestack-worker-self-update.service
+
+[Install]
+WantedBy=timers.target

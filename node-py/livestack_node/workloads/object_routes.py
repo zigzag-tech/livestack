@@ -30,6 +30,19 @@ def attempt_owner(store, principal, headers, digest=None):
         return job['owner']
 
 
+def _acknowledge_verified_upload(handler, digest, result):
+    # Authority bytes are durable. A slow regional mirror must never delay
+    # the response or cause a client to repeat an accepted transfer.
+    handler.respond(200, result)
+    mirror = handler.server.artifact_mirror
+    if mirror:
+        blobs = handler.server.blobs
+        try:
+            mirror.put(digest, blobs.root/digest, blobs.max_object_bytes)
+        except (WorkloadError, OSError) as error:
+            logging.warning('artifact mirror unavailable for %s: %s', digest, error)
+
+
 def route_object(handler, principal, method, parts):
     if route_reference(handler, principal, method, parts):
         return True
@@ -67,20 +80,29 @@ def route_object(handler, principal, method, parts):
             result = blobs.put(owner, digest, size, handler.rfile)
         finally:
             handler.connection.settimeout(previous_timeout)
-        # The verified authority CAS is canonical. A regional mirror is only a
-        # best-effort cache, so it must not extend the caller's upload or keep a
-        # worker attempt alive after the canonical bytes are durable.
-        handler.respond(200, result)
-        if handler.server.artifact_mirror:
-            try:
-                handler.server.artifact_mirror.put(digest, blobs.root/digest, blobs.max_object_bytes)
-            except WorkloadError as error:
-                # The verified CAS write is authoritative. A cache outage must
-                # not make a caller repeat an already accepted object upload.
-                logging.warning('artifact mirror unavailable for %s: %s', digest, error)
+        _acknowledge_verified_upload(handler, digest, result)
     else:
         raise WorkloadError('unsupported object operation', 405)
     return True
+
+
+class _Counted:
+    """A request body that knows how much of it was read. Closing a socket with unread bytes resets the
+    connection, so the sender sees `Broken pipe` and never the refusal; a bounded chunk is read out first."""
+    def __init__(self, stream):
+        self.stream, self.taken = stream, 0
+
+    def read(self, size):
+        part = self.stream.read(size)
+        self.taken += len(part)
+        return part
+
+    def drain(self, length):
+        try:
+            while self.taken < length and self.read(min(1024*1024, length-self.taken)):
+                pass
+        except OSError:
+            pass  # the sender is gone; there is nobody left to tell
 
 
 CONTENT_RANGE = re.compile(r'bytes ([0-9]{1,15})-([0-9]{1,15})/([0-9]{1,15})')
@@ -113,14 +135,19 @@ def route_resumable_upload(handler, principal, method, digest):
     first, last, total = map(int, match.groups())
     if length != last-first+1:
         raise WorkloadError('content length must equal the range', 400)
-    previous = handler.connection.gettimeout()
+    previous, body = handler.connection.gettimeout(), None
     handler.connection.settimeout(OBJECT_UPLOAD_IDLE_TIMEOUT_SECONDS)
     try:
         chunk_digest = handler.headers.get('X-Chunk-Digest')
         if chunk_digest is not None and not re.fullmatch('[0-9a-f]{64}', chunk_digest):
             raise WorkloadError('invalid chunk digest', 400)
-        result = blobs.put_range(owner, digest, total, first, length, handler.rfile, chunk_digest)
+        body = _Counted(handler.rfile)
+        result = blobs.put_range(owner, digest, total, first, length, body, chunk_digest)
     except WorkloadError as error:
+        if body is not None:
+            logging.warning('upload %s chunk at %d of %d refused (%s): %s', digest[:12], first, total, error.status, error)
+            if length <= blobs.MAX_CHUNK_BYTES:
+                body.drain(length)
         if hasattr(error, 'offset'):
             handler.respond(409, {'error': str(error), 'offset': error.offset})
             return True
@@ -128,5 +155,8 @@ def route_resumable_upload(handler, principal, method, digest):
     finally:
         handler.connection.settimeout(previous)
     handler._body_consumed = True
-    handler.respond(200, result)
+    if result['complete']:
+        _acknowledge_verified_upload(handler, digest, result)
+    else:
+        handler.respond(200, result)
     return True

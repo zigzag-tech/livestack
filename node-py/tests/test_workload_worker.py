@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from livestack_node import hostview
 from livestack_node.workloads.archive import capture
 from livestack_node.workloads.client import WorkloadClient
 from livestack_node.workloads.http import Principal, WorkloadServer
@@ -33,6 +34,14 @@ def fleet(tmp_path, monkeypatch):
     # These tests exercise worker execution and reconciliation, not placement
     # under the developer host's incidental load.
     monkeypatch.setattr('livestack_node.workloads.worker.os.getloadavg', lambda: (0, 0, 0))
+    read_psi = hostview.psi
+
+    def idle_memory(resource, proc='/proc'):
+        if resource == 'memory':
+            return dict(some_avg10=0.0, some_avg60=0.0, full_avg10=0.0, full_avg60=0.0)
+        return read_psi(resource, proc)
+
+    monkeypatch.setattr(hostview, 'psi', idle_memory)
     if subprocess.run(['systemctl', '--user', 'show'], capture_output=True).returncode:
         pytest.skip('requires Linux systemd user manager and cgroup v2')
     authority_path = tmp_path/'authority/jobs.db'
@@ -158,20 +167,21 @@ def submit(caller, digest, _key='one', _need=None, **payload):
         need={'cpu':.1,'memory_bytes':128*1024**2,'disk_bytes':64*1024**2, **(_need or {})},payload=payload))
 
 
-def test_task_e2e_attempt_environment_disables_python_bytecode(tmp_path):
-    worker = WorkloadWorker.__new__(WorkloadWorker)
-    worker.config = {'environment': {'PATH': '/usr/bin', 'PYTHONDONTWRITEBYTECODE': '0'}}
-    worker.windows = False
+def test_task_e2e_attempt_environment_disables_python_bytecode(tmp_path, fleet):
+    _, config, _, digest = fleet
+    config['environment'] = {'PATH': '/usr/bin', 'PYTHONDONTWRITEBYTECODE': '0'}
+    worker = WorkloadWorker(config)
     assignment = {
         'owner': 'alice',
-        'spec': {'input_digest': 'a'*64, 'labels': {}},
+        'spec': {'input_digest': digest, 'labels': {}},
         'environment': {'handle': 'h'*32, 'generation': 1, 'profile': 'task-e2e-v1',
             'purpose': 'task_e2e'},
     }
-
-    env = worker._attempt_env(assignment, tmp_path, tmp_path/'output', tmp_path/'objects', 'attempt')
-
-    assert env['PYTHONDONTWRITEBYTECODE'] == '1'
+    try:
+        env = worker._attempt_env(assignment, tmp_path, tmp_path/'output', tmp_path/'objects', 'attempt')
+        assert env['PYTHONDONTWRITEBYTECODE'] == '1'
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize('exit_code, expected', [(0,'succeeded'), (7,'failed')])
@@ -200,7 +210,8 @@ def _handler_package(tmp_path, version, output, delay=0, exit_code=0, infrastruc
                      infrastructure_outputs=()):
     source = ("import os, time\nfrom pathlib import Path\n"
               "out=Path(os.environ['HARMONY_OUTPUT'])\n"
-              "(out/'worker.pid').write_text(str(os.getpid()))\n"
+              "(out/'worker.pid.tmp').write_text(str(os.getpid()))\n"
+              "(out/'worker.pid.tmp').replace(out/'worker.pid')\n"
               f"time.sleep({delay!r})\n"
               f"(out/{output!r}).write_text({version!r})\n"
               f"raise SystemExit({exit_code})\n").encode()
@@ -1725,8 +1736,11 @@ def test_short_authority_outage_does_not_stop_a_healthy_attempt(outage, caplog):
         worker.close()
 
 
-def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(outage, caplog):
+@pytest.mark.parametrize('issued', [None, 'b'*32])
+def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(outage, caplog, issued):
     hop, store, config, caller, digest = outage
+    if issued:
+        config['boot'] = issued
     caplog.set_level(logging.INFO)
     job = submit(caller, digest, sleep=60)
     worker = WorkloadWorker(config)
@@ -1748,8 +1762,31 @@ def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(out
         assert result['state'] == 'queued'  # fenced, not running on
         assert all(a['state'] != 'running' for a in result['attempts'])
         assert worker.journal.read() is None
+        if issued:  # a GitHub worker's credential admits only the session it names
+            assert worker.boot == issued
     finally:
         thread.join(timeout=30)
+        caller.request('jobs/'+job['id']+'/cancel', {})
+        worker.close()
+
+
+def test_issued_session_ends_an_interrupted_attempt_that_still_holds_its_lease(fleet):
+    store, config, caller, digest = fleet
+    config['boot'] = 'b'*32
+    job = submit(caller, digest, sleep=60)
+    worker = WorkloadWorker(config)
+    try:
+        assert worker.register()['ready']
+        assignment = worker.client.request('worker/claim', {'boot': worker.boot})['assignment']
+        attempt = assignment['attempt_id']
+        worker.journal.write(dict(assignment=assignment, phase='running'))  # then the execution was lost
+        worker.reconcile()
+        assert not worker.executor.alive(attempt)
+        assert worker.boot == 'b'*32 and worker.journal.read() is None
+        assert caller.get(job['id'])['state'] == 'queued'
+        with store.transaction() as db:
+            assert db.execute("SELECT count(*) FROM attempts WHERE state!='ended'").fetchone()[0] == 0
+    finally:
         caller.request('jobs/'+job['id']+'/cancel', {})
         worker.close()
 
@@ -2071,10 +2108,16 @@ def test_receipt_resources_move_by_the_known_amount_and_say_where_they_came_from
         assert 0.7e6 <= loaded['cpu_usage_usec'] <= 2.5e6 and quiet['cpu_usage_usec'] < 0.6e6
         assert 32*1024**2 <= loaded['memory_peak_bytes'] <= 32*1024**2+64*1024**2
         assert loaded['memory_peak_bytes'] > quiet['memory_peak_bytes'] + 20*1024**2
-        # filesystem delta: an upper bound (other writers on the filesystem count too)
-        assert loaded['disk_delta_bytes'] >= 0.9*24*1024**2
-        # no idle upper bound: the delta is filesystem-wide, so concurrent writers inflate it
-        assert isinstance(quiet['disk_delta_bytes'], int)
+
+        # Other writers can push the volume delta past the limit. A completed
+        # review preserves that measurement separately from workspace usage.
+        def volume_delta(usage):
+            if usage.get('disk_review') == 'below_limit':
+                return usage['filesystem_delta_bytes']
+            return usage['disk_delta_bytes']
+
+        assert volume_delta(loaded) >= 0.9*24*1024**2
+        assert isinstance(volume_delta(quiet), int)
     finally:
         worker.close()
 

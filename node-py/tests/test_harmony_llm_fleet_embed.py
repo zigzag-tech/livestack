@@ -72,12 +72,13 @@ class _Node(BaseHTTPRequestHandler):
 
 
 @pytest.fixture(scope="module")
-def srv(tmp_path_factory):
+def srv(tmp_path_factory, request):
     units = tmp_path_factory.mktemp("units") / "units.json"
     units.write_text(json.dumps([{"name": "llm_small", "model": "m", "port": 8197, "footprint_gb": 1,
                                   "attributes": {"class": "llm", "params_b": 9}}]))
-    import os
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
+    env = pytest.MonkeyPatch()
+    request.addfinalizer(env.undo)
+    env.setenv("HARMONY_LLM_UNITS_FILE", str(units))
     spec = importlib.util.spec_from_file_location("harmony_llm_server_fleet", DIR / "server.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules["harmony_llm_server_fleet"] = module

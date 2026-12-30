@@ -47,7 +47,7 @@ def node():
                 self.end_headers()
                 return
             raw = json.dumps(b).encode()
-            self.send_response(200)
+            self.send_response(503 if b.get("status") == "device_busy" else 200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -265,7 +265,7 @@ def linked(node, monkeypatch, tmp_path):
 
     case = SimpleNamespace(events=[], pid=101, linked=True, down_after=False,
                            port=urlsplit(node.base).port, busy_after_drain=False, fail=False,
-                           marker=tmp_path / "restarted", changed=False)
+                           marker=tmp_path / "restarted", changed=False, leases=[], out={})
     read = sr._get
     original = node.body
     node.body = lambda path: {"status": "ok", **original(path)} if path == "/health" else original(path)
@@ -278,6 +278,8 @@ def linked(node, monkeypatch, tmp_path):
                 return {"state": "drained", "drain_id": "owned-drain"}
             if path == "/harmony/admissions":
                 return {"in_progress": 0, "drains": []}
+            if path == "/harmony/device-leases":
+                return {"device_leases": case.leases, "out_of_service": case.out}
             raise AssertionError(path)
         if case.down_after and case.marker.exists():
             raise TimeoutError("dependency is unavailable")
@@ -455,7 +457,9 @@ def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
     def advance(seconds):
         clock[0] += seconds
 
-    def probe(current):
+    monkeypatch.setattr(sr, "leased_cards", lambda _: [])
+
+    def probe(current, _broker):
         assert current == deps
         if not times:
             advance(1.0)
@@ -469,8 +473,8 @@ def test_initial_probe_cannot_consume_the_quiet_interval(monkeypatch):
     assert sr._idle_dependencies(args, deadline=0) == deps
     assert times == [1.0, 1.125, 1.25]
 
-    def late_busy(_):
-        return ["in flight"] if len(times) > 3 else probe(deps)
+    def late_busy(_, broker):
+        return ["in flight"] if len(times) > 3 else probe(deps, broker)
 
     monkeypatch.setattr(sr, "_dependent_activity", late_busy)
     with pytest.raises(BlockingIOError, match="in flight"):
@@ -608,3 +612,134 @@ def test_new_reader_while_proving_reload_prevents_dispatch(reload_node, tmp_path
     node.during = lambda: setattr(node, "facade_in_flight", 1)
     assert _run(node, tmp_path, *node.flags) == (3, False)
     assert [r["state"] for r in node.store.records.values()] == ["cancelled"]
+
+
+@pytest.mark.parametrize("flaw", [None, "not part of a facade", "mesh listener", "second listener", "foreign owner"])
+def test_a_sidecar_is_verified_by_its_owner_and_its_connections(monkeypatch, flaw):
+    """zz-leaky 2026-12-30: CosyVoice is PartOf polytts and announces nothing, so every broker
+    restart was refused while it ran."""
+    facade, sidecar = "polytts.service", "harmony-cosyvoice.service"
+    monkeypatch.setattr(sr, "_dependent_services", lambda: {sidecar: 102, facade: 101})
+    monkeypatch.setattr(sr, "_get", lambda *_: {"peers": [{"peer": "http://100.64.0.8:8220/livestack"}]})
+    monkeypatch.setattr(sr, "_service_info", lambda names: {
+        n: {"ConsistsOf": "" if flaw == "not part of a facade" else sidecar} for n in names})
+    table = {8220: {101}, 8101: {102, 103} if flaw == "foreign owner" else {102}}
+    if flaw == "second listener":
+        table[8102] = {102}
+
+    def ports(addresses=None):
+        return {} if addresses and flaw == "mesh listener" else table
+    monkeypatch.setattr(sr, "_local_ports", ports)
+    if flaw:
+        with pytest.raises(RuntimeError, match="no unique registered local listener for " + sidecar):
+            sr._dependencies("http://broker")
+        return
+    deps = sr._dependencies("http://broker")
+    assert deps == {facade: (101, "http://127.0.0.1:8220"), sidecar: (102, "sidecar://127.0.0.1:8101")}
+    monkeypatch.setattr(sr, "activity", lambda *_, **__: [])
+    monkeypatch.setattr(sr, "local_clients", lambda url: url.endswith(":8101"))
+    assert sr._dependent_activity(deps) == [sidecar + ": open connection"]
+    monkeypatch.setattr(sr, "local_clients", lambda url: False)
+    assert sr._dependent_activity(deps) == []
+
+
+@pytest.mark.parametrize("awake,owners", [(False, None), (True, {102}), (True, {1, 102}), (True, {102, 103})])
+def test_a_sidecar_started_by_a_socket(monkeypatch, awake, owners):
+    """zz-dragon 2026-12-30: CosyVoice starts from a socket that is PartOf polytts. The guard refused
+    every restart, because a socket is no service and systemd names no main process for it."""
+    main, facade, socket, sidecar = (
+        "livestack-hostd.service", "polytts.service", "harmony-cosyvoice.socket", "harmony-cosyvoice.service")
+    facts = {main: {"MainPID": "53", "RequiredBy": f"{facade} {sidecar}"},
+             facade: {"MainPID": "101", "ConsistsOf": socket},
+             socket: {"BoundBy": sidecar, "Triggers": sidecar},
+             sidecar: {"MainPID": "102"} if awake else {"MainPID": "0", "ActiveState": "inactive"}}
+
+    def show(cmd, **_):
+        blank = {"ActiveState": "active", "Triggers": "", **{e: "" for e in sr._STOP_EDGES}}
+        return "\n\n".join("\n".join(f"{k}={v}" for k, v in {"Id": n, **blank, **facts[n]}.items())
+                           for n in cmd[cmd.index("--") + 1:])
+    monkeypatch.setattr(sr.subprocess, "check_output", show)
+    monkeypatch.setattr(sr, "_get", lambda *_: {"peers": [{"peer": "http://100.64.0.33:8100/livestack"}]})
+    monkeypatch.setattr(sr, "_local_ports", lambda *_: {8100: {101}, **({8101: owners} if awake else {})})
+    speech = {facade: (101, "http://127.0.0.1:8100")}
+    if awake and 103 in owners:
+        with pytest.raises(RuntimeError, match="no unique registered local listener for " + sidecar):
+            sr._dependencies("http://broker")
+        return
+    deps = sr._dependencies("http://broker")
+    assert deps == {**speech, **({sidecar: (102, "sidecar://127.0.0.1:8101#on-demand")} if awake else {})}
+    assert sr.must_return(deps) == {facade: "http://127.0.0.1:8100"}       # it comes back when someone calls it
+    monkeypatch.setattr(sr, "activity", lambda *_, **__: [])
+    monkeypatch.setattr(sr, "local_clients", lambda url: sr.urllib.parse.urlsplit(url).port == 8101)
+    assert sr._dependent_activity(deps) == ([sidecar + ": open connection"] if awake else [])
+
+
+@pytest.mark.parametrize("health,ok", [({"status": "ok"}, True), ({"ok": True}, True), ({}, False), ({"ok": 1}, False),
+                                       ({"ok": False}, False), ({"ok": True, "status": "device_busy"}, False)])
+def test_both_ways_a_worker_says_it_is_healthy(monkeypatch, health, ok):
+    answers = {"/livestack/capability": {"load": {"in_flight": 0, "in_flight_source": "server"}},
+               "/livestack/residence": {"units": [{"kind": "image", "busy": False}]}, "/health": health}
+    monkeypatch.setattr(sr, "_get", lambda _base, path, _timeout: answers[path])
+    if ok:
+        assert sr.activity("http://worker", strict=True) == []
+    else:
+        with pytest.raises(RuntimeError, match="health is not ok"):
+            sr.activity("http://worker", strict=True)
+
+
+LEASE = {"device_id": "h/gpu0", "owner": "train", "state": "exclusive"}
+
+
+def _facade_of_a_leased_card(node, **more):
+    original = node.body
+    node.body = lambda path: ({"status": "device_busy", "detail": "device held exclusively by train", **more} if path == "/health"
+                              else {**original(path), "device_id": "h/gpu0"} if path == "/livestack/capability" else original(path))
+
+
+def test_a_leased_card_is_known_to_be_busy_and_the_broker_can_take_over(linked, node, monkeypatch, capsys):
+    """zz-whitby, 2026-12-30: the facades answered 503 while a training held the card, and the guard
+    called them unreadable."""
+    _facade_of_a_leased_card(node)
+    linked.leases = [LEASE]
+    assert linked.run() == 3
+    said = capsys.readouterr().err
+    assert "leased whole by train" in said and "--when-done" in said
+    asked = []
+    monkeypatch.setattr(sr, "_post", lambda b, p, body, t: asked.append((b, p, body)) or {"id": "restart-1", "says": "waits"})
+    assert linked.run("--when-done", "new release", "--by", "me") == 4
+    assert asked == [("http://broker", "/harmony/restarts", {"by": "me", "why": "new release"})]
+    assert not linked.marker.exists() and linked.events == []
+
+
+def test_a_job_on_a_card_no_facade_watches_is_seen_too(linked):
+    linked.linked, linked.leases = False, [LEASE]
+    assert linked.run() == 3 and not linked.marker.exists()
+    linked.leases = []
+    assert linked.run() == 0
+
+
+def test_a_busy_card_nobody_vouches_for_stays_unreadable(linked, node, monkeypatch):
+    monkeypatch.setattr(sr.time, "sleep", lambda s: None)
+    _facade_of_a_leased_card(node, degraded=True)
+    assert linked.run() == 2                                    # no lease, no fault
+    linked.out = {"h/gpu0": "off the bus"}
+    assert linked.run() == 2                                    # a fault, and the facade is ill itself
+    linked.leases = [{**LEASE, "device_id": "h/gpu1"}]
+    with monkeypatch.context() as m:
+        m.setattr(sr, "leased_cards", lambda b: [])
+        assert linked.run() == 2                                # the lease is on another card
+    assert not linked.marker.exists() and linked.events == []
+
+
+def test_a_well_facade_of_a_card_that_is_out_does_not_block(linked, node):
+    _facade_of_a_leased_card(node, degraded=False)
+    linked.out = {"h/gpu0": "off the bus"}
+    assert linked.run() == 0
+
+
+def test_a_service_restarts_while_another_job_has_its_card(node, tmp_path, monkeypatch, capsys):
+    _facade_of_a_leased_card(node)
+    read = sr._get
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"device_leases": [LEASE]} if p == "/harmony/device-leases" else read(b, p, t))
+    assert _run(node, tmp_path) == (0, True)
+    assert "leased whole by train; the service itself is idle" in capsys.readouterr().out

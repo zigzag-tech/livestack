@@ -1,0 +1,6 @@
+- [x] Request book, keeper and gate (`restarts.py`, `HostBroker.entry`)
+- [x] Turns kept across the restart; clients ask again
+- [x] Heartbeat, fleet page, `faults list`, admissions
+- [x] Guard: `device_busy`, leased cards, `--when-done`
+- [x] Tests, and a trial with real processes and systemd on one machine beside releases c11d88b0 and 6c77db53
+- [ ] Deployment (approved 2026-12-30; zz-leaky done, zz-dragon waits for a gap, other hosts open)

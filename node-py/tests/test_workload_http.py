@@ -13,7 +13,7 @@ import pytest
 from livestack_node.workloads.http import Principal, WorkloadServer
 from livestack_node.workloads.store import WorkloadStore
 from livestack_node.workloads.client import WorkloadClient
-from livestack_node.workloads.model import encode
+from livestack_node.workloads.model import encode, WorkloadError
 from livestack_node.workloads.transfer import InputTransfer
 
 
@@ -92,6 +92,65 @@ def test_object_put_acknowledges_canonical_cas_before_optional_mirror(tmp_path):
         server.shutdown()
         serving.join(timeout=5)
         server.server_close()
+
+
+@pytest.mark.parametrize('chunked', [False, True], ids=['whole', 'resumable'])
+@pytest.mark.parametrize('failure', [WorkloadError, OSError])
+def test_only_verified_objects_reach_the_mirror_and_failure_keeps_the_ack(tmp_path, chunked, failure, caplog):
+    received = []
+
+    class UnavailableMirror:
+        def put(self, digest, path, limit):
+            received.append((digest, path.read_bytes(), limit))
+            raise failure('offline mirror')
+
+    store = WorkloadStore(tmp_path/'jobs.db', handlers={'test.v1'})
+    server = WorkloadServer(('127.0.0.1', 0), store, [
+        Principal('alice', 'a'*32, 'caller', ('test.v1',)),
+    ], artifact_mirror=UnavailableMirror())
+    # Join every handler at server_close, including work after the response.
+    server.daemon_threads = False
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    body = b'verified bytes'
+    digest = hashlib.sha256(body).hexdigest()
+    path = '/v1/workloads/objects/'+digest
+
+    def request(method, suffix, data=None, start=None):
+        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+        headers = {'Authorization': 'Bearer '+'a'*32, 'Connection': 'close'}
+        if start is not None:
+            headers['Content-Range'] = f'bytes {start}-{start+len(data)-1}/{len(body)}'
+        try:
+            conn.request(method, path+suffix, data, headers)
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    try:
+        bad = b'x'*len(body)
+        if chunked:
+            assert request('PUT', '/upload', bad, 0)[0] == 409
+            code, partial = request('PUT', '/upload', body[:4], 0)
+            assert code == 200 and not json.loads(partial)['complete']
+            assert request('PUT', '/upload', body[:4], 0)[0] == 409
+            assert received == []
+            code, final = request('PUT', '/upload', body[4:], 4)
+            assert json.loads(final)['complete'] is True
+            assert request('GET', '/upload')[0] == 200
+        else:
+            assert request('PUT', '', bad)[0] == 409
+            assert received == []
+            code, final = request('PUT', '', body)
+        assert code == 200 and json.loads(final)['digest'] == digest
+        assert request('GET', '') == (200, body)
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+    assert received == [(digest, body, server.blobs.max_object_bytes)]
+    assert 'artifact mirror unavailable' in caplog.text
 
 
 def test_object_upload_body_can_pause_longer_than_keepalive_timeout(tmp_path):

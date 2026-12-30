@@ -18,6 +18,9 @@ from .lease import Capability
 from .coordinator import ActiveConsumerLeaseError, ActiveUnitRequestError
 
 
+STARTED_AT = time.time()
+
+
 def _machine_name(fallback: str) -> str:
     """The MACHINE a device belongs to — the hostname, not a node's chosen name.
 
@@ -86,7 +89,12 @@ def resolve_device_id(host_id: str, explicit: Optional[str] = None,
         return explicit
     env = (os.environ.get("LIVESTACK_DEVICE_ID") or "").strip()
     if env:
-        return env
+        # Unless it names a card of this machine that is no longer here (gpu_identity.py).
+        try:
+            from .gpu_identity import machine_names, settle_env
+            return settle_env(machine_names(), log=lambda m: print(m, flush=True))
+        except Exception:
+            return env
     machine = _machine_name(host_id)
     if backend == "cpu":
         return f"{machine}/cpu"
@@ -303,6 +311,8 @@ def build_router(manager, coordinator, capability: Capability,
     device_candidates = resolve_device_candidates(capability.host_id, device_id
                                                   if device_id != resolve_device_id(capability.host_id)
                                                   else None)
+    from .llm_device_lease import local_lease_probe
+    lease_probe = local_lease_probe(capability.kind, device_candidates)
     from .identity_facts import valid_identity
     identity_node_id = identity_node_id or None
     benchday_host_id = benchday_host_id or None
@@ -452,6 +462,8 @@ def build_router(manager, coordinator, capability: Capability,
                 # broken engine.
                 out["ready"] = False
                 out["detail"] = f"readiness probe failed: {e}"
+        if lease_probe is not None:
+            lease_probe.project(out)
         return out
 
     @router.get("/health")
@@ -671,6 +683,7 @@ def build_router(manager, coordinator, capability: Capability,
                # already have, reached by another URL", which is what a broker
                # holding both a localhost seed and an announced address needs.
                "node_id": node_id,
+               "started_at": STARTED_AT,        # loads that failed before this are not this process's
                "device_id": device_id,
                # Where this node COULD place a unit, not just where it is. The
                # planner needs the choice to have a choice.

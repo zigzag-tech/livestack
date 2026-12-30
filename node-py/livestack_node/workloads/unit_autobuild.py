@@ -1,19 +1,22 @@
 """Unit auto-build: landed means live for the e2e workers, without anyone building a unit by hand.
 
 A deployment unit (unit.py) names the worker release a group of workers should run. Until now each unit was built
-by hand after a runtime commit. This tool, run from a bounded user timer, does the same steps for ONE kind of
-group (the e2e groups the config lists) and stops at a proposal:
+by hand after a runtime commit. This tool, run from a bounded user timer, does the same steps for the target groups
+the config lists and stops at proposals. Target groups are grouped by their spec set's declared unit into cohorts
+so groups mapping to DIFFERENT declared units each get a build from their own declared unit's template, with
+separate per-unit rate-limit/failure state and bounded `max_builds_per_run` builds per run. Each cohort:
 
     1. newest commit on origin/main that touches the runtime paths (node-py/livestack_node) = the candidate
-    2. skip when the declared unit already has that runtime tree, when the candidate is younger than
-       `min_commit_age_minutes`, when a unit was built less than `min_interval_hours` ago, or when this
-       candidate already failed (retry only after `retry_after_hours`)
+    2. skip when the cohort's declared unit already has that runtime tree, when the candidate is younger than
+       `min_commit_age_minutes`, when this unit was built less than `min_interval_hours` ago, or when this
+       candidate already failed FOR THIS UNIT (retry only after `retry_after_hours`)
     3. GATE: the repo's own test command (`gate.tests`, default tests/test_workload*.py under node-py/) must pass
        on the candidate's tree; the worker release is built into `release_source` and the `release_import` smoke
        probe (the one the executor runs on the worker host) must PASS on it
-    4. the new unit copies handlers/verifier/capture/min_authority from the currently declared unit (those are
+    4. the new unit copies handlers/verifier/capture/min_authority from the cohort's declared unit (those are
        separate concerns, rolled by the handler registry) and carries the new release; it is registered with the
-       authority, the rollout spec's set points at it, and the reconciler config's listed groups point at it
+       authority, the cohort's spec sets point at it (fresh spec generation CAS), and only the cohort's groups in
+       the reconciler config point at it. One cohort's failure never overwrites another cohort's state or unit.
     5. a named notification says what was proposed. The rollout executor then rolls the workers one at a time
        (drain, idle, switch, smoke, verify, enable, soak, rollback on failure), exactly as for a hand-built unit.
 
@@ -50,6 +53,8 @@ from .host_release import content_hash as tree_content_hash
 RUNTIME_PATHS = ('node-py/livestack_node',)
 MAX_HISTORY = 20
 MAX_FAILED = 20
+MAX_TRACKED_UNITS = 64
+DEFAULT_MAX_BUILDS_PER_RUN = 3
 DEFAULT_TESTS = ('tests/test_workload*.py',)
 
 
@@ -82,13 +87,27 @@ class State:
         except ValueError:
             raise RuntimeError(f'unit auto-build state {self.path} is unreadable; refusing to guess')   # fail closed
         state.setdefault('failed', {}); state.setdefault('history', []); state.setdefault('last_built', 0)
+        if not isinstance(state.get('units'), dict):
+            state['units'] = {}
         return state
+
+    @staticmethod
+    def _trim_failed(failed):
+        if len(failed) > MAX_FAILED:
+            for key in sorted(failed, key=lambda k: failed[k]['at'])[:-MAX_FAILED]:
+                del failed[key]
+        return failed
 
     def save(self, state):
         state['history'] = state['history'][-MAX_HISTORY:]
-        if len(state['failed']) > MAX_FAILED:
-            for key in sorted(state['failed'], key=lambda k: state['failed'][k]['at'])[:-MAX_FAILED]:
-                del state['failed'][key]
+        self._trim_failed(state['failed'])
+        units = state.get('units') or {}
+        for entry in units.values():
+            if isinstance(entry, dict) and isinstance(entry.get('failed'), dict):
+                self._trim_failed(entry['failed'])
+        if len(units) > MAX_TRACKED_UNITS:
+            ordered = sorted(units, key=lambda k: units[k].get('last_seen', 0), reverse=True)
+            state['units'] = {k: units[k] for k in ordered[:MAX_TRACKED_UNITS]}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + '.tmp')
         tmp.write_text(json.dumps(state, sort_keys=True, indent=1))
@@ -172,6 +191,8 @@ def check_targets(rcfg, wanted, never):
 
 
 def declared_template(status, groups):
+    """Single-unit helper kept for callers that explicitly require one shared declared unit.
+    `AutoBuild` uses `declared_cohorts` so target groups spanning several units build per unit."""
     sets = {g['set'] for g in groups}
     units = {(status.get('spec') or {}).get('sets', {}).get(s, {}).get('unit') for s in sets}
     if len(units) != 1 or None in units:
@@ -181,6 +202,43 @@ def declared_template(status, groups):
     if manifest is None:
         raise Stop('declared', f'declared_unit_unknown_to_authority:{uid}')
     return uid, manifest
+
+
+def declared_cohorts(status, groups):
+    """Group target groups by the declared unit of their spec set (preserving group order).
+
+    Each cohort builds against ITS OWN declared unit manifest as template and updates only its own
+    spec sets and reconciler group entries. Fails closed at stage `declared` before any change if a
+    target set has no declared unit or that unit is unknown to the authority.
+    """
+    sets = (status.get('spec') or {}).get('sets') or {}
+    manifests = status.get('manifests') or {}
+    by_unit, order = {}, []
+    for group in groups:
+        set_name = group.get('set')
+        uid = (sets.get(set_name) or {}).get('unit')
+        if not uid:
+            raise Stop('declared', f'target_set_has_no_declared_unit:{set_name}')
+        if manifests.get(uid) is None:
+            raise Stop('declared', f'declared_unit_unknown_to_authority:{uid}')
+        if uid not in by_unit:
+            by_unit[uid] = dict(unit=uid, template=manifests[uid], groups=[], sets=[])
+            order.append(uid)
+        by_unit[uid]['groups'].append(group)
+        if set_name not in by_unit[uid]['sets']:
+            by_unit[uid]['sets'].append(set_name)
+    return [by_unit[uid] for uid in order]
+
+
+def cohort_state(state, uid, legacy_last_built=0):
+    units = state.setdefault('units', {})
+    entry = units.get(uid)
+    if not isinstance(entry, dict):
+        entry = dict(last_built=legacy_last_built, failed={}, last_seen=0)
+        units[uid] = entry
+    entry.setdefault('last_built', 0)
+    entry.setdefault('failed', {})
+    return entry
 
 
 def run_gate(cfg, root):
@@ -319,21 +377,16 @@ class AutoBuild:
         rcfg = json.loads(rcfg_path.read_text())
         groups = check_targets(rcfg, cfg['groups'], cfg.get('never_workers', []))
         status = self.client.request('rollout')
-        declared_id, template = declared_template(status, groups)
+        cohorts = declared_cohorts(status, groups)
+        max_builds = cfg.get('max_builds_per_run', DEFAULT_MAX_BUILDS_PER_RUN)
+        if type(max_builds) is not int or max_builds < 1:
+            raise Stop('config', 'max_builds_per_run_must_be_a_positive_integer')
         commit, committed = self.repo.candidate()
         state['current_candidate'] = commit
-        declared_commit = self.repo.resolve(template['release']['name'][len('livestack-'):])
-        if self.repo.same_runtime(declared_commit, commit):
-            return dict(outcome='up_to_date', declared=declared_id, candidate=commit[:8])
         now = self.clock()
+        # Candidate-global gates apply identically to every cohort.
         if now - committed < cfg.get('min_commit_age_minutes', 30) * 60:
             raise Stop('candidate', 'too_fresh', notify=False)
-        wait = cfg.get('min_interval_hours', 6) * 3600 - (now - state['last_built'])
-        if wait > 0:
-            raise Stop('candidate', f'rate_limited:{int(wait // 60)}min_left', notify=False)
-        prior = state['failed'].get(commit)
-        if prior and now - prior['at'] < cfg.get('retry_after_hours', 12) * 3600:
-            raise Stop('candidate', 'failed_recently_waiting_for_a_new_commit_or_the_retry_window', notify=False)
         lag_limit = cfg.get('authority_lag_limit')
         if lag_limit is not None:
             base = self.authority_commit()
@@ -342,8 +395,74 @@ class AutoBuild:
             lag = self.repo.count_between(base, commit)
             if lag > lag_limit:
                 raise Stop('authority', f'authority_is_{lag}_runtime_commits_behind_the_candidate_(limit_{lag_limit}):_deploy_the_authority_first')
+
+        results = []
+        built_count = 0
+        legacy_last_built = state.get('last_built', 0)
+        for index, cohort in enumerate(cohorts):
+            uid = cohort['unit']
+            ug = cohort_state(state, uid, legacy_last_built)
+            ug['last_seen'] = now
+            try:
+                result = self._run_cohort(state, ug, status, cohort, commit, now, max_builds, built_count,
+                                          rcfg_path, dry_run, refresh_spec=index > 0)
+                if result['outcome'] == 'proposed':
+                    built_count += 1
+                results.append(result)
+            except Stop as stop:
+                bare = dict(outcome='deferred', stage=stop.stage, reason=stop.reason)
+                if not stop.notify:
+                    results.append(bare)
+                    continue
+                prior = ug['failed'].get(commit)
+                first = prior is None or prior['reason'] != str(stop)
+                ug['failed'][commit] = dict(at=self.clock(), reason=str(stop), stage=stop.stage)
+                failed_result = dict(outcome='failed', stage=stop.stage, reason=stop.reason)
+                results.append(failed_result)
+                self.state.save(state)
+                if first and not dry_run:
+                    unit_note = f' (declared unit {uid})' if len(cohorts) > 1 else ''
+                    self.notify(f'Unit auto-build FAILED at {stop.stage} for {commit[:8]}{unit_note}: {stop.reason}. '
+                                f'The declared unit {uid} is unchanged; no worker was touched. '
+                                f'Log: journalctl --user -u livestack-unit-autobuild')
+
+        if not dry_run:
+            self.state.save(state)
+        if len(results) == 1:
+            return results[0]
+        outcomes = [r['outcome'] for r in results]
+        proposed_n = outcomes.count('proposed')
+        failed_n = outcomes.count('failed')
+        if failed_n == 0 and proposed_n > 0:
+            overall = 'proposed'
+        elif outcomes.count('up_to_date') == len(results):
+            overall = 'up_to_date'
+        elif failed_n == 0:
+            overall = 'deferred'
+        elif proposed_n > 0:
+            overall = 'partial'
+        else:
+            overall = 'failed'
+        tagged = [dict(r, declared_unit=cohort['unit']) for r, cohort in zip(results, cohorts)]
+        return dict(outcome=overall, proposed_count=proposed_n, failed_count=failed_n, cohorts=tagged)
+
+    def _run_cohort(self, state, ug, status, cohort, commit, now, max_builds, built_count, rcfg_path, dry_run,
+                    refresh_spec=False):
+        cfg = self.cfg
+        uid, template, cohort_groups = cohort['unit'], cohort['template'], cohort['groups']
+        declared_commit = self.repo.resolve(template['release']['name'][len('livestack-'):])
+        if self.repo.same_runtime(declared_commit, commit):
+            return dict(outcome='up_to_date', declared=uid, candidate=commit[:8])
+        wait = cfg.get('min_interval_hours', 6) * 3600 - (now - ug['last_built'])
+        if wait > 0:
+            raise Stop('candidate', f'rate_limited:{int(wait // 60)}min_left', notify=False)
+        prior = ug['failed'].get(commit)
+        if prior and now - prior['at'] < cfg.get('retry_after_hours', 12) * 3600:
+            raise Stop('candidate', 'failed_recently_waiting_for_a_new_commit_or_the_retry_window', notify=False)
+        if built_count >= max_builds:
+            raise Stop('cohort_budget', 'max_builds_per_run_reached', notify=False)
         if dry_run:
-            return dict(outcome='would_build', declared=declared_id, candidate=commit[:8])
+            return dict(outcome='would_build', declared=uid, candidate=commit[:8])
         scratch = Path(tempfile.mkdtemp(prefix='unit-autobuild-', dir=str(expand(cfg['state']).parent)))
         try:
             self.repo.export(commit, scratch)
@@ -354,31 +473,38 @@ class AutoBuild:
         name, out = build_release(cfg, commit, source)
         probe_release(cfg, out)
         unit_id, manifest = new_manifest(template, out, commit)
-        # register -> spec -> config. Each step is harmless alone: an unreferenced unit is inert, and the executor
-        # only follows the CONFIG, which is written last.
+        # register -> spec (fresh generation, only this cohort's sets) -> config (only this cohort's groups).
+        # An unreferenced unit is inert; the executor only follows the CONFIG, written last per cohort.
         try:
             registered = self.client.request('rollout/units', dict(manifest=manifest))
             if registered.get('id', unit_id) != unit_id:
                 raise Stop('register', f"authority_computed_another_id:{registered.get('id')}")
-            spec = json.loads(json.dumps(status['spec']))
-            for g in groups:
+            # Later cohorts re-read spec so cohort 1's update and its newer generation are never overwritten.
+            fresh = self.client.request('rollout') if refresh_spec else status
+            spec = json.loads(json.dumps(fresh['spec']))
+            for g in cohort_groups:
                 spec['sets'][g['set']]['unit'] = unit_id
-            self.client.request('rollout/spec', dict(spec=spec, if_generation=status['spec_generation']))
+            self.client.request('rollout/spec', dict(spec=spec, if_generation=fresh['spec_generation']))
         except WorkloadError as error:
             raise Stop('register', str(error)[:160])
         try:
-            write_config_units(rcfg_path, {g['name'] for g in groups}, unit_id)
+            write_config_units(rcfg_path, {g['name'] for g in cohort_groups}, unit_id)
         except (OSError, ValueError, KeyError) as error:
             raise Stop('propose', f'reconciler_config_not_written:{type(error).__name__}')
+        ug['last_built'] = now
+        ug['failed'].pop(commit, None)
         state['last_built'] = now
-        state['history'].append(dict(at=now, unit=unit_id, release=name, commit=commit, replaced=declared_id, gate=gate))
-        state['failed'].pop(commit, None)
+        state['history'].append(dict(at=now, unit=unit_id, release=name, commit=commit, replaced=uid,
+                                     declared_unit=uid, gate=gate))
+        if len(state.get('units') or {}) <= 1:
+            state['failed'].pop(commit, None)
         self.state.save(state)
+        group_names = ', '.join(g['name'] for g in cohort_groups)
         self.notify(f'Unit auto-build: {unit_id} ({name}) passed the gate ({gate[:60]}) and the release_import probe, and is now the '
-                    f'desired release of {", ".join(g["name"] for g in groups)}. The rollout executor rolls those workers one at a time '
+                    f'desired release of {group_names}. The rollout executor rolls those workers one at a time '
                     f'(never mid-job, rollback on failure). Release/signing workers and the Mac still wait for the operator. '
-                    f'It replaced {declared_id}.')
-        return dict(outcome='proposed', unit=unit_id, release=name, replaced=declared_id)
+                    f'It replaced {uid}.')
+        return dict(outcome='proposed', unit=unit_id, release=name, replaced=uid)
 
 
 def main(argv=None):
@@ -394,7 +520,7 @@ def main(argv=None):
     auto = AutoBuild(cfg, client, Repo(cfg['repo']), State(cfg['state']))
     result = auto.run_once(dry_run=args.dry_run)
     print(json.dumps(result, sort_keys=True))
-    return 1 if result['outcome'] == 'failed' else 0
+    return 1 if result['outcome'] in ('failed', 'partial') or result.get('failed_count', 0) else 0
 
 
 if __name__ == '__main__':

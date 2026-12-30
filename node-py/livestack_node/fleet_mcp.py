@@ -307,6 +307,10 @@ def plan_unit(view: Mapping, proposal: Mapping) -> dict:
     for dev in sorted({u["device_id"] for u in host_units if u["device_id"]}):
         if device_id and dev != device_id:
             continue
+        # A CPU facade reports host RAM in device_mem. It cannot satisfy a VRAM request.
+        if vram > 0 and dev.endswith("/cpu"):
+            fit.append({"device_id": dev, "verdict": "never_fits", "why": "CPU devices have no VRAM"})
+            continue
         tenants = [u for u in host_units if u["device_id"] == dev]
         cap = min((u["device_capacity"] for u in tenants if u["device_capacity"]), default=None)
         free = min((u["device_free"] for u in tenants if u["device_free"] is not None), default=None)

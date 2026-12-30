@@ -114,6 +114,9 @@ class AuthorityConfig(BaseModel):
     retention_tiers: Optional[dict[str, Any]] = None
     resource_floor: Optional[ResourceFloor] = None
     max_connections: Optional[StrictInt] = Field(default=None, ge=4, le=512)
+    # Worker release bundles retained in the bounded release store (MAX_BUNDLES_LIMIT = 10 in
+    # worker_releases.py). Restart-only, never SIGHUP-reloaded; absent = default 3.
+    worker_releases_max_bundles: Optional[StrictInt] = Field(default=None, ge=1, le=10)
 
     @field_validator('storage_bounds')
     @classmethod

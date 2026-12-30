@@ -60,6 +60,37 @@ def learn(store, handler, peak, key='learn', need=10*GIB, outcome='succeeded', f
         capacity=dict(cpu=1), available=dict(cpu=1), labels={}, handlers=[handler], ready=False))
 
 
+@pytest.mark.parametrize('aged', [False, True], ids=['priority', 'age'])
+@pytest.mark.parametrize('worker_gib,reserve_gib,possible', [
+    (8, 1, False),    # The 4 GiB floor fits this worker but its 10 GiB charge cannot.
+    (31, 22, False),  # Physical memory less the fixed reserve is only 9 GiB.
+    (10, 21, True),   # Exact fit after reserve. Current consumption can clear.
+    (31, 1, True),    # Normal contention must not release the hold.
+])
+def test_measured_hold_requires_achievable_memory(tmp_path, aged, worker_gib, reserve_gib, possible):
+    now = [1000.0]
+    store = WorkloadStore(tmp_path/'authority.db', handlers={E2E, 'small.v1'}, clock=lambda: now[0])
+    big = store.submit('owner', dict(version=1, key='big', handler=E2E, input_digest='a'*64,
+        priority=0 if aged else 100, need=dict(cpu=2, memory_bytes=10*GIB),
+        admit=dict(cpu=2, memory_bytes=4*GIB)))
+    now[0] += store.limits.starvation_seconds + 1 if aged else 1
+    small = store.submit('owner', dict(version=1, key='small', handler='small.v1', input_digest='b'*64,
+        priority=100 if aged else 0, need=dict(cpu=1, memory_bytes=4*GIB)))
+    # 7 GiB free after the fixed reserve. Draining can help the large job
+    # only when its full claim fits both the host and the worker.
+    register(store, 'w', host((7+reserve_gib)*GIB, reserve=reserve_gib*GIB), memory=worker_gib*GIB)
+    assignment = store.claim('w', 'boot1')
+    assert store.get('owner', big['id'])['state'] == 'queued'
+    if possible:
+        assert assignment is None
+        assert store.get('owner', small['id'])['state'] == 'queued'
+        register(store, 'w', host(31*GIB, reserve=reserve_gib*GIB), memory=worker_gib*GIB)
+        assert store.claim('w', 'boot1')['job_id'] == big['id']
+    else:
+        assert assignment and assignment['job_id'] == small['id']
+        assert assignment['memory_claim'] == 4*GIB
+
+
 def test_the_2026_10_02_shape_admits_one_e2e_attempt_not_two(store):
     """Positive control: the placement before this change admitted both (4 + 4
     GiB of admit fit 20 GiB per identity), which is the overcommit that swapped."""
@@ -224,6 +255,42 @@ def plain(store, key, need):
 def learn_many(store, peak, count, need, field='memory_nonreclaimable_peak_bytes'):
     for i in range(count):
         learn(store, E2E, peak, key=f'{need}-{peak}-{i}', need=need, field=field)
+
+
+def test_hold_uses_learned_charge_instead_of_execution_cap(store):
+    # No explicit floor. After five samples admission charges 2.5 GiB.
+    # A 4 GiB worker can serve this job despite its 8 GiB execution cap.
+    learn_many(store, 2*GIB, 5, need=8*GIB)
+    register(store, 'w', host(3*GIB), memory=4*GIB)
+    large = store.submit('owner', dict(version=1, key='urgent', handler=E2E, input_digest='a'*64,
+        priority=100, need=dict(cpu=6, memory_bytes=8*GIB, disk_bytes=16*GIB)))
+    small = store.submit('owner', dict(version=1, key='small', handler='small.v1', input_digest='b'*64,
+        need=dict(cpu=1, memory_bytes=GIB)))
+    assert store.claim('w', 'boot1') is None
+    assert store.get('owner', small['id'])['state'] == 'queued'
+    register(store, 'w', host(4*GIB), memory=4*GIB)
+    granted = store.claim('w', 'boot1')
+    assert granted and granted['job_id'] == large['id']
+    assert granted['memory_claim'] == 5*GIB//2
+
+
+def test_hold_checks_all_workers_and_honors_partial_admit(store):
+    register(store, 'narrow', host(8*GIB), memory=8*GIB)
+    register(store, 'wide', host(8*GIB), memory=12*GIB)
+    big = store.submit('owner', dict(version=1, key='urgent', handler=E2E, input_digest='a'*64,
+        priority=100, need=dict(cpu=6, memory_bytes=10*GIB), admit=dict(cpu=2)))
+    store.submit('owner', dict(version=1, key='small', handler='small.v1', input_digest='b'*64,
+        need=dict(cpu=1, memory_bytes=4*GIB)))
+    assert store.claim('narrow', 'boot1') is None
+    assert store.claim('wide', 'boot1') is None
+    register(store, 'wide', host(11*GIB), memory=12*GIB)
+    assert store.claim('wide', 'boot1')['job_id'] == big['id']
+
+
+def test_unmeasured_worker_still_uses_the_declared_floor(store):
+    register(store, 'w', None, memory=6*GIB)
+    large = e2e(store, 'legacy')
+    assert store.claim('w', 'boot1')['job_id'] == large['id']
 
 
 def test_a_job_with_no_admit_is_charged_its_measured_peak_with_margin(store):

@@ -161,7 +161,8 @@ class WorkloadStore:
                                                ("attempts", "progress_pending", "TEXT"),
                                                ("attempts", "progress_dropped", "INTEGER"),
                                                ("attempts", "bucket_tokens", "REAL"),
-                                               ("attempts", "bucket_at", "REAL")):
+                                               ("attempts", "bucket_at", "REAL"),
+                                               ("attempts", "memory_claim", "INTEGER")):
                 if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_environment ON jobs(environment_handle,state)")
@@ -1260,6 +1261,7 @@ class WorkloadStore:
                  "lease_remaining": max(0, attempt["expires"] - self.clock()),
                  "expires": attempt["expires"], "worker": attempt["worker"], "boot": attempt["boot"],
                  "owner": job["owner"], "spec": job["spec"],
+                 "memory_claim": attempt["memory_claim"],
                  "compilation": json.loads(attempt['compilation']) if attempt['compilation'] else None}
         if attempt['handler_release']:
             result['handler_release'] = json.loads(attempt['handler_release'])
@@ -1892,7 +1894,10 @@ class WorkloadStore:
 
     def _prune_candidates(self, db, now):
         """Terminal jobs a retention pass deletes: beyond the count bound, or older than the window of
-        their outcome tier. A tier with no window (flat window unset) deletes nothing by age."""
+        their outcome tier. A tier with no window (flat window unset) deletes nothing by age.
+        A `retain` job outlives its outcome tier and the count bound, and goes only past
+        `retention_tiers.jobs.retained_seconds`, when that is set."""
+        kept = self.retention_tiers.retained_window() if self.retention_tiers is not None else None
         rows = db.execute("SELECT id,state,updated,retain FROM jobs WHERE state IN ('succeeded','failed','cancelled','expired') "
                           "AND NOT EXISTS (SELECT 1 FROM attempts WHERE job=jobs.id AND state IN ('running','cleanup')) "
                           "AND NOT EXISTS (SELECT 1 FROM github_remote_jobs WHERE job=jobs.id "
@@ -1900,8 +1905,12 @@ class WorkloadStore:
                           "ORDER BY updated DESC").fetchall()
         doomed = []
         for index, row in enumerate(rows):
+            if row["retain"]:
+                if kept is not None and now-row["updated"] > kept:
+                    doomed.append(row)
+                continue
             window = self._job_window(row["state"])
-            if window is not None and not row["retain"] and (
+            if window is not None and (
                     index >= self.limits.terminal_jobs or now-row["updated"] > window):
                 doomed.append(row)
         return doomed

@@ -136,7 +136,8 @@ def test_device_leases_has_its_own_cheap_route(ledger, monkeypatch):
                                                                       "owner": "trainer"}]})()
     c = _client(monkeypatch, broker)
     assert c.get("/harmony/device-leases").json() == {
-        "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}]}
+        "device_leases": [{"device_id": "g0", "state": "exclusive", "owner": "trainer"}],
+        "out_of_service": {}}
 
 
 def test_a_node_drain_also_finds_kinds_the_catalog_does_not_hold(ledger, monkeypatch):
@@ -162,6 +163,8 @@ def test_a_node_drain_waits_for_work_already_admitted_on_the_node(ledger, monkey
     time.sleep(0.2)
     rec = c.get(f"/harmony/drain/{d['drain_id']}").json()
     assert rec["state"] == "fencing" and rec["node_busy"] == ["http://h:8300/livestack: 1 request(s) in flight"]
+    fenced = c.post("/admit", json=PAINT).json()
+    assert fenced["draining_node"] == "http://h:8300/livestack"
     busy["now"] = []
     assert _wait_state(c, d["drain_id"], "drained") == "drained"
 

@@ -13,10 +13,12 @@ import collections
 from contextlib import asynccontextmanager
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import statistics
@@ -24,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import parse_qsl, urlencode
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, Optional
@@ -35,6 +38,31 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
                'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length'}
+
+
+async def voice_upload_engine(body, content_type):
+    """Warm the uploaded voice's engine. Keep the original multipart body for the worker."""
+    from starlette.datastructures import Headers
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    async def chunks():
+        for start in range(0, len(body), 65536):
+            yield bytes(body[start:start + 65536])
+
+    try:
+        form = await MultiPartParser(Headers({'content-type': content_type}), chunks()).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(400, 'invalid voice upload') from None
+    try:
+        return form.get('engine')
+    finally:
+        await form.close()
+
+
+class UnknownUnitError(Exception):
+    def __init__(self, unit):
+        super().__init__(f'unknown unit: {unit!r}')
+        self.unit = unit
 
 log = logging.getLogger('livestack.process_node')
 
@@ -107,6 +135,102 @@ def lift_env_revisions(rows, env):
                 found.add(str(value))
         if len(found) == 1:
             row['attributes'] = {**attrs, 'revision': found.pop()}
+
+
+# --- shared with gpu_identity.py: keep both copies identical ---
+NO_GPU = 'no-gpu'       # the device id suffix of a GPU node on a host that has no card for it
+_GPU_UUID = re.compile(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+_stuck_smi = []         # an nvidia-smi that outlived its timeout (a hung driver ignores SIGKILL)
+
+
+def card_suffix(gpu_uuid):
+    return hashlib.sha256(gpu_uuid[4:].encode()).hexdigest()[:8]
+
+
+def pci_nvidia_cards():
+    """NVIDIA display controllers on the PCI bus, or None where that cannot be read."""
+    root, count = '/sys/bus/pci/devices', 0
+    if os.path.exists('/dev/dxg'):      # WSL: the card is not on the guest's bus
+        return None
+    try:
+        for slot in os.listdir(root):
+            with open(f'{root}/{slot}/vendor') as fh:
+                vendor = fh.read().strip()
+            with open(f'{root}/{slot}/class') as fh:
+                count += vendor == '0x10de' and fh.read().startswith('0x03')
+    except OSError:
+        return None
+    return count
+
+
+def read_cards(timeout=10):
+    """`(state, {id suffix: uuid}, detail)`; state is "ok", "none" or "unreadable".
+
+    The PCI bus is asked first. With no card on it nvidia-smi is not run at all: each call makes
+    the kernel load the driver again and log "No NVIDIA GPU found" (zz-leaky, 2026-12-30)."""
+    on_bus = pci_nvidia_cards()
+    if on_bus == 0:
+        return 'none', {}, 'no NVIDIA card on the PCI bus'
+    if _stuck_smi and _stuck_smi[0].poll() is None:
+        return 'unreadable', {}, 'an earlier nvidia-smi is still hung'
+    del _stuck_smi[:]
+    lines, clean = [], False
+    try:
+        proc = subprocess.Popen(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            out = proc.communicate(timeout=timeout)[0]
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            clean = proc.returncode == 0
+            detail = f"nvidia-smi exit {proc.returncode}: {' | '.join(lines)[:200]}"
+        except subprocess.TimeoutExpired:
+            proc.kill()                 # and no wait(): a hung driver would hang this process too
+            _stuck_smi.append(proc)
+            detail = f'nvidia-smi did not answer in {timeout} s'
+    except FileNotFoundError:
+        detail = 'nvidia-smi is not installed'
+        if sys.platform == 'darwin':
+            return 'none', {}, detail
+    except OSError as error:
+        detail = f'nvidia-smi did not run: {type(error).__name__}'
+    cards = {card_suffix(line): line for line in lines if _GPU_UUID.fullmatch(line)}
+    if cards and clean and len(cards) == len(lines) and (on_bus is None or on_bus <= len(cards)):
+        return 'ok', cards, detail
+    return 'unreadable', cards, f'{detail}; NVIDIA cards on the PCI bus: {on_bus}'
+
+
+def settle_card(device_id, gpu_uuid, machines):
+    """The card a configuration really means: `(device_id, gpu_uuid, problem, note)`.
+
+    A configured card that is present is returned unchanged, and so is an id that names no
+    NVIDIA card of this host (`mac/mlx0`, `host/cpu`, another machine's), without reading the
+    driver. `machines`: this machine's names, its own first. Otherwise `note` says what was configured and what was found, and the answer is the
+    present card if the id or the uuid still names one, or the host's only card under its own
+    id. `problem` (no GPU work may start) is set when there is no such card, and when the driver
+    cannot be read: then the configured id is kept, because nothing says it is gone."""
+    prefix, _, suffix = (device_id or '').rpartition('/')
+    if gpu_uuid and not _GPU_UUID.fullmatch(gpu_uuid):
+        return device_id, gpu_uuid, None, None
+    by_id = bool(re.fullmatch('[0-9a-f]{8}', suffix)) and (bool(gpu_uuid) or prefix in machines)
+    if not by_id and not gpu_uuid:
+        return device_id, gpu_uuid, None, None
+    state, cards, detail = read_cards()
+    id_here, uuid_here = by_id and suffix in cards, gpu_uuid in cards.values()
+    if (id_here or not by_id) and (uuid_here or not gpu_uuid):
+        return device_id, gpu_uuid, None, None
+    prefix = prefix or next(iter(machines))
+    found = ', '.join(f'{prefix}/{s} ({u})' for s, u in sorted(cards.items())) or 'no card'
+    named = f"configured card {device_id or ''} ({gpu_uuid or 'no uuid'})"
+    if id_here or uuid_here or (state == 'ok' and len(cards) == 1):
+        use = suffix if id_here else card_suffix(gpu_uuid) if uuid_here else next(iter(cards))
+        return (f'{prefix}/{use}', cards[use], None,
+                f'{named} does not match this host; found {found}; using {prefix}/{use}')
+    if state == 'unreadable':
+        problem = f'NVIDIA driver cannot be read ({detail})'
+        return device_id, gpu_uuid, problem, f'{named}: {problem}; no GPU work until it reads'
+    problem = f'{named} is not in this host; found {found}'
+    return f'{prefix}/{NO_GPU}', None, problem, f'{problem}; no GPU device advertised'
+# --- end shared ---
 
 
 def gpu_inventory(machine):
@@ -242,6 +366,7 @@ def probe_units(config):
         if k['kind'] not in listed and isinstance(k.get('footprint'), dict) and k.get('attributes'):
             kept.append({'kind': k['kind'], 'footprint': dict(k['footprint']),
                          'attributes': dict(k['attributes']), 'footprint_source': 'declared'})
+            listed.add(k['kind'])
             log.warning('unit %s offered: the provider declares it and the config does not list it',
                         k['kind'])
     for row in config['units']:
@@ -373,7 +498,13 @@ FOOTPRINT_MAX_LINES = 2000
 
 
 class FootprintStore:
-    def __init__(self, path, window: int = FOOTPRINT_WINDOW, max_lines: int = FOOTPRINT_MAX_LINES):
+    def __init__(self, path, window: int = FOOTPRINT_WINDOW, max_lines: int = FOOTPRINT_MAX_LINES,
+                 cards: Iterable[str] = (), replaced: Optional[str] = None):
+        """``cards``: the devices this node has now; a sample taken only on others is not used.
+        ``replaced``: the device its configuration still names but the host no longer has. Samples
+        from before samples named their card were that card's, so the file is set aside once
+        (`<name>.<card>.jsonl`) and learning starts over."""
+        cards, unnamed = set(cards), 0
         self.path = Path(path)
         self.window = max(1, int(window))
         self.max_lines = max_lines
@@ -386,21 +517,31 @@ class FootprintStore:
                     self._lines += 1
                     try:
                         s = json.loads(line)
+                        on = s.get("devices")
+                        if replaced and not on:
+                            unnamed += 1
+                            continue
+                        if cards and on and cards.isdisjoint(on):
+                            continue
                         self._samples[(str(s["unit"]), int(s["shape"]))].append(s)
                     except (ValueError, KeyError, TypeError):
                         continue
+            if unnamed:
+                os.replace(self.path, self.path.with_suffix(f".{replaced.rpartition('/')[2]}.jsonl"))
+                self._compact()
         except OSError:
             pass
 
     def append(self, unit: str, shape: int, *, vram_bytes: int = 0, per_card: Optional[Iterable[int]] = None,
                ram_bytes: int = 0, pinned_bytes: int = 0, source: str = "measured-load",
-               declared: Optional[int] = None) -> bool:
+               declared: Optional[int] = None, devices: Iterable[str] = ()) -> bool:
         """Record one sample; returns whether the unit's figure for this shape changed.
         ``declared`` is the footprint the unit was declared with when the sample was taken:
         a new declaration starts the unit's learning over (see `figure`)."""
         s = {"at": time.time(), "unit": unit, "shape": int(shape), "vram_bytes": int(vram_bytes),
              "per_card": [int(b) for b in (per_card or [])], "ram_bytes": int(ram_bytes),
-             "pinned_bytes": int(pinned_bytes), "source": source, "declared": declared}
+             "pinned_bytes": int(pinned_bytes), "source": source, "declared": declared,
+             **({"devices": list(devices)} if devices else {})}
         with self._lock:
             before = self.figure(unit, shape, declared)
             self._samples[(unit, int(shape))].append(s)
@@ -609,6 +750,7 @@ def with_need(row, needed, source='worker-need'):
 class ProcessNode:
     def __init__(self, config):
         self.config = copy.deepcopy(config)
+        self.card_problem = self._identify()
         self.refusal_delay_s = int(os.environ.get('LIVESTACK_REFUSAL_DELAY_S', '0'))
         self.refused_until = {}
         self.rows = {row['kind']: copy.deepcopy(row) for row in config['units']}
@@ -626,7 +768,7 @@ class ProcessNode:
         # said it needs when it refused a grant (`footprints.py`). Samples taken under an
         # older declaration do not count against a new one.
         self.declared = {kind: declared_vram(row) for kind, row in self.rows.items()}
-        self.store = FootprintStore(footprints_path(self.config))
+        self._load_footprints()
         self._migrate_needs()
         for kind in self.rows:
             self._apply_learned(kind)
@@ -636,6 +778,8 @@ class ProcessNode:
         # One entry per admitted request, keyed by token, valued by the task
         # that owns the request. See `active`.
         self.holds = {}
+        self.hold_units = {}
+        self.explicit_holds = set()
         # What each open request asked for, by hold token, until `finish` records it; and the
         # log those records go to (`request_log`).
         self.asks = {}
@@ -671,25 +815,85 @@ class ProcessNode:
         self._busy = (-10.0, None)
         self._closed = False
         self.sessions = {}
+        # The cards the running worker was started on (primary first), and what
+        # the plan charged on each.
+        self.devices = (self.config.get('device_id'),)
+        self.shares = {}
+
+    def _identify(self):
+        """Settle which card(s) this node speaks for, from the driver (`settle_card`).
+
+        Returns why no GPU work may start here (the card is gone, or the driver cannot be read),
+        or None: `card_problem`, which `hold` reads and which is set only once the rest is.
+        `renamed` maps a replaced card's id and uuid to the present card's, for the worker's
+        environment. While the driver is unreadable `recheck_card` asks again."""
+        config, machine = self.config, machine_name()
+        problem, unreadable, renamed, replaced, cards, note = None, False, {}, None, None, None
         # A node that starts its worker on whichever of its cards the plan names
         # (`device_candidates`: "auto" = every card nvidia-smi sees, or a list of
         # {"id", "uuid"}). The plan, not this config, chooses the cards: no
         # CUDA_VISIBLE_DEVICES, no device_id. A node without it is pinned to its
         # one `device_id`, as before.
-        self.cards = None
-        if config.get('device_candidates'):
+        declared = config.get('device_candidates')
+        if declared:
             if 'CUDA_VISIBLE_DEVICES' in config.get('env', {}):
                 raise ValueError('process_node_device_candidates_with_pinned_cuda_devices')
-            declared = config['device_candidates']
-            self.cards = ({c['id']: c for c in gpu_inventory(machine_name())}
-                          if declared == 'auto' else {c['id']: dict(c) for c in declared})
-            if not self.cards:
+        if declared and declared != 'auto':
+            cards = {c['id']: dict(c) for c in declared}
+            if not cards:
                 raise ValueError('process_node_no_candidate_devices')
-            self.config.setdefault('device_id', next(iter(self.cards)))
-        # The cards the running worker was started on (primary first), and what
-        # the plan charged on each.
+            config.setdefault('device_id', next(iter(cards)))
+        elif declared:
+            state, found, detail = read_cards()
+            if found:                   # else a hung driver would hang the inventory too
+                try:
+                    cards = {c['id']: c for c in gpu_inventory(machine)}
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = f'inventory failed: {type(error).__name__}'
+            if cards:
+                if config.get('device_id') not in cards:
+                    config['device_id'] = next(iter(cards))
+            else:
+                unreadable = state != 'none'
+                problem = (f'NVIDIA driver cannot be read ({detail})' if unreadable
+                           else 'no NVIDIA card in this host')
+                config['device_id'] = f'{machine}/{NO_GPU}'
+                note = f'{problem}; no GPU device advertised'
+        else:
+            old = config.get('device_id'), config.get('gpu_uuid')
+            device, card, problem, note = settle_card(*old, (machine, machine.split('.')[0]))
+            unreadable = bool(problem) and device == old[0]
+            if note and not unreadable:
+                config.update(device_id=device, gpu_uuid=card)
+            if card and not problem:
+                renamed = {k: v for k, v in zip(old, (device, card)) if k and k != v}
+                replaced = old[0] if device != old[0] else None
+        self.cards, self.renamed, self.replaced = cards, renamed, replaced
+        self.card_unreadable = unreadable
+        if note and note != getattr(self, '_card_note', None):
+            log.warning('%s', note)
+        self._card_note = note
+        return problem
+
+    def recheck_card(self):
+        """Ask again after an unreadable driver (it may only have been slow at boot)."""
+        problem = self._identify()
         self.devices = (self.config.get('device_id'),)
-        self.shares = {}
+        if problem is None:
+            if self.replaced:           # nothing learned on the old card
+                self.rows = {row['kind']: copy.deepcopy(row) for row in self.config['units']}
+                lift_env_revisions(self.rows.values(), {**os.environ, **self.config.get('env', {})})
+            self._load_footprints()
+            for kind in self.rows:
+                self._apply_learned(kind)
+            log.warning('NVIDIA driver reads again; serving on %s', self.devices[0])
+        self.card_problem = problem
+
+    def _load_footprints(self):
+        """What was measured on the cards this node has now (never on one it had before)."""
+        self.store = FootprintStore(footprints_path(self.config),
+                                    cards=self.cards or [self.config.get('device_id')],
+                                    replaced=self.replaced)
 
     def session(self, ident, resume=False):
         now=time.monotonic()
@@ -730,7 +934,10 @@ class ProcessNode:
         the device ids and what it may use on each, so the worker sizes itself
         to the grant instead of a hand-written per-card budget."""
         if self.cards is None:
-            return {}
+            # Pinned, but its card was replaced: a worker whose own config file still names
+            # the old one (imagegen) takes these over it.
+            return {'LIVESTACK_DEVICE_ID': devices[0],
+                    'LIVESTACK_DEVICE_IDS': json.dumps(list(devices))} if self.renamed else {}
         return {'CUDA_VISIBLE_DEVICES': ','.join(self.cards[d]['uuid'] for d in devices),
                 'LIVESTACK_DEVICE_ID': devices[0],
                 'LIVESTACK_DEVICE_IDS': json.dumps(list(devices)),
@@ -905,6 +1112,7 @@ class ProcessNode:
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
                'POLYASR_WARM_ON_START': '0', 'POLYTTS_WARM_ON_START': '0',
                'HARMONY_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
+        env = {k: self.renamed.get(v, v) for k, v in env.items()}
         preexec = None
         if self.config.get('require_cgroup'):
             if sys.platform != 'linux':
@@ -1012,36 +1220,57 @@ class ProcessNode:
             # residents busy until the kernel proves that this process died.
             self.last_error = 'worker_state_unknown'
 
+    def note_hold(self, token, unit=None, owner=None, explicit=False):
+        if not token:
+            return token
+        if token not in self.holds:
+            self.holds[token] = owner if owner is not None else asyncio.current_task()
+        self.hold_units[token] = unit
+        if explicit:
+            self.explicit_holds.add(token)
+        return token
+
+    def _forget_hold(self, token):
+        self.hold_units.pop(token, None)
+        self.explicit_holds.discard(token)
+
     @property
     def active(self):
-        """Requests in flight: what makes every unit of this worker busy.
-
-        A hold lives no longer than the request task that took it. Cleanup that
-        never ran (a cancelled `finally`, a response generator that was never
-        started) would otherwise keep the device busy until the facade
-        restarts: on node-a, 2026-11-03, one leaked HTTP hold showed
-        asr busy:true for hours over an idle worker and every exclusive
-        admission of that card timed out on it.
-        """
+        """Requests in flight. Task-owned holds also end when their owner task ends;
+        explicit-lifecycle holds are returned by their ASGI/WS `finally`."""
         for token, owner in list(self.holds.items()):
-            if owner.done():
+            if token not in self.explicit_holds and hasattr(owner, 'done') and owner.done():
                 del self.holds[token]
+                self._forget_hold(token)
                 self._log_ask(self.asks.pop(token, None), 'abandoned')
                 log.warning('released a hold whose request ended without returning it')
         return len(self.holds)
 
-    def _protected(self):
+    def _prune_leases(self):
         now = time.monotonic()
         self.leases = {k:v for k,v in self.leases.items() if v['deadline'] > now}
+
+    def _unit_protected(self, unit):
+        self.active
+        self._prune_leases()
+        if any(self.hold_units.get(t) == unit for t in self.holds):
+            return True
+        if any(l.get('unit') == unit for l in self.leases.values()):
+            return True
+        return any(r.get('busy') and (r.get('kind') == unit or not r.get('kind'))
+                   for r in self.last_child_report.get('units', []))
+
+    def _protected(self):
+        self._prune_leases()
         return self.active or bool(self.leases) or any(
             r.get('busy') for r in self.last_child_report.get('units', []))
 
     def hold(self):
         """Why this node must admit nothing now: the operator's static `admission_hold`, else the
-        host's durable health gate. None admits."""
+        host's durable health gate, else a card that is gone or cannot be read. None admits."""
         return self.config.get('admission_hold') or host_health_hold(
             self.config.get('host_health_file') or os.environ.get('LIVESTACK_HOST_HEALTH_FILE')
-            or '/etc/harmony/host-health.json')
+            or '/etc/harmony/host-health.json') or self.card_problem
 
     def owns(self, devices):
         """Can this node start its worker on `devices`?"""
@@ -1195,7 +1424,8 @@ class ProcessNode:
         self.store.append(unit, cards, vram_bytes=vram,
                           per_card=sorted(ep['peak'].values(), reverse=True),
                           ram_bytes=ep['ram'], pinned_bytes=ep['pinned'],
-                          source='measured-load', declared=self.declared[unit])
+                          source='measured-load', declared=self.declared[unit],
+                          devices=ep['key'][1])
         self._apply_learned(unit)
 
     def _apply_learned(self, unit):
@@ -1249,7 +1479,7 @@ class ProcessNode:
         if needed <= declared_vram(self.rows[unit]):
             return False
         self.store.append(unit, len(self.devices), vram_bytes=needed, source=source,
-                          declared=self.declared[unit])
+                          declared=self.declared[unit], devices=self.devices)
         self._apply_learned(unit)
         self.need_learned_at = time.monotonic()
         log.warning('unit %s needs %d bytes of VRAM (declared %d): planning for that from now on',
@@ -1352,6 +1582,9 @@ class ProcessNode:
                 if r.status_code == 404:   # a broker older than the endpoint
                     r = await self.http.get(broker+'/fleet', headers=self._broker_headers(), timeout=3)
                 r.raise_for_status()
+                out = r.json().get('out_of_service') or {}
+                if self.devices and all(d in out for d in self.devices):
+                    value = f"device {out[self.devices[0]]}"
                 for lease in r.json().get('device_leases', []):
                     if (lease.get('device_id') in self.devices and
                             lease.get('state') in ('draining', 'exclusive', 'expired_draining')):
@@ -1481,6 +1714,15 @@ class ProcessNode:
                 log.warning('admission refused: granted=%r degraded=%r device_match=%r reason=%r',
                             decision.get('granted'), decision.get('degraded'),
                             self.owns(granted), why)
+                # A broker restart can finish while we retry. Our own restart waits
+                # for these HTTP requests to exit, so give the retry to the caller.
+                target = decision.get('draining_node')
+                if target and decision.get('draining'):
+                    here = self.config.get('announce_url', f"http://127.0.0.1:{self.config['port']}/livestack")
+                    if target.rstrip('/') == here.rstrip('/'):
+                        retry = max(1, int(decision.get('retry_after_s') or 5))
+                        raise HTTPException(503, f'Harmony node draining (request {rid})',
+                                            headers={'Retry-After':str(retry)})
                 if failure is not None and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue                    # still making room after a failed warm
@@ -1542,6 +1784,7 @@ class ProcessNode:
                 if self._alive() and unit in self.resident and granted == self.devices:
                     token = uuid.uuid4().hex
                     self.holds[token] = owner or asyncio.current_task()
+                    self.hold_units[token] = unit
                     self.last_used = time.monotonic()
                     break
             if time.monotonic() >= deadline:
@@ -1552,7 +1795,7 @@ class ProcessNode:
         if cold: self.last_warm_s = time.monotonic() - began
         return token
 
-    def attach(self):
+    def attach(self, unit=None):
         """A hold on the running worker WITHOUT asking Harmony for room, or None when no worker
         runs. For reads of work already admitted (a managed job's status, artifacts, cancel):
         the job took its own admission, and asking again on every poll re-warmed an evicted
@@ -1561,10 +1804,10 @@ class ProcessNode:
         if not self._alive():
             return None
         token = uuid.uuid4().hex
-        self.holds[token] = asyncio.current_task()
+        self.note_hold(token, unit=unit, explicit=True)
         return token
 
-    async def start_without_admission(self):
+    async def start_without_admission(self, unit=None):
         """A hold on the worker, starting its PROCESS if needed, without asking Harmony for room.
 
         For a worker that admits its own GPU work (`worker_admits: true`): xc-tower's
@@ -1577,17 +1820,91 @@ class ProcessNode:
             if not self._alive():
                 await self._start()
         token = uuid.uuid4().hex
-        self.holds[token] = asyncio.current_task()
+        self.note_hold(token, unit=unit, explicit=True)
         return token
 
-    def finish(self, token, used=True):
+    async def _embedding_result(self, request, start, discard, stage):
+        """Watch the connection after consuming the request body, before streaming.
+
+        Uvicorn reports a lost socket via receive without cancelling the
+        handler. A result won during cancellation still belongs to this call.
+        """
+        if await request.is_disconnected():
+            raise HTTPException(499, f'caller left before embedding {stage}')
+        task = asyncio.create_task(start())
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=0.25)
+                if await request.is_disconnected():
+                    raise HTTPException(499, f'caller left during embedding {stage}')
+                if done:
+                    return task.result()
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if not task.cancelled() and task.exception() is None:
+                await discard(task.result())
+            raise
+
+    async def begin_embedding(self, request, unit, **kwargs):
+        # The grant belongs to the request handler through dispatch, never
+        # to the short-lived acquisition task.
+        owner = asyncio.current_task()
+
+        async def release(token):
+            self.finish(token, abandoned=True)
+
+        return await self._embedding_result(
+            request, lambda: self.begin(unit, owner=owner, **kwargs), release, 'admission')
+
+    async def send_embedding(self, request, req):
+        return await self._embedding_result(
+            request, lambda: self.http.send(req, stream=True),
+            lambda response: response.aclose(), 'dispatch')
+
+    def _response_with_hold(self, hold, response, used=True, abandon_incomplete=False):
+        if hold is not None:
+            self.explicit_holds.add(hold)
+        finish = self.finish
+
+        class HeldResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send):
+                complete = False
+
+                async def observe(message):
+                    nonlocal complete
+                    await send(message)
+                    if message['type'] == 'http.response.body' and not message.get('more_body', False):
+                        complete = True
+
+                try:
+                    await super().__call__(scope, receive, observe)
+                finally:
+                    finish(hold, used, abandoned=abandon_incomplete and not complete)
+                    await response.aclose()
+
+        return HeldResponse(response.aiter_raw(), status_code=response.status_code,
+            headers={k: v for k, v in response.headers.items() if k.lower() not in HOP_HEADERS})
+
+    def embedding_response(self, hold, response):
+        return self._response_with_hold(hold, response, used=True, abandon_incomplete=True)
+
+    def http_response(self, hold, used, response):
+        return self._response_with_hold(hold, response, used=used, abandon_incomplete=False)
+
+    def finish(self, token, used=True, *, abandoned=False):
         # Synchronous on purpose: it runs in `finally` blocks that may already
         # be cancelled, where an await (it once took self.lock, which the 2 s
         # sweep holds while it polls the worker) is cancelled before it returns.
         # `used=False` (a read through `attach`) does not count as use: a poll must not keep
         # an idle unit resident.
         ask = self.asks.pop(token, None)
-        if self.holds.pop(token, None) is not None and used:
+        held = self.holds.pop(token, None) is not None
+        self._forget_hold(token)
+        if held and used:
+            if abandoned:
+                self._log_ask(ask, 'gave_up')
+                return
             self._log_ask(ask, 'served')
             now = time.monotonic()
             if ask is not None and ask['purpose'] == 'probe':
@@ -1609,27 +1926,54 @@ class ProcessNode:
             except (OSError,ValueError): pass
         return result
 
-    async def choose(self, path, body, content_type=''):
+    async def choose(self, path, body, content_type='', headers=None, query_params=None):
         for prefix, unit in self.config.get('routes', {}).items():
-            if path.startswith(prefix): return unit
-        if self.config['kind']=='polytts' and 'json' in content_type:
-            try:
-                data = json.loads(body)
-                engine = data.get('engine')
-                if not engine and data.get('voice_id'):
-                    engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
-                if engine:
-                    # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
-                    # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
-                    # facade refused every take with 400 'unknown speech engine'; the facade it
-                    # replaced had this rule and it was never landed. A row may name its engine;
-                    # a one-unit node serves whatever its worker serves, so the worker judges.
-                    if engine in self.rows: return engine
-                    named = [k for k, row in self.rows.items() if (row or {}).get('engine') == engine]
-                    if len(named) == 1: return named[0]
-                    if len(self.rows) == 1: return self.config['default_unit']
-                    raise HTTPException(400,'unknown speech engine')
-            except (ValueError,AttributeError): raise HTTPException(400,'invalid inference JSON') from None
+            if path.startswith(prefix):
+                if unit not in self.rows: raise UnknownUnitError(unit)
+                return unit
+        requested = None
+        if headers is not None:
+            for key in ('x-harmony-unit', 'X-Harmony-Unit'):
+                try: value = headers.get(key)
+                except AttributeError: value = None
+                if value: requested = value; break
+            if requested is None and hasattr(headers, 'items'):
+                for key, value in headers.items():
+                    if str(key).lower() == 'x-harmony-unit' and value:
+                        requested = value; break
+        if not requested and query_params is not None:
+            try: requested = query_params.get('unit')
+            except AttributeError: requested = None
+        if requested:
+            if not isinstance(requested, str) or requested not in self.rows:
+                raise UnknownUnitError(requested)
+            return requested
+        if self.config['kind']=='polytts':
+            engine = None
+            media_type = content_type.partition(';')[0].strip().lower()
+            if 'json' in media_type:
+                try:
+                    data = json.loads(body)
+                    engine = data.get('engine')
+                    if not engine and data.get('voice_id'):
+                        engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
+                except (ValueError,AttributeError):
+                    raise HTTPException(400,'invalid inference JSON') from None
+            elif path.rstrip('/') == '/voices' and media_type == 'multipart/form-data':
+                engine = await voice_upload_engine(body, content_type)
+            if engine is not None and not isinstance(engine, str):
+                raise HTTPException(400,'invalid speech engine')
+            if engine:
+                # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
+                # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
+                # facade refused every take with 400 'unknown speech engine'; the facade it
+                # replaced had this rule and it was never landed. A row may name its engine;
+                # a one-unit node serves whatever its worker serves, so the worker judges.
+                if engine in self.rows: return engine
+                named = [k for k, row in self.rows.items() if (row or {}).get('engine') == engine]
+                if len(named) == 1: return named[0]
+                if len(self.rows) == 1: return self.config['default_unit']
+                raise HTTPException(400,'unknown speech engine')
         return self.config['default_unit']
 
     async def memory(self):
@@ -1670,7 +2014,9 @@ class ProcessNode:
             self._end_episode()
             self.held_now = None
         rows=[]
-        for name, original in self.rows.items():
+        # A node whose card is gone offers no unit: a broker must find nothing to place here.
+        no_gpu = str(self.devices[0]).endswith('/' + NO_GPU)
+        for name, original in ({} if no_gpu else self.rows).items():
             row = copy.deepcopy(original)
             figs = self.store.shapes(name, self.declared[name])
             with_host_ram(row, max((int(f.get('ram_bytes') or 0) for f in figs.values()), default=0))
@@ -1689,7 +2035,7 @@ class ProcessNode:
 
             row.update(residency=2,resident=name in self.resident,
                        loading=self.warming == name,
-                       busy=bool(self._protected() or self.last_error))
+                       busy=bool(self._unit_protected(name)))
             if row['loading'] and self._alive():
                 # What this load has taken of its `ram_bytes` so far (the broker charges the rest).
                 row['host_held_bytes'] = int(self.host_mem_now['resident'])
@@ -1752,7 +2098,7 @@ class ProcessNode:
         hold=self.hold()
         return dict(kind=self.config['kind'],host_id=self.config['host_id'],node_id=self.config['node_id'],
                     device_id=self.devices[0],device_candidates=self.candidates(),
-                    region=self.config.get('region'),units=list(self.rows),resident=sorted(self.resident),
+                    region=self.config.get('region'),units=[r['kind'] for r in report['units']],resident=sorted(self.resident),
                     identity={'state':'present'},
                     ready=not hold and not busy,
                     detail=hold or busy or 'Harmony process-managed provider',
@@ -1779,8 +2125,13 @@ class ProcessNode:
 
 def create_app(node):
     async def maintain():
+        card_check=time.monotonic()+30
         while True:
             await asyncio.sleep(2)
+            if node.card_unreadable and time.monotonic()>=card_check:
+                try: await asyncio.get_running_loop().run_in_executor(None,node.recheck_card)
+                except Exception as error: node.last_error=type(error).__name__
+                card_check=time.monotonic()+30
             try: await node.sweep()
             except Exception as error: node.last_error=type(error).__name__
 
@@ -1837,7 +2188,7 @@ def create_app(node):
             # Not 200: a prober that reads /health must not rank a node that
             # would refuse every session ahead of one that would serve it.
             from fastapi.responses import JSONResponse
-            return JSONResponse({**body,'status':'device_busy','detail':c['detail']},status_code=503)
+            return JSONResponse({**body,'status':'device_busy','detail':c['detail'],'degraded':bool(node.last_error)},status_code=503)
         return body
 
     @app.get('/voices')
@@ -1976,7 +2327,11 @@ def create_app(node):
         async for chunk in request.stream():
             if len(body)+len(chunk)>maximum:raise HTTPException(413,'inference body exceeds limit')
             body.extend(chunk)
-        unit=await node.choose('/'+path,body,request.headers.get('content-type',''))
+        try:
+            unit=await node.choose('/'+path,body,request.headers.get('content-type',''),
+                                   headers=request.headers,query_params=request.query_params)
+        except UnknownUnitError as exc:
+            return JSONResponse({'error':'unknown_unit','unit':exc.unit},status_code=400)
         # A read of a managed job (its status, artifacts, cancel) rides the running worker:
         # the job holds its own admission. Anything else, or no worker, is admitted.
         # So does any GET/HEAD while the worker runs (a capabilities or voices read): it needs
@@ -1984,14 +2339,19 @@ def create_app(node):
         # Both rules are the pre-main drama3 facade's (d446ef9c), lost on the move to main.
         read_only=request.method in ('GET','HEAD') or (
             request.method=='POST' and '/jobs/' in '/'+path and path.rstrip('/').endswith('/cancel'))
-        hold=node.attach() if read_only else None
+        hold=node.attach(unit) if read_only else None
         used=hold is None
+        embedding = request.method == 'POST' and path.rstrip('/') == 'v1/embeddings'
         if used and node.config.get('worker_admits'):
             # The worker asks the broker for what it runs here; the facade only keeps it running.
-            hold=await node.start_without_admission()
+            hold=await node.start_without_admission(unit)
         elif used:
-            hold=await node.begin(unit,wait_s=patience(body,request.headers.get('content-type',''),request.headers),
-                                  device_lease_ids=device_leases(request),purpose=purpose(request.headers))
+            options = dict(wait_s=patience(body, request.headers.get('content-type',''), request.headers),
+                           device_lease_ids=device_leases(request), purpose=purpose(request.headers))
+            if embedding:
+                hold = await node.begin_embedding(request, unit, **options)
+            else:
+                hold = await node.begin(unit, **options)
         sending=None
         try:
             headers={k:v for k,v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -2001,29 +2361,29 @@ def create_app(node):
             # worker too, so the worker sees its client go and stops its GPU work.
             # The facade used to wait on regardless: on node-a, 2026-11-07, a
             # FLUX.2 job ran 12-15 min for a gateway that had already left.
-            sending=asyncio.ensure_future(node.http.send(req,stream=True))
-            while not (await asyncio.wait({sending},timeout=1.0))[0]:
-                if await request.is_disconnected():
-                    sending.cancel()
-                    await asyncio.gather(sending,return_exceptions=True)
-                    raise HTTPException(503,'caller went away; worker call cut')
-            response=sending.result()
+            if embedding:
+                response = await node.send_embedding(request, req)
+                return node.embedding_response(hold, response)
+            else:
+                sending=asyncio.ensure_future(node.http.send(req,stream=True))
+                while not (await asyncio.wait({sending},timeout=1.0))[0]:
+                    if await request.is_disconnected():
+                        sending.cancel()
+                        await asyncio.gather(sending,return_exceptions=True)
+                        raise HTTPException(503,'caller went away; worker call cut')
+                response=sending.result()
         except httpx.TimeoutException as e:
             # Named, so a caller can tell a slow worker from a crashed facade: unnamed it was a
             # bare 500 (xc-tower 2026-12-02 12:33; the c1761ed3-proxy-timeout facade named it).
             node.finish(hold,used)
             raise HTTPException(504,f'worker did not answer within proxy_timeout_s ({type(e).__name__})') from None
-        except BaseException:
+        except BaseException as exc:
             if sending is not None:sending.cancel()
-            node.finish(hold,used);raise
-        async def stream():
-            try:
-                async for data in response.aiter_raw():yield data
-            finally:
-                node.finish(hold,used)
-                await response.aclose()
-        return StreamingResponse(stream(),status_code=response.status_code,
-            headers={k:v for k,v in response.headers.items() if k.lower() not in HOP_HEADERS})
+            abandoned = embedding and (isinstance(exc, asyncio.CancelledError)
+                                       or isinstance(exc, HTTPException) and exc.status_code == 499)
+            node.finish(hold, used, abandoned=abandoned)
+            raise
+        return node.http_response(hold, used, response)
 
     @app.websocket('/{path:path}')
     async def websocket(path:str,ws:WebSocket):
@@ -2037,10 +2397,20 @@ def create_app(node):
         hold=None
         owner=asyncio.current_task()
         send_lock=asyncio.Lock()
-        unit=node.config['default_unit']
+        pending=None
+        header_unit=ws.headers.get('x-harmony-unit')
+        query_unit=dict(parse_qsl(ws.url.query,keep_blank_values=True)).get('unit')
+        unit=header_unit or query_unit or node.config['default_unit']
 
         async def send_json(payload):
             async with send_lock:await ws.send_json(payload)
+
+        async def reject_unit(payload):
+            try:
+                async with send_lock:await ws.send_json(payload)
+            except Exception:pass
+            try:await ws.close(code=1008)
+            except Exception:pass
 
         async def refuse(reason):
             # The client is told WHY, in an error frame and in the close reason
@@ -2052,7 +2422,7 @@ def create_app(node):
                     await ws.close(code=1013,reason=reason[:100])
             except RuntimeError:pass
 
-        async def admit_and_report():
+        async def admit_and_report(selected_unit):
             """Admit on its own task so the socket keeps answering while a cold
             worker loads, and tell the client how long it has been and how long
             it is expected to take. A failure closes the socket with its reason."""
@@ -2062,7 +2432,7 @@ def create_app(node):
             except HTTPException as exc:
                 await refuse(str(exc.detail))
                 return
-            task=asyncio.create_task(node.begin(unit,owner,wait_s=ws_wait,purpose=purpose(
+            task=asyncio.create_task(node.begin(selected_unit,owner,wait_s=ws_wait,purpose=purpose(
                 ws.headers,(session or {}).get('start'))))
             grace=node.config.get('warm_notice_after_s',.25)
             expected=node.config.get('warm_expected_s',node.last_warm_s)
@@ -2086,6 +2456,8 @@ def create_app(node):
             try:hold=task.result()
             except HTTPException as exc:await refuse(str(exc.detail))
             except Exception as exc:await refuse('Harmony admission failed: '+type(exc).__name__)
+            else:
+                if hold:node.note_hold(hold,unit=selected_unit,owner=owner,explicit=True)
 
         async def release():
             nonlocal hold
@@ -2107,24 +2479,46 @@ def create_app(node):
                     if data.get('type') in ('start','resume'):
                         if data.get('protocol')!=1 or not data.get('sessionId'):
                             await ws.send_json({'type':'error','error':'invalid ASR session setup'});continue
-                        start=message['text']
+                        explicit=data.get('unit')
+                        if explicit in (None,''):explicit=None
+                        requested=explicit or header_unit or query_unit
                         start_id=data['sessionId']
+                        if requested and (not isinstance(requested,str) or requested not in node.rows):
+                            await reject_unit({'type':'error','error':'bad_request','reason':'unknown_unit',
+                                              'unit':requested,'sessionId':start_id})
+                            return
                         session=node.session(data['sessionId'],data['type']=='resume')
-                        if data['type']=='start':session['start']=dict(data)
+                        original_unit=session.get('unit')
+                        if data['type']=='resume' and original_unit:
+                            if requested and requested!=original_unit:
+                                await reject_unit({'type':'error','error':'bad_request','reason':'unit_mismatch',
+                                                  'unit':requested,'sessionId':start_id})
+                                return
+                            unit=original_unit
+                        else:
+                            unit=requested or node.config['default_unit']
+                        session['unit']=unit
+                        start=message['text']
+                        if data['type']=='start':session['start']={**data,'unit':unit}
                         elif session['start'] is None:
-                            session['start']={**data,'type':'start'}
+                            session['start']={**data,'type':'start','unit':unit}
                         elif 'context' in data and data['context']!=session['start'].get('context'):
                             await ws.send_json({'type':'error','error':'resume context does not match the original session'});return
+                        else:session['start']={**session['start'],'unit':unit}
                         ack={'type':'resumed' if data['type']=='resume' else 'started',
                              'protocol':1,'sessionId':data['sessionId'],'ackSeq':-1}
                         if int(data.get('control') or 1)>=2:ack['control']=2
                         await send_json(ack)
                         if admission is None and node.config.get('admit_on','start')=='start':
-                            admission=asyncio.create_task(admit_and_report())
+                            admission=asyncio.create_task(admit_and_report(unit))
                         continue
+                if unit not in node.rows:
+                    await reject_unit({'type':'error','error':'bad_request','reason':'unknown_unit',
+                                      'unit':unit})
+                    return
                 first=message
             if admission is None:
-                admission=asyncio.create_task(admit_and_report())
+                admission=asyncio.create_task(admit_and_report(unit))
             # While admission (and a cold worker's load) runs, the door KEEPS
             # READING. `started` above told the client to stream; a door that then
             # stops reading accepts a session it does not serve -- the client fills
@@ -2136,7 +2530,6 @@ def create_app(node):
             # forwarded in order once the worker is attached.
             held=[]
             acked=-1
-            pending=None
 
             async def take(message):
                 nonlocal acked
@@ -2169,18 +2562,47 @@ def create_app(node):
                         return
                     await take(message)
             await admission
-            if not hold:
-                if pending is not None:pending.cancel()
-                return
+            if not hold:return
             try:
                 backend_url=node.worker_url.replace('http://','ws://')+'/'+path
-                if ws.url.query:backend_url+='?'+ws.url.query
-                async with websockets.connect(backend_url,max_size=node.config.get('max_request_bytes',128*1024*1024)) as backend:
+                query_pairs=[(k,v) for k,v in parse_qsl(ws.url.query,keep_blank_values=True) if k!='unit']
+                query_pairs.append(('unit',unit))
+                backend_url+='?'+urlencode(query_pairs)
+                ws_params=inspect.signature(websockets.connect).parameters
+                header_kw=('additional_headers' if 'additional_headers' in ws_params
+                           else 'extra_headers' if 'extra_headers' in ws_params else None)
+                connect_kw={'max_size':node.config.get('max_request_bytes',128*1024*1024)}
+                if header_kw:connect_kw[header_kw]={'X-Harmony-Unit':unit}
+                async with websockets.connect(backend_url,**connect_kw) as backend:
                     if start:
-                        if session is not None and session['worker_pid']!=node.process.pid:
-                            start=json.dumps(session['start'])
+                        if session is not None and session['worker_pid']!=node.process.pid and session.get('start') is not None:
+                            forward={**session['start'],'type':'start','unit':unit}
+                        else:
+                            parsed=json.loads(start)
+                            forward={**(parsed if isinstance(parsed,dict) else {}),'unit':unit}
+                        start=json.dumps(forward)
                         await backend.send(start)
-                        setup=await backend.recv()
+                        setup_timeout=max(0.05,float(node.config.get('backend_setup_timeout_s',15)))
+                        setup_deadline=time.monotonic()+setup_timeout
+                        setup_task=asyncio.create_task(backend.recv())
+                        try:
+                            while True:
+                                if pending is None:pending=asyncio.create_task(ws.receive())
+                                remaining=max(0.0,setup_deadline-time.monotonic())
+                                done,_=await asyncio.wait({setup_task,pending},
+                                    return_when=asyncio.FIRST_COMPLETED,timeout=remaining)
+                                if setup_task in done:
+                                    setup=setup_task.result()
+                                    break
+                                if not done:
+                                    raise TimeoutError('worker setup timeout')
+                                client_message=pending.result();pending=None
+                                if client_message['type']=='websocket.disconnect':return
+                                await take(client_message)
+                        finally:
+                            if not setup_task.done():
+                                setup_task.cancel()
+                                await asyncio.gather(setup_task,return_exceptions=True)
                         try:setup_data=json.loads(setup)
                         except (ValueError,TypeError):setup_data={}
                         if setup_data.get('type') not in ('started','resumed'):
@@ -2252,6 +2674,10 @@ def create_app(node):
             if admission is not None and not admission.done():
                 admission.cancel()
                 await asyncio.gather(admission,return_exceptions=True)
+            if pending is not None:
+                if not pending.done():pending.cancel()
+                await asyncio.gather(pending,return_exceptions=True)
+                pending=None
             await release()
 
     return app

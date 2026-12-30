@@ -436,8 +436,19 @@ def test_cheap_refusals_happen_before_any_body_is_read(fleet):
     assert server.budget.used() == 0
 
 
-def test_a_wrong_capability_is_refused_by_the_authority_before_the_relay_streams_any_body(fleet):
+def test_a_wrong_capability_is_refused_by_the_authority_before_the_relay_streams_any_body(fleet, monkeypatch):
     server, _t, url = fleet.make(early_reject_seconds=3)
+    # Observe the real budget at the first response header. A read from the
+    # client thread alone can race the handler's cleanup in either direction.
+    charged = []
+    send = server.RequestHandlerClass.send_response
+
+    def observe(handler, status, *args, **kwargs):
+        if handler.server is server:
+            charged.append((status, server.budget.used()))
+        return send(handler, status, *args, **kwargs)
+
+    monkeypatch.setattr(server.RequestHandlerClass, 'send_response', observe)
     grant, path = mint(fleet, 300*1024*1024)
     # Declares 300 MiB with a WRONG capability, sends none of it: the answer must come from the authority
     # at header time, not after a body is streamed.
@@ -447,6 +458,7 @@ def test_a_wrong_capability_is_refused_by_the_authority_before_the_relay_streams
     # A right capability with a wrong declared size is also refused at headers time.
     status, _ = raw(url, put_headers(path, grant['capability'], 5))
     assert status == 403 and server.budget.used() == 0
+    assert charged == [(401, 0), (403, 0)]
 
 
 def test_grant_route_rate_limits_are_named_and_the_authority_is_untouched(fleet):

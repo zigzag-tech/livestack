@@ -20,8 +20,9 @@ FIX = Path(__file__).resolve().parent / "fixtures" / "vllm_startup"
 
 
 @pytest.fixture(scope="module")
-def srv(tmp_path_factory):
-    import os
+def srv(tmp_path_factory, request):
+    env = pytest.MonkeyPatch()
+    request.addfinalizer(env.undo)
     root = tmp_path_factory.mktemp("harmony")
     for name in ("chips", "jemm"):
         d = root / name
@@ -35,14 +36,15 @@ def srv(tmp_path_factory):
         "adapters": {"chips": str(root / "chips"), "jemm": str(root / "jemm")},
         "lora_base": "Qwen/Qwen3.8-27B",
         "attributes": {"class": "llm", "family": "qwen", "params_b": 27}}]))
-    os.environ.update({
+    for name, value in {
         "HARMONY_LLM_UNITS_FILE": str(units),
         "HARMONY_DEMAND_LOG_AGE_DAYS": "21",
         "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
         "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
         "HARMONY_ADAPTER_DIR": str(root),
         "HARMONY_KV_DTYPES": "auto,fp8",
-    })
+    }.items():
+        env.setenv(name, value)
     spec = importlib.util.spec_from_file_location("harmony_llm_server_md", HERE)
     module = importlib.util.module_from_spec(spec)
     sys.modules["harmony_llm_server_md"] = module

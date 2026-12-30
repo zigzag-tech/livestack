@@ -1,0 +1,79 @@
+diff --git a/README.md b/README.md
+index 54f4597..810dfdb 100644
+--- a/README.md
++++ b/README.md
+@@ -119,6 +119,8 @@ diskreap watches `$HOME`'s filesystem and every temp root (`/tmp`, `/var/tmp`, `
+ 
+ **Operator floor.** A host that keeps a large working set (an object store, build caches) can raise the `low` threshold with `min_free_gib`, in `~/.config/diskreap/config.json` (`{"min_free_gib": 120}`, path overridable with `DISKREAP_CONFIG`) or `DISKREAP_MIN_FREE_GIB` (wins over the file). Free space on `$HOME`'s filesystem below it counts as `low` (never `critical`, never a lower level), `auto` acts on it even under `--min-level critical`, and its stop target becomes at least 125% of the floor. A floor above half the filesystem is capped there; a malformed value exits 2. Temp filesystems are not affected.
+ 
++**After space is freed.** `"after_free": ["prog", "arg", ...]` in the same file is run (20 s limit) at the end of every `clean --apply`, `auto` and approved `reap` that freed something. On a Harmony host: `["curl", "-s", "-m", "15", "-X", "POST", "http://127.0.0.1:8799/harmony/faults/recheck"]`, so a broker that took the host out for a full disk measures again at once.
++
+ **Protected paths.** Also in `~/.config/diskreap/config.json`: `protect_paths` is a list of globs (`~` allowed) that are never removed, and `protect_config_refs` is a list of `{"file": F, "keys": [K, ...]}`: every string stored under key K, at any depth of JSON file F, is protected (a missing F is ignored, an unparsable F warns). Use the second form for a tool that registers checkouts by path, e.g. `{"protect_config_refs": [{"file": "~/.config/zzops/config.human.json", "keys": ["sourceRoot"]}]}`. A `protect_paths` path, everything inside it, and any directory above it are skipped for every category. A `protect_config_refs` path and the directories above it are skipped, like a path named in a service unit; a malformed key exits 2.
+ 
+ **Fast rule for merged worktrees.** Hosts where agents create a worktree per task (several an hour, GBs each) fill up faster than a 3 to 7 day idle window frees them. `{"worktree_merged_idle_minutes": 120}` makes a worktree removable after that many minutes idle (minimum 30; default: off, the idle-days rule applies) when ALL of these hold: its HEAD is a strict ancestor of the already-fetched `origin/<default branch>` (no network; a missing `origin/` ref means skip, local `main` is not trusted), `git status` is clean, no process or tmux pane has it as cwd (or holds files open in it), nothing in it was touched inside the window, it is not locked, not protected by `protect_paths`/`protect_config_refs`, its branch matches no glob in `protect_worktree_branches` (e.g. `["agent/keep-*"]`), and the usual stash/ignored-data checks pass. Removal is `git worktree remove --force` plus `git worktree prune` (so submodule checkouts do not block it, and no submodule is ever deinitialised); the local branch is kept. Detached-HEAD worktrees keep the 30 day pin horizon.
+diff --git a/src/act.rs b/src/act.rs
+index 179103e..8b831ac 100644
+--- a/src/act.rs
++++ b/src/act.rs
+@@ -593,6 +593,9 @@ pub fn apply(plan: &Plan, o: &ApplyOpts) -> ApplyResult {
+         "t": now(), "host": util::hostname(), "action": "run-summary",
+         "est_bytes": res.est_bytes, "freed_df_bytes": res.freed_df_bytes,
+     }));
++    if res.est_bytes > 0 || res.freed_df_bytes > 0 {
++        util::after_free();
++    }
+     res
+ }
+ 
+@@ -632,6 +635,7 @@ pub fn reap_approved(path: &Path, approval: &str) -> Result<u64, String> {
+         "t": now(), "host": util::hostname(), "action": "approved-delete", "cat": "report",
+         "path": p, "freed_df_bytes": freed, "note": approval,
+     }));
++    util::after_free();
+     Ok(freed)
+ }
+ 
+diff --git a/src/util.rs b/src/util.rs
+index 90eae63..1c32579 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -189,6 +189,24 @@ pub fn config_json() -> Option<serde_json::Value> {
+     }))
+ }
+ 
++/// Tell whoever waits for space that some was freed: run the `after_free` command of the config file
++/// (`["prog", "arg", ...]`), if there is one. Best effort: a failure is printed and changes nothing.
++pub fn after_free() {
++    let Some(cmd) = config_json().and_then(|v| v.get("after_free").cloned()) else { return };
++    let args: Option<Vec<String>> = cmd
++        .as_array()
++        .and_then(|a| a.iter().map(|x| x.as_str().map(|s| expand_tilde(s).to_string_lossy().into_owned())).collect());
++    match args {
++        Some(a) if !a.is_empty() => {
++            let a: Vec<&str> = a.iter().map(String::as_str).collect();
++            if !run(&a, None, Duration::from_secs(20)).is_some_and(|o| o.ok) {
++                eprintln!("diskreap: after_free command failed: {}", a.join(" "));
++            }
++        }
++        _ => eprintln!("diskreap: after_free must be a list of strings, the program first"),
++    }
++}
++
+ /// `~` / `~/x` -> `$HOME`-based path.
+ pub fn expand_tilde(s: &str) -> PathBuf {
+     match s.strip_prefix("~/") {
+diff --git a/tests/e2e.sh b/tests/e2e.sh
+index 093cbf4..263127a 100755
+--- a/tests/e2e.sh
++++ b/tests/e2e.sh
+@@ -335,6 +335,10 @@ mkdir -p "$H/.config/diskreap" && echo '{"min_free_gib": 100000000}' >"$H/.confi
+ rm "$H/.config/diskreap/config.json"
+ rc=0; DISKREAP_MIN_FREE_GIB=lots "$B" status >/dev/null 2>&1 || rc=$?
+ [ "$rc" = 2 ] && echo "ok    malformed min_free_gib exits 2" || { echo "FAIL  malformed floor rc=$rc"; fail=1; }
++# after_free: whoever waits for space is told once some was freed.
++mkdir -p "$H/freed" && echo x >"$H/freed/f" && echo "{\"after_free\": [\"touch\", \"$T/told\"]}" >"$T/after.json"
++DISKREAP_CONFIG="$T/after.json" "$B" reap "$H/freed" --approval test >/dev/null 2>&1
++[ -e "$T/told" ] && [ ! -e "$H/freed" ] && echo "ok    after_free ran" || { echo "FAIL  after_free did not run"; fail=1; }
+ # dedupe (under pressure): identical idle files in ignored app caches of checkouts and in unknown
+ # ~/.cache/<app> dirs become one copy; differing, fresh, database, held and kept files do not.
+ for r in dd dd2; do git init -q -b main "$H/$r"; (cd "$H/$r" && echo '.cache/' >.gitignore && git add . && git commit -qm i); done

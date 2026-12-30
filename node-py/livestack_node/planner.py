@@ -1481,6 +1481,45 @@ def _host_pool_reason(world: "_World", unit: Unit) -> "Optional[str]":
     return best[1] if best else None
 
 
+def _card_blockers(world: "_World", device_id: str, unit: Unit, pol: PlannerPolicy,
+                   eff_prio: int, kind: str) -> str:
+    """What keeps ``unit`` off this card, in a few words: the lease on it, or each resident
+    that will not leave and why, or the memory it is short of."""
+    may_leave = {p.kind for p in _evictable(world, device_id, eff_prio, pol, kind)}
+    stay = []
+    for p in world.resident[device_id].values():
+        u = world.w.units[p.kind]
+        if p.kind == kind or p.kind in may_leave:
+            continue
+        stay.append(f"{p.kind} " + (
+            "pinned" if u.residency == Residency.HARD_PIN
+            else f"more important ({u.priority} against {eff_prio})" if u.priority < eff_prio
+            else "busy" if p.busy else "loading" if p.loading else "kept for now"))
+    lease = world.w.device_leases.get(device_id) or {}
+    if lease.get("state") in {"draining", "exclusive", "expired_draining"}:
+        return (f"leased by {lease.get('owner') or 'another job'} ({lease['state']})"
+                + (f", and {', '.join(stay)}" if stay else ""))
+    need = _device_dims(_admission_need(unit)).get("vram_bytes", 0.0)
+    room = world.free(device_id, unit).get("vram_bytes", 0.0) + sum(
+        world.charge(p).get("vram_bytes", 0.0) for p in world.resident[device_id].values() if p.kind in may_leave)
+    size = f"{max(room, 0.0) / 2**30:.1f} of {need / 2**30:.1f} GiB"
+    held = world.held(device_id).get("vram_bytes", 0.0)
+    if held:
+        size += f", {held / 2**30:.1f} held by small jobs or evictions"
+    return f"{', '.join(stay) or 'too little memory'}; {size}"
+
+
+def _refusal_by_card(world: "_World", req: Request, unit: Unit, pol: PlannerPolicy,
+                     eff_prio: int, kind: str) -> str:
+    """The refusal of a unit that needs host RAM the host has. It used to be the bare phrase:
+    MiniMax H3 was refused 13 times on 2026-12-29 with nothing to say that the cards were
+    leased or their model busy. Short and first, because callers cut the text (H3 at 240)."""
+    cards = [d.id for d in world.w.devices
+             if not d.hosted and _device_matches(d, {**unit.selector, **req.selector}) and _can_serve(unit, d)]
+    said = "; ".join(f"{d}: {_card_blockers(world, d, unit, pol, eff_prio, kind)}" for d in cards)
+    return "no device can fit even with preemption: " + (said or "no card here serves it")
+
+
 def _device_fit_reason(world: "_World", unit: Unit, pol: PlannerPolicy,
                        eff_prio: int, kind: str) -> str:
     """The refusal, with the arithmetic: per candidate card, what the unit needs,
@@ -1490,31 +1529,30 @@ def _device_fit_reason(world: "_World", unit: Unit, pol: PlannerPolicy,
     27B was 1.9 GB short on a card whose 2.5 GB of other tenants' idle CUDA
     contexts are invisible to the planner as residents, and nothing said so.
     The leading phrase is kept: callers match on it."""
-    need = _admission_need(unit)
+    need = _admission_need(unit, 1)
+    source = "measured single-card layout" if (unit.footprint_by_cards or {}).get(1) else unit.footprint_source
     parts = []
     for d in world.w.devices:
         if d.hosted or not _device_matches(d, unit.selector) or not _can_serve(unit, d):
             continue
         free = world.free(d.id, unit)
-        victims = _victims_to_free(world, d.id, need, eff_prio, pol, kind, unit=unit)
+        evictable = _evictable(world, d.id, eff_prio, pol, kind)
         residents = [p.kind for p in world.resident[d.id].values()]
         recoverable = {}
-        if victims is None:
-            for p in world.resident[d.id].values():
-                if p.kind != kind:
-                    recoverable = _add(recoverable, world.charge(p))
+        for p in evictable:
+            recoverable = _add(recoverable, world.charge(p))
         short = {k: need[k] - (free.get(k, 0.0) + recoverable.get(k, 0.0))
                  for k in need if need[k] > free.get(k, 0.0) + recoverable.get(k, 0.0) + _EPS}
         meas = (world.w.measured_free or {}).get(d.id, {})
         parts.append(
-            f"{d.id}: free {dict(free)} (measured free {dict(meas)}, reserve "
+            f"{d.id}: {_card_blockers(world, d.id, unit, pol, eff_prio, kind)}; free {dict(free)} (measured free {dict(meas)}, reserve "
             f"{dict(world.reserve(d.id, unit))}), residents {residents or 'none'}, "
-            f"short by {short or 'nothing (blocked by pins/priority)'} even if every "
-            f"evictable resident left")
+            f"evictable {[p.kind for p in evictable]}, "
+            f"short by {short or 'nothing'} after eligible evictions")
     if not parts:
         return "no device can fit even with preemption"
     return (f"no device can fit even with preemption: {unit.kind} needs "
-            f"{dict(need)} ({unit.footprint_source}); " + "; ".join(parts))
+            f"{dict(need)} ({source}); " + "; ".join(parts))
 
 
 @dataclass
@@ -1990,7 +2028,9 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                 elif _host_dims(_admission_need(u)):
                     reason = _host_pool_reason(W, u) or reason
             elif u is not None and _host_dims(_admission_need(u)):
-                reason = _host_pool_reason(W, u) or reason
+                # Which card and why first, for callers that cut the text; the arithmetic after it.
+                reason = _host_pool_reason(W, u) or (_refusal_by_card(W, req, u, pol, e, kind) + " | "
+                                                     + _device_fit_reason(W, u, pol, e, kind))
             # Say WHY when the why is a residency floor: a young load that
             # would otherwise be the victim is protected, and the caller
             # should wait for the floor, not give up on the request.

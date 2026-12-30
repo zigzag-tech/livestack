@@ -10,9 +10,9 @@ import time
 from pathlib import Path
 
 from ..freeing import free_cuda
-from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL, GrantedCardsTooSmall,
-                      _decode_control_image, granted_memory, granted_need, stop_when,
-                      validate_depth_variant, validate_image)
+from .runtime import (DepthConfigurationError, FLUX2_IMAGE_MODEL, GIB, GrantedCardsTooSmall,
+                      _decode_control_image, _granted_margin, granted_memory, granted_need,
+                      placement, stop_when, validate_depth_variant, validate_image)
 
 
 def stored_bytes(tensor) -> int:
@@ -25,6 +25,92 @@ def stored_bytes(tensor) -> int:
     return tensor.numel() * tensor.element_size()
 
 
+def held_bytes(module) -> int:
+    return sum(stored_bytes(t) for t in [*module.parameters(), *module.buffers()])
+
+
+def move_tensors(module, target, skip=()) -> None:
+    """Put every tensor of ``module`` on ``target``, except in the submodules in ``skip``.
+    Tensor by tensor, not `Module.to`: its in-place swap asks torchao's int8 weights for
+    `_has_compatible_shallow_copy_type`, which they do not implement (2026-11-29)."""
+    import torch
+    if any(module is other for other in skip):
+        return
+    for name, param in list(module._parameters.items()):
+        if param is not None:
+            module._parameters[name] = torch.nn.Parameter(param.data.to(target), requires_grad=False)
+    for name, buf in list(module._buffers.items()):
+        if buf is not None:
+            module._buffers[name] = buf.to(target)
+    for child in module.children():
+        move_tensors(child, target, skip)
+
+
+#: What `spill_to_host` may keep in host RAM: every block of the transformer. Its double blocks are
+#: `BaseFlux2TransformerBlock`, which the two-card split's no-split list does not name.
+SPILL_BLOCKS = ("Flux2SingleTransformerBlock", "BaseFlux2TransformerBlock", "Flux2ControlTransformerBlock")
+
+
+def stream_from_host(block, device) -> None:
+    """Keep ``block``'s weights in host RAM and copy them to ``device`` for each forward. The host
+    tensors stay where they are and are put back afterwards (nothing is copied back), and also when
+    the forward raises, so a failed step leaves no weights on the card."""
+    host = []
+
+    def load(_module, _args):
+        host.extend((sub, dict(sub._parameters), dict(sub._buffers)) for sub in block.modules())
+        move_tensors(block, device)
+
+    def restore(_module, _args, output):
+        for sub, parameters, buffers in host:
+            sub._parameters.update(parameters)
+            sub._buffers.update(buffers)
+        host.clear()
+        return output
+
+    block.register_forward_pre_hook(load)
+    block.register_forward_hook(restore, always_call=True)
+
+
+def spill_to_host(transformer, block_classes, device, room: int, margin: int, host_room: int) -> dict:
+    """Fit ``transformer`` on one granted card that cannot hold it: everything but the blocks, plus as
+    many blocks as ``room`` takes beside one streaming slot, stays on ``device``; the other blocks stay
+    in host RAM (at most ``host_room`` bytes) and stream through the slot. Returns the device map."""
+    blocks = {name: module for name, module in transformer.named_modules()
+              if type(module).__name__ in block_classes}
+    sizes = {name: held_bytes(module) for name, module in blocks.items()}
+    slot = max(sizes.values())
+    rest = held_bytes(transformer) - sum(sizes.values())
+    free = room - rest - slot
+    if free < 0:
+        needs = rest + slot + margin
+        raise GrantedCardsTooSmall(
+            f"the granted card has no room to stream FLUX.2 blocks through: it needs {needs} bytes",
+            {"vram_bytes": needs})
+    device_map = {"": device}
+    for name, size in sizes.items():
+        if size <= free:
+            free -= size
+            device_map[name] = device
+        else:
+            device_map[name] = "cpu"
+    spilled = [blocks[name] for name, where in device_map.items() if where == "cpu"]
+    spilled_bytes = sum(sizes[name] for name, where in device_map.items() if where == "cpu")
+    if spilled_bytes > host_room:
+        raise DepthConfigurationError(
+            f"FLUX.2 would keep {spilled_bytes / GIB:.2f} GiB in host RAM; offload.host_ram_gib allows "
+            f"{host_room / GIB:.2f}")
+    move_tensors(transformer, device, skip=spilled)
+    for block in spilled:
+        stream_from_host(block, device)
+    # Accelerate's dispatch hooks move a model's inputs to its card; without them, do that here.
+    from accelerate.utils import send_to_device
+    transformer.register_forward_pre_hook(
+        lambda _module, args, kwargs: (send_to_device(args, device), send_to_device(kwargs, device)),
+        with_kwargs=True)
+    return device_map
+
+
 def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
     """Run ``module`` on ``device`` while its weights stay in host RAM: each block
     small enough to move (`max_bytes`) is copied to the device just before its
@@ -33,27 +119,14 @@ def stream_through(module, device, max_bytes: int = 2 << 30) -> None:
     instead of the forward on a few CPU threads (about 18 minutes on node-a,
     2026-11-28), and it needs only one block of device memory, so it fits beside
     a transformer that fills the cards."""
-    import torch
-
     def size(m):
         return sum(stored_bytes(p) for p in m.parameters())
 
-    def move(mod, target):
-        # Tensor by tensor, not `Module.to`: its in-place swap asks torchao's int8 weights for
-        # `_has_compatible_shallow_copy_type`, which they do not implement (2026-11-29).
-        for sub in mod.modules():
-            for name, param in list(sub._parameters.items()):
-                if param is not None:
-                    sub._parameters[name] = torch.nn.Parameter(param.data.to(target), requires_grad=False)
-            for name, buf in list(sub._buffers.items()):
-                if buf is not None:
-                    sub._buffers[name] = buf.to(target)
-
     def to_device(mod, _args):
-        move(mod, device)
+        move_tensors(mod, device)
 
     def to_host(mod, _args, output):
-        move(mod, "cpu")
+        move_tensors(mod, "cpu")
         return output
 
     def visit(m):
@@ -163,8 +236,11 @@ class Flux2ImageRuntime:
         if meta:
             raise DepthConfigurationError(f"FLUX.2 tensors were not materialized: {meta[:8]}")
         # `granted`: the cards Harmony chose and what it left free on each, and
-        # NOTHING on CPU or disk (placement=gpu). Otherwise the configured split.
+        # NOTHING on CPU or disk (placement=gpu), unless `host_ram_gib` lets the blocks that do not
+        # fit one card wait in host RAM. Otherwise the configured split.
         self.granted = offload.get("strategy") == "granted"
+        self.placement = placement(offload)
+        spill = "host_ram_gib" in offload
         if self.granted:
             max_memory = granted_memory(offload)
             # accelerate sizes modules by logical dtype; scale each card's room by the same factor
@@ -181,14 +257,20 @@ class Flux2ImageRuntime:
             map_memory = max_memory
         no_split = ["Flux2SingleTransformerBlock", "Flux2TransformerBlock",
                     "Flux2ControlTransformerBlock"]
-        device_map = infer_auto_device_map(
-            transformer, max_memory=map_memory, no_split_module_classes=no_split)
+        if spill:
+            if len(max_memory) != 1:
+                raise DepthConfigurationError("offload.host_ram_gib is for a grant of one card")
+            device_map = spill_to_host(transformer, SPILL_BLOCKS, self.device, max_memory[self.device],
+                                       _granted_margin(offload, 0), int(offload["host_ram_gib"] * GIB))
+        else:
+            device_map = infer_auto_device_map(
+                transformer, max_memory=map_memory, no_split_module_classes=no_split)
         for prefix in ("transformer_blocks", "control_transformer_blocks"):
             if prefix in device_map:
                 device = device_map.pop(prefix)
                 for name, _child in transformer.get_submodule(prefix).named_children():
                     device_map[f"{prefix}.{name}"] = device
-        if self.granted:
+        if self.granted and not spill:
             elsewhere = sorted({name for name, device in device_map.items()
                                 if not isinstance(device, int)})
             if elsewhere:
@@ -210,7 +292,8 @@ class Flux2ImageRuntime:
             raise DepthConfigurationError("FLUX.2 INT8 transformer has no GPU-resident blocks")
         self._offload_tmp = tempfile.TemporaryDirectory(
             prefix="flux2-offload-", dir=offload_scratch_dir())
-        dispatch_model(transformer, device_map, offload_dir=self._offload_tmp.name)
+        if not spill:
+            dispatch_model(transformer, device_map, offload_dir=self._offload_tmp.name)
         workspaces = [device for device in self.gpu_devices if device != self.device]
         if workspaces:
             def align_on(device):
@@ -316,7 +399,7 @@ class Flux2ImageRuntime:
         return result, {
             "steps": self.steps, "quantization": self.quantization, "quantization_backend": self.quantization_backend,
             "offload": self.offload, "offload_map": self.offload_map, "text_encoder": self.text_encoder_label,
-            "placement": "gpu" if self.granted else "offloaded",
+            "placement": self.placement,
             "inpaint": {"image_sha256": image_sha256, "mask_sha256": mask_sha256,
                         "context_scale": self.INPAINT_CONTEXT_SCALE, "controlnet_model": self.depth_guide["model"],
                         "controlnet_revision": self.depth_guide["revision"]},
@@ -327,6 +410,21 @@ class Flux2ImageRuntime:
                                     "negative_prompt": self.negative_prompt, "text_encoder": self.text_encoder_label,
                                     "quantization_backend": self.quantization_backend},
         }
+
+    @staticmethod
+    def _references(request: dict):
+        """The pictures in `reference_images` (validated by the contract) and the evidence of their use."""
+        import base64
+        import hashlib
+        import io
+        from PIL import Image
+        pictures, digests = [], []
+        for field in request["reference_images"]:
+            raw = base64.b64decode(field["b64_json"])
+            with Image.open(io.BytesIO(raw)) as picture:
+                pictures.append(picture.convert("RGB"))
+            digests.append(hashlib.sha256(raw).hexdigest())
+        return pictures, {"image_sha256": digests, "sizes": [list(picture.size) for picture in pictures]}
 
     def generate(self, request: dict, cancel=None):
         if request["harmony_requires"].get("task") == "inpaint":
@@ -342,6 +440,13 @@ class Flux2ImageRuntime:
         else:
             from PIL import Image
             guide, image_sha256, scale = Image.new("RGB", (request["width"], request["height"])), None, 0.0
+        # The pipeline's own `image` argument: each reference is VAE-encoded and its tokens join the image
+        # sequence, while the depth guide steers only the output's tokens (the control context is zero over
+        # the references). Without references the call is exactly what it was.
+        conditioning, reference_metrics = {}, {}
+        if "reference_images" in request:
+            pictures, evidence = self._references(request)
+            conditioning, reference_metrics = {"image": pictures}, {"reference_images": evidence}
         started = time.monotonic()
         torch.cuda.reset_peak_memory_stats()
         with torch.inference_mode():
@@ -352,7 +457,7 @@ class Flux2ImageRuntime:
             image = self.pipe(
                 prompt=None, prompt_embeds=embeds.to(self.device, dtype=torch.bfloat16),
                 control_image=guide,
-                control_context_scale=scale,
+                control_context_scale=scale, **conditioning,
                 width=request["width"], height=request["height"],
                 num_inference_steps=self.steps, guidance_scale=self.guidance_scale,
                 generator=torch.Generator(self.device).manual_seed(request["seed"]),
@@ -374,9 +479,10 @@ class Flux2ImageRuntime:
             "steps": self.steps, "quantization": self.quantization,
             "quantization_backend": self.quantization_backend,
             "offload": self.offload, "offload_map": self.offload_map,
-            "placement": "gpu" if self.granted else "offloaded",
+            "placement": self.placement,
             "text_encoder": self.text_encoder_label, "compute_dtype": "torch.bfloat16",
             "vae_dtype": str(self.pipe.vae.dtype), "depth_guide": depth_metrics,
+            **reference_metrics,
             "prompt_encoding_s": round(encoded-started, 3),
             "generation_s": round(time.monotonic()-encoded, 3),
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(),

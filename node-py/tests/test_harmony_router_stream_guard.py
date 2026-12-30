@@ -3,7 +3,6 @@ import asyncio
 import importlib.util
 import json
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from websockets.exceptions import ConnectionClosed  # noqa: E402
 HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
+from harmony_router_servers import router_servers, run_client  # noqa: E402, F401
 
 
 @pytest.fixture(scope="module")
@@ -37,15 +37,6 @@ def router():
             os.environ.pop("HARMONY_ROUTER_ID", None)
         else:
             os.environ["HARMONY_ROUTER_ID"] = prev
-
-
-class Loop:
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-
-    def run(self, coro, timeout=15):
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
 
 class FakeNode:
@@ -78,6 +69,30 @@ class FakeNode:
                                                       "stopId": d.get("stopId") or "st"}))
                         elif typ == "stop" and self.mode == "stall_final":
                             continue  # accept stop and never finalize
+                        elif typ == "stop" and self.mode in ("warm_past_stop_then_final", "warm_then_stall_after_stop"):
+                            async def finish_after_warm(d=d):
+                                sid_v = d.get("sessionId") or "s"
+                                st_id = d.get("stopId") or "st"
+                                fcs = d.get("finalCapturedSeq") or 1
+                                try:
+                                    if self.mode == "warm_past_stop_then_final":
+                                        for k in range(12):
+                                            await asyncio.sleep(0.12)
+                                            await ws.send(json.dumps({"type": "warming", "sessionId": sid_v,
+                                                                      "elapsedMs": (k + 1) * 120, "expectedMs": 1500}))
+                                        await ws.send(json.dumps({"type": "final", "sessionId": sid_v,
+                                                                  "stopId": st_id, "text": "warmed-final",
+                                                                  "recognizedThroughSeq": fcs}))
+                                        await ws.send(json.dumps({"type": "done", "sessionId": sid_v,
+                                                                  "stopId": st_id}))
+                                    else:
+                                        for k in range(2):
+                                            await asyncio.sleep(0.1)
+                                            await ws.send(json.dumps({"type": "warming", "sessionId": sid_v,
+                                                                      "elapsedMs": (k + 1) * 100}))
+                                except Exception:
+                                    pass
+                            asyncio.create_task(finish_after_warm())
                         elif typ == "stop" and self.mode == "slow_final_after_partial":
                             await asyncio.sleep(5.3)
                             sid_v = d.get("sessionId") or "s"
@@ -152,10 +167,7 @@ class FakeNode:
 
 
 @pytest.fixture
-def world(router, monkeypatch):
-    lp = Loop()
-    nodes = []
-    started = []
+def world(router, monkeypatch, router_servers):
     monkeypatch.setattr(router, "PEER_COOLDOWN_URLS", [], raising=False)
     monkeypatch.setattr(router, "PEER_COOLDOWN_TOKEN", "", raising=False)
     monkeypatch.setattr(router, "_TARGET_COOLDOWNS", {}, raising=False)
@@ -165,8 +177,8 @@ def world(router, monkeypatch):
         view = {"generated_at": time.time(), "hosts": {}}
         mine = []
         for i, (mode, in_flight) in enumerate(specs):
-            n = FakeNode(lp, mode)
-            nodes.append(n)
+            n = FakeNode(router_servers, mode)
+            router_servers.nodes.append(n)
             mine.append(n)
             view["hosts"][f"h{i}"] = {"nodes": [n.row(in_flight=in_flight)]}
         monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
@@ -175,19 +187,10 @@ def world(router, monkeypatch):
         monkeypatch.setattr(router, "_PRINCIPALS", None)
         cfg = uvicorn.Config(router.app, host="127.0.0.1", port=0, log_level="warning", loop="asyncio")
         srv = uvicorn.Server(cfg)
-        lp.run(_serve(srv, started))
-        return f"ws://127.0.0.1:{started[-1]}/ws/transcribe", mine
+        port = router_servers.run(router_servers.start(srv))
+        return f"ws://127.0.0.1:{port}/ws/transcribe", mine
 
-    yield build
-    for n in nodes:
-        n.srv.close()
-
-
-async def _serve(srv, started):
-    asyncio.ensure_future(srv.serve())
-    while not srv.started:
-        await asyncio.sleep(0.02)
-    started.append(srv.servers[0].sockets[0].getsockname()[1])
+    return build
 
 
 def _spy_outcomes(router, monkeypatch):
@@ -221,7 +224,7 @@ def test_partial_without_final_disconnect_is_abandoned_and_not_learned_ok(world,
                 break
             await asyncio.sleep(0.05)
 
-    Loop().run(go())
+    run_client(go())
     assert routes, "router never recorded a route row"
     assert routes[-1]["outcome"] != "ok", f"partial-only session reported ok: {routes[-1]}"
     assert routes[-1]["outcome"] == "abandoned"
@@ -251,7 +254,7 @@ def test_final_only_session_is_ok_without_first_partial_ms(world, router, monkey
                 break
             await asyncio.sleep(0.05)
 
-    Loop().run(go())
+    run_client(go())
     assert routes and routes[-1]["outcome"] == "ok", routes
     succ = [kw for _a, kw in placements if kw.get("success")]
     assert succ and all(kw.get("first_partial_ms") is None for kw in succ), placements
@@ -278,12 +281,12 @@ def test_stalled_connected_upstream_fails_over_to_other_engine_and_cools_target(
                     break
         return got_partial
 
-    p1 = Loop().run(dictate_once("s-stall-a"))
+    p1 = run_client(dictate_once("s-stall-a"))
     assert p1 == "from-b", f"stalled upstream did not fail over to alternative: {p1}"
     assert hang.starts >= 1 and ok.starts >= 1
     assert hang.target in router._TARGET_COOLDOWNS, "stalled target not placed on cooldown"
 
-    p2 = Loop().run(dictate_once("s-stall-b-fresh-socket"))
+    p2 = run_client(dictate_once("s-stall-b-fresh-socket"))
     assert p2 == "from-b"
     assert hang.starts == 1, f"hung engine chosen again on next socket: starts={hang.starts}"
 
@@ -314,7 +317,7 @@ def test_stall_after_stop_records_failure_cooldown_and_generic_close(world, rout
                 return closed.rcvd.code if closed.rcvd else None, closed.rcvd.reason if closed.rcvd else ""
         return None, ""
 
-    code, reason = Loop().run(go())
+    code, reason = run_client(go())
     assert code == 1011 and reason == "unavailable", (code, reason)
     assert node.target in router._TARGET_COOLDOWNS
     for _ in range(30):
@@ -376,7 +379,7 @@ def test_warming_heartbeats_keep_cold_load_alive_past_idle_budget(world, router,
                     return m.get("partial")
         return None
 
-    assert Loop().run(go()) == "from-cold-warm"
+    assert run_client(go()) == "from-cold-warm"
     assert cold.starts == 1, "healthy slow cold load was needlessly re-placed"
 
 
@@ -398,7 +401,7 @@ def test_partial_seen_stop_final_allowed_past_old_5s_cap(world, router):
                     return "ERR:" + str(m.get("error"))
             return None
 
-    assert Loop().run(go()) == "late-but-good"
+    assert run_client(go()) == "late-but-good"
 
 
 def test_no_partial_stop_stall_bails_before_client_5s_deadline(world, router, monkeypatch):
@@ -419,7 +422,7 @@ def test_no_partial_stop_stall_bails_before_client_5s_deadline(world, router, mo
                 return time.monotonic() - t0
         return time.monotonic() - t0
 
-    dt = Loop().run(go())
+    dt = run_client(go())
     assert dt < 2.0, f"router waited {dt:.2f}s on no-partial stop stall (expected ~1s budget)"
 
 
@@ -445,7 +448,7 @@ def test_decodedseq_trickle_without_partial_hits_no_partial_cap(world, router, m
                     return m.get("partial")
         return None
 
-    assert Loop().run(go()) == "from-b"
+    assert run_client(go()) == "from-b"
 
 
 def test_unproven_final_on_v2_client_is_not_recorded_or_learned_as_ok(world, router, monkeypatch):
@@ -470,10 +473,126 @@ def test_unproven_final_on_v2_client_is_not_recorded_or_learned_as_ok(world, rou
                     got_final = True  # wire delivery unchanged; client v2 gate decides recovery
         return got_final
 
-    assert Loop().run(go()) is True
+    assert run_client(go()) is True
     for _ in range(30):
         if routes:
             break
         time.sleep(0.05)
     assert routes and routes[-1]["outcome"] != "ok", routes
     assert not any(kw.get("success") for _a, kw in placements), placements
+
+
+def test_warming_heartbeats_past_stop_budget_serve_final_without_cooldown(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", 0.4, raising=False)
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 5.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_MAX_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 10.0, raising=False)
+    posts = []
+
+    async def fake_post(url, payload):
+        posts.append((url, payload))
+
+    monkeypatch.setattr(router, "_post_cooldown_peer", fake_post, raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_URLS", ["http://peer-spy:8189"], raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_TOKEN", "", raising=False)
+    routes, placements = _spy_outcomes(router, monkeypatch)
+    url, (cold,) = world(("warm_past_stop_then_final", 0))
+
+    async def go():
+        t_stop = None
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-warm-stop"}))
+            await ws.send(b"\x00" * 64)
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                if m.get("type") == "started":
+                    break
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-warm-stop",
+                                      "stopId": "st-w", "finalCapturedSeq": 1}))
+            t_stop = time.monotonic()
+            while time.monotonic() - t_stop < 5.0:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                if m.get("type") == "final":
+                    return m.get("text"), time.monotonic() - t_stop
+                if m.get("type") == "error":
+                    return "ERR:" + str(m.get("error")), time.monotonic() - t_stop
+            return None, time.monotonic() - t_stop
+
+    text, dt = run_client(go())
+    assert text == "warmed-final", (text, dt)
+    assert dt > 1.0, f"load supposedly finished before its warming heartbeats: {dt:.2f}s"
+    assert cold.starts == 1, "session was re-placed mid-warm"
+    assert cold.target not in router._TARGET_COOLDOWNS
+    assert not (router._SESSION_FAILURES.get("s-warm-stop") or {}), router._SESSION_FAILURES
+    assert posts == [], f"warming load gossiped cooldown to peers: {posts}"
+    for _ in range(40):
+        if routes:
+            break
+        time.sleep(0.05)
+    assert routes and routes[-1]["outcome"] == "ok" and routes[-1]["cause"] is None, routes
+    assert any(kw.get("success") for _a, kw in placements), placements
+
+
+def test_warm_heartbeats_cease_then_timeout_measures_from_last_beat_and_no_cooldown(world, router, monkeypatch):
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", 0.4, raising=False)
+    monkeypatch.setattr(router, "SPEECH_PRE_PARTIAL_TIMEOUT_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_NO_PARTIAL_MAX_S", 10.0, raising=False)
+    monkeypatch.setattr(router, "SPEECH_COLD_ADMISSION_TIMEOUT_S", 20.0, raising=False)
+    posts = []
+
+    async def fake_post(url, payload):
+        posts.append((url, payload))
+
+    monkeypatch.setattr(router, "_post_cooldown_peer", fake_post, raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_URLS", ["http://peer-spy:8189"], raising=False)
+    monkeypatch.setattr(router, "PEER_COOLDOWN_TOKEN", "", raising=False)
+    url, (cold,) = world(("warm_then_stall_after_stop", 0))
+
+    async def go():
+        async with connect(url) as ws:
+            await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-warm-cease"}))
+            await ws.send(b"\x00" * 64)
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                if m.get("type") == "started":
+                    break
+            await ws.send(json.dumps({"type": "stop", "sessionId": "s-warm-cease",
+                                      "stopId": "st-c", "finalCapturedSeq": 1}))
+            t_stop = time.monotonic()
+            saw_warming = 0
+            try:
+                while time.monotonic() - t_stop < 5.0:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                    if m.get("type") == "warming":
+                        saw_warming += 1
+                    elif m.get("type") == "error":
+                        return "error", time.monotonic() - t_stop, saw_warming
+            except ConnectionClosed as closed:
+                return f"closed:{closed.rcvd.code if closed.rcvd else '?'}", time.monotonic() - t_stop, saw_warming
+        return "timeout-test", time.monotonic() - t_stop, saw_warming
+
+    outcome, dt, saw_warming = run_client(go())
+    assert outcome in ("error", "closed:1013", "closed:1011"), (outcome, dt, saw_warming)
+    # Last upstream heartbeat was ~0.2s after stop; a 0.4s budget from stop_sent_at
+    # would have expired at 0.4s, before last-heartbeat silence reached 0.4s (~0.6s).
+    assert dt >= 0.5, f"router expired on stale stop clock at {dt:.3f}s after stop"
+    assert cold.starts == 1
+    assert cold.target not in router._TARGET_COOLDOWNS
+    assert not (router._SESSION_FAILURES.get("s-warm-cease") or {}), router._SESSION_FAILURES
+    assert posts == [], posts
+
+
+def test_target_cold_load_ms_reads_measured_kind_telemetry_or_none(router):
+    target = "http://10.0.0.9:8767"
+    view = {"hosts": {"h": {"nodes": [{
+        "peer": target + "/livestack",
+        "units": [{"kind": "asr_first_speaker", "resident": False}],
+        "load": {"cold_start_s": {"asr_first_speaker": {"value": 19.16, "sample_count": 16}}},
+    }]}}}
+    assert router._target_cold_load_ms(view, target) == 19160
+    assert router._target_cold_load_ms({"hosts": {"h": {"nodes": [{
+        "peer": target + "/livestack",
+        "units": [{"kind": "asr", "resident": False}],
+        "load": {"cold_start_s": {}},
+    }]}}}, target) is None
+    assert router._target_cold_load_ms({"hosts": {}}, target) is None

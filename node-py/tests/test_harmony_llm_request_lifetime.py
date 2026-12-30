@@ -136,12 +136,16 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
             assert scope["type"] == "http"
             while (await receive()).get("more_body"):
                 pass
-            headers = [(b"content-type", b"text/event-stream")]
+            headers = [(b"content-type", b"text/event-stream" if streaming else b"application/json")]
             if ending == "truncated":
                 headers.append((b"content-length", b"8192"))
             await send({"type": "http.response.start", "status": 200, "headers": headers})
             # A plausible timing is present even if the rest of the body never arrives.
             chunk = b'data: {"choices":[],"timings":{"predicted_per_second":23.5}}\n\n'
+            if not streaming:
+                # Valid token counts are present even before a disconnect or short read.
+                chunk = (b'{"choices":[{"message":{"content":"ok"}}],"usage":{"completion_tokens":1},'
+                         b'"timings":{"predicted_per_second":23.5}}')
             await send({"type": "http.response.body", "body": chunk,
                         "more_body": True})
             if disconnect:
@@ -152,7 +156,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                 await asyncio.wait_for(release.wait(), 5)
                 if ending == "truncated":
                     return  # real server closes with fewer bytes than advertised
-                await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
+                await send({"type": "http.response.body", "body": b"data: [DONE]\n\n" if streaming else b" "})
 
         async with _listener(engine) as upstream, _listener(srv.app) as base:
             monkeypatch.setattr(srv, "_base_of", lambda unit: upstream)
@@ -172,7 +176,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                             with pytest.raises(httpx.RemoteProtocolError):
                                 _ = [b async for b in chunks]
                         else:
-                            assert b"[DONE]" in b"".join([b async for b in chunks])
+                            assert b"".join([b async for b in chunks]) == (b"data: [DONE]\n\n" if streaming else b" ")
                 if disconnect:
                     await asyncio.wait_for(gone.wait(), 6)
                 await _until(lambda: not srv._requests_open(), "open request counter leaked")
@@ -188,6 +192,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
                             "disconnect": ("abandoned", 499)}
                 assert (row["outcome"], row["http_status"]) == expected[ending]
                 assert row["decode_tok_s"] == (23.5 if completed else None)
+                assert bool(row.get("bounded_generation_sample")) == (completed and not streaming)
                 assert bool(srv.SPEED.summary(name)) == completed
                 assert srv.SpeedStats().seed(demand.path) == int(completed)
 

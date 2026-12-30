@@ -557,6 +557,46 @@ def test_a_background_refresher_keeps_the_view_fresh_so_requests_never_fetch(rou
         stop.set()
 
 
+def test_the_refresher_builds_one_client_for_all_its_fetches(monkeypatch):
+    """A client per fetch loads the CA store each time, and those piled up to 1.1 GB."""
+    hits = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits.append(1)
+            out = b'{"hosts": {}}'
+            self.send_response(200)
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    fetched_by = set()
+    real = fleet_route.httpx.Client.send
+
+    def spy(self, request, **kw):
+        if str(request.url).startswith(url):     # other tests' refreshers may still run
+            fetched_by.add(self)                 # holds the client, so ids cannot repeat
+        return real(self, request, **kw)
+
+    monkeypatch.setattr(fleet_route.httpx.Client, "send", spy)
+    stop = fleet_route.start_refresher(url, every_s=0.01, timeout_s=2)
+    try:
+        deadline = time.time() + 5
+        while len(hits) < 5 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(hits) >= 5
+        assert len(fetched_by) == 1
+    finally:
+        stop.set()
+        srv.shutdown()
+
+
 # --- A.6: nothing about the fleet reaches a client ------------------------------
 # Strings seeded into every upstream failure; none may appear in any response.
 LEAKS = ("ENGINE-ID-7f3a", "gpu-host-secret.internal", "harmony-image", "10.99.88.77",
@@ -1008,3 +1048,14 @@ def test_tts_preserves_caller_explicit_wait_header(tts, router, monkeypatch):
     r = client.post("/tts", json={"voice_id": "v1", "text": "hi"},
                     headers={"x-harmony-wait-s": "11"})
     assert r.status_code == 200 and nodes[0].got[0]["h"]["x-harmony-wait-s"] == "11"
+
+
+def test_the_operators_floor_applies_only_where_the_caller_stated_none(router, monkeypatch):
+    monkeypatch.setattr(router, "MIN_DECODE_TOK_S", 10.0)
+    plan = lambda **b: router._plan("chat/completions", {"model": "require:class=llm", "messages": [], **b})[0]
+    assert plan() == {"class": "llm", "decode_tok_s>=": 10.0}
+    assert plan(model="require:class=llm,decode_tok_s>=0")["decode_tok_s>="] == 0
+    assert plan(harmony_urgency="background") == {"class": "llm"}
+    assert "decode_tok_s>=" not in router._plan("embeddings", {"model": "embeddinggemma-2", "input": "x"})[0]
+    monkeypatch.setattr(router, "MIN_DECODE_TOK_S", 0.0)
+    assert plan() == {"class": "llm"}

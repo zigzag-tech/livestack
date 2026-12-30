@@ -21,6 +21,7 @@ from websockets.asyncio.client import connect  # noqa: E402
 HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
+from harmony_router_servers import router_servers, run_client  # noqa: E402, F401
 
 
 @pytest.fixture(scope="module")
@@ -31,17 +32,6 @@ def router():
     sys.modules["harmony_router_ws_under_test"] = module
     spec.loader.exec_module(module)
     return module
-
-
-class Loop:
-    """An event loop on a thread hosting fake nodes and the router."""
-
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-
-    def run(self, coro):
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(15)
 
 
 class FakeNode:
@@ -128,17 +118,14 @@ class FakeNode:
 
 
 @pytest.fixture
-def world(router, monkeypatch):
-    lp = Loop()
-    nodes = []
-    started = []
+def world(router, monkeypatch, router_servers):
 
     def build(*specs):
         view = {"generated_at": time.time(), "hosts": {}}
         mine = []
         for i, (mode, row) in enumerate(specs):
-            n = FakeNode(lp, mode)
-            nodes.append(n)
+            n = FakeNode(router_servers, mode)
+            router_servers.nodes.append(n)
             mine.append(n)
             view["hosts"][f"h{i}"] = {"nodes": [n.row(**row)]}
         monkeypatch.setattr(router, "FLEET_URL", "http://fleet.invalid:8801")
@@ -147,19 +134,10 @@ def world(router, monkeypatch):
         monkeypatch.setattr(router, "_PRINCIPALS", None)
         cfg = uvicorn.Config(router.app, host="127.0.0.1", port=0, log_level="warning", loop="asyncio")
         srv = uvicorn.Server(cfg)
-        lp.run(_serve(srv, started))
-        return f"ws://127.0.0.1:{started[-1]}/ws/transcribe", mine
+        port = router_servers.run(router_servers.start(srv))
+        return f"ws://127.0.0.1:{port}/ws/transcribe", mine
 
-    yield build
-    for n in nodes:
-        n.srv.close()
-
-
-async def _serve(srv, started):
-    asyncio.ensure_future(srv.serve())
-    while not srv.started:
-        await asyncio.sleep(0.02)
-    started.append(srv.servers[0].sockets[0].getsockname()[1])
+    return build
 
 
 START = json.dumps({"type": "start", "protocol": 1, "sessionId": "s"})
@@ -188,8 +166,7 @@ async def _dictate(url, audio=b"\x00" * 64, wait=3.0, start=None):
 
 def test_a_session_refused_after_its_ack_fails_over_and_the_audio_is_replayed(world):
     url, (busy, ok) = world(("busy", {"in_flight": 0}), ("ok", {"in_flight": 1}))
-    lp = Loop()
-    frames = lp.run(_dictate(url))
+    frames = run_client(_dictate(url))
     types = [f["type"] for f in frames]
     assert types[0] == "started" and "partial" in types and "error" not in types
     assert types.count("started") == 1                     # the second node's ack was swallowed
@@ -202,8 +179,7 @@ def test_an_ack_is_not_admission_so_a_refusal_after_it_fails_over_with_the_audio
     # while admitting and was then refused ended the session ("upstream closed after
     # commit"): the phone saw its stream drop and called the engine offline.
     url, (refusing, ok) = world(("ack_then_refuse", {"in_flight": 0}), ("ok", {"in_flight": 1}))
-    lp = Loop()
-    frames = lp.run(_dictate(url))
+    frames = run_client(_dictate(url))
     types = [f["type"] for f in frames]
     assert "partial" in types and "error" not in types and "closed" not in types, frames
     assert refusing.starts == 1 and ok.starts == 1
@@ -215,7 +191,7 @@ def test_an_ack_is_not_admission_so_a_refusal_after_it_fails_over_with_the_audio
 def test_every_provider_refusing_ends_in_a_generic_error_frame_and_the_log_names_each_try(world, capfd):
     url, nodes = world(("busy", {"in_flight": 0}), ("busy", {"in_flight": 1}))
     start = json.dumps({"type": "start", "protocol": 1, "sessionId": "s"})
-    frames = Loop().run(_dictate(url))
+    frames = run_client(_dictate(url))
     err = [f for f in frames if f["type"] == "error"][-1]
     assert err["error"] == "unavailable" and err["retryAfterS"] == 30 and err["requestId"]
     assert "attempts" not in err and "did not grant" not in json.dumps(frames)
@@ -233,7 +209,8 @@ def test_each_placement_logs_the_session_and_engine_chosen_and_nothing_else(worl
     row = logged[0]
     assert row["session_id"] == "s" and row["request_id"] and row["engine_id"] and row["attempt"] == 1
     assert set(row) == {"event", "router_id", "request_id", "session_id", "target", "engine_id",
-                        "host_id", "attempt"}                  # no audio, no transcript, no secrets
+                        "host_id", "attempt", "fleet_url", "view_age_s", "cold"}
+    assert row["cold"] is False and row["fleet_url"]            # no audio, no transcript, no secrets
 
 
 def test_a_failover_logs_one_engine_line_per_attempt(world, capfd):
@@ -255,7 +232,7 @@ def test_the_close_carries_a_generic_code_and_reason_only(world):
             except Exception as e:
                 return e
 
-    closed = Loop().run(go())
+    closed = run_client(go())
     assert closed.rcvd.code == 1013 and closed.rcvd.reason == "unavailable"
     for leak in ("did not grant", "busy", "127.0.0.1", str(nodes[0].port)):
         assert leak not in closed.rcvd.reason
@@ -276,7 +253,7 @@ def test_a_node_error_frame_and_close_after_admission_are_scrubbed(world):
                 closed = e
         return seen, closed
 
-    seen, closed = Loop().run(go())
+    seen, closed = run_client(go())
     blob = json.dumps(seen) + str(getattr(closed, "rcvd", ""))
     types = [json.loads(m).get("type") for m in seen]
     assert "partial" in types and types[-1] == "error"               # committed, then failed
@@ -298,12 +275,12 @@ def test_native_streaming_is_not_preferred_by_speech_router(world, router, monke
 
     monkeypatch.setattr(router.fr, "choose", spy_choose)
     url, (syn, nat) = world(("ok", {"streaming": "synthetic"}), ("ok", {"streaming": "native"}))
-    frames = Loop().run(_dictate(url))
+    frames = run_client(_dictate(url))
     assert any(f["type"] == "partial" for f in frames)
     assert seen_prefer and all(p == [] for p in seen_prefer), seen_prefer
     # Synthetic-only fleet still serves.
     url, (only,) = world(("ok", {"streaming": "synthetic"}))
-    assert any(f["type"] == "partial" for f in Loop().run(_dictate(url))) and any(isinstance(m, bytes) for m in only.got)
+    assert any(f["type"] == "partial" for f in run_client(_dictate(url))) and any(isinstance(m, bytes) for m in only.got)
 
 
 def test_the_decision_log_holds_features_and_outcomes_never_audio_transcript_or_context(world, router, monkeypatch, tmp_path):
@@ -323,7 +300,7 @@ def test_the_decision_log_holds_features_and_outcomes_never_audio_transcript_or_
         url, (busy, ok) = world(("busy", {"in_flight": 0}), ("ok", {"in_flight": 1}))
         start = json.dumps({"type": "start", "protocol": 1, "sessionId": "s",
                             "context": "SECRET-CONTEXT /home/me/private-pane"})
-        frames = Loop().run(_dictate(url, audio=b"SECRET-AUDIO" * 8, start=start))
+        frames = run_client(_dictate(url, audio=b"SECRET-AUDIO" * 8, start=start))
         assert any(f["type"] == "partial" for f in frames)       # the dictation really flowed
         placement.record_outcome("x", target="t", success=True, first_byte_ms=1.0)
         log.flush()
@@ -354,7 +331,7 @@ def test_frames_are_whitelisted_per_type_so_node_extras_never_reach_the_client(w
                 pass
         return seen
 
-    seen = Loop().run(go())
+    seen = run_client(go())
     blob = json.dumps([m if isinstance(m, str) else "<bytes>" for m in seen])
     frames = [json.loads(m) for m in seen]
     for leak in ("ENGINE-ID-7f3a", "gpu-host-secret", "MODEL-SECRET", "GPU-SECRET", "/models", "gpu-status"):
@@ -383,15 +360,15 @@ def _frame_times(url, wait=4.0, until=("partial", "error")):
             except Exception:
                 pass
         return out
-    return Loop().run(go())
+    return run_client(go())
 
 
-def test_a_cold_provider_gets_a_router_warming_frame_right_after_started(world):
+def test_a_cold_provider_gets_a_router_warming_frame_before_started(world):
     url, (node,) = world(("ok", {"resident": False}))
     frames = _frame_times(url)
     types = [f["type"] for f, _ in frames]
-    assert types[:2] == ["started", "warming"] and "partial" in types
-    warming, at = frames[1]
+    assert types[:2] == ["warming", "started"] and "partial" in types
+    warming, at = frames[0]
     assert at < 1.0
     assert warming["protocol"] == 1 and warming["sessionId"] == "s" and isinstance(warming["elapsedMs"], int)
     assert set(warming) <= {"type", "protocol", "sessionId", "elapsedMs", "expectedMs"}
@@ -458,11 +435,11 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
     routes = demand_log_from_env("routes")
     monkeypatch.setattr(router, "ROUTES", routes)
     url, _ = world(("busy", {"in_flight": 0}), ("busy", {"in_flight": 1}))
-    frames = Loop().run(_dictate(url))
+    frames = run_client(_dictate(url))
     err = [f for f in frames if f["type"] == "error"][-1]
     assert err["error"] == "unavailable" and "cause" not in json.dumps(frames)    # client output unchanged
     url2, _ = world(("ok", {"in_flight": 0}))
-    ok_frames = Loop().run(_dictate(url2))
+    ok_frames = run_client(_dictate(url2))
     assert any(f["type"] == "partial" for f in ok_frames)
     time.sleep(0.2)
     url3, _ = world(("full", {"in_flight": 0}))
@@ -480,7 +457,7 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
                     break
         return out
 
-    full_frames = Loop().run(dictate_full())
+    full_frames = run_client(dictate_full())
     assert any(f["type"] == "final" for f in full_frames), full_frames
     routes.flush()
     rows = [json.loads(l) for p in tmp_path.glob("routes.jsonl*") for l in p.read_text().splitlines()]
@@ -507,13 +484,27 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
 
     async def connect_and_pause(url, query):
         up = await original(url, query)
-        send = up.send
+        send, recv = up.send, up.recv
         closed = False
+        attempted = asyncio.Event()
+
+        async def read_after_closed_write():
+            # The provider can finish before the server dequeues the audio.
+            # Preserve that real response in the socket until the write under
+            # test actually fails. The other tests cover a read winning first.
+            await asyncio.wait_for(attempted.wait(), 2)
+            return await recv()
 
         async def send_then_wait(message):
             nonlocal closed
             if closed:
-                seen.append("write_after_close")
+                try:
+                    await send(message)
+                except ConnectionClosed:
+                    seen.append("write_after_close")
+                    attempted.set()
+                    raise
+                raise AssertionError("closed socket accepted a write")
             await send(message)
             if mode == "busy" or isinstance(message, bytes):
                 # The actual provider sent a start plus refusal, or final plus
@@ -522,6 +513,7 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
                 closed = True
 
         up.send = send_then_wait
+        up.recv = read_after_closed_write
         return up
 
     monkeypatch.setattr(router, "_upstream_ws_connect", connect_and_pause)
@@ -540,7 +532,7 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
             except ConnectionClosed as closed:
                 return out, closed.rcvd.code
 
-    frames, code = Loop().run(dictate())
+    frames, code = run_client(dictate())
     assert recorded.wait(3) and len(rows) == 1
     assert seen == ["write_after_close"] and node.starts == 1
     assert frames[0]["type"] == "started"
@@ -574,7 +566,7 @@ def test_a_close_after_the_final_is_a_served_session_not_a_refusal(world, router
                 # The actual peer close frame is also available on websockets 13.
                 assert closed.rcvd is not None
                 return out, closed.rcvd.code
-    frames, code = Loop().run(go())
+    frames, code = run_client(go())
     assert [f["type"] for f in frames][-2:] == ["final", "done"]
     assert "error" not in [f["type"] for f in frames]
     assert code == 1000
@@ -605,16 +597,16 @@ FIRST_SPEAKER = {"first_speaker": True}
 
 def test_a_first_speaker_engine_is_never_offered_unless_the_router_names_it(world):
     url, (special, plain) = world(("ok", FIRST_SPEAKER), ("ok", {"in_flight": 5}))
-    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+    assert run_client(_dictate(url))[1]["type"] == "partial"
     assert (special.starts, plain.starts) == (0, 1)
     url, _ = world(("ok", FIRST_SPEAKER))
-    assert Loop().run(_dictate(url))[0]["type"] == "error"
+    assert run_client(_dictate(url))[0]["type"] == "error"
 
 
 def test_the_dictation_door_takes_the_first_speaker_engine(world, router, monkeypatch):
     monkeypatch.setattr(router, "DICTATION_KIND", "polyasr_first_speaker")
     url, (plain, special) = world(("ok", {}), ("ok", {"in_flight": 1, **FIRST_SPEAKER}))
-    assert Loop().run(_dictate(url))[1]["type"] == "partial"
+    assert run_client(_dictate(url))[1]["type"] == "partial"
     assert (plain.starts, special.starts) == (0, 1)
 
 
@@ -622,15 +614,15 @@ def test_the_dictation_door_never_uses_an_ordinary_engine(world, router, monkeyp
     monkeypatch.setattr(router, "DICTATION_KIND", "polyasr_first_speaker")
     # refused by the only first-speaker engine: an error, not everybody's words
     url, (special, plain) = world(("busy", FIRST_SPEAKER), ("ok", {}))
-    assert "error" in [m["type"] for m in Loop().run(_dictate(url))]
+    assert "error" in [m["type"] for m in run_client(_dictate(url))]
     assert special.starts >= 1 and plain.starts == 0
     # another first-speaker engine still takes over
     url, (busy, free, plain) = world(("busy", FIRST_SPEAKER), ("ok", FIRST_SPEAKER), ("ok", {}))
-    assert "partial" in [m["type"] for m in Loop().run(_dictate(url))]
+    assert "partial" in [m["type"] for m in run_client(_dictate(url))]
     assert (free.starts, plain.starts) == (1, 0)
     # none in the fleet at all
     url, (plain,) = world(("ok", {}))
-    assert Loop().run(_dictate(url))[0]["type"] == "error"
+    assert run_client(_dictate(url))[0]["type"] == "error"
     assert plain.starts == 0
 
 

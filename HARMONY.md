@@ -109,6 +109,84 @@ An exclusive lease is held by a live process. To reserve a card for work Harmony
 
 The device id is the one the peers report (`GET /status`). A hold does not stop unmanaged processes, and it does not evict what is already resident: drain first (or hold before the peers load).
 
+A hold is a reservation, not a fault. For something broken, or a machine in repair, use the next section.
+
+## Broken cards, hosts and services (2026-12-30)
+
+Each broker keeps one record of what is broken: `device:<id>`, `service:<card>/<model>`, `host:<id>`. Placement,
+leases, `gpu_run` plans, node readiness and the page read that record, so nobody has to choose another card by hand.
+
+    python -m livestack_node.faults list
+    python -m livestack_node.faults recheck [<part>]            # measure again now: after cleaning a disk, restarting a service
+    python -m livestack_node.faults repair host:zz-dragon --by <who> --why "replacing the driver"
+    python -m livestack_node.faults reboot host:zz-dragon --by <who> --why "new kernel" --back-in-minutes 15
+    python -m livestack_node.faults return host:zz-dragon --by <who> --why "driver 595 is in"
+    python -m livestack_node.faults retire device:<id> --by <who> --why "given up on"
+    python -m livestack_node.faults report device:<id> --by <who> --why "wrong product; right on another card"
+    python -m livestack_node.faults work   device:<id>          # what it did in the last 48 hours
+    python -m livestack_node.faults prove  device:<id> --by <who> --minutes 10
+    python -m livestack_node.faults note   device:<id> --by <who> --why "10 min product test passed on driver 595"   # history only
+
+`--broker` names another broker, for a host that is down: what a person says reaches every broker, and the newest word
+wins. `report`, `work` and `prove` go to the card's own host.
+
+**Before you repair or reboot a machine, claim it** (`repair`, `reboot`). The second claimant is refused with the first
+one's name and reason. A host that is down before its stated return is shown as planned; after that it is a fault.
+
+| Fault | Noticed by | Within about | Taken out | Returns when | How fast, once that is so |
+|---|---|---|---|---|---|
+| Fatal Xid | kernel log | 1 s (45 s through `nvidia-smi` where hostd may not read the log) | that card | a person: `prove`, then `return` | 15 s after `return` |
+| Card gone, or driver asks for a reset | `nvidia-smi` | 1 min | that card | the same | the same |
+| Wrong result | `report`, `prove` | when it is reported | that card | the same | the same |
+| Driver hangs or fails | `nvidia-smi`, 10 s limit | 1 min | that card, or all cards when it names none | the driver answers for 60 s, and a small known-answer product is right | about 70 s |
+| Driver replaced under running programs | `nvidia-smi` | 1 min | new loads and jobs on the card | the new driver is loaded (a reboot), and the small product is right | about 20 s |
+| Card not read for 90 s | the watch itself | 90 s | that card | it is read | about 10 s |
+| Host unreachable | links, and a second broker that agrees | 3 min | the host | it answers for 30 s | about 40 s |
+| Broker down or hung | links | 2 min | calls to that broker | it answers for 10 s, or 30 s if it hung | about 20 s or 40 s |
+| Disk full | free space under 1 GiB | 45 s | new loads and jobs on the host | 5 GiB are free, read twice | 5 s with `recheck`, 10 s without |
+| Disk that cannot be written | 4 KB write | 1 min | the same | it is written for 15 s | about 20 s |
+| Memory gone and stalled | `/proc` | 3 min | the same | 6% available, or programs hardly waiting for it, for 30 s | about 35 s |
+| Model that fails to load | three failed loads in a row | the third | that model on that card, unless it is the only one | its service was restarted, or 30 min passed | about 10 s |
+| Card on which good jobs fail | two jobs in a row that worked elsewhere | the second | that card | 30 min passed, and the small product is right | about 20 s |
+
+- **One bad reading takes nothing out.** The part is `suspect` and still works. Each fence within a day doubles the time
+  it is watched; the fourth waits for a person. Free space and the loaded driver are exact measurements, so neither
+  rule applies to them: the gap between the two disk marks stops the going in and out.
+- **A fault is a statement about now.** What is out is read every 5 s. If nothing has read it for a minute (90 s for
+  links) it is `unknown`: still out, and being read again. Only what a person retired, or must prove, stays without reading.
+- **Say so after a repair.** `recheck`, or `POST /harmony/faults/recheck` with `{"part": ...}` or nothing, measures at once
+  and answers with the new state, or with what is missing ("needs 4.5 GiB more free"). It cannot declare anything
+  healthy, so any program may call it; calls within 2 s share one measurement. `return` and a broker's start do the same.
+- **Everybody learns at once.** A broker whose record changes tells the others to read it again, and plans again itself.
+  `gpu_run` waits on that change. A lost message costs one round (5 to 15 s).
+- **Waiting jobs move.** A request waiting for the card is refused at once with the reason, and `gpu_run` plans again.
+- **Running programs are not stopped.** When the program ends, `exclusive_run` says `device-lost` and exits 76. `gpu_run` runs it again on
+  another card only with `--repeatable`. After a lost connection (255) it never does: the program may still be running.
+- **Shared cards and quiet runs.** A program sharing a card is told of a fault like any other. `gpu_run --quiet` runs it
+  again on another card without asking, since a quiet run may be repeated anyway. A failure beside other work is not
+  counted against the card.
+- **A broker on an older release** cannot see faults or claims. It is never judged faulty for that and gives no evidence
+  about others. Upgraded brokers write a claim on its host into their own plans; plans made at the old broker, and work
+  it starts itself, do not see the claim.
+- **Not everything at once.** At most a third of the fleet's cards (or hosts), and at least two, are taken out
+  automatically. Past that the part stays in, marked as held back. Alerts go to `LIVESTACK_FAULT_NOTIFY_CMD` (one JSON
+  document on stdin).
+- **A broker that lost its own network accuses nobody.** It must reach more than half of the other hosts, one of them
+  must agree, and none may disagree.
+- **A bad job does not take cards out.** A program that has worked nowhere counts against no card.
+
+`prove` multiplies matrices with a known answer at full load. zz-dragon's card passed a short check and then gave a wrong
+answer after a minute, so it runs 5 minutes or more. It can crash a bad card and its host, which is why it runs only when
+asked, on a card that is out of service and not leased. Silent errors on a card in service are not looked for: a
+consumer card has no memory error counters, and only sustained load finds them. A job that can check its own answer
+should `report`.
+
+hostd's user must be able to read the kernel log (group `systemd-journal`); `GET /harmony/faults` says under `watch`
+whether it can. The proof needs torch in hostd's Python, or `LIVESTACK_PROOF_PYTHON`. The record is
+`faults-<host>.json` in the ledger directory. `LIVESTACK_FAULT_DISK_GIB` (1) and `LIVESTACK_FAULT_DISK_BACK_GIB` (5 times
+that) are the two disk marks. The workload authority's `host-hold` is separate: it stops workload jobs,
+and a person retiring a whole host sets both.
+
 ## Two brains, two layers
 
 - **`planner.py` — placement** (cross-process): given the whole world (every unit's
@@ -595,7 +673,7 @@ That peerless case needed three additions, all generic:
 
 A **build broker** is then just a peerless `hostd` (`LIVESTACK_PEERS=none` — the explicit
 opt-out from the localhost GPU seeds). The live one runs on node-e as systemd unit
-`livestack-buildd` (port 8800, env in `~/livestack/node-py/buildd.env`, log
+`livestack-buildd` (port 8800, env in `/etc/livestack/buildd.env`, log
 `~/livestack/node-py/buildd.log`), declaring each lodestar build host as a hosted device
 whose id equals its key in lodestar's `deploy/build-hosts.json`:
 
@@ -606,6 +684,13 @@ LIVESTACK_DEVICES={"node-e": {"hosted": true, "concurrency": 1, "cost_bias": 0,
                    "node-c":  {"hosted": true, "concurrency": 1, "cost_bias": 2,
                                   "labels": {"arch": "linux/amd64"}}}
 ```
+
+The tracked `node-py/buildd.env` is an example with placeholder host names; never run a live
+broker on it. A systemd drop-in (`livestack-buildd.service.d/10-host.conf`) points the live
+unit at `/etc/livestack/buildd.env` and at a pinned, detached checkout
+(`~/.local/share/livestack-buildd/src`), so a sync or edit of the shared `~/livestack` cannot
+change it. It sets its own `LIVESTACK_LEDGER_DIR`: without one it shares ledger files with the
+`livestack-hostd` on the same host. To update, check out the new commit there and restart.
 
 The unit's source is `node-py/deploy/livestack-buildd.service`; it runs `node-py/.venv`,
 which `node-py/scripts/setup-venv.sh` creates or repairs. The unit refuses to start on a
@@ -894,6 +979,65 @@ keep a broker drain, and so every admission on the host, fenced for an hour.
 `{scope: broker, action: restart}` restarts the broker itself once drained. It first writes
 its reservations and releasing evictions into the drain record (`handoff`); the broker that
 starts reloads them before its first plan and records the drain `done`.
+
+## "Restart when you are done with this": the broker does it itself (2026-12-30, `restarts.py`)
+
+    python -m livestack_node.restarts ask --by YOU --why "new release" [--service harmony-image]
+    python -m livestack_node.restarts list | cancel ID --by YOU | wanted      # --broker for another host
+
+A guard that refuses while a job holds the card leaves somebody watching for a gap. On zz-whitby the gap came once, and
+the next training of the same series took the card first. A standing request stays with the broker: it restarts itself,
+or the named service, once the work now running is done. `safe_restart.py --broker URL --when-done WHY --by YOU`
+leaves one when a leased card stops it (exit 4). Without that option it names the command.
+
+**What happens.** `waiting`: nothing is held back, and new work is taken as usual. When the jobs that ran at the time of
+asking have ended, the state is `holding`: no new work starts. Both happen in one step. Every lease, share and model
+load asks `Keeper.gate` under one lock (`HostBroker.entry`) before it begins, and the same call notices that the work
+awaited is over, whether by release or because its holder died. The next job cannot slip in between. The broker then runs the
+checks of `safe_restart.py` (the services systemd restarts with it are known, theirs, idle), orders the restart, and
+the next process verifies that they answer before it says `done`. What the guard cannot read is never restarted.
+
+**Callers in line keep their turn.** They are not refused for the hold:
+
+- `exclusive_run` and `exclusive_lease` of this release are told at once (`{"state": "held"}` with the reason, `about_s`
+  and `at_most_s`) and ask again under the same id, also when the restart or a crash cuts their connection.
+- A model load is answered `draining` with `retry_after_s`. Facades of every release ask again on that within their budget.
+- An older `exclusive_run` waits on its open connection until the process ends, and then gets the reason and exits 75. An older
+  `gpu_run` plans again on that and comes back (tried with c11d88b0 and 6c77db53). Started by hand without `gpu_run`, it ends there.
+- The turn of each is kept for 45 s after the restart, by request id, or by owner and card for one that comes back
+  under a new id. One that never comes back costs the card those 45 s.
+- Planners of every release see the host's cards as leased by "a restart of its broker", so jobs go to another card or wait.
+
+**Leaseholders** read `restart_wanted` in their heartbeat answer, and `exclusive_run` prints it. Nobody is stopped. A job
+that can continue later may end at its next checkpoint: `python -m livestack_node.restarts wanted` exits 0 when it would help
+(`HARMONY_BROKER_URL` is in the job's environment).
+
+**Several cards, shares, short jobs without end.** The request waits for the jobs of the moment it was made, whole cards and
+shares alike, while other cards go on taking work. Once those have ended nothing new begins, so a stream of short jobs
+cannot starve it. A job that began meanwhile is left to finish, for 5 minutes (`--hold-minutes`, 30 at most). If it takes
+longer, the hold is lifted, the work goes on, and a new round begins after 10 minutes (then 20, 40, 60), for the jobs that
+run then. So a long job beside it costs idle minutes, never idle hours. With long jobs overlapping on two cards all day it
+may never find its moment.
+
+**A job that never ends** lets the request lapse after 24 h (`--expires-hours`, 7 days at most): `expired`, naming who still runs.
+
+**One request per target.** Asked again it is the same one, with the later expiry and both names. Whoever asked may cancel it, others
+with `--take-over`. It is kept in `restart-requests.json`, and any start of the broker, after a crash or a reboot too,
+meets a request for the broker. A request for a service goes on waiting. It is shown on the fleet page, in `faults list`, and in
+`GET /harmony/admissions`, `/harmony/faults` and `/harmony/restarts`.
+
+**A named service** waits for that service's own requests, and is then restarted by an ordinary node drain. A job that has
+leased its card is no reason to wait. A service never seen idle for 10 minutes is fenced and left to finish.
+
+Why a request is no drain state: facades of every release read `drains.json` and refuse service on a state they do not know, and
+an older broker would take an unknown option on `/harmony/drain` for a drain that begins now. On `/harmony/restarts` it
+answers 404. The request opens an ordinary drain when its moment comes.
+
+A drop-in and `daemon-reload` for a new release must be in place before asking: the restart runs whatever systemd has then.
+
+`safe_restart.py` reads a facade's 503 `device_busy` as busy once the broker's lease list names the holder, and as
+idle when the card is out of service and the facade says it is well itself. Without either it is unreadable, as before. It also refuses while any
+job holds a whole card, facade or not: a runner gives a silent broker 20 s.
 
 ## Restarting harmony-llm: only through `safe_restart.py`
 
@@ -1904,9 +2048,18 @@ priced at all. Every held-back cold row says why (`finish≈14.6s with its 12.0s
 load, not sooner than warm 7.3s`). Worked numbers: a 4,096-token answer is
 ~47 s on a cold node_g (12 s load, 116 tok/s) against ~100 s on a warm tower
 (41 tok/s), so it goes to node_g; a 300-token answer is 14.6 s against 7.3 s,
-so it stays on the tower. What it does not price yet: the requests that follow
-onto a unit once it is loaded (one answer only), what an eviction on the cold
-host costs that unit's users, and a warm target's queue wait.
+so it stays on the tower. The estimate includes measured queue wait. It covers
+one answer and leaves the cost to other users of any displacement unpriced.
+
+**Single-question classifications on shared cards.** An eight-second cold
+start assumes the new model can start loading. Free memory, readiness and
+residency come from different samples. If one different resident on that
+device plus the smallest compatible load exceeds the card's capacity, the
+placement receipt names the competing resident and leaves the finish time
+unpriced. A warm option keeps precedence. When all candidates are cold, a
+worker with measured free room and no such conflict comes first. A sole
+candidate can still ask its host broker for admission. The rule changes no
+queue limit or attempt count. Missing sizes give no evidence of conflict.
 
 **Dry run.** `POST /harmony/route` on any harmony-llm node takes the chat body
 you would send and returns the resolved requirement, this node's units with
@@ -1945,8 +2098,39 @@ and its engine stopped decoding (node-g: a 3-way burst lost ~5 s on its two
 running requests, 12.4 s → 7.6 s once fixed). They run on a worker thread now
 (`_off_loop`); `tests/test_harmony_llm_loop_blocking.py` reproduces it.
 
-**Not done yet** (honest list): a hard speed floor (`require llm.decode_tok_s
->= 60`, evidence-gated, with a rule for "no evidence"); cold-start priors from
+**A floor: `decode_tok_s>=20` (2026-12-28).** A caller that has no use for a slow answer
+says so in its requirement, in either spelling:
+
+```jsonc
+{"model": "require:class=llm,aa_index>=20,decode_tok_s>=20", ...}
+{"harmony_requires": {"class": "llm", "decode_tok_s>=": 20}, ...}
+```
+
+A unit measured below it is filtered (`filtered: too slow (decode_tok_s>=20: measured 4.1
+tok/s)`), warm or cold; when none is left the request is refused with that reason, not
+served slowly. Only `>=` and `>` are accepted. It is a MEASURED clause
+(`requirements.MEASURED`): no unit declares it, so the planner is never sent it
+(`declared_only`) and `fleet_rank.below_floor` decides. The figure is the unit's recent rate
+(below), else its solo rate. **No evidence from the last 10 minutes rejects nobody**: a
+rejected unit gets no traffic, so without that rule one slow spell would shut it out until its
+evidence aged out a day later. The first request after the silence re-measures it. A unit with
+no evidence of its own is held to that of a unit of the same model on the same node, so a floor
+never loads the long-context copy of a model just measured too slow. A node asks its planner
+for a unit that meets the floor by name, since the planner knows only what units declare.
+`HARMONY_ROUTER_MIN_DECODE_TOK_S` is the router's floor for requests that state none
+(0, the default, is off; `harmony_urgency: background` is exempt; a caller opts out with
+`decode_tok_s>=0`).
+
+**What a unit does NOW (2026-12-28).** Beside the solo median, a unit publishes the median of
+its last 10 minutes, batched or not: `llm.decode_recent_tok_s` and `llm.first_token_recent_ms`.
+Finish estimates, the collapsed-unit rule and the router's own-send prices read it once it has 3
+samples, and fall back to solo. Prompt reading counts for answers that are not streamed too
+(the engine's `timings.prompt_ms`). A single classification is priced by its measured service time,
+no longer capped at 5 s for the router (the queue's own forecast keeps that cap). Why: zz-leaky
+published a solo 17-22 tok/s while live requests decoded at 2-10, won 24% of the Tokyo router's
+LLM rounds, and half of what it took was refused or abandoned.
+
+**Not done yet** (honest list): cold-start priors from
 hardware for a unit with no samples yet; the scheduler (`choose_target`)
 weighing throughput. (The host-RAM ledger the first version of this list named
 is the next section.)
@@ -2276,8 +2460,17 @@ health and settings. It stages the new source privately, checks its import
 and waits up to 420 seconds for two seconds without a pending or connected
 reader. A second check on the requester covers arrivals during validation.
 A busy deadline leaves the old installation active. This is for a zero-unit
-requester only. Model servers require the host drain. Allow a brief connection
-gap during the restart. The guard does not fence new clients. A failed
+requester only. Model servers require the host drain.
+
+Check the activation mode printed by preflight. The first transition from
+a legacy archive still has a brief connection gap. When both archives
+support `exec-v1`, the guard keeps the existing loopback listener. After
+the same reader checks the managed process drains its server, retains the
+kernel listen queue and executes the new revision. New arrivals can wait
+on that queue subject to backlog and caller deadlines. The guard verifies
+the new revision and the original PID and listener. An unsupported target
+or a missing advertised capability stops that upgrade. The process signal
+is private to the guard and requires the locked archive exchange. A failed
 activation retains a single previous source and settings pair in
 `~/.local/share/harmony-router/activation-recovery` and stops further guarded
 changes until the operator reconciles it.
@@ -2508,6 +2701,8 @@ Broker (`hostd`, default `:8799`):
 - `POST /admit {"kind": "align"}` → `{granted, device_id, plan}` — make room *before* a load.
 - `GET /status` → per-node residence snapshot + last-evicted bookkeeping.
 - `GET /plan` → dry-run desired plan, no dispatch.
+- `GET /harmony/faults`, `POST /harmony/faults`, `GET /harmony/faults/work?part=` → what is broken, claims on it, and
+  what a card did before it failed. See "Broken cards, hosts and services".
 - `GET /peers` → membership: per-peer state, how long unseen, last probe error.
 - `GET /fleet` → the whole-fleet view (fleet broker; a host broker answers it
   too, for the nodes it knows).
@@ -2727,7 +2922,10 @@ just for saturation. Admission atomically compares the queue's predicted wait
 with the budget, then waits for an engine slot (by `harmony_urgency`, then FIFO). Queue bounds still apply.
 An estimate beyond budget gives 429 `wait_budget_exceeded`; an accepted request
 whose actual wait reaches the deadline gives 429 `queue_deadline_exceeded`.
-These are final refusals: routers must not retry them onto a cold replica.
+Routers must not retry them onto a cold replica. A refusal that comes back within 2 s
+(`fleet_route.PROMPT_REFUSAL_S`) is sent once more, to a loaded target whose offer shows a
+free slot; if that refuses or cannot be reached, the caller gets the first refusal. One that
+comes after a wait is final.
 Cancellation removes the waiter and cannot strand a background thread or slot.
 
 Residence `units[].queue`, per-unit fleet inventory, and `/harmony/route`'s
@@ -2796,6 +2994,15 @@ background estimate accounts for the reserved slot until promotion at 60 s.
 On a three-slot unit with two active requests, a background caller with a
 10 s budget can therefore be refused immediately while interactive work
 starts at once. Local route offers report the effective capacity and wait.
+
+For a single default Simple Jev question with state, the requester router
+checks the exact compiled one-token chat against the same short-text rule as
+the serving queue. It considers requests up to 16 KiB on the wire. Rendered
+messages, including the repeated rubric and question, must fit 8,192 UTF-8
+bytes. The router leaves multiple questions, images, message arrays,
+decision heads, non-default templates and unknown request fields on the
+ordinary offer. The serving queue always checks its own chat independently.
+The request, urgency, deadline and reserve for interactive work are unchanged.
 
 Asynchronous callers enter the same bounded priority queue directly. The
 deadline includes all time waiting for a slot. A waiter uses a wake-up event
@@ -3087,7 +3294,7 @@ name; an old broker build therefore drops out of every plan until it is upgraded
 
 The job starts on the chosen host as a transient user unit under `fenced_exclusive_run`,
 so the lease, drain, heartbeat and warm fence are unchanged. A card lost to someone else
-between the plan and the lease sends the job to the next one. Code and data are the caller's:
+between the plan and the lease sends the job to the next one, with its whole standard input again. Code and data are the caller's:
 `--path` limits the choice to hosts that already have them; `--before CMD` runs on your machine once
 a card is chosen and before it is leased (`HARMONY_HOST`, `HARMONY_ADDRESS`), to copy code and build its
 environment without holding a card; `--after CMD` fetches results. It may run again for another host,
@@ -3098,6 +3305,70 @@ program sees only that card (`CUDA_VISIBLE_DEVICES` is its UUID), as device 0.
 Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 10 hours,
 from the model answering every Benchday classifier call; no other card was considered.
 `exclusive_run --device-id` (below) remains the mechanism, not the interface.
+
+**A small program shares its card (`--share`, 2026-12-29).** A browser check needs 3 GiB, yet
+it took an exclusive lease. Behind a model that is always busy the lease stayed `draining` for
+120 s, ended in a timeout and fenced the card for everyone else meanwhile (a busy tenant's own
+admissions pass a drain, so the model never fell idle: 36 of the last 40 leases on zz-leaky).
+With `--share` the job claims only `--vram-gib` (`POST /harmony/gpu/share`) beside whatever is
+resident. Nothing is evicted, drained or waited for; no room is a refusal with the figures. The
+claim is held in the reservation ledger, so no model load spends it, and an exclusive job waits
+for it. It lapses 120 s after its last heartbeat, and a restarted broker takes it up again from
+the next one. The figure is the caller's word: memory used beyond it reads as foreign, never as
+free. The order is an idle card, then one whose models are idle, then one with a model at work.
+The runner's last line names the models that worked on the card meanwhile (`beside_busy`), since
+a busy neighbour makes a real-time measurement worse. A host on an older release gives such a
+job a whole card.
+
+**A capability is proved, not read from a path (`--capability NAME --proof CMD`, 2026-12-29).**
+`/usr/bin/chromium` existing made zz-joe eligible for a browser check that could not run there.
+Now a card with no result for NAME runs CMD on itself first, under the job's own lease, and the
+job goes elsewhere if it fails. Each host keeps the results per card
+(`~/.cache/livestack/capabilities.json`, reported by `/harmony/gpu/facts`). A changed driver or
+program (`--proof-of`) voids them, a failure is tried again after an hour, and a host whose
+release cannot report results is refused by name.
+
+### Shared, quiet or whole card (2026-12-29)
+
+| The program | Ask for |
+| --- | --- |
+| Only needs its memory; slower is fine | `--share` |
+| Is measured against the clock: playback, latency, a benchmark | `--share --quiet` |
+| Needs most of the card, or must never be slowed | neither: a whole card, possibly after an hour or more |
+
+A quiet run shares a card and checks that nobody else computes hard on it. The driver reports use per process; what does not
+descend from the job (or carry its environment) is a neighbour. The job's own load never counts against it.
+
+1. The leased card is watched for 5 s before the program (and before its `--proof`). A busy one is given back and left for 2 minutes.
+2. A 5 s mean above `--quiet-limit` (20 % of the card) marks the run disturbed. A 20 s mean (`--quiet-patience`) above it stops
+   the program at once and the next card is tried. The disturbing card is left alone for 10 minutes.
+3. A whole card is asked for after three disturbed runs, or once half of `--wait-seconds` has gone.
+4. `--passed-if CMD` judges the program's stdout on the caller's machine (without it, exit 0 passes). A pass counts beside any
+   neighbour. A failure counts from a quiet card; from any other the program runs again elsewhere, so it must be repeatable.
+
+stdout appears once the run that counts has ended. The exit status is that program's own; 75 means there is no result. The last
+line of stderr says what was seen, with each attempt and the neighbours' load over time (`course`):
+
+    {"state": "quiet-verdict", "verdict": "quiet", "status": 0, "passed": true, "device": "...", "neighbours_worst": 7.2, ...}
+
+`disturbed`: a neighbour exceeded the limit. `unknown`: the driver did not say whose load it was. `not-run`: no card was given.
+
+**Limits.** Quiet is observed, not guaranteed: a neighbour may start at any moment, and a burst that does not lift a 5 s mean above
+the limit goes unreported. Only GPU computing is watched, not the PCIe bus, the CPU, the disk or the network. Drivers 550, 580 and
+595 report per process. zz-dragon (RTX 4080, 620.85.02) does not, so a run there is `unknown`: a pass counts, a failure is tried
+elsewhere. The figures of a host are read inside the job, so the monitor is sent with it and no broker needs a new release.
+
+**Not proved on real cards (2026-12-29).** Reading the figures per process was checked on real hosts. The complete quiet run was not: its
+only real run was called off before it gave a verdict. A busy card given back, a program stopped midway, the move to another card, the
+whole card at the end and a job told apart from its neighbours by its processes have been seen in unit tests only. No program uses `--quiet`
+yet. Watch the first real run, and check its verdict line, before relying on it.
+
+The default limit rests on up to five minutes of natural load on zz-whitby, xc-tower-ubuntu and zz-joe, and a few seconds on zz-leaky. How
+much of a neighbour a program really tolerates was not measured, so set the limit for yours. A resident model serving small requests used 6 to 12 %, FLUX painting
+and a training job 30 to 97 %. FLUX paused for about 20 s now and then, which is why a look before the start is not enough.
+
+A refused model load names each card's reason first (`leased by <owner> (draining), and
+qwen4_35b busy`), also for units that need host RAM; MiniMax H3 used to get the bare phrase.
 
 ## Host RAM and cores, asked for by need (2026-12-25)
 

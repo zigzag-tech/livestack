@@ -63,6 +63,25 @@ def test_inspect_discovers_and_caches_system_manager_unit(monkeypatch):
     assert calls == ['--user', '--system', '--system']
 
 
+def test_inspect_asks_again_after_a_timeout_and_gives_up_after_three(monkeypatch):
+    executor = SystemdExecutor('slow-manager')
+    executor.manager_attempt, executor.manager = attempt, _ = uuid.uuid4().hex, '--system'
+    timeouts, calls = [2], []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if len(calls) <= timeouts[0]:
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        return subprocess.CompletedProcess(args, 0, 'LoadState=loaded\nActiveState=active\n', '')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert executor.alive(attempt) and len(calls) == 3
+    calls.clear(); timeouts[0] = 9
+    with pytest.raises(subprocess.TimeoutExpired):
+        executor.inspect(attempt)
+    assert len(calls) == 3
+
+
 def test_stop_routes_system_manager_unit_through_sudo(monkeypatch):
     executor = SystemdExecutor('manager-stop')
     attempt = uuid.uuid4().hex

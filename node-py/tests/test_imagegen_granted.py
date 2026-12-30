@@ -5,7 +5,7 @@ import json
 import pytest
 
 from livestack_node.imagegen.runtime import (DepthConfigurationError, GIB, granted_memory,
-                                             validate_offload)
+                                             placement, validate_offload)
 
 
 def env(ids, budgets):
@@ -35,6 +35,30 @@ def test_granted_takes_no_hand_written_card_sizes():
         validate_offload({"strategy": "granted", "transformer_gib": {"0": 16}})
     with pytest.raises(DepthConfigurationError):
         validate_offload({"strategy": "granted", "cpu_gib": 48})
+
+
+def test_keeping_blocks_in_host_ram_is_explicit_and_is_not_called_gpu_placement():
+    offload = validate_offload({"strategy": "granted", "host_ram_gib": 40, "card_gib": 13})
+    assert placement(offload) == "offloaded" and placement({"strategy": "granted"}) == "gpu"
+    assert placement({"strategy": "auto"}) == "offloaded"
+    for bad in (0, True, "40"):
+        with pytest.raises(DepthConfigurationError, match="host_ram_gib"):
+            validate_offload({"strategy": "granted", "host_ram_gib": bad, "card_gib": 13})
+    for half in ({"host_ram_gib": 40}, {"card_gib": 13}):
+        with pytest.raises(DepthConfigurationError, match="go together"):
+            validate_offload({"strategy": "granted", **half})
+    with pytest.raises(DepthConfigurationError, match="must exceed"):
+        validate_offload({"strategy": "granted", "host_ram_gib": 40, "card_gib": 4})
+
+
+def test_a_streaming_unit_takes_its_own_share_of_an_empty_card_not_all_of_it():
+    def room(free_gib, **offload):
+        return granted_memory({"strategy": "granted", "primary_margin_gib": 5, **offload}, {
+            "LIVESTACK_DEVICE_IDS": '["a"]',
+            "LIVESTACK_DEVICE_BUDGETS": '{"a": {"vram_bytes": %d}}' % (free_gib * 2**30)})
+    assert room(31) == {0: 26 * 2**30}                                          # unchanged
+    assert room(31, host_ram_gib=40, card_gib=13) == {0: 8 * 2**30}
+    assert room(12, host_ram_gib=40, card_gib=13) == {0: 7 * 2**30}
 
 
 def test_streaming_runs_each_block_on_the_device_and_keeps_weights_on_the_host():

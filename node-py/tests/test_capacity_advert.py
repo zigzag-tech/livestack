@@ -44,3 +44,16 @@ def test_the_fleet_advert_merges_linked_hosts(monkeypatch):
     monkeypatch.setattr(hostd, "_http_json", fake)
     doc = TestClient(hostd.build_app(b)).get("/harmony/capacity?scope=fleet").json()
     assert [a["host"] for a in doc["adverts"]] == ["a", "b"] and doc["unreachable"][0]["host"] == "c"
+
+
+def test_advert_reports_busy_residents_for_exclusive_planning():
+    unit = Unit("llm", {"vram_bytes": 12 * GB}, priority=30)
+    peer = FakePeer("h", "h/0", unit, resident=True, busy=True)
+    broker = HostBroker([Device("h/0", "h", {"vram_bytes": 32 * GB})], [peer])
+    broker.host_id = "h"
+    broker.plan_and_apply([])
+    assert broker.capacity_advert()["cards"][0]["busy_residents"] == ["llm"]
+    peer._busy = False
+    broker.plan_and_apply([])
+    assert broker.capacity_advert()["cards"][0]["busy_residents"] == []
+    assert not peer.calls

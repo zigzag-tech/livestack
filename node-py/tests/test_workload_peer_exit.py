@@ -79,3 +79,33 @@ def test_guard_never_retries_real_refusals(tmp_path, monkeypatch, reason):
     with pytest.raises(WorkloadError, match=reason):
         launch_guard.require_compilation('rust')
     assert len(calls) == 1
+
+
+SLOW = ['compilation_verification_deadline', 'compilation_verification_unavailable: TimeoutError: timed out']
+
+
+@pytest.mark.parametrize('reason', SLOW)
+def test_guard_asks_again_when_no_answer_came_in_time(tmp_path, monkeypatch, caplog, reason):
+    monkeypatch.setattr(launch_guard, 'SLOW_ANSWER_PAUSE_SECONDS', 0)
+    slow = WorkloadError(reason, 503)
+    calls = guard_env(monkeypatch, tmp_path, [slow, slow, slow, RECEIPT])
+    assert launch_guard.require_compilation('rust') == RECEIPT
+    assert len(calls) == 4 and 'compilation_launch_retry' in caplog.text
+
+
+@pytest.mark.parametrize('reason', SLOW)
+def test_guard_refuses_when_no_answer_ever_comes(tmp_path, monkeypatch, reason):
+    monkeypatch.setattr(launch_guard, 'SLOW_ANSWER_PAUSE_SECONDS', 0)
+    monkeypatch.setattr(launch_guard, 'SLOW_ANSWER_BUDGET_SECONDS', .05)
+    calls = guard_env(monkeypatch, tmp_path, [WorkloadError(reason, 503)])
+    with pytest.raises(WorkloadError, match='compilation_verification'):
+        launch_guard.require_compilation('rust')
+    assert len(calls) >= 1
+
+
+def test_guard_refusal_after_a_slow_answer_is_final(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch_guard, 'SLOW_ANSWER_PAUSE_SECONDS', 0)
+    calls = guard_env(monkeypatch, tmp_path, [WorkloadError(SLOW[0], 503), WorkloadError('compilation_peer_outside_attempt', 403), RECEIPT])
+    with pytest.raises(WorkloadError, match='outside_attempt'):
+        launch_guard.require_compilation('rust')
+    assert len(calls) == 2

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 HOUR = 3600
 MAX_RULES = 64
-JOB_KEYS = ('succeeded_seconds', 'failed_seconds', 'cancelled_seconds')
+JOB_KEYS = ('succeeded_seconds', 'failed_seconds', 'cancelled_seconds', 'retained_seconds')
 RULE_KEYS = ('owner', 'prefix', 'keep_newest', 'ttl_seconds', 'keep_forever_acknowledged', 'min_age_seconds')
 # job.state -> window key. `expired` shares the cancelled tier.
 STATE_KEY = {'succeeded': 'succeeded_seconds', 'failed': 'failed_seconds',
@@ -37,6 +37,10 @@ class RetentionTiers:
         """Seconds a terminal job of this state is kept; `default` (the flat window) when the
         tier is unset. None means deletion is disabled for it."""
         return dict(self.jobs).get(STATE_KEY.get(state), default)
+
+    def retained_window(self):
+        """Seconds a terminal `retain` job is kept; None (tier unset) keeps it forever."""
+        return dict(self.jobs).get('retained_seconds')
 
     def rule_for(self, owner, name):
         found = [r for r in self.references if r.matches(owner, name)]

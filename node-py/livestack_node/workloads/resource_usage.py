@@ -70,8 +70,8 @@ def sample(path, workspace=None, baseline=None):
 
 def filesystem_used(workspace):
     """Bytes in use on the filesystem holding `workspace`, or None. One statvfs call,
-    never a tree walk. The delta of two readings is the attempt's growth plus whatever
-    else wrote to that filesystem meanwhile, so it is an upper bound on the attempt's own."""
+    never a tree walk. Other processes can allocate or free space between readings,
+    so a volume increase alone does not identify the writer."""
     try:
         stat = os.statvfs(workspace)
     except OSError:
@@ -86,7 +86,10 @@ def resource_usage(workspace=None, baseline=None):
         path = path.parent
     if not re.fullmatch(r'harmony-work-[a-f0-9]{16}-[a-f0-9]{32}\.service', path.name):
         return {}
-    return sample(path, workspace, baseline)
+    result = sample(path, workspace, baseline)
+    if 'disk_delta_bytes' in result:
+        result['disk_delta_basis'] = 'statvfs'
+    return result
 
 
 def unit_evidence(state):
