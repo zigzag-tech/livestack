@@ -1039,6 +1039,10 @@ def build_app(broker: HostBroker):
         not an error — the answer the client needs is 'do I still hold the slot'."""
         if lease_id.startswith("device-lease-"):
             return {"ok": broker.exclusive_heartbeat(lease_id, (payload or {}).get("ttl_seconds", 120.0))}
+        if lease_id.startswith("shared-lease-"):
+            claim = (payload or {}).get("shared")
+            return broker.share_heartbeat(lease_id, _share_ttl(payload or {}),
+                                          None if claim is None else _share_claim(claim))
         return {"ok": broker.hosted_heartbeat(lease_id)}
 
     @app.post("/lease/{lease_id:path}/release")
@@ -1051,6 +1055,8 @@ def build_app(broker: HostBroker):
         extra = _release_report(payload or {})
         if lease_id.startswith("device-lease-"):
             return {"ok": broker.exclusive_release(lease_id)}
+        if lease_id.startswith("shared-lease-"):
+            return {"ok": broker.share_release(lease_id)}
         return {"ok": broker.hosted_release(lease_id, **extra)}
 
     @app.post("/device-requests/{request_id}/cancel")
@@ -1728,6 +1734,26 @@ def build_app(broker: HostBroker):
             raise HTTPException(400, str(e))
         return {"host": broker.host_id, **host_facts(paths)}
 
+    @app.post("/harmony/gpu/share")
+    def gpu_share(payload: dict = Body(...), authorization: str = Header(None)):
+        """Part of a card for a small program, beside what is resident: `{device_id, owner,
+        vram_bytes}`. Granted or refused at once with the reason; nothing is evicted."""
+        claim = _share_claim(payload)
+        principals = getattr(broker, "fleet_principals", None)
+        if principals is not None:
+            from .fleet_auth import AuthError, authenticate
+            try:
+                claim["owner"], _ = authenticate(principals, authorization, claim["owner"])
+            except AuthError as e:
+                raise HTTPException(e.status, e.detail)
+        fence = drain_store.fence_for("")
+        if fence is not None and fence["scope"] == "broker":
+            return _fenced(fence, claim["owner"])
+        try:
+            return broker.share_card(claim["device_id"], claim["owner"], claim["vram_bytes"], _share_ttl(payload))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
     @app.post("/harmony/gpu/plan")
     def gpu_plan(payload: dict = Body(...)):
         """Which card should a raw GPU job take? (READ-ONLY.) The caller states a need
@@ -1742,6 +1768,9 @@ def build_app(broker: HostBroker):
             need = validate(payload.get("need"))
         except ValueError as e:
             raise HTTPException(400, str(e))
+        capability = payload.get("capability")
+        if capability is not None and (not isinstance(capability, str) or not capability):
+            raise HTTPException(400, "capability must be a name")
         caps = capacity(scope="fleet")
         facts, bases = {broker.host_id: host_facts(need["paths"])}, {broker.host_id: None}
         gaps = list(caps["unreachable"])
@@ -1753,14 +1782,15 @@ def build_app(broker: HostBroker):
                 facts[got["host"]], bases[got["host"]] = got, base
             except Exception as e:
                 gaps.append(_fleet_gap(named or base, e))
-        ranked = rank(need, caps["adverts"], facts, owner, load_reservations())
+        ranked = rank(need, caps["adverts"], facts, owner, load_reservations(),
+                      share=payload.get("share") is True, capability=capability)
         best = next((r for r in ranked if r["fits"]), None)
         for row in ranked:
             if row["fits"]:
                 row.update(broker=bases.get(row["host"]), runner=facts[row["host"]]["runner"])
         print(f"[gpu] plan for {owner}: " + (f"{best['device']} evicts={best['evicts']}" if best
               else "no card fits now"), flush=True)
-        return {"need": need, "owner": owner, "chosen": best, "ranked": ranked, "unreachable": gaps}
+        return {"need": need, "owner": owner, "capability": capability, "chosen": best, "ranked": ranked, "unreachable": gaps}
 
     @app.post("/harmony/units")
     def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
@@ -2493,6 +2523,24 @@ def _queue_depths_from_status_peers(peers):
     # Keep known kinds in the projection even when their queue field is absent
     # or malformed, so status can distinguish "unknown" from "not present".
     return {kind: totals.get(kind) for kind in seen_kinds}, True
+
+
+def _share_claim(body: dict) -> dict:
+    """``{device_id, owner, vram_bytes}`` of a shared claim, or HTTP 400."""
+    from fastapi import HTTPException
+    claim = {k: body.get(k) for k in ("device_id", "owner", "vram_bytes")} if isinstance(body, dict) else {}
+    if (any(not isinstance(claim.get(k), str) or not claim[k] for k in ("device_id", "owner"))
+            or type(claim.get("vram_bytes")) is not int or claim["vram_bytes"] <= 0):
+        raise HTTPException(400, "a shared claim needs device_id, owner and a positive integer vram_bytes")
+    return claim
+
+
+def _share_ttl(body: dict) -> float:
+    from fastapi import HTTPException
+    ttl = body.get("ttl_seconds", 120.0)
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 1 <= ttl <= 600:
+        raise HTTPException(400, "ttl_seconds must be from 1 to 600")
+    return float(ttl)
 
 
 def _release_report(body: dict) -> dict:

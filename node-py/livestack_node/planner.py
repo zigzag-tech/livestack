@@ -1481,6 +1481,45 @@ def _host_pool_reason(world: "_World", unit: Unit) -> "Optional[str]":
     return best[1] if best else None
 
 
+def _card_blockers(world: "_World", device_id: str, unit: Unit, pol: PlannerPolicy,
+                   eff_prio: int, kind: str) -> str:
+    """What keeps ``unit`` off this card, in a few words: the lease on it, or each resident
+    that will not leave and why, or the memory it is short of."""
+    may_leave = {p.kind for p in _evictable(world, device_id, eff_prio, pol, kind)}
+    stay = []
+    for p in world.resident[device_id].values():
+        u = world.w.units[p.kind]
+        if p.kind == kind or p.kind in may_leave:
+            continue
+        stay.append(f"{p.kind} " + (
+            "pinned" if u.residency == Residency.HARD_PIN
+            else f"more important ({u.priority} against {eff_prio})" if u.priority < eff_prio
+            else "busy" if p.busy else "loading" if p.loading else "kept for now"))
+    lease = world.w.device_leases.get(device_id) or {}
+    if lease.get("state") in {"draining", "exclusive", "expired_draining"}:
+        return (f"leased by {lease.get('owner') or 'another job'} ({lease['state']})"
+                + (f", and {', '.join(stay)}" if stay else ""))
+    need = _device_dims(_admission_need(unit)).get("vram_bytes", 0.0)
+    room = world.free(device_id, unit).get("vram_bytes", 0.0) + sum(
+        world.charge(p).get("vram_bytes", 0.0) for p in world.resident[device_id].values() if p.kind in may_leave)
+    size = f"{max(room, 0.0) / 2**30:.1f} of {need / 2**30:.1f} GiB"
+    held = world.held(device_id).get("vram_bytes", 0.0)
+    if held:
+        size += f", {held / 2**30:.1f} held by small jobs or evictions"
+    return f"{', '.join(stay) or 'too little memory'}; {size}"
+
+
+def _refusal_by_card(world: "_World", req: Request, unit: Unit, pol: PlannerPolicy,
+                     eff_prio: int, kind: str) -> str:
+    """The refusal of a unit that needs host RAM the host has. It used to be the bare phrase:
+    MiniMax H3 was refused 13 times on 2026-12-29 with nothing to say that the cards were
+    leased or their model busy. Short and first, because callers cut the text (H3 at 240)."""
+    cards = [d.id for d in world.w.devices
+             if not d.hosted and _device_matches(d, {**unit.selector, **req.selector}) and _can_serve(unit, d)]
+    said = "; ".join(f"{d}: {_card_blockers(world, d, unit, pol, eff_prio, kind)}" for d in cards)
+    return "no device can fit even with preemption: " + (said or "no card here serves it")
+
+
 def _device_fit_reason(world: "_World", unit: Unit, pol: PlannerPolicy,
                        eff_prio: int, kind: str) -> str:
     """The refusal, with the arithmetic: per candidate card, what the unit needs,
@@ -1506,7 +1545,7 @@ def _device_fit_reason(world: "_World", unit: Unit, pol: PlannerPolicy,
                  for k in need if need[k] > free.get(k, 0.0) + recoverable.get(k, 0.0) + _EPS}
         meas = (world.w.measured_free or {}).get(d.id, {})
         parts.append(
-            f"{d.id}: free {dict(free)} (measured free {dict(meas)}, reserve "
+            f"{d.id}: {_card_blockers(world, d.id, unit, pol, eff_prio, kind)}; free {dict(free)} (measured free {dict(meas)}, reserve "
             f"{dict(world.reserve(d.id, unit))}), residents {residents or 'none'}, "
             f"evictable {[p.kind for p in evictable]}, "
             f"short by {short or 'nothing'} after eligible evictions")
@@ -1989,8 +2028,7 @@ def plan(world: WorldState, policy: Optional[PlannerPolicy] = None) -> Plan:
                 elif _host_dims(_admission_need(u)):
                     reason = _host_pool_reason(W, u) or reason
             elif u is not None and _host_dims(_admission_need(u)):
-                # Mixed GPU/RAM loads can fit host RAM yet fail on the card.
-                reason = _host_pool_reason(W, u) or _device_fit_reason(W, u, pol, e, kind)
+                reason = _host_pool_reason(W, u) or _refusal_by_card(W, req, u, pol, e, kind)
             # Say WHY when the why is a residency floor: a young load that
             # would otherwise be the victim is protected, and the caller
             # should wait for the floor, not give up on the request.

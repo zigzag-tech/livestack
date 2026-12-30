@@ -3167,6 +3167,31 @@ Why: on 2026-12-19 a training run named zz-whitby's card and took it, for up to 
 from the model answering every Benchday classifier call; no other card was considered.
 `exclusive_run --device-id` (below) remains the mechanism, not the interface.
 
+**A small program shares its card (`--share`, 2026-12-29).** A browser check needs 3 GiB, yet
+it took an exclusive lease. Behind a model that is always busy the lease stayed `draining` for
+120 s, ended in a timeout and fenced the card for everyone else meanwhile (a busy tenant's own
+admissions pass a drain, so the model never fell idle: 36 of the last 40 leases on zz-leaky).
+With `--share` the job claims only `--vram-gib` (`POST /harmony/gpu/share`) beside whatever is
+resident. Nothing is evicted, drained or waited for; no room is a refusal with the figures. The
+claim is held in the reservation ledger, so no model load spends it, and an exclusive job waits
+for it. It lapses 120 s after its last heartbeat, and a restarted broker takes it up again from
+the next one. The figure is the caller's word: memory used beyond it reads as foreign, never as
+free. The order is an idle card, then one whose models are idle, then one with a model at work.
+The runner's last line names the models that worked on the card meanwhile (`beside_busy`), since
+a busy neighbour makes a real-time measurement worse. A host on an older release gives such a
+job a whole card.
+
+**A capability is proved, not read from a path (`--capability NAME --proof CMD`, 2026-12-29).**
+`/usr/bin/chromium` existing made zz-joe eligible for a browser check that could not run there.
+Now a card with no result for NAME runs CMD on itself first, under the job's own lease, and the
+job goes elsewhere if it fails. Each host keeps the results per card
+(`~/.cache/livestack/capabilities.json`, reported by `/harmony/gpu/facts`). A changed driver or
+program (`--proof-of`) voids them, a failure is tried again after an hour, and a host whose
+release cannot report results is refused by name.
+
+A refused model load names each card's reason first (`leased by <owner> (draining), and
+qwen4_35b busy`), also for units that need host RAM; MiniMax H3 used to get the bare phrase.
+
 ## Host RAM and cores, asked for by need (2026-12-25)
 
 A heavy program with no GPU in it (a build, a bake, a type check) states its need the same way:

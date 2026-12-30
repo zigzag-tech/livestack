@@ -9,6 +9,7 @@ import time
 import urllib.parse
 import uuid
 
+from . import transport
 from .client import LeaseLost, _admit, _post
 from .heartbeat_renewal import renew
 
@@ -38,12 +39,27 @@ def stop_group(child):
     child.wait()
 
 
+def share(broker, device_id, owner, vram_bytes):
+    """(grant, broker): `vram_bytes` of the card beside what is resident, or a refusal at once."""
+    body = json.dumps({'device_id': device_id, 'owner': owner, 'vram_bytes': vram_bytes}).encode()
+    # Longer than a heartbeat's: the broker reads every node on the host first. A grant whose
+    # answer is lost lapses by itself.
+    _status, _headers, raw = transport.dial(broker.rstrip('/'), 'POST', '/harmony/gpu/share',
+        headers={'Content-Type': 'application/json'}, body=body, timeout=60)
+    return json.loads(raw), broker.rstrip('/')
+
+
 def run(command, *, device_id, owner, broker, min_free_bytes,
-        wait_seconds=7200, max_seconds=None, heartbeat_seconds=20):
+        wait_seconds=7200, max_seconds=None, heartbeat_seconds=20, shared=False):
     if not command or heartbeat_seconds <= 0 or heartbeat_seconds >= 60:
         raise ValueError('a command and heartbeat interval under60seconds required')
     request_id = 'exclusive-run-' + uuid.uuid4().hex
-    print(f'Waiting for Harmony to drain {device_id}', file=sys.stderr, flush=True)
+    if not shared:
+        print(f'Waiting for Harmony to drain {device_id}', file=sys.stderr, flush=True)
+    claim = {'device_id': device_id, 'owner': owner, 'vram_bytes': min_free_bytes}
+    # A broker that restarted takes the claim up again from the heartbeat.
+    beat_post = (lambda url, body: _post(url, {**body, 'shared': claim})) if shared else _post
+    busy = set()
     child = None
     lease = root = None
     pending = False
@@ -59,8 +75,8 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, interrupt)
-        pending = True
-        grant, authority = _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
+        pending = not shared
+        grant, authority = share(broker, device_id, owner, min_free_bytes) if shared else _admit('', owner_id=owner, brokers=[broker], exclusive_device=True,
             device_id=device_id, min_free_bytes=min_free_bytes, wait_timeout_s=wait_seconds,
             # wait_seconds also covers waiting in line: without queue_wait_s the broker refuses at once
             # whenever another request (a model load that arrived first, say) is ahead in the device's line.
@@ -69,18 +85,19 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
             request_id=request_id)
         pending = False
         if not grant.get('granted') or grant.get('device_id') != device_id or not grant.get('lease_id'):
-            raise LeaseLost(f'exclusive admission refused: {grant}')
+            raise LeaseLost(f"{'shared' if shared else 'exclusive'} admission refused: {grant}")
         lease = grant['lease_id']
         root = authority + '/lease/' + urllib.parse.quote(lease, safe='')
         # Confirm liveness before allowing the child to initialize CUDA.
-        beat, acknowledged_deadline = renew(_post, root + '/heartbeat', None, cancelled=lambda: bool(stopped))
+        beat, acknowledged_deadline = renew(beat_post, root + '/heartbeat', None, cancelled=lambda: bool(stopped))
+        busy.update(grant.get('busy') or [])
         if beat.get('ok') is not True:
             raise LeaseLost('initial lease heartbeat refused')
         env = os.environ | {'HARMONY_DEVICE_LEASE_ID': lease, 'HARMONY_DEVICE_ID': device_id,
             'HARMONY_LEASE_OWNER': owner, 'HARMONY_BROKER_URL': authority}
         child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(9,) if _has_fd9() else ())
         started = time.monotonic()
-        print(json.dumps({'state': 'exclusive', 'device_id': device_id, 'lease_id': lease,
+        print(json.dumps({'state': 'shared' if shared else 'exclusive', 'device_id': device_id, 'lease_id': lease,
                           'child_pid': child.pid}), file=sys.stderr, flush=True)
         next_beat = time.monotonic() + heartbeat_seconds
         while child.poll() is None:
@@ -90,8 +107,9 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
             if max_seconds is not None and now - started >= max_seconds:
                 return 124
             if now >= next_beat:
-                beat, acknowledged_deadline = renew(_post, root + '/heartbeat', acknowledged_deadline,
+                beat, acknowledged_deadline = renew(beat_post, root + '/heartbeat', acknowledged_deadline,
                     cancelled=lambda: bool(stopped))
+                busy.update(beat.get('busy') or [])
                 if beat.get('ok') is not True:
                     raise LeaseLost('lease heartbeat refused; stopping owned GPU process group')
                 next_beat = time.monotonic() + heartbeat_seconds
@@ -108,11 +126,16 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
             stop_group(child)
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+        if shared and child is not None:
+            # What else worked on the card meanwhile: a slow result there says little.
+            print(json.dumps({'state': 'shared-ended', 'device_id': device_id, 'beside_busy': sorted(busy)}),
+                  file=sys.stderr, flush=True)
         # Never release ahead of child cleanup, even on timeout or lease loss.
         if root is not None:
             result = _post(root + '/release', {})
             if result.get('ok') is not True:
-                raise LeaseLost('exclusive lease release was not acknowledged')
+                if not shared:      # a lapsed shared claim holds nothing back
+                    raise LeaseLost('exclusive lease release was not acknowledged')
         elif pending:
             # Durable cancellation also covers cancellation racing server begin.
             _post(broker.rstrip('/') + '/device-requests/' + request_id + '/cancel', {'owner': owner})
@@ -133,6 +156,8 @@ def main():
     parser.add_argument('--broker', default='http://127.0.0.1:8799')
     parser.add_argument('--min-free-gib', type=float, default=29)
     parser.add_argument('--wait-seconds', type=float, default=7200)
+    parser.add_argument('--shared', action='store_true', help='take only --min-free-gib of the card, beside '
+                        'what is resident; granted or refused at once')
     parser.add_argument('--max-seconds', type=float)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -140,7 +165,7 @@ def main():
     try:
         status = run(command, device_id=args.device_id, owner=args.owner, broker=args.broker,
             min_free_bytes=int(args.min_free_gib * 2**30), wait_seconds=args.wait_seconds,
-            max_seconds=args.max_seconds)
+            max_seconds=args.max_seconds, shared=args.shared)
     except (LeaseLost, OSError, ValueError) as exc:
         print(f'Harmony exclusive run failed: {exc}', file=sys.stderr)
         status = 75

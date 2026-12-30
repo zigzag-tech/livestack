@@ -253,3 +253,12 @@ def test_a_machine_without_a_broker_asks_the_fleet_list(tmp_path, monkeypatch):
     assert gpu_run.default_brokers() == ["http://127.0.0.1:8799"]
     (tmp_path / "fleet").write_text("# fleet\na=http://a:8799\nb=http://b:8799\n")
     assert gpu_run.default_brokers() == ["http://127.0.0.1:8799", "http://a:8799", "http://b:8799"]
+
+
+def test_memory_in_use_now_is_waited_for_and_a_machine_too_small_is_not():
+    """2026-12-29: a compile left zz-whitby 0.9 GiB for a moment and the job gave up as if no card could ever take it."""
+    ads = [advert("a", card("a/0"), ram=1)]
+    for total, waits in ((62, True), (4, None), (None, True)):
+        host = facts() if total is None else {**facts(), "ram_total_bytes": total * GIB}
+        _, by = order({"vram_gib": 20, "ram_gib": 5}, ads, {"a": host})
+        assert not by["a/0"]["fits"] and by["a/0"].get("waits") is waits

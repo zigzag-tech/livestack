@@ -21,6 +21,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections import deque
 from contextlib import contextmanager
 
@@ -300,7 +301,7 @@ _EPS_TIME = 1e-9
 # Exclusive-drain blockers that clear on their own: a tenant finishing its
 # work, loading, just granted to a waiting caller, or under its residency
 # floor. A drain held only by these waits within the caller's window.
-SELF_CLEARING_BLOCKERS = frozenset({"busy", "in_flight", "granted", "residency_floor"})
+SELF_CLEARING_BLOCKERS = frozenset({"busy", "in_flight", "granted", "residency_floor", "shared_job"})
 
 
 class Peer:
@@ -1953,7 +1954,10 @@ class HostBroker:
         world = self.snapshot()
         device_id = record["device_id"]
         placements = [p for p in world.placements if p.device_id == device_id]
-        blockers = []
+        # Read after the lease is in the store: `share_card` claims first and then looks for
+        # a lease, so one of the two always sees the other.
+        blockers = [{"type": "shared_job", "owner": job["owner"]}
+                    for job in self.reservations.shares_on(device_id, now)]
         victims = []
         for placement in placements:
             unit = world.units.get(placement.kind)
@@ -2272,6 +2276,82 @@ class HostBroker:
             except Exception as exc:
                 self.exclusive_store.blockers(record["request_id"], [{"type": "internal_error", "detail": str(exc)[:500]}], self._now())
 
+    def share_card(self, device_id: str, owner: str, vram_bytes: int, ttl_s: float = 120.0) -> dict:
+        """Let ``owner``'s program use ``vram_bytes`` of a card beside whatever is resident.
+
+        Nothing is evicted, drained or waited for: the room is there now or the answer says
+        what is in the way. The claim is held in the reservation ledger, so no plan spends it.
+        Before this, a 3 GiB browser took an exclusive lease on a whole card, and behind a
+        busy model it held that card in `draining` for two minutes and got nothing
+        (zz-leaky 2026-12-29: 34 of the last 40 leases ended so)."""
+        from .planner import _World
+        if not self.dispatch:
+            raise ValueError("sharing a card requires a dispatching host broker")
+        with self._plan_lock:       # a load planned meanwhile must see the claim, and it the load
+            world = self.snapshot()
+            device = next((d for d in world.devices if d.id == device_id), None)
+            if device is None or device.hosted:
+                raise ValueError("sharing requires a local non-hosted device")
+            now = self._now()
+            why = self._share_refusal(device_id, world.device_leases.get(device_id))
+            if why is None:
+                shares = self.reservations.shares_on(device_id, now)
+                measured = (world.measured_free.get(device_id) or {}).get("vram_bytes")
+                if measured is None:
+                    why = "card memory is not measured"
+                else:
+                    # A claim may not show in the reading yet: take the smaller figure.
+                    room = min(_World(world).free(device_id).get("vram_bytes", 0.0),
+                               measured - sum(s["vram_bytes"] for s in shares))
+                    if room < vram_bytes:
+                        why = (f"{max(room, 0) / 2**30:.1f} GiB free beside what is on the card, "
+                               f"the job needs {vram_bytes / 2**30:.1f}")
+            if why is None:
+                lease_id = f"shared-lease-{uuid.uuid4().hex}"
+                if self._claim_share(lease_id, device_id, owner, vram_bytes, ttl_s):
+                    self._log(f"[hostbroker] {owner} shares {device_id}: {vram_bytes / 2**30:.1f} GiB")
+                    return {"granted": True, "device_id": device_id, "lease_id": lease_id,
+                            "busy": self._busy_on(world, device_id)}
+                why = "leased while it was being asked for"
+        return {"granted": False, "device_id": device_id, "lease_id": None, "reason": why}
+
+    def _share_refusal(self, device_id: str, lease: Optional[Mapping]) -> Optional[str]:
+        if lease:
+            return f"leased by {lease.get('owner') or 'another job'} ({lease.get('state')})"
+        with self._exclusive_condition:
+            if self._exclusive_waiters.get(device_id):
+                return "another job is in line for the whole card"
+        return None
+
+    def _claim_share(self, lease_id, device_id, owner, vram_bytes, ttl_s) -> bool:
+        """Claim, then look for a lease (see `_drive_exclusive`)."""
+        self.reservations.share(lease_id, device_id, owner, {"vram_bytes": vram_bytes}, self._now() + ttl_s)
+        if self.exclusive_store.active(device_id):
+            self.reservations.unshare(lease_id)
+            return False
+        return True
+
+    @staticmethod
+    def _busy_on(world, device_id: str) -> list:
+        return sorted({p.kind for p in getattr(world, "placements", ()) if p.device_id == device_id and p.busy})
+
+    def share_heartbeat(self, lease_id: str, ttl_s: float = 120.0, claim: Optional[Mapping] = None) -> dict:
+        """Renew a shared claim. One this broker does not know (it restarted) is taken up again
+        from ``claim``, unless the card has been leased since. ``busy`` names the models working
+        on the card as of the last plan, so a timing check can tell whether it had company."""
+        now = self._now()
+        ok = self.reservations.renew_share(lease_id, now + ttl_s, now)
+        if not ok and claim:
+            ok = self._claim_share(lease_id, claim["device_id"], claim["owner"], claim["vram_bytes"], ttl_s)
+        device = (self.reservations.shared.get(lease_id) or {}).get("device")
+        return {"ok": ok, "busy": self._busy_on(getattr(self, "_last_world", None), device)}
+
+    def share_release(self, lease_id: str) -> bool:
+        gone = self.reservations.unshare(lease_id)
+        with self._exclusive_condition:
+            self._exclusive_condition.notify_all()
+        return gone
+
     def exclusive_heartbeat(self, lease_id: str, ttl_s=120.0) -> bool:
         accepted = self.exclusive_store.heartbeat(lease_id, ttl_s, self._now())
         if accepted:
@@ -2315,8 +2395,10 @@ class HostBroker:
                 "foreign": w.foreign(d.id), "free": _device_dims(w.free(d.id)),
                 "measured_free": dict((world.measured_free or {}).get(d.id) or {}),
                 "residents": sorted({p.kind for p in world.placements if p.device_id == d.id}),
-                "busy_residents": sorted({p.kind for p in world.placements
-                                          if p.device_id == d.id and p.busy}),
+                # Two names for one list while releases with either are in the fleet.
+                "busy": self._busy_on(world, d.id),
+                "busy_residents": self._busy_on(world, d.id),
+                "shared": self.reservations.shares_on(d.id, self._now()),
                 "leased": (world.device_leases or {}).get(d.id, {}).get("state"),
                 "leased_by": (world.device_leases or {}).get(d.id, {}).get("owner"),
             })
