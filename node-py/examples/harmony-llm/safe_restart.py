@@ -566,16 +566,19 @@ def restart_by_broker(a) -> int:
 _HOSTD = "livestack-hostd.service"
 _STOP_EDGES = ("RequiredBy", "BoundBy", "ConsistsOf", "PropagatesStopTo")
 _MAX_LINKED = 8
+_ON_DEMAND = "#on-demand"
 
 
 def _service_info(names):
-    fields = ("Id", "MainPID", "ActiveState", *_STOP_EDGES)
+    fields = ("Id", "MainPID", "ActiveState", "Triggers", *_STOP_EDGES)
     raw = subprocess.check_output(
         ["systemctl", "show", "--property=" + ",".join(fields), "--", *sorted(names)],
         text=True, timeout=5)
     rows = {}
     for block in raw.strip().split("\n\n"):
         row = dict(line.split("=", 1) for line in block.splitlines())
+        if row.get("Id", "").endswith(".socket"):
+            row.setdefault("MainPID", "0")      # systemd holds a socket itself and prints no process
         if set(row) != set(fields):
             raise RuntimeError("incomplete service manager evidence")
         rows[row["Id"]] = row
@@ -590,7 +593,7 @@ def _dependent_services(root=_HOSTD):
     while pending:
         if len(seen | pending) > _MAX_LINKED + 1:
             raise RuntimeError("restart dependency graph exceeds the service bound")
-        if any(not name.endswith(".service") or name.startswith("-") for name in pending):
+        if any(not name.endswith((".service", ".socket")) or name.startswith("-") for name in pending):
             raise RuntimeError("unrecognized restart dependency")
         facts = _service_info(pending)
         seen.update(pending)
@@ -598,9 +601,12 @@ def _dependent_services(root=_HOSTD):
         for name, row in facts.items():
             if row["ActiveState"] == "inactive" and name != root:
                 continue
-            if row["ActiveState"] != "active" or int(row["MainPID"]) <= 1:
+            socket = name.endswith(".socket")   # does no work itself; the service it starts may
+            if row["ActiveState"] != "active" or (not socket and int(row["MainPID"]) <= 1):
                 raise RuntimeError(f"cannot establish main process for {name}")
-            if name != root:
+            if socket:
+                pending.update(set(row["Triggers"].split()) - seen)
+            elif name != root:
                 active[name] = int(row["MainPID"])
             for edge in _STOP_EDGES:
                 pending.update(set(row.get(edge, "").split()) - seen)
@@ -623,19 +629,31 @@ def _local_ports(addresses=("0.0.0.0", "127.0.0.1", "*", "[::]")):
     return table
 
 
-def _sidecar_port(name, pid, parents, owners):
-    """The port of a helper that only a verified facade's service uses, or None.
+def _sidecar(name, pid, parents, owners):
+    """The address of a helper that only a verified facade's service uses, or None.
 
     A sidecar (CosyVoice under polytts) announces nothing to the broker. It counts as one
-    only when it is PartOf a service already verified here and has a single listener, on
-    loopback. Its own open connections then say whether it is working (`local_clients`)."""
-    if not parents or not any(name in row["ConsistsOf"].split()
-                              for row in _service_info(parents).values()):
-        return None
+    only when it, or the socket that starts it, is PartOf a service already verified here and
+    it has a single listener, on loopback. Its own open connections then say whether it is
+    working (`local_clients`). One started by a socket need not be back after a restart."""
+    parts = {n for row in _service_info(parents).values() for n in row["ConsistsOf"].split()} if parents else set()
+    on_demand = False
+    if name not in parts:
+        sockets = {n for n in parts if n.endswith(".socket")}
+        on_demand = bool(sockets) and any(name in row["Triggers"].split() for row in _service_info(sockets).values())
+        if not on_demand:
+            return None
     ports = [p for p, who in owners.items() if pid in who]
-    if len(ports) != 1 or _local_ports(("127.0.0.1",)).get(ports[0]) != {pid}:
+    # systemd (1) keeps its own handle on a socket it passed on.
+    allowed = ({pid}, {1, pid}) if on_demand else ({pid},)
+    if len(ports) != 1 or _local_ports(("127.0.0.1",)).get(ports[0]) not in allowed:
         return None
-    return ports[0]
+    return f"sidecar://127.0.0.1:{ports[0]}" + (_ON_DEMAND if on_demand else "")
+
+
+def must_return(deps):
+    """The services that have to answer again after a restart, with their addresses."""
+    return {name: url for name, (_, url) in deps.items() if not url.endswith(_ON_DEMAND)}
 
 
 def _dependencies(broker, root=_HOSTD):
@@ -659,10 +677,10 @@ def _dependencies(broker, root=_HOSTD):
             unmatched[name] = pid
     facades = set(result)
     for name, pid in unmatched.items():
-        port = _sidecar_port(name, pid, facades, owners)
-        if port is None:
+        url = _sidecar(name, pid, facades, owners)
+        if url is None:
             raise RuntimeError(f"no unique registered local listener for {name}")
-        result[name] = (pid, f"sidecar://127.0.0.1:{port}")
+        result[name] = (pid, url)
     return result
 
 
@@ -800,7 +818,7 @@ def restart_broker(a) -> int:
             if why and why in status["drains"]:
                 raise RuntimeError("broker drain still held")
             current = _dependencies(a.broker)
-            if {k: v[1] for k, v in current.items()} != {k: v[1] for k, v in deps.items()}:
+            if must_return(current) != must_return(deps):
                 raise RuntimeError("dependent services have not returned")
             _dependent_activity(current, a.broker)  # New work after handover is allowed.
             print("safe-restart: broker and dependent services answering")

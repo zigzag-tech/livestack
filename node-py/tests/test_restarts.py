@@ -27,6 +27,9 @@ class Guard:
         assert root == UNIT
         return self.deps
 
+    def must_return(self, deps):
+        return deps
+
     def _dependent_activity(self, deps, broker):
         if self.error:
             raise RuntimeError(self.error)

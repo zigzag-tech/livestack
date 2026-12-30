@@ -643,6 +643,37 @@ def test_a_sidecar_is_verified_by_its_owner_and_its_connections(monkeypatch, fla
     assert sr._dependent_activity(deps) == []
 
 
+@pytest.mark.parametrize("awake,owners", [(False, None), (True, {102}), (True, {1, 102}), (True, {102, 103})])
+def test_a_sidecar_started_by_a_socket(monkeypatch, awake, owners):
+    """zz-dragon 2026-12-30: CosyVoice starts from a socket that is PartOf polytts. The guard refused
+    every restart, because a socket is no service and systemd names no main process for it."""
+    main, facade, socket, sidecar = (
+        "livestack-hostd.service", "polytts.service", "harmony-cosyvoice.socket", "harmony-cosyvoice.service")
+    facts = {main: {"MainPID": "53", "RequiredBy": f"{facade} {sidecar}"},
+             facade: {"MainPID": "101", "ConsistsOf": socket},
+             socket: {"BoundBy": sidecar, "Triggers": sidecar},
+             sidecar: {"MainPID": "102"} if awake else {"MainPID": "0", "ActiveState": "inactive"}}
+
+    def show(cmd, **_):
+        blank = {"ActiveState": "active", "Triggers": "", **{e: "" for e in sr._STOP_EDGES}}
+        return "\n\n".join("\n".join(f"{k}={v}" for k, v in {"Id": n, **blank, **facts[n]}.items())
+                           for n in cmd[cmd.index("--") + 1:])
+    monkeypatch.setattr(sr.subprocess, "check_output", show)
+    monkeypatch.setattr(sr, "_get", lambda *_: {"peers": [{"peer": "http://100.64.0.33:8100/livestack"}]})
+    monkeypatch.setattr(sr, "_local_ports", lambda *_: {8100: {101}, **({8101: owners} if awake else {})})
+    speech = {facade: (101, "http://127.0.0.1:8100")}
+    if awake and 103 in owners:
+        with pytest.raises(RuntimeError, match="no unique registered local listener for " + sidecar):
+            sr._dependencies("http://broker")
+        return
+    deps = sr._dependencies("http://broker")
+    assert deps == {**speech, **({sidecar: (102, "sidecar://127.0.0.1:8101#on-demand")} if awake else {})}
+    assert sr.must_return(deps) == {facade: "http://127.0.0.1:8100"}       # it comes back when someone calls it
+    monkeypatch.setattr(sr, "activity", lambda *_, **__: [])
+    monkeypatch.setattr(sr, "local_clients", lambda url: sr.urllib.parse.urlsplit(url).port == 8101)
+    assert sr._dependent_activity(deps) == ([sidecar + ": open connection"] if awake else [])
+
+
 @pytest.mark.parametrize("health,ok", [({"status": "ok"}, True), ({"ok": True}, True), ({}, False), ({"ok": 1}, False),
                                        ({"ok": False}, False), ({"ok": True, "status": "device_busy"}, False)])
 def test_both_ways_a_worker_says_it_is_healthy(monkeypatch, health, ok):

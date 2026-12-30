@@ -328,7 +328,7 @@ class Keeper:
                 return
             if (self.drains.records.get(r["drain_id"]) or {}).get("state") not in ("fencing", "drained"):
                 return
-            r.update(state="restarting", acted=self.book.clock(), linked=sorted(self.deps or {}))
+            r.update(state="restarting", acted=self.book.clock(), linked=sorted(self.guard.must_return(self.deps or {})))
             self.broker.set_hold({**self.answer(r), "leaving": True})
             self.book.save()
         # That answers whoever waits in this process. uvicorn waits for every open request when it
