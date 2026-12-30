@@ -980,6 +980,65 @@ keep a broker drain, and so every admission on the host, fenced for an hour.
 its reservations and releasing evictions into the drain record (`handoff`); the broker that
 starts reloads them before its first plan and records the drain `done`.
 
+## "Restart when you are done with this": the broker does it itself (2026-12-30, `restarts.py`)
+
+    python -m livestack_node.restarts ask --by YOU --why "new release" [--service harmony-image]
+    python -m livestack_node.restarts list | cancel ID --by YOU | wanted      # --broker for another host
+
+A guard that refuses while a job holds the card leaves somebody watching for a gap. On zz-whitby the gap came once, and
+the next training of the same series took the card first. A standing request stays with the broker: it restarts itself,
+or the named service, once the work now running is done. `safe_restart.py --broker URL --when-done WHY --by YOU`
+leaves one when a leased card stops it (exit 4). Without that option it names the command.
+
+**What happens.** `waiting`: nothing is held back, and new work is taken as usual. When the jobs that ran at the time of
+asking have ended, the state is `holding`: no new work starts. Both happen in one step. Every lease, share and model
+load asks `Keeper.gate` under one lock (`HostBroker.entry`) before it begins, and the same call notices that the work
+awaited is over, whether by release or because its holder died. The next job cannot slip in between. The broker then runs the
+checks of `safe_restart.py` (the services systemd restarts with it are known, theirs, idle), orders the restart, and
+the next process verifies that they answer before it says `done`. What the guard cannot read is never restarted.
+
+**Callers in line keep their turn.** They are not refused for the hold:
+
+- `exclusive_run` and `exclusive_lease` of this release are told at once (`{"state": "held"}` with the reason, `about_s`
+  and `at_most_s`) and ask again under the same id, also when the restart or a crash cuts their connection.
+- A model load is answered `draining` with `retry_after_s`. Facades of every release ask again on that within their budget.
+- An older `exclusive_run` waits on its open connection until the process ends, and then gets the reason and exits 75. An older
+  `gpu_run` plans again on that and comes back (tried with c11d88b0 and 6c77db53). Started by hand without `gpu_run`, it ends there.
+- The turn of each is kept for 45 s after the restart, by request id, or by owner and card for one that comes back
+  under a new id. One that never comes back costs the card those 45 s.
+- Planners of every release see the host's cards as leased by "a restart of its broker", so jobs go to another card or wait.
+
+**Leaseholders** read `restart_wanted` in their heartbeat answer, and `exclusive_run` prints it. Nobody is stopped. A job
+that can continue later may end at its next checkpoint: `python -m livestack_node.restarts wanted` exits 0 when it would help
+(`HARMONY_BROKER_URL` is in the job's environment).
+
+**Several cards, shares, short jobs without end.** The request waits for the jobs of the moment it was made, whole cards and
+shares alike, while other cards go on taking work. Once those have ended nothing new begins, so a stream of short jobs
+cannot starve it. A job that began meanwhile is left to finish, for 5 minutes (`--hold-minutes`, 30 at most). If it takes
+longer, the hold is lifted, the work goes on, and a new round begins after 10 minutes (then 20, 40, 60), for the jobs that
+run then. So a long job beside it costs idle minutes, never idle hours. With long jobs overlapping on two cards all day it
+may never find its moment.
+
+**A job that never ends** lets the request lapse after 24 h (`--expires-hours`, 7 days at most): `expired`, naming who still runs.
+
+**One request per target.** Asked again it is the same one, with the later expiry and both names. Whoever asked may cancel it, others
+with `--take-over`. It is kept in `restart-requests.json`, and any start of the broker, after a crash or a reboot too,
+meets a request for the broker. A request for a service goes on waiting. It is shown on the fleet page, in `faults list`, and in
+`GET /harmony/admissions`, `/harmony/faults` and `/harmony/restarts`.
+
+**A named service** waits for that service's own requests, and is then restarted by an ordinary node drain. A job that has
+leased its card is no reason to wait. A service never seen idle for 10 minutes is fenced and left to finish.
+
+Why a request is no drain state: facades of every release read `drains.json` and refuse service on a state they do not know, and
+an older broker would take an unknown option on `/harmony/drain` for a drain that begins now. On `/harmony/restarts` it
+answers 404. The request opens an ordinary drain when its moment comes.
+
+A drop-in and `daemon-reload` for a new release must be in place before asking: the restart runs whatever systemd has then.
+
+`safe_restart.py` reads a facade's 503 `device_busy` as busy once the broker's lease list names the holder, and as
+idle when the card is out of service and the facade says it is well itself. Without either it is unreadable, as before. It also refuses while any
+job holds a whole card, facade or not: a runner gives a silent broker 20 s.
+
 ## Restarting harmony-llm: only through `safe_restart.py`
 
 Process-node facades too (2026-12-03): they report each unit `busy` rather than a queue,

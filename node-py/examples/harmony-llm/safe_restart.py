@@ -37,7 +37,12 @@ process-node facades too: they report a unit `busy` instead of a queue.
 drain with action restart: fence, wait for the node's work, restart its service, verify) and
 reports what it says. This is the default way to restart a process node now.
 
-Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart failed.
+A card leased whole makes its facade answer 503 `device_busy`. That is read as busy (or, for the
+restart of a single service, as no matter of its own) once the broker's lease list confirms it.
+`--when-done WHY --by YOU` then leaves the restart with the broker (livestack_node/restarts.py).
+
+Exit: 0 restarted (or idle, with --check), 3 busy, 2 unreadable or restart failed, 4 the broker
+does it when the present work is done.
 """
 import argparse
 import json
@@ -90,10 +95,49 @@ def local_clients(base: str) -> bool:
     return False
 
 
-def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[str]":
-    """What is in flight on the node, as reasons; [] means idle. Raises if unreadable."""
+LEASED = "its card is leased whole"
+
+
+def _device_busy(broker: str, capability: dict, body: dict, timeout: float) -> "str | None":
+    """What a facade means by 503 `device_busy`, checked against the broker's own list: who leases
+    its card, or None when its cards are out of service and it is well itself. Raises otherwise."""
+    cards = {c for c in [capability.get("device_id"), *(capability.get("device_candidates") or [])] if c}
+    seen = _get(broker, "/harmony/device-leases", timeout)
+    owners = sorted({str(x["owner"]) for x in seen["device_leases"] if x["device_id"] in cards
+                     and x["state"] in ("draining", "exclusive", "expired_draining")})
+    if owners:
+        return f"{LEASED} by {', '.join(owners)}"
+    if cards and cards <= set(seen.get("out_of_service") or {}) and body.get("degraded") is False:
+        return None
+    raise RuntimeError("facade says its device is busy, and its broker knows neither a lease nor a fault")
+
+
+def _health(base: str, timeout: float, broker, capability: dict) -> "tuple[dict, str | None]":
+    """(/health, who leases the card). An error answer that is not understood raises."""
+    for again in (True, False):
+        try:
+            return _get(base, "/health", timeout), None
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or broker is None:
+                raise
+            body = json.loads(e.read())
+            if not isinstance(body, dict) or body.get("status") != "device_busy":
+                raise RuntimeError(f"facade health is not ok: {str(body)[:200]}") from e
+            try:
+                return {**body, "status": "ok"}, _device_busy(broker, capability, body, timeout)
+            except RuntimeError:
+                if not again:
+                    raise
+                time.sleep(3.5)         # the facade looks at the leases every 3 s; this one may just have ended
+
+
+def activity(base: str, timeout: float = 5.0, *, strict: bool = False, broker=None, leases=None) -> "list[str]":
+    """What is in flight on the node, as reasons; [] means idle. Raises if unreadable. With the
+    ``broker`` that knows its card, a card leased to another job is one more reason, or goes into
+    the list ``leases`` when that job is no matter of the restart."""
     busy = []
-    load = (_get(base, "/livestack/capability", timeout).get("load") or {})
+    capability = _get(base, "/livestack/capability", timeout)
+    load = capability.get("load") or {}
     if load.get("in_flight_source") != "server":
         raise RuntimeError(f"capability load is not the server's own count: {load!r}")
     if strict and (type(load.get("in_flight")) is not int or load["in_flight"] < 0):
@@ -119,7 +163,9 @@ def activity(base: str, timeout: float = 5.0, *, strict: bool = False) -> "list[
             raise RuntimeError("missing or invalid queue activity")
         if int(q.get("in_flight") or 0) or int(q.get("waiting") or 0):
             busy.append(f"{u.get('kind')}: {q.get('in_flight')} in flight, {q.get('waiting')} waiting")
-    health = _get(base, "/health", timeout)
+    health, leased = _health(base, timeout, broker, capability)
+    if leased:
+        (busy if leases is None else leases).append(leased)
     # The SenseNova image worker answers {"ok": true} and has no "status".
     if strict and (health["status"] != "ok" if "status" in health else health.get("ok") is not True):
         raise RuntimeError("facade health is not ok")
@@ -211,7 +257,7 @@ def _reload_gate(a, *, final=False):
             return 3
         # Capacity reads may have taken time. Check the live counters once
         # more before handing the process to the restart command.
-        if final and (busy := activity(a.base)):
+        if final and (busy := activity(a.base, broker=a.fence or "http://127.0.0.1:8799", leases=[])):
             print("safe-restart: REFUSED, busy: " + "; ".join(busy), flush=True)
             return 3
     except Exception as exc:
@@ -360,7 +406,13 @@ def main(argv=None) -> int:
     ap.add_argument("--broker-acts", default=None, metavar="BROKER",
                     help="have the node's host broker drain, restart and verify it (a drain with "
                          "action restart); needs --node-url. The broker reports done/failed.")
+    ap.add_argument("--when-done", default=None, metavar="WHY",
+                    help="with --broker: when a job holds a card, leave a standing request with the broker, which restarts "
+                         "itself once the job is done and before the next one starts (exit 4); needs --by")
+    ap.add_argument("--by", default=None, help="who asks, for --when-done")
     a = ap.parse_args(argv)
+    if a.when_done and not (a.broker and a.by):
+        ap.error("--when-done goes with --broker and --by")
     if not all(0 <= v <= MAX_WAIT_S for v in (a.wait_s, a.quiet_s, a.poll_s, a.ready_timeout_s)):
         print(f"safe-restart: invalid time bounds (0 to {MAX_WAIT_S:g} seconds)", file=sys.stderr)
         return 2
@@ -406,12 +458,23 @@ def main(argv=None) -> int:
                       f"its deadline", file=sys.stderr, flush=True)
 
 
+def _answers(base):
+    """Raises unless /health answers. A card leased to another job does not make a service one that is down."""
+    try:
+        _get(base, "/health", 3.0)
+    except urllib.error.HTTPError as e:
+        if e.code != 503 or json.loads(e.read()).get("status") != "device_busy":
+            raise
+
+
 def _restart_node(a) -> int:
     deadline = time.monotonic() + a.wait_s
     idle_since = None
+    broker = a.fence or "http://127.0.0.1:8799"
     while True:
+        leases = []
         try:
-            busy = activity(a.base)
+            busy = activity(a.base, broker=broker, leases=leases)
         except Exception as e:
             print(f"safe-restart: REFUSED, cannot read the node at {a.base}: {e}", file=sys.stderr)
             return 2
@@ -428,6 +491,8 @@ def _restart_node(a) -> int:
                 break
         time.sleep(a.poll_s)
 
+    if leases:
+        print(f"safe-restart: {leases[0]}; the service itself is idle", flush=True)
     if refusal := _reload_gate(a, final=True):
         return refusal
     if a.check:
@@ -441,7 +506,7 @@ def _restart_node(a) -> int:
         return 2
     while time.monotonic() - started < a.ready_timeout_s:
         try:
-            _get(a.base, "/health", 3.0)
+            _answers(a.base)
             print(f"safe-restart: restarted; /health answers after {time.monotonic() - started:.0f}s")
             _tell_broker(a.broker or "http://127.0.0.1:8799")
             return 0
@@ -519,9 +584,9 @@ def _service_info(names):
     return rows
 
 
-def _dependent_services():
+def _dependent_services(root=_HOSTD):
     """List the active services a broker restart also stops, including indirect ones."""
-    pending, seen, active = {_HOSTD}, set(), {}
+    pending, seen, active = {root}, set(), {}
     while pending:
         if len(seen | pending) > _MAX_LINKED + 1:
             raise RuntimeError("restart dependency graph exceeds the service bound")
@@ -531,11 +596,11 @@ def _dependent_services():
         seen.update(pending)
         pending = set()
         for name, row in facts.items():
-            if row["ActiveState"] == "inactive" and name != _HOSTD:
+            if row["ActiveState"] == "inactive" and name != root:
                 continue
             if row["ActiveState"] != "active" or int(row["MainPID"]) <= 1:
                 raise RuntimeError(f"cannot establish main process for {name}")
-            if name != _HOSTD:
+            if name != root:
                 active[name] = int(row["MainPID"])
             for edge in _STOP_EDGES:
                 pending.update(set(row.get(edge, "").split()) - seen)
@@ -573,8 +638,8 @@ def _sidecar_port(name, pid, parents, owners):
     return ports[0]
 
 
-def _dependencies(broker):
-    services = _dependent_services()
+def _dependencies(broker, root=_HOSTD):
+    services = _dependent_services() if root == _HOSTD else _dependent_services(root)
     if not services:
         return {}
     # The peer catalog is a source of port numbers only. Probe loopback and
@@ -601,7 +666,7 @@ def _dependencies(broker):
     return result
 
 
-def _dependent_activity(deps):
+def _dependent_activity(deps, broker=None):
     busy = []
     for name, (_, url) in deps.items():
         try:
@@ -609,10 +674,27 @@ def _dependent_activity(deps):
                 if local_clients(url):
                     busy.append(f"{name}: open connection")
                 continue
-            busy.extend(f"{name}: {why}" for why in activity(url, timeout=3, strict=True))
+            busy.extend(f"{name}: {why}" for why in activity(url, timeout=3, strict=True, broker=broker))
         except Exception as e:
             raise RuntimeError(f"{name} activity unreadable: {e}") from e
     return busy
+
+
+def dependent_work(broker, root=_HOSTD):
+    """What the linked services are doing for callers of their own (a card's lease is the broker's to know)."""
+    return [why for why in _dependent_activity(_dependencies(broker, root), broker) if LEASED not in why]
+
+
+def leased_cards(broker):
+    """Jobs that hold a whole card here. They live through a restart only if it is short: a runner gives
+    a silent broker 20 s. A broker without the list is asked nothing, as before."""
+    try:
+        rows = _get(broker, "/harmony/device-leases", 10.0)["device_leases"]
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []
+        raise
+    return [f"{r['device_id']}: {LEASED} by {r['owner']}" for r in rows]
 
 
 def _cancel_broker_drain(broker, drain):
@@ -623,17 +705,17 @@ def _cancel_broker_drain(broker, drain):
 
 def _idle_dependencies(a, deadline):
     deps = _dependencies(a.broker)
-    if not deps:
-        return {}
     quiet = None
     while True:
-        busy = _dependent_activity(deps)
+        busy = leased_cards(a.broker) or _dependent_activity(deps, a.broker)
         now = time.monotonic()
         if busy:
             quiet = None
             if now >= deadline:
                 raise BlockingIOError("; ".join(busy))
         else:
+            if not deps:
+                return {}
             quiet = quiet if quiet is not None else now
             if now - quiet >= a.quiet_s:
                 print(f"safe-restart: idle dependents: {', '.join(sorted(deps))}", flush=True)
@@ -646,6 +728,25 @@ def _idle_dependencies(a, deadline):
         time.sleep(min(a.poll_s, max(.01, until - now)))
         if _dependencies(a.broker) != deps:
             raise RuntimeError("restart dependencies changed during idle check")
+
+
+def _when_done(a) -> int:
+    """A job holds a card: the broker can keep the request and restart once the job is done."""
+    if not a.when_done:
+        print("safe-restart: the broker can do it itself once that work is done, before the next job starts. Run this again "
+              "with --when-done 'WHY' --by YOU, or: python -m livestack_node.restarts ask --by YOU --why WHY", file=sys.stderr)
+        return 3
+    try:
+        r = _post(a.broker, "/harmony/restarts", {"by": a.by, "why": a.when_done}, 60.0)
+    except urllib.error.HTTPError as e:
+        print("safe-restart: this broker's release does not know standing requests" if e.code == 404 else
+              f"safe-restart: the broker refused the request: {e.read(500).decode(errors='replace')}", file=sys.stderr)
+        return 3
+    except (OSError, ValueError) as e:
+        print(f"safe-restart: the broker did not take the request: {e}", file=sys.stderr)
+        return 2
+    print(f"safe-restart: {'asked for already' if r.get('already') else 'asked'}: {r['id']}  {r['says']}")
+    return 4
 
 
 def restart_broker(a) -> int:
@@ -665,7 +766,7 @@ def restart_broker(a) -> int:
         try:
             if _dependencies(a.broker) != deps:
                 raise RuntimeError("restart dependencies changed during broker drain")
-            busy = _dependent_activity(deps)
+            busy = leased_cards(a.broker) or _dependent_activity(deps, a.broker)
             if busy:
                 raise BlockingIOError("; ".join(busy))
             if why:
@@ -684,6 +785,8 @@ def restart_broker(a) -> int:
                 _cancel_broker_drain(a.broker, why)
     except BlockingIOError as e:
         print(f"safe-restart: REFUSED, busy: {e}", file=sys.stderr)
+        if LEASED in str(e) and not a.check:
+            return _when_done(a)
         return 3
     except Exception as e:
         print(f"safe-restart: REFUSED, {e}", file=sys.stderr)
@@ -699,7 +802,7 @@ def restart_broker(a) -> int:
             current = _dependencies(a.broker)
             if {k: v[1] for k, v in current.items()} != {k: v[1] for k, v in deps.items()}:
                 raise RuntimeError("dependent services have not returned")
-            _dependent_activity(current)  # New work after handover is allowed.
+            _dependent_activity(current, a.broker)  # New work after handover is allowed.
             print("safe-restart: broker and dependent services answering")
             return 0
         except Exception as e:

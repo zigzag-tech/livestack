@@ -394,6 +394,7 @@ def build_app(broker: HostBroker):
             print(f"[harmony] drain {closed['drain_id']}: {n} ledger entries handed over", flush=True)
         _drains.notify("drain-ended", closed, closed["notified"] + closed["refused_owners"])
     drain_runner = _drain_actions.Runner()
+    keeper = None       # standing restart requests (restarts.py); set below on a host broker
     drain_workers = {}
 
     def _local_addresses() -> set:
@@ -411,14 +412,6 @@ def build_app(broker: HostBroker):
             pass
         return out
 
-    def _own_service() -> Optional[str]:
-        try:
-            with open("/proc/self/cgroup") as fh:
-                last = fh.read().strip().splitlines()[-1].split("/")[-1]
-            return last if _drain_actions.valid_unit(last) else None
-        except OSError:
-            return None
-
     def _act(rec: dict) -> None:
         """Carry out a drained drain's action (drain_actions.py), off the request path."""
         def update(**kw):
@@ -435,7 +428,7 @@ def build_app(broker: HostBroker):
                 update(state="acting", handoff=handoff)
                 # --no-block: systemd restarts this process after the call returns.
                 done = drain_runner.systemctl(["--no-block", "restart", rec["service"]])
-                if done.returncode != 0:
+                if not _drain_actions.ordered(done):
                     update(state="failed", why=f"systemctl restart: {done.stderr.strip()[-300:]}")
                 return
             drain_runner.run(rec, update)
@@ -450,6 +443,7 @@ def build_app(broker: HostBroker):
                 for rec in list(drain_store.records.values()):
                     if rec["state"] in ("fencing", "drained"):
                         rec = _drain_state(rec, check_nodes=True)
+                    # A broker drain of a standing request is acted on by its keeper, behind the guard.
                     if (rec["state"] == "drained" and rec.get("action")
                             and rec["drain_id"] not in drain_workers):
                         t = _threading.Thread(target=_act, args=(dict(rec),), daemon=True,
@@ -464,8 +458,18 @@ def build_app(broker: HostBroker):
     def _in_scope(rec: dict) -> List[tuple]:
         """Admissions in progress inside a drain's scope, as (kind, owner)."""
         with admissions_lock:
-            now = list(admissions["inflight"].values())
+            now = [a[:2] for a in admissions["inflight"].values()]
         return now if rec["scope"] == "broker" else [(k, o) for k, o in now if k in rec["kinds"]]
+
+    def _admissions_at_work(everyone: bool = False) -> List[str]:
+        """Admissions in progress, without those that only stand in a card's line: held back by a
+        restart they cannot begin, and their place outlives it."""
+        with admissions_lock:
+            now = list(admissions["inflight"].values())
+            unread = admissions["in_progress"] - len(now)      # their body is not read yet
+        line = {} if everyone else getattr(broker, "_exclusive_arrived", {})
+        rows = [f"admission of {a[0] or 'a card'} for {a[1] or 'unnamed owner'}" for a in now if a[2] not in line]
+        return rows + ["an admission just arriving"] * max(0, unread)
 
     def _scope_nodes(rec: dict) -> List[str]:
         """The nodes a node or unit drain covers, by what they reported to this broker."""
@@ -485,7 +489,8 @@ def build_app(broker: HostBroker):
             # receiver resumes a cut transfer (HTTP Range), so a 4 GB fetch over a slow link
             # must not hold a restart for hours.
             sending = (transfers["n"] if time.time() - rec["started"] < DRAIN_TRANSFER_GRACE_S else 0)
-            busy = (admissions["in_progress"] + sending if rec["scope"] == "broker"
+            busy = (len(_admissions_at_work()) + sending if rec.get("restart_id") and rec["scope"] == "broker"
+                    else admissions["in_progress"] + sending if rec["scope"] == "broker"
                     else len(_in_scope(rec)))
             node_busy = []
             if busy == 0 and rec["scope"] != "broker":
@@ -529,6 +534,22 @@ def build_app(broker: HostBroker):
                 "drain_id": rec["drain_id"],
                 "reason": f"{what} draining for {rec['reason'] or 'a restart'} "
                           f"(drain {rec['drain_id']}); ask again"}
+
+    def _held() -> Optional[dict]:
+        if keeper is None:
+            return None
+        with broker.entry:
+            return broker.gate()
+
+    def _sent_away(hold: dict, payload: dict, owner: Optional[str], arrived: Optional[float] = None) -> dict:
+        """A model load that comes while a restart holds new work back: every release asks again
+        on `retry_after_s`, under the same request id, and gets its turn back."""
+        kind, requires = payload.get("kind") or "", payload.get("requires") or {}
+        broker.keep_place(payload["id"], owner, broker._devices_serving(kind, requires),
+                          broker._now() if arrived is None else arrived, kind or json.dumps(requires, sort_keys=True))
+        if hold.get("drain_id"):
+            drain_store.note_refused(hold["drain_id"], owner)
+        return dict(hold)
 
     # Weight files this broker is sending to another host are work in progress too: a broker
     # drain waits for them. 2026-12-03, a drain-restart of xc-tower-ubuntu cut zz-leaky's
@@ -579,7 +600,7 @@ def build_app(broker: HostBroker):
             if scope["type"] != "http" or scope.get("path") != "/admit":
                 return await self.app(scope, receive, send)
             rec = drain_store.fence_for("")
-            if rec is not None and rec["scope"] == "broker":
+            if rec is not None and rec["scope"] == "broker" and not rec.get("restart_id"):
                 request = HTTPRequest(scope)
                 response = _fenced(rec, request.headers.get("x-harmony-owner"))
                 return await response(scope, receive, send)
@@ -598,7 +619,29 @@ def build_app(broker: HostBroker):
         """Admissions this broker is handling right now (waiting for room included)."""
         open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
         return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
-                "drains": open_, "transfers": transfers["n"]}
+                "drains": open_, "transfers": transfers["n"], "restarts": broker.restarts() if keeper else []}
+
+    def _node_kinds(target: str) -> List[str]:
+        # What the node reported to this broker (the roster), plus the catalog. The
+        # catalog alone missed polyasr's and polytts's units, which carry no attributes
+        # (xc-tower-ubuntu 2026-12-03: both fenced restarts refused with 404).
+        want = target.rstrip("/")
+        kinds = {k for (k, key) in (getattr(broker, "peer_units", None) or {}) if str(key).rstrip("/") == want}
+        rows = broker.catalog.view() if getattr(broker, "catalog", None) is not None else []
+        return sorted(kinds | {n for r in rows for n in r.get("names") or []
+                               if any(v.get("node", "").rstrip("/") == want for v in (r.get("served_by") or {}).values())})
+
+    def _node_service(target: str) -> Optional[str]:
+        peer = next((p for p in broker.peers
+                     if str(getattr(p, "base", "")).rstrip("/") == target.rstrip("/")), None)
+        service = (getattr(peer, "_snap", None) or {}).get("service") if peer is not None else None
+        if not service and target:
+            # A node from before service reporting: on this host, the process
+            # listening on its port names its systemd service.
+            u = urllib.parse.urlparse(target)
+            if u.port and u.hostname in _local_addresses():
+                service = _drain_actions.service_listening_on(u.port)
+        return service
 
     @app.post("/harmony/drain")
     async def drain_start(payload: dict = Body(default={})):
@@ -620,16 +663,7 @@ def build_app(broker: HostBroker):
         if scope == "unit":
             kinds = [target]
         elif scope == "node":
-            # What the node reported to this broker (the roster), plus the catalog. The
-            # catalog alone missed polyasr's and polytts's units, which carry no attributes
-            # (xc-tower-ubuntu 2026-12-03: both fenced restarts refused with 404).
-            want = target.rstrip("/")
-            kinds = sorted({k for (k, key) in (getattr(broker, "peer_units", None) or {})
-                            if str(key).rstrip("/") == want})
-            rows = broker.catalog.view() if getattr(broker, "catalog", None) is not None else []
-            kinds = sorted(set(kinds) | {n for r in rows for n in r.get("names") or []
-                                         if any(v.get("node", "").rstrip("/") == want
-                                                for v in (r.get("served_by") or {}).values())})
+            kinds = _node_kinds(target)
             if not kinds:
                 raise HTTPException(404, f"no unit is served by node {target!r}")
         else:
@@ -644,18 +678,9 @@ def build_app(broker: HostBroker):
             if scope == "broker":
                 if action != "restart":
                     raise HTTPException(400, "a broker drain's only action is restart")
-                service = _own_service()
+                service = _drain_actions.own_service()
             else:
-                peer = next((p for p in broker.peers
-                             if str(getattr(p, "base", "")).rstrip("/") == target.rstrip("/")), None)
-                service = ((getattr(peer, "_snap", None) or {}).get("service")
-                           if peer is not None else None)
-                if not service and target:
-                    # A node from before service reporting: on this host, the process
-                    # listening on its port names its systemd service.
-                    u = urllib.parse.urlparse(target)
-                    if u.port and u.hostname in _local_addresses():
-                        service = _drain_actions.service_listening_on(u.port)
+                service = _node_service(target)
             if not service or not _drain_actions.valid_unit(service):
                 raise HTTPException(409, f"{target or 'this broker'} names no service to act on: "
                                          "it reports none (a process node older than service "
@@ -709,6 +734,102 @@ def build_app(broker: HostBroker):
             _drains.notify("drain-ended", rec, rec["notified"] + rec["refused_owners"])
         return _drain_state(rec)
 
+    # ---- STANDING RESTART REQUESTS (restarts.py): "restart when you are done with this".
+    if hasattr(broker, "exclusive_store") and getattr(broker, "dispatch", False):
+        from . import restarts as _restarts
+
+        def _restart_self(r: dict) -> Optional[str]:
+            """Order this process's restart; why not, if systemd refuses."""
+            handoff = (_drain_actions.ledger_handoff(broker.reservations)
+                       if getattr(broker, "reservations", None) is not None else {})
+            drain_store.update(r["drain_id"], state="acting", handoff=handoff)
+            done = drain_runner.systemctl(["--no-block", "restart", r["service"]])
+            return None if _drain_actions.ordered(done) else f"systemctl restart: {done.stderr.strip()[-300:]}"
+
+        def _node_at_work(r: dict) -> List[str]:
+            busy = _drain_actions.node_busy(r["target"])
+            if not busy and r["service"] in ("harmony-llm.service",):
+                try:        # its model must find room to come back (safe_restart.py asks the same)
+                    root = r["target"].rstrip("/").removesuffix("/livestack")
+                    why = keeper.guard.reload_pressure(root, keeper.url)
+                except Exception as e:
+                    why = f"cannot verify that its model would fit again: {e}"
+                busy = [why] if why else []
+            return busy
+
+        def _tell_waiting() -> None:
+            broker.fault_rev += 1       # `gpu_run` waits on it, and plans again
+
+        try:
+            guard = _restarts.load_guard()
+        except Exception as e:
+            guard = None
+            print(f"[harmony] no restart guard, standing restart requests are refused: {e}", flush=True)
+        if guard is not None:
+            keeper = _restarts.Keeper(
+                _restarts.Book(), broker, drain_store, drain_state=_drain_state, busy_now=_admissions_at_work,
+                act=_restart_self, guard=guard, node_busy=_node_at_work, notify=_drains.notify, tell=_tell_waiting)
+            keeper.url = f"http://127.0.0.1:{os.environ.get('LIVESTACK_BROKER_PORT', '8799')}"
+            keeper.service = _drain_actions.own_service() or ""
+            keeper.recover()
+            broker.gate = keeper.gate
+            broker.restarts = lambda: [r for r in keeper.view() if r["state"] in _restarts.OPEN]
+
+            def _keep_restarts() -> None:
+                while True:
+                    time.sleep(float(os.environ.get("LIVESTACK_DRAIN_POLL_S", "1")))
+                    keeper.tick()
+
+            _threading.Thread(target=_keep_restarts, daemon=True, name="restart-keeper").start()
+
+    @app.get("/harmony/restarts")
+    def restarts_list():
+        """Standing restart requests of this host, the last ended ones included."""
+        return {"host": broker.host_id, "restarts": keeper.view() if keeper else []}
+
+    @app.post("/harmony/restarts")
+    def restarts_ask(payload: dict = Body(...)):
+        """Restart this broker, or ``service`` (a systemd name or a node URL), once the work now
+        running is done: {by, why, service?, expires_s?, hold_s?}. Asked twice it is one request."""
+        if keeper is None:
+            raise HTTPException(409, "this broker cannot restart itself: it is no host broker, or its release has no guard")
+        by, why, name = (payload.get(k) for k in ("by", "why", "service"))
+        if not all(isinstance(v, str) and v.strip() for v in (by, why)):
+            raise HTTPException(400, "'by' and 'why' are required")
+        limits = []
+        for key, default, most in (("expires_s", _restarts.EXPIRES_S, _restarts.EXPIRES_MAX_S), ("hold_s", _restarts.HOLD_S, _restarts.HOLD_MAX_S)):
+            v = payload.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= most:
+                raise HTTPException(400, f"{key} is a number of seconds, {most:g} at most")
+            limits.append(float(v))
+        target, service, kinds = None, keeper.service, []
+        if name is not None and name not in (keeper.service, keeper.service.removesuffix(".service")):
+            if not isinstance(name, str) or not name:
+                raise HTTPException(400, "service is a systemd name or a node URL")
+            for base in sorted({str(getattr(p, "base", "")) for p in broker.peers} - {""}):
+                found = _node_service(base)
+                if name.rstrip("/") == base.rstrip("/") or (found and name in (found, found.removesuffix(".service"))):
+                    target, service, kinds = base, found, _node_kinds(base)
+                    break
+            if target is None:
+                raise HTTPException(404, f"no service {name!r} is registered with this broker")
+        if not service or not _drain_actions.valid_unit(service):
+            raise HTTPException(409, f"{target or 'this broker'} runs as no service that could be restarted")
+        return keeper.ask(by=by.strip()[:120], why=why.strip()[:300], target=target, service=service, kinds=kinds,
+                          expires_s=limits[0], hold_s=limits[1])
+
+    @app.post("/harmony/restarts/{rid}/cancel")
+    def restarts_cancel(rid: str, payload: dict = Body(...)):
+        by = payload.get("by")
+        if keeper is None or rid not in keeper.book.rows:
+            raise HTTPException(404, "unknown request")
+        if not isinstance(by, str) or not by.strip():
+            raise HTTPException(400, "'by' is required")
+        try:
+            return keeper.cancel(rid, by.strip()[:120], payload.get("take_over") is True)
+        except _restarts.Refused as e:
+            raise HTTPException(409, str(e))
+
     @app.post("/admit")
     def admit(http_request: HTTPRequest, payload: dict = Body(...), authorization: str = Header(None)):
         # Unit and node drains fence by kind, which only the body names (the broker scope
@@ -727,8 +848,14 @@ def build_app(broker: HostBroker):
             return named(_fenced(rec, owner, kind))
         token = object()
         with admissions_lock:
-            admissions["inflight"][token] = (kind, owner)
+            admissions["inflight"][token] = (kind, owner, payload["id"])
         try:
+            # Counted first and looked at then: a hold that begins now either sees this one or is seen.
+            # The load a leaseholder asks for is part of the work the hold waits for.
+            if payload.get("device_lease_id") is None and payload.get("device_lease_ids") is None:
+                rec = _held()
+                if rec is not None and payload.get("exclusive_device") is not True:
+                    return named(_sent_away(rec, payload, owner))
             return named(_admit(http_request, payload, authorization))
         finally:
             with admissions_lock:
@@ -844,8 +971,13 @@ def build_app(broker: HostBroker):
                 return broker.acquire_exclusive(
                     req, req.selector.get("device_id"), min_free_bytes,
                     payload.get("wait_timeout_s", 240.0), payload.get("ttl_seconds", 120.0),
-                    queue_wait_s=wait_s, caller_gone=caller_gone)
+                    queue_wait_s=wait_s, caller_gone=caller_gone,
+                    **({"asks_again": True} if payload.get("asks_again") is True else {}))
             except Exception as e:
+                if (str(e) == "exclusive acquisition requires a local non-hosted device"
+                        and time.monotonic() - state["started"] < float(os.environ.get("LIVESTACK_STARTUP_GRACE_S", "45"))):
+                    # Whoever a restart sent away is back before this broker has read its nodes.
+                    return {**starting("that card"), "exclusive_device": True, "device_id": req.selector.get("device_id")}
                 return {"granted": False, "exclusive_device": True,
                         "reason": str(e), "device_id": req.selector.get("device_id")}
         if device_lease_id is not None:
@@ -991,10 +1123,16 @@ def build_app(broker: HostBroker):
             # queued for those GPUs, until that request's 3600 s window ran out.
             holding = None
         arrived = broker._now() if holding else 0.0
+        if holding and keeper is not None:
+            back = broker.take_place(req.id, owner, kind=kind or json.dumps(requires, sort_keys=True))
+            arrived = arrived if back is None else back
         outcome = "cancelled"
         try:
             with admit_queue.waiting(wait_key, req.id), (holding(req, arrived) if holding else nullcontext()):
                 while True:
+                    held = _held() if holding else None
+                    if held is not None:
+                        return _sent_away(held, payload, owner, arrived)
                     if admit_queue.is_head(wait_key, req.id) and not (
                             holding and broker.exclusive_ahead(req, arrived)):
                         attempted_at = broker._now() if holding else 0.0
@@ -1056,11 +1194,11 @@ def build_app(broker: HostBroker):
         not an error — the answer the client needs is 'do I still hold the slot'."""
         if lease_id.startswith("device-lease-"):
             return {"ok": broker.exclusive_heartbeat(lease_id, (payload or {}).get("ttl_seconds", 120.0)),
-                    **_card_fault(lease_id)}
+                    **_card_fault(lease_id), **(keeper.news() if keeper else {})}
         if lease_id.startswith("shared-lease-"):
             claim = (payload or {}).get("shared")
             return {**broker.share_heartbeat(lease_id, _share_ttl(payload or {}), None if claim is None else _share_claim(claim)),
-                    **_card_fault(lease_id)}
+                    **_card_fault(lease_id), **(keeper.news() if keeper else {})}
         return {"ok": broker.hosted_heartbeat(lease_id)}
 
     @app.post("/lease/{lease_id:path}/release")
@@ -1087,8 +1225,7 @@ def build_app(broker: HostBroker):
                                                              broker._now())
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        with broker._exclusive_condition:
-            broker._exclusive_condition.notify_all()
+        broker.drop_place(request_id)
         return {"ok": accepted}
 
     @app.get("/harmony/faults")
@@ -1097,7 +1234,7 @@ def build_app(broker: HostBroker):
         set it, the evidence, what clears it. ``watch`` says how well this broker can see."""
         watch = getattr(broker, "fault_watch", None)
         logs = [d.log_state for d in (watch.detectors if watch else []) if hasattr(d, "log_state")]
-        return {"host": broker.host_id, "parts": broker.faults_view(), "cards": broker.faults.cards,
+        return {"host": broker.host_id, "parts": broker.faults_view(), "restarts": broker.restarts_view(), "cards": broker.faults.cards,
                 "bad_jobs": broker.outcomes.bad_jobs() if broker.outcomes else [],
                 "links": {h: r["how"] for h, r in broker.reach.items()},
                 "watch": {"running": watch is not None, "kernel_log": logs[0] if logs else None,
@@ -1290,7 +1427,7 @@ def build_app(broker: HostBroker):
                 **({"boot_id": broker.faults.boot_ids.get(broker.host_id), "faults": broker.faults.published(),
                     "reach": {h: r["how"] for h, r in broker.reach.items()},
                     "outcomes": broker.outcomes.published() if broker.outcomes else [],
-                    "cards": len(broker.faults.cards)} if hasattr(broker, "faults") else {})}
+                    "restarts": broker.restarts(), "cards": len(broker.faults.cards)} if hasattr(broker, "faults") else {})}
 
     @app.get("/harmony/device-leases")
     async def device_leases_view():
@@ -1916,7 +2053,7 @@ def build_app(broker: HostBroker):
             except AuthError as e:
                 raise HTTPException(e.status, e.detail)
         fence = drain_store.fence_for("")
-        if fence is not None and fence["scope"] == "broker":
+        if fence is not None and fence["scope"] == "broker" and not fence.get("restart_id"):
             return _fenced(fence, claim["owner"])
         try:
             return broker.share_card(claim["device_id"], claim["owner"], claim["vram_bytes"], _share_ttl(payload))

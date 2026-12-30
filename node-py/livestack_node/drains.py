@@ -173,14 +173,14 @@ class DrainStore:
         return dict(rec)
 
     def open_matching(self, scope: str, target: Optional[str]) -> Optional[dict]:
-        for r in self.records.values():
+        for r in list(self.records.values()):
             if r["state"] in OPEN and r["scope"] == scope and r.get("target") == target:
                 return r
         return None
 
     def fence_for(self, kind: str) -> Optional[dict]:
         """The open drain that fences an admission for ``kind``, if any."""
-        for r in self.records.values():
+        for r in list(self.records.values()):
             if r["state"] in OPEN and (r["scope"] == "broker" or kind in r.get("kinds") or ()):
                 return r
         return None

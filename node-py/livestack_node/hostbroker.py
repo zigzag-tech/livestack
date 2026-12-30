@@ -38,7 +38,7 @@ from .membership import MIA, MembershipPolicy, PeerRoster, RosterFull, probe_int
 from .fleet_probes import FailedProbe, observations, observe_capabilities, observed_capability
 from .reservations import ReservationLedger
 from .ledger import Candidate, Decision, JsonlLedger
-from .device_leases import DeviceLeaseStore
+from .device_leases import DeviceLeaseStore, current_boot_id
 from .host_health import HostHealthFile
 from .faults import FaultBook
 
@@ -304,6 +304,9 @@ _EPS_TIME = 1e-9
 # Exclusive-drain blockers that clear on their own: a tenant finishing its
 # work, loading, just granted to a waiting caller, or under its residency
 # floor. A drain held only by these waits within the caller's window.
+# After a hold, how long the turn of a caller that was sent away is kept for it. `gpu_run` of an
+# older release asks the fleet again every 30 s.
+PLACE_KEPT_S = 45.0
 SELF_CLEARING_BLOCKERS = frozenset({"busy", "in_flight", "granted", "residency_floor", "shared_job"})
 
 
@@ -519,6 +522,15 @@ class HostBroker:
         # other line that can be served on the same device.
         # exclusive request id -> arrival (guarded by _exclusive_condition).
         self._exclusive_arrived: Dict[str, float] = {}
+        # Starting work on a card (`begin`, a share, an admission) and deciding that no more may
+        # start (`restarts.Keeper.gate`) are done under this one lock.
+        self.entry = threading.RLock()
+        self.gate: Callable[[], Optional[dict]] = lambda: None     # asked with `entry` held, before work starts
+        self.hold: Optional[dict] = None    # what callers are told while no new work starts; `set_hold`
+        self._opened = float("-inf")        # when the last hold ended (or this broker started after one)
+        # Callers sent away to ask again, by request id: {owner, devices, kind, arrived, seen}
+        # (guarded by _exclusive_condition). `arrived` keeps their turn.
+        self._places: Dict[str, dict] = {}
         # held plain admission id -> {"arrived", "kind", "requires",
         # "deferred_at"}: the start of its latest attempt that was not granted.
         self._admission_waiters: Dict[str, dict] = {}
@@ -2162,9 +2174,58 @@ class HostBroker:
             self._exclusive_condition.notify_all()
         return record
 
+    # -- a hold before a restart (restarts.py) --------------------------------
+    def set_hold(self, answer: Optional[dict]) -> None:
+        with self._exclusive_condition:
+            if answer is None and self.hold is not None:
+                self._opened = self._now()
+            self.hold = answer
+            self._exclusive_condition.notify_all()
+
+    def keep_place(self, request_id: str, owner: Optional[str], devices, arrived: float, kind: str = "") -> None:
+        with self._exclusive_condition:
+            place = self._places.setdefault(request_id, {"owner": owner, "devices": sorted(devices), "kind": kind, "arrived": arrived})
+            place["seen"] = self._now()
+
+    def take_place(self, request_id: str, owner: Optional[str], device_id: Optional[str] = None, kind: str = "") -> Optional[float]:
+        """When this caller first arrived, if a hold sent it away. One that comes back under a new
+        id (`gpu_run` starts its job afresh) is known by its owner and what it asks for."""
+        with self._exclusive_condition:
+            if request_id not in self._places:
+                request_id = next((rid for rid, p in sorted(self._places.items(), key=lambda row: row[1]["arrived"])
+                                   if p["owner"] == owner and p["kind"] == kind and (kind or device_id in p["devices"])), None)
+            place = self._places.pop(request_id, None)
+            return place["arrived"] if place else None
+
+    def drop_place(self, request_id: str) -> None:
+        with self._exclusive_condition:
+            self._places.pop(request_id, None)
+            self._exclusive_condition.notify_all()
+
+    def _place_ahead(self, device_id: str, arrived: float, exclusive_only: bool = False) -> Optional[str]:
+        """A caller that arrived earlier, was sent away and has not come back yet."""
+        with self._exclusive_condition:
+            if self.hold is None:
+                now = self._now()
+                for rid in [rid for rid, p in self._places.items() if now > max(p["seen"], self._opened) + PLACE_KEPT_S]:
+                    del self._places[rid]
+            return next((rid for rid, p in self._places.items() if p["arrived"] < arrived and device_id in p["devices"]
+                         and not (exclusive_only and p["kind"])), None)
+
+    def places_kept(self) -> dict:
+        """For the broker that starts next. Arrivals are this boot's monotonic clock."""
+        with self._exclusive_condition:
+            return {"boot_id": current_boot_id(), "rows": {rid: dict(p) for rid, p in self._places.items()}}
+
+    def keep_places(self, kept: Mapping) -> None:
+        with self._exclusive_condition:
+            if kept.get("boot_id") == current_boot_id():
+                self._places.update(kept["rows"])
+                self._opened = self._now()
+
     def acquire_exclusive(self, request: Request, device_id: str, min_free_bytes: int,
                           wait_timeout_s=240.0, ttl_s=120.0, queue_wait_s=0.0,
-                          caller_gone: Optional[Callable[[], bool]] = None) -> dict:
+                          caller_gone: Optional[Callable[[], bool]] = None, asks_again: bool = False) -> dict:
         """Take a whole-device lease on ``device_id`` for ``request``.
 
         ``queue_wait_s`` is how long the caller will wait for ANOTHER request's
@@ -2195,6 +2256,10 @@ class HostBroker:
         ``caller_gone``, and a lease granted as it left is released: nobody
         would heartbeat it, and a lease with a long TTL would hold the device
         for nobody (the FLUX profile's is 1800 s).
+
+        While a restart holds new work back (`gate`), a caller in line keeps its place and its
+        connection. One that ``asks_again`` is told at once, with the reason and the time, and its
+        place is kept. The others are told when this process is about to end.
         """
         if not self.dispatch:
             raise ValueError("exclusive acquisition requires a dispatching host broker")
@@ -2225,11 +2290,20 @@ class HostBroker:
                     "reason": "exceeds_capacity"}
         started = self._now()
         queue_deadline = started + queue_wait_s
+        kept = self.take_place(request.id, request.owner, device_id)
         with self._exclusive_condition:
             line = self._exclusive_waiters.setdefault(device_id, [])
             if request.id not in line:
                 line.append(request.id)
-            self._exclusive_arrived.setdefault(request.id, started)
+            arrived = self._exclusive_arrived.setdefault(request.id, started if kept is None else kept)
+            if kept is not None:
+                line.sort(key=lambda rid: self._exclusive_arrived.get(rid, started))
+
+        def held_back(hold):
+            self.keep_place(request.id, request.owner, [device_id], arrived)
+            return {**hold, "exclusive_device": True, "device_id": device_id, "lease_id": None,
+                    "request_id": request.id, "state": "held", "free_bytes": None, "min_free_bytes": min_free_bytes,
+                    "blockers": [{"type": "restart", "restart_id": hold["restart_id"]}]}
         # When this waiter first saw the device without a lease: an older held
         # admission that has been planned since then and still not granted
         # cannot use the device either, and stops holding this one back.
@@ -2239,6 +2313,9 @@ class HostBroker:
                 out = self.device_out(device_id)
                 if out:
                     return refused_for_fault(out)
+                hold = self.hold
+                if hold and (asks_again or hold.get("leaving") or self._now() >= queue_deadline):
+                    return held_back(hold)
                 self._lapse_dead_exclusive(device_id)
                 with self._exclusive_condition:
                     line = self._exclusive_waiters[device_id]
@@ -2250,17 +2327,23 @@ class HostBroker:
                         free_since = None
                     elif free_since is None:
                         free_since = self._now()
-                    admission = self._older_admission(device_id, started, free_since)
+                    admission = (self._older_admission(device_id, arrived, free_since)
+                                 or self._place_ahead(device_id, arrived))
                     if admission is None:
-                        try:
-                            record = self.exclusive_store.begin(
-                                request.id, device_id, request.owner, min_free_bytes,
-                                wait_timeout_s, ttl_s, self._now())
-                            break
-                        except RuntimeError:
-                            active = self.exclusive_store.active(device_id)
-                            if active:
-                                blocker = active[0]
+                        with self.entry:
+                            hold = self.gate()
+                            if hold is None:
+                                try:
+                                    record = self.exclusive_store.begin(
+                                        request.id, device_id, request.owner, min_free_bytes,
+                                        wait_timeout_s, ttl_s, self._now())
+                                    break
+                                except RuntimeError:
+                                    active = self.exclusive_store.active(device_id)
+                                    if active:
+                                        blocker = active[0]
+                        if hold is not None and (asks_again or self._now() >= queue_deadline):
+                            return held_back(hold)
                 else:
                     active = self.exclusive_store.active(device_id)
                     blocker = active[0] if active else None
@@ -2407,7 +2490,8 @@ class HostBroker:
         devices = self._devices_serving(request.kind, request.requires or {})
         with self._exclusive_condition:
             return bool(devices) and all(
-                any(self._exclusive_arrived.get(rid, arrived) < arrived
+                self._place_ahead(device_id, arrived, exclusive_only=True) or any(
+                    self._exclusive_arrived.get(rid, arrived) < arrived
                     for rid in self._exclusive_waiters.get(device_id, []))
                 for device_id in devices)
 
@@ -2467,6 +2551,8 @@ class HostBroker:
                                         chosen=device_id, request={"owner": owner, "vram_bytes": vram_bytes}))
                     return {"granted": True, "device_id": device_id, "lease_id": lease_id,
                             "busy": self._busy_on(world, device_id)}
+                if self.hold is not None:
+                    return {**self.hold, "device_id": device_id, "lease_id": None}
                 why = "leased while it was being asked for"
         return {"granted": False, "device_id": device_id, "lease_id": None, "reason": why}
 
@@ -2478,9 +2564,13 @@ class HostBroker:
                 return "another job is in line for the whole card"
         return None
 
-    def _claim_share(self, lease_id, device_id, owner, vram_bytes, ttl_s) -> bool:
-        """Claim, then look for a lease (see `_drive_exclusive`)."""
-        self.reservations.share(lease_id, device_id, owner, {"vram_bytes": vram_bytes}, self._now() + ttl_s)
+    def _claim_share(self, lease_id, device_id, owner, vram_bytes, ttl_s, running=False) -> bool:
+        """Claim, then look for a lease (see `_drive_exclusive`). ``running``: the program is at
+        work already, so a hold on new work is not about it."""
+        with self.entry:
+            if not running and self.gate() is not None:
+                return False
+            self.reservations.share(lease_id, device_id, owner, {"vram_bytes": vram_bytes}, self._now() + ttl_s)
         if self.exclusive_store.active(device_id):
             self.reservations.unshare(lease_id)
             return False
@@ -2497,7 +2587,7 @@ class HostBroker:
         now = self._now()
         ok = self.reservations.renew_share(lease_id, now + ttl_s, now)
         if not ok and claim:
-            ok = self._claim_share(lease_id, claim["device_id"], claim["owner"], claim["vram_bytes"], ttl_s)
+            ok = self._claim_share(lease_id, claim["device_id"], claim["owner"], claim["vram_bytes"], ttl_s, running=True)
         device = (self.reservations.shared.get(lease_id) or {}).get("device")
         return {"ok": ok, "busy": self._busy_on(getattr(self, "_last_world", None), device)}
 
@@ -2578,6 +2668,10 @@ class HostBroker:
                 "leased": (world.device_leases or {}).get(d.id, {}).get("state"),
                 "leased_by": (world.device_leases or {}).get(d.id, {}).get("owner"),
             })
+        hold = self.hold
+        for card in cards if hold else ():
+            # Every release reads this as a card that is taken for now, so jobs plan for another or wait.
+            card.update(leased="restarting", leased_by=f"a restart of its broker, about {hold['about_s']} s ({hold['restart_id']})")
         engines = sorted({u.engine for u in world.units.values() if u.engine})
         return {"host": self.host_id, "as_of": world.now, "wall_time": time.time(),
                 "fault_rev": self.fault_rev, "cards": cards + gone, "out": host_out, "claimed": self.claimed_hosts(),
@@ -3162,6 +3256,7 @@ class HostBroker:
             "vantage_host_health": self.host_health.read(),
             "device_leases": self.exclusive_store.active(),
             "faults": self.faults_view(),
+            "restarts": self.restarts_view(),
             "hosts": {
                 h: ({"nodes": sorted(n, key=lambda r: r["peer"])}
                     | ({"links": matrix[h]} if h in matrix else {}))
@@ -3170,6 +3265,13 @@ class HostBroker:
         }
         return out
 
+
+    restarts: Callable[[], List[dict]] = staticmethod(lambda: [])     # this broker's own open ones; set by hostd
+
+    def restarts_view(self) -> List[dict]:
+        """The standing restart requests (restarts.py) of every host, each with a line for people."""
+        return [*self.restarts(), *(row for doc in list(self.peer_faults.values()) for row in doc.get("restarts") or []
+                                    if isinstance(row, dict) and isinstance(row.get("says"), str))]
 
     def faults_view(self) -> List[dict]:
         """Every part anybody records as not healthy: this broker's records whole, the others' in short."""
@@ -3242,7 +3344,7 @@ class HostBroker:
                                         if isinstance(v, (int, float))}
             reach[hid] = {"how": "ok", "at": time.time(), "boot_id": doc.get("boot_id")}
             before = (peer_faults.get(hid) or {}).get("faults")
-            peer_faults[hid] = {k: doc[k] for k in ("faults", "reach", "outcomes", "cards")
+            peer_faults[hid] = {k: doc[k] for k in ("faults", "reach", "outcomes", "cards", "restarts")
                                 if isinstance(doc.get(k), (dict, list, int))}
             if isinstance(doc.get("faults"), dict) and getattr(self, "faults", None) is not None:
                 self.faults.adopt(doc["faults"])

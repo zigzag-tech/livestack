@@ -456,7 +456,9 @@ After all hosts: apply `histo-playback-share.patch` in each Histo worktree, and 
 release's `node-py` (the `~/livestack` checkout is older). Only then undo zz-joe's Chromium diversion: the old script,
 still in other worktrees, asks for `/usr/bin/chromium` and fails on two cards.
 
-## Prepared, NOT deployed: fault record with shared cards (`agent/faults-and-shared-cards`), 2026-12-30
+## Fault record with shared cards (`agent/faults-and-shared-cards` at 6c77db53), 2026-12-30
+
+State at 09:50 UTC: on zz-tower2, zz-joe, xc-tower-ubuntu and zz-leaky. zz-whitby waits for a training to end.
 
 Release = main 7629512c + shared cards and quiet runs + the fault record. It replaces `share-c11d88b0`.
 **zz-tower0 stays on 2608cb91**: its histo-reader launcher refuses any other broker. xc-mac-studio (5896c833) stays too.
@@ -486,3 +488,29 @@ Check: `curl -s http://$H:8799/harmony/faults` answers with `watch.running` true
 
 Undo, per host: `sudo rm` that drop-in, `daemon-reload`, the same `safe_restart.py` line. The host is then on share-c11d88b0
 again (zz-tower2: 2608cb91). `faults-<host>.json` may stay; older releases do not read it.
+
+## Prepared, NOT deployed: "restart when you are done with this", 2026-12-30
+
+The same branch, later commit. It needs the owner's yes. Same commands as in the section above, with the new `$S`, the same
+`EXTRA` and the same drop-in name, so the undo is to write the former path back. No new setting.
+**zz-tower0 stays out** (2608cb91), xc-mac-studio too.
+
+Order: zz-joe (canary), zz-tower2, xc-tower-ubuntu, zz-whitby, zz-leaky, zz-dragon when its card is back.
+
+This rollout is the last one that needs a gap: 6c77db53 does not know the request (404). Use the `safe_restart.py` of the
+new release. It refuses while any job holds a whole card, on every host.
+
+Check on zz-joe before the next host:
+
+    P="PYTHONPATH=/home/ubuntu/$R/node-py python3 -m livestack_node.restarts"
+    ssh $H "$P ask --by YOU --why 'trial of the standing request'"      # with nothing running: held and restarted within a minute
+    sleep 90; ssh $H "$P list --all"                                    # done, runs from .../hostd-main-...-$S/node-py
+    curl -s http://$H:8799/harmony/admissions                           # draining null, restarts []
+
+From then on, for any later release: write the drop-in, `daemon-reload`, `restarts ask`. First on the canary, then on the others
+without watching for gaps. `list` names what each host still waits for.
+
+Facades keep their releases. A facade from before this one does not say whether it is ill when its card is out of service, so the
+guard goes on refusing there until that facade is updated.
+
+Undo: the former path in the drop-in, `daemon-reload`, `safe_restart.py`. `restart-requests.json` may stay; older releases do not read it.
