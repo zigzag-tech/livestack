@@ -1727,8 +1727,11 @@ def test_short_authority_outage_does_not_stop_a_healthy_attempt(outage, caplog):
         worker.close()
 
 
-def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(outage, caplog):
+@pytest.mark.parametrize('issued', [None, 'b'*32])
+def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(outage, caplog, issued):
     hop, store, config, caller, digest = outage
+    if issued:
+        config['boot'] = issued
     caplog.set_level(logging.INFO)
     job = submit(caller, digest, sleep=60)
     worker = WorkloadWorker(config)
@@ -1750,8 +1753,31 @@ def test_authority_outage_longer_than_the_lease_stops_and_fences_the_attempt(out
         assert result['state'] == 'queued'  # fenced, not running on
         assert all(a['state'] != 'running' for a in result['attempts'])
         assert worker.journal.read() is None
+        if issued:  # a GitHub worker's credential admits only the session it names
+            assert worker.boot == issued
     finally:
         thread.join(timeout=30)
+        caller.request('jobs/'+job['id']+'/cancel', {})
+        worker.close()
+
+
+def test_issued_session_ends_an_interrupted_attempt_that_still_holds_its_lease(fleet):
+    store, config, caller, digest = fleet
+    config['boot'] = 'b'*32
+    job = submit(caller, digest, sleep=60)
+    worker = WorkloadWorker(config)
+    try:
+        assert worker.register()['ready']
+        assignment = worker.client.request('worker/claim', {'boot': worker.boot})['assignment']
+        attempt = assignment['attempt_id']
+        worker.journal.write(dict(assignment=assignment, phase='running'))  # then the execution was lost
+        worker.reconcile()
+        assert not worker.executor.alive(attempt)
+        assert worker.boot == 'b'*32 and worker.journal.read() is None
+        assert caller.get(job['id'])['state'] == 'queued'
+        with store.transaction() as db:
+            assert db.execute("SELECT count(*) FROM attempts WHERE state!='ended'").fetchone()[0] == 0
+    finally:
         caller.request('jobs/'+job['id']+'/cancel', {})
         worker.close()
 

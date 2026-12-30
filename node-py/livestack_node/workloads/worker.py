@@ -179,7 +179,8 @@ class WorkloadWorker:
             # The only memory reading a macOS worker has; without it absence of
             # a reading would look like absence of pressure.
             raise WorkloadError('a macOS worker requires a host_pressure reading')
-        self.boot = name(config['boot'], 'worker boot') if config.get('boot') is not None else uuid.uuid4().hex
+        self.boot_issued = config.get('boot') is not None
+        self.boot = name(config['boot'], 'worker boot') if self.boot_issued else uuid.uuid4().hex
         self.workspace = Path(config['workspace']).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.base_handlers = config['handlers']
@@ -980,6 +981,12 @@ class WorkloadWorker:
                         if error.status != 409:
                             raise
                         completion = None
+            if completion is None and self.boot_issued:
+                # The session below cannot be replaced to fence a live assignment, so stop the
+                # attempt and end it here; an already fenced one answers 409 and is only cleaned up.
+                self._stop(assignment['attempt_id'])
+                completion = self._bind_completion(assignment, dict(outcome='infrastructure', result=dict(
+                    error='WorkerInterrupted', detail='execution was interrupted; its processes are stopped')))
             env = assignment.get('environment')
             if env and completion is not None and 'environment_receipt' not in completion:
                 completion['environment_receipt'] = self._environment_receipt(assignment, None,
@@ -1005,8 +1012,11 @@ class WorkloadWorker:
             if env and completion is None and self.task_environments:
                 self.task_environments.invalidate(env['handle'])
             # A restart or interrupted execution is a new worker session. This
-            # fences any old live assignment before cleanup is acknowledged.
-            self.boot = uuid.uuid4().hex
+            # fences any old live assignment before cleanup is acknowledged. An issued session
+            # (a GitHub worker's signed credential names it) must be kept: the authority refuses
+            # every other one, and a changed one wedged an iOS release for good (2026-12-30).
+            if not self.boot_issued:
+                self.boot = uuid.uuid4().hex
         response = self.register()
         cleaned = []
         # The authority may have committed an assignment whose poll response
@@ -1251,6 +1261,12 @@ class WorkloadWorker:
             found = log_excerpt.excerpt(Path(output)/'command.log', completion['result'].get('exit_code'))
             if found is not None:
                 completion['result']['log_excerpt'] = found
+        return self._bind_completion(assignment, completion)
+
+    @staticmethod
+    def _bind_completion(assignment, completion):
+        """Name the exact attempt a completion is for."""
+        completion.setdefault('result', {}).setdefault('artifacts', [])
         completion.update(boot=assignment['boot'], attempt_id=assignment['attempt_id'], fence=assignment['fence'],
                           input_digest=assignment['spec']['input_digest'])
         if assignment.get('handler_release') is not None:
