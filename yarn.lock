@@ -1947,10 +1947,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@esbuild/openyakgrid-arm64@npm:0.28.0":
+"@esbuild/openharmony-arm64@npm:0.28.0":
   version: 0.28.0
-  resolution: "@esbuild/openyakgrid-arm64@npm:0.28.0"
-  conditions: os=openyakgrid & cpu=arm64
+  resolution: "@esbuild/openharmony-arm64@npm:0.28.0"
+  conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
@@ -3932,10 +3932,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@rolldown/binding-openyakgrid-arm64@npm:1.2.19":
+"@rolldown/binding-openharmony-arm64@npm:1.2.19":
   version: 1.2.19
-  resolution: "@rolldown/binding-openyakgrid-arm64@npm:1.2.19"
-  conditions: os=openyakgrid & cpu=arm64
+  resolution: "@rolldown/binding-openharmony-arm64@npm:1.2.19"
+  conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
@@ -4239,10 +4239,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@rollup/rollup-openyakgrid-arm64@npm:4.68.7":
+"@rollup/rollup-openharmony-arm64@npm:4.68.7":
   version: 4.68.7
-  resolution: "@rollup/rollup-openyakgrid-arm64@npm:4.68.7"
-  conditions: os=openyakgrid & cpu=arm64
+  resolution: "@rollup/rollup-openharmony-arm64@npm:4.68.7"
+  conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
@@ -5118,10 +5118,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@unrs/resolver-binding-openyakgrid-arm64@npm:1.13.0":
+"@unrs/resolver-binding-openharmony-arm64@npm:1.13.0":
   version: 1.13.0
-  resolution: "@unrs/resolver-binding-openyakgrid-arm64@npm:1.13.0"
-  conditions: os=openyakgrid & cpu=arm64
+  resolution: "@unrs/resolver-binding-openharmony-arm64@npm:1.13.0"
+  conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
@@ -6551,7 +6551,7 @@ __metadata:
     "@esbuild/netbsd-x64": "npm:0.28.0"
     "@esbuild/openbsd-arm64": "npm:0.28.0"
     "@esbuild/openbsd-x64": "npm:0.28.0"
-    "@esbuild/openyakgrid-arm64": "npm:0.28.0"
+    "@esbuild/openharmony-arm64": "npm:0.28.0"
     "@esbuild/sunos-x64": "npm:0.28.0"
     "@esbuild/win32-arm64": "npm:0.28.0"
     "@esbuild/win32-ia32": "npm:0.28.0"
@@ -6599,7 +6599,7 @@ __metadata:
       optional: true
     "@esbuild/openbsd-x64":
       optional: true
-    "@esbuild/openyakgrid-arm64":
+    "@esbuild/openharmony-arm64":
       optional: true
     "@esbuild/sunos-x64":
       optional: true
@@ -10230,7 +10230,7 @@ __metadata:
     "@rolldown/binding-linux-s390x-gnu": "npm:1.2.19"
     "@rolldown/binding-linux-x64-gnu": "npm:1.2.19"
     "@rolldown/binding-linux-x64-musl": "npm:1.2.19"
-    "@rolldown/binding-openyakgrid-arm64": "npm:1.2.19"
+    "@rolldown/binding-openharmony-arm64": "npm:1.2.19"
     "@rolldown/binding-wasm32-wasi": "npm:1.2.19"
     "@rolldown/binding-win32-arm64-msvc": "npm:1.2.19"
     "@rolldown/binding-win32-x64-msvc": "npm:1.2.19"
@@ -10260,7 +10260,7 @@ __metadata:
       optional: true
     "@rolldown/binding-linux-x64-musl":
       optional: true
-    "@rolldown/binding-openyakgrid-arm64":
+    "@rolldown/binding-openharmony-arm64":
       optional: true
     "@rolldown/binding-wasm32-wasi":
       optional: true
@@ -10336,7 +10336,7 @@ __metadata:
     "@rollup/rollup-linux-x64-gnu": "npm:4.68.7"
     "@rollup/rollup-linux-x64-musl": "npm:4.68.7"
     "@rollup/rollup-openbsd-x64": "npm:4.68.7"
-    "@rollup/rollup-openyakgrid-arm64": "npm:4.68.7"
+    "@rollup/rollup-openharmony-arm64": "npm:4.68.7"
     "@rollup/rollup-win32-arm64-msvc": "npm:4.68.7"
     "@rollup/rollup-win32-ia32-msvc": "npm:4.68.7"
     "@rollup/rollup-win32-x64-gnu": "npm:4.68.7"
@@ -10386,7 +10386,7 @@ __metadata:
       optional: true
     "@rollup/rollup-openbsd-x64":
       optional: true
-    "@rollup/rollup-openyakgrid-arm64":
+    "@rollup/rollup-openharmony-arm64":
       optional: true
     "@rollup/rollup-win32-arm64-msvc":
       optional: true
@@ -11478,7 +11478,7 @@ __metadata:
     "@unrs/resolver-binding-linux-s390x-gnu": "npm:1.13.0"
     "@unrs/resolver-binding-linux-x64-gnu": "npm:1.13.0"
     "@unrs/resolver-binding-linux-x64-musl": "npm:1.13.0"
-    "@unrs/resolver-binding-openyakgrid-arm64": "npm:1.13.0"
+    "@unrs/resolver-binding-openharmony-arm64": "npm:1.13.0"
     "@unrs/resolver-binding-win32-arm64-msvc": "npm:1.13.0"
     "@unrs/resolver-binding-win32-ia32-msvc": "npm:1.13.0"
     "@unrs/resolver-binding-win32-x64-msvc": "npm:1.13.0"
@@ -11518,7 +11518,7 @@ __metadata:
       optional: true
     "@unrs/resolver-binding-linux-x64-musl":
       optional: true
-    "@unrs/resolver-binding-openyakgrid-arm64":
+    "@unrs/resolver-binding-openharmony-arm64":
       optional: true
     "@unrs/resolver-binding-win32-arm64-msvc":
       optional: true
