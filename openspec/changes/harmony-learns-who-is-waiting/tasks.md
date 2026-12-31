@@ -6,6 +6,10 @@
       Mac's installed CLI must reach that build before its probes are labelled
 - [x] 1c. Running since 2026-12-11 on polyasr at xc-mac-studio and xc-tower-ubuntu (release
       main-c56eeb42, `demand_log_age_days: 30`)
+- [x] 1f. Residency decisions (load, unload, keep, with the state they were made on), request ids,
+      entry region, and a 90-day archive of broker decisions. Broker snapshots still last about
+      two days on busy hosts
+- [ ] 1g. 1f running on every serving host, `demand_log_age_days: 90`
 - [ ] 1e. The same on xc-tower-ubuntu's image nodes, whose callers are the patient half
 - [ ] 1d. HTTP callers that hang up while waiting are recorded as giving up
 - [ ] 2. The estimator: pure function, gaps and waits in, probability and patience out

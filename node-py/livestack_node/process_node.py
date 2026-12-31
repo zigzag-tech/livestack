@@ -671,17 +671,18 @@ class RequestLog:
         return {'enabled': self.writer is not None, 'written': self.written, 'failed': self.failed}
 
 
-def request_log(config):
-    """This node's request log, beside yakgrid-llm's. `demand_log_age_days` in its config, else
+def request_log(config, suffix=''):
+    """This node's request log, beside yakgrid-llm's (`suffix` names a sibling log). `demand_log_age_days` in its config, else
     `YAKGRID_DEMAND_LOG_AGE_DAYS`; neither set disables it."""
     days = config.get('demand_log_age_days') or os.environ.get('YAKGRID_DEMAND_LOG_AGE_DAYS')
     root = (config.get('demand_log_dir') or os.environ.get('YAKGRID_DEMAND_LOG_DIR')
             or Path.home() / '.cache/livestack/demand')
     name = 'node-' + str(config.get('node_id') or config.get('port') or 'unnamed').replace(':', '-').replace('/', '-')
-    return RequestLog(Path(root) / f'{name}.jsonl', float(days) * 86400 if days else None)
+    return RequestLog(Path(root) / f'{name}{suffix}.jsonl', float(days) * 86400 if days else None)
 
 
 COLD_SAMPLES = 20
+RESIDENCY_NOTE_S = 300      # how often the residency log samples a node where nothing happens
 
 
 def cold_waits_from(demand):
@@ -784,6 +785,9 @@ class ProcessNode:
         # log those records go to (`request_log`).
         self.asks = {}
         self.demand = request_log(self.config)
+        # Every load, unload and periodic keep, with what the decision knew (`note_residency`).
+        self.residency = request_log(self.config, '-residency')
+        self._kept_noted = 0.0
         # What a caller that found the worker unloaded waited until it could be served, per
         # unit: published as `load.cold_start_s`, so a router can price a cold node.
         self.cold_waits = cold_waits_from(self.demand)
@@ -1105,7 +1109,7 @@ class ProcessNode:
         if self._alive():
             return
         if self.process is not None:
-            await self._stop()
+            await self._stop('worker_exited')
         await self._reap_orphan_worker()
         env = {**os.environ, **self.config.get('env', {}),
                **self.card_env(self.devices, budgets), **self.assigned_worker_config(),
@@ -1145,7 +1149,7 @@ class ProcessNode:
                 return
             except (httpx.HTTPError, ValueError):
                 await asyncio.sleep(.1)
-        await self._stop()
+        await self._stop('start_deadline')
         raise RuntimeError('process_node_worker_start_deadline')
 
     async def _verify_listener(self):
@@ -1165,10 +1169,12 @@ class ProcessNode:
             if not names or any(not n.startswith(('127.0.0.1:','[::1]:')) for n in names):
                 raise RuntimeError('process_node_worker_must_listen_on_loopback')
 
-    async def _stop(self):
+    async def _stop(self, reason='stopped', **facts):
         child = self.process
         if child is None:
             return
+        if self.resident:
+            self.note_residency('unload', self.resident, reason, **facts)
         deadline = time.monotonic() + self.config.get('stop_timeout', 15)
         if self.cgroup is not None:
             # The delegated group is created by this facade, never a caller path.
@@ -1213,6 +1219,7 @@ class ProcessNode:
             now_resident = {r['kind'] for r in report.get('units', []) if r.get('resident')}
             if self.resident - now_resident:
                 self.residence_changed_at = time.monotonic()
+                self.note_residency('unload', self.resident - now_resident, 'worker_dropped')
             self.resident = now_resident
             self.last_error = None
         except (httpx.HTTPError, ValueError):
@@ -1301,11 +1308,12 @@ class ProcessNode:
         # align to load diarize), so it changes residence even if it then fails.
         self.residence_changed_at = time.monotonic()
         if devices != self.devices and self._alive():
-            await self._stop()      # the plan moved it: a worker's cards are fixed at start
+            await self._stop('moved')      # the plan moved it: a worker's cards are fixed at start
         self.devices = devices
         self.shares = {d: dict(b) for d, b in (shares or {}).items()} if len(devices) > 1 else {}
         self.warming = unit
         warm_t0 = time.monotonic()
+        before = set(self.resident)
         try:
             await self._start(budgets or ({devices[0]: budget} if budget else None))
             result = await self._request('POST', '/livestack/model/warm',
@@ -1319,6 +1327,8 @@ class ProcessNode:
             self.cold_waits.setdefault(unit, collections.deque(maxlen=COLD_SAMPLES)).append(
                 round(time.monotonic() - warm_t0, 3))
             self.resident = set(result['resident'])
+            self.note_residency('load', [unit], 'requested', load_s=round(time.monotonic() - warm_t0, 3),
+                                displaced=sorted(before - self.resident))
             self.last_used = time.monotonic()
             return result
         except BaseException as exc:
@@ -1326,7 +1336,9 @@ class ProcessNode:
                 try: needs = exc.response.json()['detail']['needs']
                 except (ValueError, KeyError, TypeError): needs = None
                 if needs: self.learn_need(unit, needs)
-            if not self._protected(): await self._stop()
+            self.note_residency('load_failed', [unit], type(exc).__name__,
+                                load_s=round(time.monotonic() - warm_t0, 3))
+            if not self._protected(): await self._stop('load_failed')
             raise
         finally:
             self.warming = None
@@ -1489,14 +1501,17 @@ class ProcessNode:
     async def evict(self, unit, headers=None):
         async with self.lock:
             await self._refresh()
-            if self._protected(): raise HTTPException(409, 'active work or lease protects worker')
+            if self._protected():
+                self.note_residency('keep', [unit], 'eviction_refused_busy')
+                raise HTTPException(409, 'active work or lease protects worker')
             if self._alive() and unit in self.resident:
                 self.residence_changed_at = time.monotonic()
                 result = await self._request('POST', '/livestack/model/evict',
                     json={'unit':unit},headers=headers or self.control_headers,timeout=60)
                 self.resident = set(result['resident'])
                 if unit in self.resident: raise HTTPException(409, 'worker refused eviction')
-            if not self.resident: await self._stop()
+                self.note_residency('unload', [unit], 'evicted')
+            if not self.resident: await self._stop('evicted')
             return {'resident':sorted(self.resident),'worker_running':self._alive()}
 
     async def sweep(self):
@@ -1504,7 +1519,15 @@ class ProcessNode:
             await self._refresh()
             if (self._alive() and not self._protected() and
                     time.monotonic()-self.last_used >= self.keep_warm_window()):
-                await self._stop()
+                await self._stop('idle', alternatives=['keep', 'unload'])
+            elif time.monotonic() - self._kept_noted >= RESIDENCY_NOTE_S:
+                self._kept_noted = time.monotonic()
+                if self._alive() and self.resident:
+                    busy = self._protected()
+                    self.note_residency('keep', self.resident, 'busy' if busy else 'within_window',
+                                        **({} if busy else {'alternatives': ['keep', 'unload']}))
+                else:
+                    self.note_residency('absent', [], 'not_loaded')
 
     def keep_warm_window(self):
         """Seconds a worker may sit idle before the sweep stops it.
@@ -1613,7 +1636,8 @@ class ProcessNode:
         response.raise_for_status()
         return {'request_id': payload['id'], **response.json()}
 
-    async def begin(self, unit, owner=None, wait_s=None, device_lease_ids=None, purpose='real'):
+    async def begin(self, unit, owner=None, wait_s=None, device_lease_ids=None, purpose='real',
+                    request_id=None, client_region=None):
         """Admit one request; returns the hold token to hand to `finish`.
 
         `owner` is the task whose end ends the request (default: the caller's). `wait_s`
@@ -1621,12 +1645,15 @@ class ProcessNode:
         uses the node's `admit_wait_s` config while explicit `0` asks immediately.
         `device_lease_ids` the exclusive-device leases it holds (`X-YakGrid-Device-Lease`).
         `purpose` is `real` or `probe`: a health probe is served like anyone, and is not a
-        sign that anyone wants the unit."""
+        sign that anyone wants the unit. `request_id` and `client_region` are only recorded."""
         # WS sessions call `begin` without `wait_s`; resolve the node's `admit_wait_s`
         # here too so the demand log, broker ask and local retry window share one budget.
         wait_s = float(self.config.get('admit_wait_s', 0) or 0) if wait_s is None else float(wait_s)
         ask = {'ts': time.time(), 'began': time.monotonic(), 'unit': unit, 'purpose': purpose,
-               'budget_s': wait_s if wait_s > 0 else None, 'cold': not self._alive()}
+               'budget_s': wait_s if wait_s > 0 else None, 'cold': not self._alive(),
+               'request_id': request_id, 'client_region': client_region,
+               'admit_id': uuid.uuid4().hex}
+        _ADMIT_ID.set(ask['admit_id'])
         idle_since = self.last_used
         try:
             token = await self._admit_and_warm(unit, owner, wait_s, device_lease_ids)
@@ -1651,6 +1678,27 @@ class ProcessNode:
             self.last_used = idle_since
         return token
 
+    def note_residency(self, action, units, reason, **facts):
+        """One record per residency decision, for replaying other policies later (openspec
+        `yakgrid-learns-who-is-waiting`): what was done to which units, why, and the state it
+        was decided on. `alternatives` is set where this node itself chose; the rule is
+        deterministic, so `probability` is 1 until a policy explores. Never raises."""
+        try:
+            now = time.monotonic()
+            seen, memory = self._memory
+            free = ((memory or {}).get('free') or {}).get('vram_bytes')
+            self.residency.record(
+                ts=round(time.time(), 3), node=self.config.get('node_id'), action=action,
+                units=sorted(units), reason=reason, resident=sorted(self.resident),
+                devices=list(self.devices), active=self.active, leases=len(self.leases),
+                idle_s=round(now - self.last_used, 1), window_s=self.keep_warm_window(),
+                since_real_use_s=(None if self.last_session_end is None
+                                  else round(now - self.last_session_end, 1)),
+                free_vram_bytes=free, memory_age_s=None if free is None else round(now - seen, 1),
+                policy='idle-window@1', probability=1, **facts)
+        except Exception as exc:
+            log.warning('residency log: %s', exc)
+
     def _log_ask(self, ask, outcome, why=None):
         """One record per request: what it would wait, what it waited, how it ended. Bounded
         and off the request path (`RequestLog`); no caller identity, and no content."""
@@ -1662,6 +1710,7 @@ class ProcessNode:
             ts=round(ask['ts'], 3), node=self.config.get('node_id'), unit=ask['unit'],
             purpose=ask['purpose'], outcome=outcome, cold=ask['cold'],
             wait_budget_s=ask['budget_s'],
+            request_id=ask['request_id'], admit_id=ask['admit_id'], client_region=ask['client_region'],
             waited_s=round(now - ask['began'] if waited is None else waited, 3),
             held_s=None if waited is None else round(now - ask['began'] - waited, 3),
             **({'why': why[:200]} if why else {}))
@@ -1692,7 +1741,7 @@ class ProcessNode:
         failure = None
         # One id for every ask this request makes, named in each refusal so it can be
         # found in the broker's journal and decisions.
-        rid = uuid.uuid4().hex
+        rid = _ADMIT_ID.get() or uuid.uuid4().hex
         _ADMIT_ID.set(rid)
         while True:
             asked = time.monotonic()
@@ -2119,7 +2168,7 @@ class ProcessNode:
     async def close(self):
         if self._closed:return
         self._closed=True
-        async with self.lock: await self._stop()
+        async with self.lock: await self._stop('shutdown')
         await self.http.aclose()
 
 
@@ -2234,7 +2283,7 @@ def create_app(node):
         control(request)
         async with node.lock:
             await node._refresh()
-            if not node._protected() and not node.resident:await node._stop()
+            if not node._protected() and not node.resident:await node._stop('reclaimed')
         return {'reclaimed':not node._alive()}
 
     @app.post('/livestack/lease')
@@ -2274,6 +2323,14 @@ def create_app(node):
         # unknown word must not make a person's request invisible.
         said=(headers or {}).get('x-yakgrid-purpose') or (start or {}).get('purpose')
         return 'probe' if said=='probe' else 'real'
+
+    def origin(headers):
+        # For the request log only: the id that joins it to the router's and broker's records,
+        # and the region the request entered from. Anything but a short token is dropped.
+        def token(name):
+            value=(headers or {}).get(name) or ''
+            return value if re.fullmatch(r'[A-Za-z0-9._:-]{1,128}',value) else None
+        return {'request_id':token('x-request-id'),'client_region':token('x-yakgrid-client-region')}
 
     def header_patience(headers):
         raw=(headers or {}).get('x-yakgrid-wait-s')
@@ -2347,7 +2404,8 @@ def create_app(node):
             hold=await node.start_without_admission(unit)
         elif used:
             options = dict(wait_s=patience(body, request.headers.get('content-type',''), request.headers),
-                           device_lease_ids=device_leases(request), purpose=purpose(request.headers))
+                           device_lease_ids=device_leases(request), purpose=purpose(request.headers),
+                           **origin(request.headers))
             if embedding:
                 hold = await node.begin_embedding(request, unit, **options)
             else:
@@ -2433,7 +2491,7 @@ def create_app(node):
                 await refuse(str(exc.detail))
                 return
             task=asyncio.create_task(node.begin(selected_unit,owner,wait_s=ws_wait,purpose=purpose(
-                ws.headers,(session or {}).get('start'))))
+                ws.headers,(session or {}).get('start')),**origin(ws.headers)))
             grace=node.config.get('warm_notice_after_s',.25)
             expected=node.config.get('warm_expected_s',node.last_warm_s)
             async def abandon():

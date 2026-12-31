@@ -975,6 +975,7 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     headers["x-request-id"] = ctx["request_id"]
+    _stamp_region(headers)
     timeout = httpx.Timeout(float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")))
     failures = []
     for node in nodes:
@@ -1090,9 +1091,12 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         return fr.spare_target(choose(tried)[1], tried)
 
     # Caller headers travel as they came: credentials and owner assertions are the
-    # caller's, never replaced or supplemented by anything of ours.
+    # caller's, never replaced or supplemented by anything of ours. Only the request id and
+    # entry region are added, for the node's request log.
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
+    headers["x-request-id"] = ctx["request_id"]
+    _stamp_region(headers)
     params = dict(request.query_params)
     if path == "audio/transcriptions" and _dictation_unit():
         headers["x-yakgrid-unit"] = _dictation_unit()
@@ -1339,6 +1343,13 @@ def _choose_speech_target(view: dict, regions, session_id, tried: list):
     return None, rec
 
 
+def _stamp_region(headers: dict) -> None:
+    """Tell the node which region the request entered from, for its request log: the first
+    router's own region, kept when a second router forwards it."""
+    if REGION:
+        headers.setdefault("x-yakgrid-client-region", REGION)
+
+
 def _upstream_headers_kwarg():
     import inspect
     import websockets
@@ -1350,9 +1361,15 @@ def _upstream_headers_kwarg():
     return None
 
 
-def _upstream_ws_connect(url: str, query: str, unit: "str | None" = None):
+def _upstream_ws_connect(url: str, query: str, unit: "str | None" = None,
+                         request_id: "str | None" = None, client_region: "str | None" = None):
     import websockets
     headers = {}
+    if request_id:
+        headers["x-request-id"] = request_id
+    if client_region:
+        headers["x-yakgrid-client-region"] = client_region
+    _stamp_region(headers)
     if SPEECH_ADMIT_WAIT_S:
         try:
             val = max(0.0, min(float(SPEECH_ADMIT_WAIT_S), 3600.0))
@@ -1670,8 +1687,9 @@ async def ws_transcribe(ws: WebSocket):
             refused = None
             active_target = target
             try:
-                up = (await asyncio.wait_for(_upstream_ws_connect(url, q, unit_sel), 5) if unit_sel
-                      else await asyncio.wait_for(_upstream_ws_connect(url, q), 5))
+                up = await asyncio.wait_for(_upstream_ws_connect(
+                    url, q, unit_sel or None, request_id=ctx["request_id"],
+                    client_region=ws.headers.get("x-yakgrid-client-region")), 5)
                 for m in sent:
                     if not await (_write_speech_frame(up, m, unit_sel) if unit_sel
                                   else _write_speech_frame(up, m)):

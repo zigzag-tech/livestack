@@ -38,9 +38,11 @@ to this file, and is the single definition every emitter validates against.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import random
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field, asdict
@@ -212,6 +214,11 @@ class JsonlLedger:
     must never default to deleting: an unset window that meant "14 days" would
     silently destroy history on the deploy that introduced it.
 
+    ``archive_age_s`` keeps what falls off the last rotated file: it is gzipped into
+    ``<dir>/archive/`` and kept that long, at most ``archive_max_bytes`` in all (oldest
+    deleted first). `read` does not look there. Why: busy hosts wrote 32 MiB in half a day,
+    so four files held 1.3 days of decisions (2026-12-31), too few to learn from.
+
     Rate is bounded by the CALLERS, not here — the host broker emits only when a
     plan has actions, the fleet broker only on membership transitions. That
     discipline is what keeps this from becoming the 92,089-line log membership
@@ -220,12 +227,17 @@ class JsonlLedger:
 
     def __init__(self, path: str, max_bytes: int = 32 * 1024 * 1024,
                  max_files: int = 4, max_age_s: Optional[float] = None,
+                 archive_age_s: Optional[float] = None,
+                 archive_max_bytes: int = 1024 * 1024 * 1024,
                  clock: Callable[[], float] = time.time,
                  log: Callable[[str], None] = lambda *_: None):
         self.path = path
         self.max_bytes = max_bytes
         self.max_files = max(1, max_files)
         self.max_age_s = max_age_s
+        self.archive_age_s = archive_age_s
+        self.archive_max_bytes = archive_max_bytes
+        self._archiving = threading.Lock()
         self._clock = clock
         self._log = log
         self._lock = threading.Lock()
@@ -305,13 +317,53 @@ class JsonlLedger:
         # path.(N-1) -> path.N, dropping whatever falls off the end.
         oldest = f"{self.path}.{self.max_files - 1}"
         if os.path.exists(oldest):
-            os.remove(oldest)
+            if self.archive_age_s:
+                self._archive(oldest)
+            else:
+                os.remove(oldest)
         for i in range(self.max_files - 2, 0, -1):
             src, dst = f"{self.path}.{i}", f"{self.path}.{i + 1}"
             if os.path.exists(src):
                 os.replace(src, dst)
         os.replace(self.path, f"{self.path}.1")
         self._prune_old()
+
+    @property
+    def archive_dir(self) -> str:
+        return os.path.join(os.path.dirname(self.path) or ".", "archive")
+
+    def _archive(self, path: str) -> None:
+        """Move a rotated-out file aside at once; compress it off the caller's thread."""
+        os.makedirs(self.archive_dir, exist_ok=True)
+        os.replace(path, os.path.join(
+            self.archive_dir, f"{os.path.basename(self.path)}.{time.time_ns()}"))
+        threading.Thread(target=self._compress_archive, name="ledger-archive", daemon=True).start()
+
+    def _compress_archive(self) -> None:
+        """Gzip every file still waiting (one left by a crash included), then apply the bound."""
+        with self._archiving:
+            try:
+                prefix = os.path.basename(self.path) + "."
+                for name in sorted(os.listdir(self.archive_dir)):
+                    if not name.startswith(prefix) or not name[len(prefix):].isdigit():
+                        continue
+                    src = os.path.join(self.archive_dir, name)
+                    with open(src, "rb") as raw, gzip.open(src + ".tmp", "wb", 6) as out:
+                        shutil.copyfileobj(raw, out, 1024 * 1024)
+                    shutil.copystat(src, src + ".tmp")      # its age is its last record's
+                    os.replace(src + ".tmp", src + ".gz")
+                    os.remove(src)
+                kept = 0
+                for name in sorted(os.listdir(self.archive_dir), reverse=True):   # newest first
+                    if not (name.startswith(prefix) and name.endswith(".gz")):
+                        continue
+                    path = os.path.join(self.archive_dir, name)
+                    kept += os.path.getsize(path)
+                    if (kept > self.archive_max_bytes
+                            or self._clock() - os.path.getmtime(path) > self.archive_age_s):
+                        os.remove(path)
+            except Exception as exc:
+                self._log(f"[ledger] archive failed: {exc}")
 
     def _prune_old(self) -> List[str]:
         """Delete rotated files past the age window. An unset window deletes
@@ -390,6 +442,9 @@ def ledger_from_env(name: str, default_max_mb: int,
     is UNSET by default and unset means the age window is disabled — the same
     rule the peer roster's prune window follows, for the same reason: this bound
     deletes rather than rotates.
+
+    Rotated-out files are archived for ``LIVESTACK_LEDGER_ARCHIVE_DAYS`` (90; 0 deletes them
+    as before) within ``LIVESTACK_LEDGER_ARCHIVE_MAX_MB`` (1024).
     """
     if os.environ.get("LIVESTACK_LEDGER", "1") == "0":
         return None
@@ -400,6 +455,9 @@ def ledger_from_env(name: str, default_max_mb: int,
         max_bytes=int(mb * 1024 * 1024),
         max_files=int(os.environ.get("LIVESTACK_LEDGER_FILES", "4")),
         max_age_s=float(age) * 86400 if age else None,
+        archive_age_s=float(os.environ.get("LIVESTACK_LEDGER_ARCHIVE_DAYS", "90")) * 86400 or None,
+        archive_max_bytes=int(float(os.environ.get("LIVESTACK_LEDGER_ARCHIVE_MAX_MB", "1024"))
+                              * 1024 * 1024),
         log=log,
     )
 

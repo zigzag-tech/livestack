@@ -482,8 +482,8 @@ def test_a_write_to_a_closed_peer_cannot_hide_queued_frames(world, router, monke
         rows.append(row)
         recorded.set()
 
-    async def connect_and_pause(url, query):
-        up = await original(url, query)
+    async def connect_and_pause(url, query, unit=None, **origin):
+        up = await original(url, query, unit, **origin)
         send, recv = up.send, up.recv
         closed = False
         attempted = asyncio.Event()
@@ -644,3 +644,15 @@ def test_batch_dictation_takes_the_same_door_and_alignment_does_not(world, route
         pass
     want = special if first == "special" else plain
     assert sent == [f"http://127.0.0.1:{want.port}"]
+
+
+@pytest.mark.parametrize("arrived,sent", [(None, "cn"), ("na", "na")])
+def test_the_node_is_told_the_request_id_and_where_it_entered(router, monkeypatch, arrived, sent):
+    import websockets
+    seen = {}
+    monkeypatch.setattr(router, "REGION", "cn")
+    monkeypatch.setattr(router, "_upstream_headers_kwarg", lambda: "additional_headers")
+    monkeypatch.setattr(websockets, "connect", lambda url, **kw: seen.update(kw["additional_headers"]))
+    router._upstream_ws_connect("ws://n/ws", "", request_id="r-1", client_region=arrived)
+    assert seen["x-request-id"] == "r-1"
+    assert seen["x-yakgrid-client-region"] == sent, "the first router's region is kept"

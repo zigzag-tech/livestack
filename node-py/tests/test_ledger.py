@@ -257,3 +257,50 @@ def test_read_filters_by_time_and_kind(tmp_path):
     led.append(_decision(kind="tts"))
     assert len(led.read(since=time.time() - 60)) == 1
     assert len(led.read(kind="asr")) == 1
+
+
+def _settle(led):
+    import time as _t
+    end = _t.time() + 5
+    while _t.time() < end:
+        with led._archiving:
+            names = os.listdir(led.archive_dir) if os.path.isdir(led.archive_dir) else []
+        if names and all(n.endswith(".gz") for n in names):
+            return sorted(names)
+        _t.sleep(.01)
+    raise AssertionError(names)
+
+
+def test_what_falls_off_the_last_file_is_archived_not_lost(tmp_path):
+    import gzip
+    led = JsonlLedger(str(tmp_path / "d.jsonl"), max_bytes=300, max_files=3, archive_age_s=86400)
+    for i in range(60):
+        assert led.append_record({"n": i, "pad": "x" * 40})
+    names = _settle(led)
+    got = [json.loads(l)["n"] for n in names
+           for l in gzip.open(os.path.join(led.archive_dir, n), "rt")]
+    got += [r["n"] for r in led.read()]
+    assert got == list(range(60)), "every record once, in order"
+
+
+def test_the_archive_is_bounded_by_age_and_bytes(tmp_path):
+    now = [time.time()]
+    led = JsonlLedger(str(tmp_path / "d.jsonl"), max_bytes=300, max_files=2,
+                      archive_age_s=1000, archive_max_bytes=250, clock=lambda: now[0])
+    for i in range(80):
+        led.append_record({"n": i, "pad": "x" * 40})
+    _settle(led); led._compress_archive()
+    kept = os.listdir(led.archive_dir)
+    assert kept and sum(os.path.getsize(os.path.join(led.archive_dir, n)) for n in kept) <= 250
+    now[0] += 5000
+    led._compress_archive()
+    assert os.listdir(led.archive_dir) == []
+
+
+def test_the_environment_archives_for_ninety_days_and_zero_turns_it_off(tmp_path, monkeypatch):
+    from livestack_node.ledger import ledger_from_env
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    monkeypatch.delenv("LIVESTACK_LEDGER_ARCHIVE_DAYS", raising=False)
+    assert ledger_from_env("d", 32).archive_age_s == 90 * 86400
+    monkeypatch.setenv("LIVESTACK_LEDGER_ARCHIVE_DAYS", "0")
+    assert ledger_from_env("d", 32).archive_age_s is None

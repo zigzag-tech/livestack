@@ -927,8 +927,8 @@ def test_router_cold_warming_immediate_periodic_and_bounded_close(router, clean_
             async def close(self):
                 await asyncio.sleep(30)
 
-        def patched(url, query, unit=None):
-            cm = real_connect(url, query, unit) if unit else real_connect(url, query)
+        def patched(url, query, unit=None, **origin):
+            cm = real_connect(url, query, unit, **origin)
 
             async def wrap():
                 up = await cm

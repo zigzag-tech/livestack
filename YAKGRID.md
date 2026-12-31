@@ -549,7 +549,19 @@ caller said it would wait (`wait_budget_s`, null when it said nothing), how long
 words, `gave_up` while waiting, `abandoned`). No caller identity, no content. It records only when
 `demand_log_age_days` (config) or `YAKGRID_DEMAND_LOG_AGE_DAYS` is set, and keeps at most 4 files of
 4 MB and that many days (`RequestLog`, the enforcer); `/health` `request_log` says whether it is on.
-The broker's grant and defer records carry `wait_budget_s` too.
+The broker's grant and defer records carry `wait_budget_s` too. To join the logs, each line has
+`request_id` (`X-Request-Id`, the router's), `admit_id` (the id of the broker's decision record) and
+`client_region` (`X-YakGrid-Client-Region`: the region of the first router the request entered; null
+when it reached the node directly).
+
+`node-<node id>-residency.jsonl` beside it, under the same switch and bounds, has one line per
+residency decision (`note_residency`): `load` (`load_s`, `displaced`), `load_failed`, `unload`
+(`idle`, `evicted`, `moved`, `worker_dropped`, `worker_exited`, `reclaimed`, `shutdown`, ...), and
+every five minutes `keep` or `absent`. Each carries the state it was decided on (residents, idle time,
+window, active requests, leases, free memory and that reading's age), `policy`, `probability`, and
+`alternatives` where the node itself chose. A worker that dies is recorded when the node next starts one.
+Why: a residency policy can only be replayed or trained on decisions that were kept, "do nothing"
+included.
 
 A health check must say so: `X-YakGrid-Purpose: probe`, or `"purpose": "probe"` in a speech
 session's `start` frame. It is served like any request, but is not demand: it does not lengthen
@@ -1529,6 +1541,10 @@ gone" is not an event.
 Storage is bounded before the first record is written (benchday rule 10):
 `~/.cache/livestack/decisions-<host>.jsonl` at 32 MiB × 4 and
 `fleet-decisions.jsonl` at 64 MiB × 4, enforced by the writer itself.
+What falls off the fourth file is gzipped into `archive/` beside it (about 30:1) and kept
+`LIVESTACK_LEDGER_ARCHIVE_DAYS` (90; 0 deletes it) within `LIVESTACK_LEDGER_ARCHIVE_MAX_MB` (1024).
+Readers and the API do not look there; it is for replay and training. The snapshots below have their
+own, shorter bound, so an old archived decision may name one that is gone.
 `LIVESTACK_LEDGER_AGE_DAYS` is UNSET by default and unset means the age window is
 **disabled** — a delete-shaped bound must never default to deleting on the deploy
 that introduces it. `LIVESTACK_LEDGER=0` turns emission off entirely.
