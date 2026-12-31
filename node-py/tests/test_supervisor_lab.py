@@ -116,3 +116,35 @@ def test_the_teacher_reports_only_scores_from_the_careful_round():
         s = worlds.make(3); s.run(t)
         best, sc = teacher.choose(s, 3, 600, 1, 1, 3)
         assert best in sc and "none" in sc and len(sc) <= 4
+
+
+def small(*jobs):
+    s = Sim([Spec("M1", "speech", 5, 3, 10, 1, 4, 5, 3), Spec("M2", "llm", 7.5, 5, 110, .3, 2, 7.5, 5),
+             Spec("M3", "image", 7, 5, 30, .1, 1, 7, 5), Spec("M4", "embed", 2, 2, 130, .3, 4, 2, 2)], {"C1": 8.3})
+    for i, (k, t, items) in enumerate(jobs):
+        s.add(Job(f"J{i}", k, t, items, 2, 2, 1., 20. if k == "M1" else 60.))
+    s.run(30)
+    return s
+
+
+@pytest.mark.parametrize("line", ["keep M2 60m", "reserve llm 8 60m"])
+def test_no_hold_for_a_chat_model_can_turn_speech_away(line):
+    s = small(("M2", 0, 1), ("M1", 100, 1), ("M4", 112, 1), ("M1", 135, 1), ("M4", 150, 1), ("M1", 170, 1))
+    assert C.apply(s, line) == []
+    s.run(300)
+    assert not [e for e in s.log if e[1] == "refused" and e[3] == "speech"]
+    assert not [e for e in s.log if e[1] == "unload" and e[2] == "M1" and e[0] < 170]
+
+
+def test_a_keep_still_holds_off_bulk_work_that_ranks_higher():
+    s = small(("M2", 0, 1), ("M3", 100, 5))
+    C.apply(s, "keep M2 10m"); s.run(400)
+    assert ("M2", "C1") in s.res and ("M3", "C1") not in s.res
+    s.run(1500)
+    assert not s.jobs
+
+
+def test_a_reservation_for_speech_holds_off_everyone_else():
+    s = small(("M2", 100, 1), ("M1", 120, 1))
+    C.apply(s, "reserve speech 5 5m"); s.run(140)
+    assert ("M2", "C1") not in s.res and s.n["refused"] == 0

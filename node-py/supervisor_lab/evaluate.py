@@ -22,12 +22,12 @@ def main():
     for idle in a.idle:
         base = [x["cost"] for x in trial.run_many(ws, idle=idle)]
         for e in a.every:
-            n = dict(lines=0, bad=0, none=0); took = []
+            n = dict(lines=0, bad=0, silent=0); took = []
 
             def decide(vs):
                 t = time.time(); ls = write(tok, m, [text(s, last) for s, last in vs]); took.append(time.time() - t)
                 for (s, _), l in zip(vs, ls):
-                    n["lines"] += 1; n["none"] += l == "none"; n["bad"] += bool(commands.apply(s.fork(), l))
+                    n["lines"] += 1; n["silent"] += l == "none"; n["bad"] += bool(commands.apply(s.fork(), l))
                 return ls
             got = [x["cost"] for x in trial.run_many(ws, decide, e if e == "random" else float(e), idle=idle)]
             d = [b - g for b, g in zip(base, got)]

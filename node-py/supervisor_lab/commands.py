@@ -1,7 +1,7 @@
 """The supervisor's language: one line, common words, short labels, `none` by default.
 
     line    = "none" | command *2("; " command)
-    keep    M2 15m          do not unload M2, or evict it, for a while
+    keep    M2 20m          do not unload M2, or evict it, for a while
     load    M2 C1           load M2 on card C1, using free memory only
     drop    M2              unload M2 if it is idle
     reserve speech 7 20m    only speech may use 7 GB of the largest card
@@ -9,6 +9,9 @@
     yield   J1 10m          finish the current item, step aside, continue after 10m at the latest
     cancel  J1 10m          stop now, lose the current item, run it again after 10m
     lift    R1              end an earlier constraint
+
+`keep` and `reserve` hold off bulk work and equal or less important callers. They never block a person
+waiting for something more important, so no line can turn speech away to hold room for a chat model.
 
 Every command is checked here before it changes anything; an invalid one does nothing.
 A held job always comes back by itself: that promise is the simulator's (YakGrid's), not the model's.

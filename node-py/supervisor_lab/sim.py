@@ -280,9 +280,9 @@ class Sim:
                 self._evict(r, "ran out of memory")
 
     # ---- the real planner ----------------------------------------------------------------
-    def _unit(self, s: Spec) -> Unit:
+    def _unit(self, s: Spec, kept: bool) -> Unit:
         # A residency floor is not enough for `keep`: an impatient request may end it early.
-        kept = self._keep(s.kind) and any(r.spec.kind == s.kind for r in self.res.values())
+        kept = kept and any(r.spec.kind == s.kind for r in self.res.values())
         return Unit(s.kind, {"vram_bytes": self.known_gb[s.kind] * GB}, priority=s.priority,
                     reload_cost=self.known_load[s.kind], min_residency_s=15.0,
                     residency=Residency.HARD_PIN if kept else Residency.UNPINNED)
@@ -294,7 +294,7 @@ class Sim:
         return any(c.verb == "pause" and c.until > self.now and
                    c.target in (j.id, j.kind, cls, "bulk" if j.items > 1 else "") for c in self.cons.values())
 
-    def world(self, jobs: List[Job], extra=None, queued=()) -> WorldState:
+    def world(self, jobs: List[Job], extra=None, queued=(), kept=()) -> WorldState:
         ds = []
         for c, cap in self.cards.items():
             rsv = (extra or {}).get(c, 0.0)
@@ -310,7 +310,7 @@ class Sim:
         free = {}
         for c, cap in self.cards.items():
             free[c] = {"vram_bytes": (cap - self.used(c)) * GB}
-        return WorldState(tuple(ds), {k: self._unit(s) for k, s in self.specs.items()}, ps,
+        return WorldState(tuple(ds), {k: self._unit(s, k in kept) for k, s in self.specs.items()}, ps,
                           tuple(Request(j.id, j.kind, owner=j.id, created_at=j.since,
                                         wait_budget_s=max(1.0, j.at + j.patience - self.now) if j.patience
                                         and not j.done else 3600.0) for j in jobs),
@@ -325,26 +325,41 @@ class Sim:
         for c in [c for c in self.cons.values() if c.until <= self.now]:
             del self.cons[c.id]
         live = [j for j in self.jobs.values() if j.state == "waiting" and not self.paused(j)]
-        # A reservation is room only its own class may use, so the two groups are planned apart.
-        rsv = [c for c in self.cons.values() if c.verb == "reserve"]
-        fav = {c.target for c in rsv}
-        groups = [([j for j in live if self.specs[j.kind].cls in fav], None)] if rsv else []
-        if rsv:
-            card = max(self.cards, key=self.cards.get)
-            have = sum(self.known_gb[r.spec.kind] for r in self.res.values()
-                       if r.dev == card and r.spec.cls in fav)
-            groups.append(([j for j in live if self.specs[j.kind].cls not in fav],
-                           {card: max(0.0, sum(c.gb for c in rsv) - have)}))
-        else:
-            groups.append((live, None))
-        for js, extra in groups:
+        # `keep` and `reserve` hold off bulk work and equal or less important callers, never someone
+        # waiting for something more important. Each group of callers that sees the same holds is
+        # planned by itself, the most important first.
+        prio = {}
+        for x in self.specs.values():
+            prio[x.cls] = min(x.priority, prio.get(x.cls, x.priority))
+        def binds(j, p):
+            return j.items > 1 or self.specs[j.kind].priority >= p
+        by = {}
+        for j in sorted(live, key=lambda j: self.specs[j.kind].priority):
+            cls = self.specs[j.kind].cls
+            rs = tuple(c.id for c in self.cons.values()
+                       if c.verb == "reserve" and c.target != cls and binds(j, prio.get(c.target, 0)))
+            ks = tuple(c.target for c in self.cons.values()
+                       if c.verb == "keep" and binds(j, self.specs[c.target].priority))
+            by.setdefault((rs, ks), []).append(j)
+        card = max(self.cards, key=self.cards.get)
+        groups = []
+        for (rs, ks), js in by.items():
+            cs = [self.cons[i] for i in rs]
+            fav = {c.target for c in cs}
+            top = min((prio.get(c.target, 0) for c in cs), default=0)
+            on = [r.spec for r in self.res.values() if r.dev == card]
+            have = sum(self.known_gb[x.kind] for x in on if x.cls in fav)
+            above = sum(self.known_gb[x.kind] for x in on if x.cls not in fav and x.priority < top)
+            gb = min(sum(c.gb for c in cs) - have, self.cards[card] - have - above)
+            groups.append((js, {card: max(0.0, gb)} if cs else None, ks))
+        for js, extra, ks in groups:
             # A caller of a loaded, fully busy model waits in that model's own queue: it asks the
             # planner nothing, and counts there as `Placement.queued`.
             full = {r.spec.kind for r in self.res.values() if r.loading or len(r.running) >= r.spec.conc}
             queued = [j for j in js if j.state == "waiting" and j.kind in full]
             js = [j for j in js if j.state == "waiting" and j.kind not in full]
             if js:
-                self._apply(plan(self.world(js, extra, queued), self.policy))
+                self._apply(plan(self.world(js, extra, queued, ks), self.policy))
         if any(j.state == "waiting" for j in self.jobs.values()) and self._plan_at is None:
             nxt = [j.held_until for j in self.jobs.values() if j.held_until > self.now]
             self._plan_at = self.now + self.retry_s

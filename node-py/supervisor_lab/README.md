@@ -17,7 +17,8 @@ mechanical rules carry on alone. Nothing here contacts or changes a live host.
 | `on_card.sh` | Runs a GPU step on part of a card, through the host's YakGrid broker |
 
 Worlds 0-9,999 are only for testing; training starts at 100,000, and the scripts enforce it.
-The exam uses worlds 1000-1059; 0-39 were looked at while building the teacher, so they prove less.
+The exam uses worlds 2000-2119. 0-39 and 1000-1059 were looked at while building the lab, so they prove
+less. Results are heavy-tailed (one unlucky dictation session costs thousands): judge many worlds, not one.
 Tests: `python -m pytest tests/test_supervisor_lab.py`.
 
 Known limits: traffic shapes and surprise rates in `worlds.py` are guesses, not measurements. Host RAM,
