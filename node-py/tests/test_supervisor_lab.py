@@ -1,0 +1,106 @@
+"""The supervisor lab: the simulated world, its commands, and what the teacher may know."""
+import random
+
+import pytest
+
+from supervisor_lab import commands as C
+from supervisor_lab import teacher, trial, worlds
+from supervisor_lab.observe import text
+from supervisor_lab.sim import Job, Sim, Spec
+
+
+def clogged():
+    s = Sim([Spec("M1", "speech", 6.3, 8, 10, 1, 4, 6.3, 8), Spec("M2", "image", 22, 40, 30, .1, 1, 22, 40)],
+            {"C1": 25.5})
+    s.add(Job("J1", "M2", 0, 60, 60, 60, .1))
+    for i, t in ((2, 300), (3, 330)):
+        s.add(Job(f"J{i}", "M1", t, 1, 5, 5, 1, 20.))
+    return s
+
+
+def test_bulk_work_refuses_speech_and_a_cancel_prevents_it():
+    a = clogged(); a.run(1200)
+    assert a.n["refused"] == 2
+    b = clogged(); b.run(280)
+    assert C.apply(b, "cancel J1 2m; reserve speech 7 5m") == []
+    b.run(6000)
+    assert b.n["refused"] == 0 and b.total() < a.total()
+    assert not b.jobs, "the cancelled job came back by itself and finished"
+
+
+def test_a_cancel_charges_the_lost_work():
+    s = clogged(); s.run(290)
+    before = s.cost["redo"]; C.apply(s, "cancel J1 2m")
+    assert s.cost["redo"] - before == pytest.approx(.1 * (290 - 280))
+
+
+def test_yield_stops_at_the_item_boundary():
+    s = clogged(); s.run(290); C.apply(s, "yield J1 5m")
+    assert s.jobs["J1"].state == "running"
+    s.run(345)
+    assert s.jobs["J1"].state == "waiting" and ("M2", "C1") not in s.res and s.cost["redo"] == 0
+
+
+def test_keep_survives_an_impatient_request_and_then_ends():
+    s = Sim([Spec("M1", "llm", 19, 5, 110, .3, 2, 19, 5), Spec("M2", "llm", 20, 5, 110, .3, 2, 20, 5)], {"C1": 24})
+    s.add(Job("J1", "M1", 0, 1, 2, 2, .3, 60.)); s.run(30)
+    assert C.apply(s, "keep M1 10m") == []
+    s.add(Job("J2", "M2", 100, 1, 2, 2, .3, 60.)); s.run(500)
+    assert ("M1", "C1") in s.res and s.n["refused"] == 1
+    s.run(700)
+    assert not s.res, "nothing keeps it after the constraint ends"
+
+
+@pytest.mark.parametrize("line", ["none", "keep M1 10m", "yield J1 2m; reserve speech 7 20m"])
+def test_the_language_accepts(line):
+    C.parse(line)
+
+
+@pytest.mark.parametrize("line", ["", "NONE", "keep M1", "delete M1", "keep M1 10m;drop M2", "reserve cats 7 5m",
+                                  "drop M1; drop M2; drop M3; drop M4"])
+def test_the_language_rejects(line):
+    s = clogged(); s.run(100); before = (dict(s.res), dict(s.cons))
+    assert C.apply(s, line) and (dict(s.res), dict(s.cons)) == before
+
+
+def test_speech_and_unsafe_jobs_are_never_cancelled():
+    s = clogged(); s.jobs_safe = False; s.run(302)
+    s.jobs["J1"].safe = False
+    assert C.apply(s, "cancel J1 2m") and C.apply(s, "pause speech 5m") and s.jobs["J1"].state == "running"
+
+
+def test_a_fork_never_changes_the_original():
+    s = worlds.make(3); s.run(2400); a = text(s), s.total(), len(s.q)
+    for i in range(3):
+        f = s.fork(); [C.apply(f, l) for l in C.options(f)[:6]]; f.run(s.now + 1500)
+        g = worlds.imagine(s, i, 900); g.run(s.now + 900)
+    assert (text(s), s.total(), len(s.q)) == a
+    s.run(s.end); t = worlds.make(3); t.run(t.end)
+    assert s.total() == pytest.approx(t.total())
+
+
+def test_the_teacher_cannot_see_the_hidden_truth():
+    """Two worlds that look the same now, with different secrets, get the same advice."""
+    a = worlds.make(3); a.run(2400); b = a.fork()
+    for sp in b.specs.values():
+        sp.true_load_s *= 5
+    for j in b.jobs.values():
+        j.true_s *= 3
+    b.q = [e for e in b.q if e[2] != "arrive"]
+    loaded = [r for r in b.res.values()]
+    assert loaded or b.jobs
+    assert text(a) == text(b)
+    assert teacher.choose(a, 2, 600, 1, 1, 3) == teacher.choose(b, 2, 600, 1, 1, 3)
+
+
+def test_no_supervisor_equals_one_that_says_none():
+    for every in (30.0, 600.0, "random"):
+        for seed in range(6):
+            assert trial.run(seed, lambda s, l: "none", every)["cost"] == pytest.approx(trial.run(seed)["cost"])
+
+
+def test_random_valid_commands_never_break_the_world():
+    for seed in range(12):
+        r = random.Random(seed)
+        x = trial.run(seed, lambda s, l: r.choice(C.options(s)), 120.0)
+        assert x["n_jobs"] and x["cost"] >= 0
