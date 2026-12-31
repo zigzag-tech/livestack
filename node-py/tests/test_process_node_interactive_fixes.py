@@ -87,7 +87,8 @@ async def test_ws_start_forwards_caller_admission_budget_header(monkeypatch):
     n = make_node(admit_wait_s=20)
     seen = []
 
-    async def fake_begin(unit, owner=None, wait_s=None, device_lease_ids=None, purpose="real"):
+    async def fake_begin(unit, owner=None, wait_s=None, device_lease_ids=None, purpose="real",
+                         **_origin):
         seen.append(wait_s)
         raise HTTPException(503, "refused for test")
 
