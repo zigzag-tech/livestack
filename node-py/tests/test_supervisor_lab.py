@@ -118,6 +118,14 @@ def test_the_teacher_reports_only_scores_from_the_careful_round():
         assert best in sc and "none" in sc and len(sc) <= 4
 
 
+def test_a_driving_models_line_is_always_marked():
+    from supervisor_lab import dataset
+    s = worlds.make(3); s.run(2400)
+    for said in C.options(s)[1:]:
+        _, x = dataset.example(s, None, 3, random.Random(0), said)
+        assert x["said"] == said and said in x["scores"] and x["scores"]["none"] == 0
+
+
 def small(*jobs):
     s = Sim([Spec("M1", "speech", 5, 3, 10, 1, 4, 5, 3), Spec("M2", "llm", 7.5, 5, 110, .3, 2, 7.5, 5),
              Spec("M3", "image", 7, 5, 30, .1, 1, 7, 5), Spec("M4", "embed", 2, 2, 130, .3, 4, 2, 2)], {"C1": 8.3})

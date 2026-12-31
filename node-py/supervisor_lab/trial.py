@@ -11,6 +11,7 @@ def visits(seed, every=60.0, hours=2.0, **kw):
 
     `every`: seconds, "random" for gaps from 10 s to 30 min, or None for never."""
     s, r = worlds.make(seed, hours, **kw), random.Random(seed + 5)
+    s.seed = seed                                   # for labelling examples; nothing else may read it
     last, t = None, 0.0
     while every and t < s.end:
         t += every if every != "random" else 10 * 180 ** r.random()

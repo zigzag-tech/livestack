@@ -32,13 +32,17 @@ def score(sim: Sim, lines, futures=6, ahead=1200.0, seed=0):
     return out
 
 
-def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.0):
-    """A quick look at everything, more futures for the promising few, fresh ones for the winner."""
+def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.0, also=None):
+    """A quick look at everything, more futures for the promising few, fresh ones for the winner.
+
+    `also`: a line to score carefully whatever the quick look says, such as a student's answer."""
     lines = commands.options(sim)
     if len(lines) == 1:
         return "none", {"none": (0.0, 0.0)}
     a = score(sim, lines, first, ahead, seed)
     top = sorted((l for l in a if l != "none"), key=lambda l: -a[l][0])[:keep]
+    if also in a and also not in ["none", *top]:
+        top.append(also)
     b = score(sim, ["none"] + top, futures, ahead, seed + 7)
     best = max(top, key=lambda l: b[l][0] - b[l][1])
     if b[best][0] - b[best][1] > margin:            # the winner of a contest is partly lucky: ask again
