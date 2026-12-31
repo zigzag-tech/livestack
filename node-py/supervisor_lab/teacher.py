@@ -42,7 +42,8 @@ def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.
     b = score(sim, ["none"] + top, futures, ahead, seed + 7)
     best = max(top, key=lambda l: b[l][0] - b[l][1])
     ok = b[best][0] - b[best][1] > margin
-    return (best if ok else "none"), {**a, **b}
+    # Only the careful scores: the quick look is one or two futures, and its best lines are mostly lucky.
+    return (best if ok else "none"), b
 
 
 def worth_asking(sim: Sim) -> bool:

@@ -4,22 +4,42 @@ from __future__ import annotations
 import random
 
 from . import commands, worlds
-from .observe import text
 
 
-def run(seed, decide=None, every=60.0, hours=2.0, record=None, **kw):
-    """`every`: seconds, or "random" for gaps from 10 s to 30 min. decide(sim, last_visit) -> line."""
+def visits(seed, every=60.0, hours=2.0, **kw):
+    """Generator: yields (world, last visit) at each visit and takes the answer; returns the result.
+
+    `every`: seconds, "random" for gaps from 10 s to 30 min, or None for never."""
     s, r = worlds.make(seed, hours, **kw), random.Random(seed + 5)
     last, t = None, 0.0
-    while decide and t < s.end:
+    while every and t < s.end:
         t += every if every != "random" else 10 * 180 ** r.random()
         s.run(min(t, s.end))
-        if s.jobs or s.res:
-            obs = text(s, last) if record is not None else None
-            line = decide(s, last)
-            if record is not None:
-                record.append((seed, s.now, obs, line))
-            commands.apply(s, line)
+        if s.jobs or s.res:                         # otherwise there is nothing to decide
+            commands.apply(s, (yield s, last))
         last = t
     s.run(s.end)
     return dict(seed=seed, cost=s.total(), parts=dict(s.cost), **{"n_" + k: v for k, v in s.n.items()})
+
+
+def run_many(seeds, decide=None, every=60.0, **kw):
+    """All worlds side by side; decide(list of (world, last visit)) -> list of lines. In seed order."""
+    out, live = {}, {}
+
+    def step(seed, g, line):
+        try:
+            live[seed] = (g, g.send(line))
+        except StopIteration as e:
+            live.pop(seed, None)
+            out[seed] = e.value
+    for s in seeds:
+        step(s, visits(s, every if decide else None, **kw), None)
+    while live:
+        now = list(live.items())
+        for (seed, (g, _)), line in zip(now, decide([v for _, (_, v) in now])):
+            step(seed, g, line)
+    return [out[s] for s in seeds]
+
+
+def run(seed, decide=None, every=60.0, **kw):
+    return run_many([seed], decide and (lambda vs: [decide(*vs[0])]), every, **kw)[0]

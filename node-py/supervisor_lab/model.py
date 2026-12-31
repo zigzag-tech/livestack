@@ -9,8 +9,13 @@ def load(name, device=None, dtype=None):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     tok = AutoTokenizer.from_pretrained(name)
     tok.pad_token = tok.pad_token or tok.eos_token
-    m = AutoModelForCausalLM.from_pretrained(name, dtype=dtype or (torch.bfloat16 if device == "cuda" else torch.float32))
+    # Full-precision weights: small updates vanish in bfloat16. autocast() does the fast arithmetic.
+    m = AutoModelForCausalLM.from_pretrained(name, dtype=dtype or torch.float32)
     return tok, m.to(device)
+
+
+def autocast(m):
+    return torch.autocast(m.device.type, torch.bfloat16, enabled=m.device.type == "cuda")
 
 
 def prompt(obs: str) -> str:
@@ -23,7 +28,8 @@ def write(tok, m, observations, sample=False, n=1, temperature=1.0):
     tok.padding_side = "left"
     b = tok([prompt(o) for o in observations], return_tensors="pt", padding=True).to(m.device)
     kw = dict(do_sample=True, temperature=temperature, num_return_sequences=n) if sample else dict(do_sample=False)
-    y = m.generate(**b, max_new_tokens=40, pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id, **kw)
+    with autocast(m):
+        y = m.generate(**b, max_new_tokens=40, pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id, **kw)
     return [t.split("\n")[0].strip() for t in tok.batch_decode(y[:, b.input_ids.shape[1]:], skip_special_tokens=True)]
 
 
@@ -43,6 +49,8 @@ def batch(tok, pairs, device):
 
 def logp(m, ids, att, lab):
     """Log-probability of each answer."""
-    z = m(input_ids=ids, attention_mask=att).logits[:, :-1].float().log_softmax(-1)
+    with autocast(m):
+        z = m(input_ids=ids, attention_mask=att).logits
+    z = z[:, :-1].float().log_softmax(-1)
     y = lab[:, 1:]
     return (z.gather(-1, y.clamp(min=0)[..., None])[..., 0] * (y != -100)).sum(-1)

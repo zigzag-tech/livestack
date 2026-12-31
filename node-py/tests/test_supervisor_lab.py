@@ -104,3 +104,15 @@ def test_random_valid_commands_never_break_the_world():
         r = random.Random(seed)
         x = trial.run(seed, lambda s, l: r.choice(C.options(s)), 120.0)
         assert x["n_jobs"] and x["cost"] >= 0
+
+
+def test_worlds_run_side_by_side_match_worlds_run_alone():
+    many = trial.run_many(range(5), lambda vs: [C.options(s)[-1] for s, _ in vs], 300.0)
+    assert many == [trial.run(i, lambda s, _l: C.options(s)[-1], 300.0) for i in range(5)]
+
+
+def test_the_teacher_reports_only_scores_from_the_careful_round():
+    for t in (1200, 2400, 3600):
+        s = worlds.make(3); s.run(t)
+        best, sc = teacher.choose(s, 3, 600, 1, 1, 3)
+        assert best in sc and "none" in sc and len(sc) <= 4

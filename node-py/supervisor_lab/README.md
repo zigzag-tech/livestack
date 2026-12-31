@@ -14,8 +14,10 @@ mechanical rules carry on alone. Nothing here contacts or changes a live host.
 | `headroom.py` | What the teacher saves at each interval (resumes if interrupted) |
 | `dataset.py`, `train.py`, `model.py` | Examples; stage `sft` copies the teacher, stage `rl` reinforces better lines |
 | `evaluate.py` | A trained model in unseen worlds |
+| `on_card.sh` | Runs a GPU step on part of a card, through the host's YakGrid broker |
 
 Worlds 0-9,999 are only for testing; training starts at 100,000, and the scripts enforce it.
+The exam uses worlds 1000-1059; 0-39 were looked at while building the teacher, so they prove less.
 Tests: `python -m pytest tests/test_supervisor_lab.py`.
 
 Known limits: traffic shapes and surprise rates in `worlds.py` are guesses, not measurements. Host RAM,

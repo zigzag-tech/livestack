@@ -10,7 +10,8 @@ from multiprocessing import Pool
 from . import teacher, trial
 
 ARMS = {"none": (None, "today"), "none, break-even timer": (None, "breakeven"), "300": (300.0, "today"),
-        "1800": (1800.0, "today"), "random": ("random", "today"), "300, break-even timer": (300.0, "breakeven")}
+        "1800": (1800.0, "today"), "random": ("random", "today"), "300, break-even timer": (300.0, "breakeven"), "1800, break-even timer": (1800.0, "breakeven"),
+        "random, break-even timer": ("random", "breakeven")}
 
 
 def decide(sim, _last):
@@ -25,9 +26,10 @@ def one(a):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("out"); p.add_argument("--worlds", type=int, default=40)
+    p.add_argument("--start", type=int, default=0)
     p.add_argument("--procs", type=int, default=12); a = p.parse_args()
     have = {(r["seed"], r["arm"]) for r in map(json.loads, open(a.out))} if os.path.exists(a.out) else set()
-    todo = [(s, k) for s in range(a.worlds) for k in ARMS if (s, k) not in have]     # resumes
+    todo = [(s, k) for s in range(a.start, a.start + a.worlds) for k in ARMS if (s, k) not in have]     # resumes
     with Pool(a.procs) as pool, open(a.out, "a") as f:
         for r in pool.imap_unordered(one, todo):
             f.write(json.dumps(r) + "\n"); f.flush()

@@ -30,7 +30,7 @@ def one(seed):
                             state=base64.b64encode(gzip.compress(pickle.dumps(s))).decode()))
         return r.choice(commands.options(s)) if r.random() < .25 else best
 
-    trial.run(seed, decide, "random")
+    trial.run(seed, decide, "random", idle=r.choice(("today", "breakeven")))
     return out
 
 
@@ -43,3 +43,4 @@ if __name__ == "__main__":
         for rows in pool.imap_unordered(one, range(a.start, a.start + a.worlds)):
             for x in rows:
                 f.write(json.dumps(x) + "\n")
+            f.flush()
