@@ -527,3 +527,39 @@ Facades keep their releases. A facade from before this one does not say whether 
 guard goes on refusing there until that facade is updated.
 
 Undo: the former path in the drop-in, `daemon-reload`, `safe_restart.py`. `restart-requests.json` may stay; older releases do not read it.
+
+## Restart when done, linked services closed in the hold (b68f0532), 2026-12-31
+
+A restart of hostd also stops the services bound to it. The hold refused only model loads, so callers of a loaded model kept
+coming and the restart had to hit a gap between two of them. Now the hold's drain names those services' ports and the language
+facade answers new callers 429 `draining` with a retry time.
+
+- hostd: `hostd-main-53add56b-archive-hold-b68f0532` = 53add56b with `drains.py`, `restarts.py` (b68f0532) and `ledger.py`
+  (7d5f208b, the 90-day decision archive) and nothing else of main. zz-leaky and zz-tower2 run `hostd-main-53add56b-hold-b68f0532`,
+  the same without `ledger.py`. zz-tower0 and xc-mac-studio stay out.
+- yakgrid-llm needs the new `drains.py` only where it is bound to hostd: zz-dragon, and zz-leaky (disabled there). On zz-whitby and
+  xc-tower-ubuntu it stays up through a restart of hostd.
+- Installed on zz-dragon (without `ledger.py` at first), zz-leaky, zz-joe and zz-tower2. zz-whitby and xc-tower-ubuntu get it with the
+  decision archive rollout of the same day; `systemctl show livestack-hostd -p WorkingDirectory` tells which one a host runs.
+- Former drop-ins: `~/hostd-undo-hold-b68f0532/` on each host. Undo: put them back, `daemon-reload`, `safe_restart.py`.
+
+Checked on zz-dragon with three overlapping embedding callers and no gap between requests: the request waited `PATIENCE_S` (600 s)
+as designed, then callers got 429 for about 10 s and refused connections for 2 s, and the restart was done. **A test shorter than
+10 minutes sees only the waiting phase** and looks as if the fix did nothing.
+
+## What the YakGrid rename left behind on hosts, 2026-12-31
+
+The host script stopped part way on zz-whitby, zz-joe and zz-leaky. Services were `active` and `/health` answered 200, but models
+could not load: configs named folders that no longer existed. After any such move, check a real request per service, and:
+
+- `GET /yakgrid/faults`: a service whose loads failed four times in a day is fenced and waits for a person. The refusal reads only
+  "did not grant this device" (or "host memory unmeasured"). Repair the paths, then `POST /yakgrid/faults` with `action: return`.
+- Environment files (`/etc/yakgrid/*.env`) as well as JSON configs: zz-joe's embedding settings were in one.
+- `examples/harmony-llm` inside a hostd release: hostd looks for `examples/yakgrid-llm/safe_restart.py`, and without it
+  `restarts ask` is refused with "its release has no guard".
+- A hostd that has not been restarted answers only `/harmony/…`, and callers with new names get 404.
+- Declared launch recipes keep old paths. Declare them again from the live files (`unit_catalog --import`, `--import-llm-units`),
+  or regenerated files bring the old paths back. Backups: `~/.cache/livestack/unit-catalog-<host>.json.pre-yakgrid-recipes-20261231`.
+
+**xc-mac-studio still runs the old names** (hostd 5896c833 and its four process nodes agree with each other). Other brokers get 404
+for its units. hostd and the four services must be moved in one step, while nobody dictates.
