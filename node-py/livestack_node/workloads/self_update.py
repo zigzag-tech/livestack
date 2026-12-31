@@ -532,7 +532,7 @@ class SelfUpdater:
         if cur is not None and Path(cur).parent.name.startswith('livestack-'):
             return Path(cur).parent.parent.resolve()
         if self.platform_name == 'windows':
-            return Path(os.environ.get('SystemDrive', 'C:') + '\\harmony\\releases')
+            return Path(os.environ.get('SystemDrive', 'C:') + '\\yakgrid\\releases')
         home = Path(self.su_cfg['home']).expanduser() if self.su_cfg.get('home') else Path.home()
         return home / '.local' / 'share' / 'livestack-workload-releases'
 

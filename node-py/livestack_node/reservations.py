@@ -1,6 +1,6 @@
 """The host broker's reservation ledger: what each card holds, by whom, from grant to release.
 
-Harmony used to plan from a snapshot: read free memory, decide, and load later
+YakGrid used to plan from a snapshot: read free memory, decide, and load later
 against whatever the card held by then. Every failure of 2026-12-02 on
 xc-tower-ubuntu had that shape -- a unit still counted resident after it left, a
 card filling between the grant and the load, a FLUX split granted 34.2 GB for a
@@ -24,7 +24,7 @@ broker's own account instead, kept across plans:
 
 Measured free memory only reconciles the ledger: it finds memory the ledger does
 not explain, and every disagreement beyond ``tolerance_bytes`` is recorded as a
-discrepancy event (``events``, served at ``GET /harmony/ledger``).
+discrepancy event (``events``, served at ``GET /yakgrid/ledger``).
 """
 from __future__ import annotations
 
@@ -199,7 +199,7 @@ class ReservationLedger:
             last = self.foreign.get(device, 0.0)
             if abs(foreign - last) > self.tolerance_bytes:
                 self.event("foreign_tenant", device,
-                           f"{foreign / 2**30:.2f} GiB held by nothing Harmony placed "
+                           f"{foreign / 2**30:.2f} GiB held by nothing YakGrid placed "
                            f"(was {last / 2**30:.2f} GiB)", bytes=foreign)
             self.foreign[device] = foreign
 

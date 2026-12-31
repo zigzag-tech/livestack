@@ -26,7 +26,7 @@ from livestack_node.workloads.store import WorkloadStore
 from livestack_node.workloads.transfer import InputTransfer
 
 
-FIXTURE = Path(__file__).parent/'fixtures'/'harmony-handler-release-v1'
+FIXTURE = Path(__file__).parent/'fixtures'/'yakgrid-handler-release-v1'
 RUNTIMES = {'node22': '/usr/bin/python3'}
 
 

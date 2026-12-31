@@ -232,7 +232,7 @@ def submit_profile_plan(
                 "protected_service": plan["protected_service"],
             },
             # This slot owns the measurement job. The selected engine remains
-            # the sole owner of its GPU admission through Harmony hostd.
+            # the sole owner of its GPU admission through YakGrid hostd.
             "need": {"profile_slot": 1, "cpu": 1, "memory_bytes": 2 * 1024**3},
             "admit": {"profile_slot": 1},
             # Run from the requester vantage so the measured path includes the

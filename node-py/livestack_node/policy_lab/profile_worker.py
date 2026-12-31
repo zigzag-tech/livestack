@@ -251,9 +251,9 @@ def run_profile_cell(
 
 
 def main() -> int:
-    request = json.loads(Path(os.environ["HARMONY_REQUEST"]).read_text(encoding="utf-8"))
+    request = json.loads(Path(os.environ["YAKGRID_REQUEST"]).read_text(encoding="utf-8"))
     endpoints = json.loads(os.environ["POLICY_LAB_ENDPOINTS"])
-    output = Path(os.environ["HARMONY_OUTPUT"])
+    output = Path(os.environ["YAKGRID_OUTPUT"])
     if request.get("kind") == "heldout_episode_manifest":
         pack = run_heldout_episodes(
             endpoints,

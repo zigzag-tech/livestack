@@ -1,0 +1,14 @@
+[Unit]
+Description=YakGrid shared credit policy
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/yakgrid-credit-policy/node-py
+ExecStart=%h/.local/share/yakgrid-router/venv/bin/python -m uvicorn credits:create_app --factory --app-dir examples/yakgrid-llm --host 100.64.0.7 --port 8191 --limit-concurrency 16 --no-access-log
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

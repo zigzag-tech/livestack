@@ -49,7 +49,7 @@ MANAGED = '~rollout-release.conf'
 DEFAULT_RELEASES = os.path.join(HOME, '.local/share/livestack-workload-releases')
 # The host broker (hostd) owns exclusive device leases (device_leases.py); this read is what a node asks to know
 # whether its card is held. Active states are device_leases.ACTIVE_STATES (this file imports nothing from livestack).
-FENCE_URL = 'http://127.0.0.1:8799/harmony/device-leases'
+FENCE_URL = 'http://127.0.0.1:8799/yakgrid/device-leases'
 FENCE_ACTIVE = ('draining', 'exclusive', 'expired_draining')
 HOSTD_UNIT_FILES = ('/etc/systemd/system/livestack-hostd.service', '/lib/systemd/system/livestack-hostd.service',
                     '/usr/lib/systemd/system/livestack-hostd.service',

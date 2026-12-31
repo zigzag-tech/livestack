@@ -26,7 +26,7 @@ def make_package(root, files, *, entrypoint=None, omit=(), extra=None, handler='
     <root>/<digest>/.manifest.json and <root>/<digest>/payload/<files>. `omit` files are listed in the
     manifest but never written (the placeholder-removed class); `extra` are written but not listed."""
     listed = [dict(path=path, mode=0o444, size=len(data), sha256=sha(data)) for path, data in sorted(files.items())]
-    manifest = dict(format='harmony-handler-package.v1', handler_id=handler, release_version='1',
+    manifest = dict(format='yakgrid-handler-package.v1', handler_id=handler, release_version='1',
                     execution_contract=1, payload_schema='demo-payload.v1', result_schema='demo-result.v1',
                     platform='linux', architecture='x86_64', backend='native', runtime_id='python3',
                     entrypoint=entrypoint or sorted(files)[0], arguments=[], outputs=[],

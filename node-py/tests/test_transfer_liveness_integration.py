@@ -58,7 +58,7 @@ class _Handler(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.upstream_port, timeout=10)
         try:
             headers = dict(self.headers)
-            headers.pop('X-Harmony-Block-Encoding', None)
+            headers.pop('X-YakGrid-Block-Encoding', None)
             conn.request('GET', self.path, headers=headers)
             response = conn.getresponse()
             body = response.read()

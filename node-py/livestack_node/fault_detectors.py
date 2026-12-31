@@ -199,7 +199,7 @@ class HostDetector:
 
     def covers(self, part: str) -> bool:
         return (part.startswith("host:") and part[5:] in self.hosts()
-                or part.startswith("service:") and part[8:].removesuffix("/harmony-broker") in self.hosts())
+                or part.startswith("service:") and part[8:].removesuffix("/yakgrid-broker") in self.hosts())
 
     def check(self) -> None:
         reach, said = self.reach(), self.said()
@@ -209,7 +209,7 @@ class HostDetector:
         for host in self.hosts():
             row = reach.get(host) or {}
             how, at = row.get("how"), row.get("at")
-            part, broker = f"host:{host}", f"service:{host}/harmony-broker"
+            part, broker = f"host:{host}", f"service:{host}/yakgrid-broker"
             if how is None or at is not None and at == self.judged.get(host):
                 continue                # one answer is one reading, however often it is looked at
             self.judged[host] = at
@@ -238,7 +238,7 @@ class HostDetector:
 
 
 class DiskDetector:
-    """Can this host still write where Harmony keeps its files? In a child: a dead disk hangs whoever asks."""
+    """Can this host still write where YakGrid keeps its files? In a child: a dead disk hangs whoever asks."""
 
     every_s = 30.0
     SCRIPT = ("import os,sys,tempfile\nwith tempfile.TemporaryFile(dir=sys.argv[1]) as f:\n"
@@ -518,12 +518,12 @@ class FaultWatch:
                 if self.clock() >= self.due.get(i, 0.0):
                     self._look(i)
         for i, d in enumerate(self.detectors):
-            threading.Thread(target=look, args=(i,), name=f"harmony-{type(d).__name__}", daemon=True).start()
-        threading.Thread(target=loop, name="harmony-faults", daemon=True).start()
+            threading.Thread(target=look, args=(i,), name=f"yakgrid-{type(d).__name__}", daemon=True).start()
+        threading.Thread(target=loop, name="yakgrid-faults", daemon=True).start()
         for d in self.detectors:
             if isinstance(d, GpuDetector) and sys.platform.startswith("linux") and shutil.which("journalctl"):
                 threading.Thread(target=d.kernel_readable, daemon=True).start()
-                threading.Thread(target=d.follow_kernel, args=(self.stop,), name="harmony-xid", daemon=True).start()
+                threading.Thread(target=d.follow_kernel, args=(self.stop,), name="yakgrid-xid", daemon=True).start()
 
     def prove(self, part: str, minutes: float, by: str) -> dict:
         """The sustained proof, asked for by name. Only on a card nobody can be given."""
@@ -574,4 +574,4 @@ class FaultWatch:
             finally:
                 self.book.note_proof(part, ok, detail, by=by, long=long)
                 self.proving.pop(part, None)
-        threading.Thread(target=work, name="harmony-proof", daemon=True).start()
+        threading.Thread(target=work, name="yakgrid-proof", daemon=True).start()

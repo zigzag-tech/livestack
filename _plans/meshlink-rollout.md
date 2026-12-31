@@ -161,7 +161,7 @@ projection/probe loop.
 | tower-asr-1 | node-a (polyasr) | attached (via CN door) |
 | tower-tts | node-a (polytts) | attached (both doors) |
 | tower-asr-2 | node-a (polyasr-b) | mesh env staged; engine cold-start blocked by GPU capacity (also needs `HF_HUB_OFFLINE=1`, installed as drop-in) — attaches on next successful start |
-| tower-llm | node-a (harmony-llm) | mesh env staged; restart deferred — GPU1 has no room for its 0.85 fraction |
+| tower-llm | node-a (yakgrid-llm) | mesh env staged; restart deferred — GPU1 has no room for its 0.85 fraction |
 | t0-asr-1 | node-d (polyasr) | attached |
 | t0-tts | node-d (polytts) | attached |
 | t0-chipgen | node-d | staged; chipgen service has no mesh-capable node-py path yet |
@@ -182,7 +182,7 @@ invisible until 09-27 04:45, when a host restart activated `tower-llm`'s staged
 mesh env: the node then announced ONLY its mesh name, the 27B went MIA for 17 h,
 and every Simple Jev / title / chip call lost its only unit. Fixed node-side in
 `f2af666c` (a mesh identity is additive: nodes announce http too);
-harmony-llm, polytts and polyasr were restarted onto it. Brokers still
+yakgrid-llm, polytts and polyasr were restarted onto it. Brokers still
 need a MeshPeer-capable release before any mesh-only node (`LIVESTACK_NODE_HOST`
 = daemon_id) can join; check with `curl :8799/fleet` for `unknown url type`.
 

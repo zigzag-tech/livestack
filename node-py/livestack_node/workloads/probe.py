@@ -16,9 +16,9 @@ def limits():
         import windows_proc
         # By name, then proven by the kernel: the innermost job may be a venv
         # launcher's own, so "the current job" is not necessarily the attempt's.
-        handle = windows_proc.Job.open(os.environ.get('HARMONY_JOB_OBJECT', ''))
+        handle = windows_proc.Job.open(os.environ.get('YAKGRID_JOB_OBJECT', ''))
         if handle is None or not handle.contains(windows_proc._k32().GetCurrentProcess()):
-            raise SystemExit('probe: not inside the attempt job %r' % os.environ.get('HARMONY_JOB_OBJECT'))
+            raise SystemExit('probe: not inside the attempt job %r' % os.environ.get('YAKGRID_JOB_OBJECT'))
         job = handle.limits()
         # cpu.max shape: "<quota> <period>" with the period 100000 us.
         return dict(memory_max=str(job['memory_bytes']),
@@ -32,11 +32,11 @@ def limits():
 
 
 def main():
-    source = Path(os.environ['HARMONY_INPUT'])
-    output = Path(os.environ['HARMONY_OUTPUT'])
-    report = dict(version=1, host=socket.gethostname(), attempt=os.environ['HARMONY_ATTEMPT'],
+    source = Path(os.environ['YAKGRID_INPUT'])
+    output = Path(os.environ['YAKGRID_OUTPUT'])
+    report = dict(version=1, host=socket.gethostname(), attempt=os.environ['YAKGRID_ATTEMPT'],
                   python=sys.version.split()[0], cpu_count=os.cpu_count(), **limits(),
-                  source_manifest_digest=hashlib.sha256((source/'.harmony-source.json').read_bytes()).hexdigest())
+                  source_manifest_digest=hashlib.sha256((source/'.yakgrid-source.json').read_bytes()).hexdigest())
     (output/'probe.json').write_text(json.dumps(report, sort_keys=True)+'\n')
     print(json.dumps(report, sort_keys=True), flush=True)
 

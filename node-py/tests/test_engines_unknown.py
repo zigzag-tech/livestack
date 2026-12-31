@@ -13,7 +13,7 @@ import pytest
 
 from engines import ENGINES, engine_for
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 def test_engine_for_names_the_unknown_engine():
@@ -33,10 +33,10 @@ def test_a_units_file_naming_an_unknown_engine_fails_at_startup(tmp_path, monkey
         {"name": "flash_next", "model": "qwen/Q2_0", "engine": "nonesuch",
          "port": 8191, "footprint_gb": 22},
     ]))
-    monkeypatch.setenv("HARMONY_LLM_UNITS_FILE", str(units))
-    monkeypatch.delenv("HARMONY_LLM_UNITS", raising=False)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_badengine", HERE)
+    monkeypatch.setenv("YAKGRID_LLM_UNITS_FILE", str(units))
+    monkeypatch.delenv("YAKGRID_LLM_UNITS", raising=False)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_badengine", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_badengine"] = module
+    sys.modules["yakgrid_llm_server_badengine"] = module
     with pytest.raises(ValueError, match="nonesuch"):
         spec.loader.exec_module(module)

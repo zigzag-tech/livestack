@@ -1,7 +1,7 @@
 # measured-footprints Specification
 
 ## Purpose
-TBD - created by archiving change harmony-fleet-units-measured-footprints-drain. Update Purpose after archive.
+TBD - created by archiving change yakgrid-fleet-units-measured-footprints-drain. Update Purpose after archive.
 
 ## Requirements
 

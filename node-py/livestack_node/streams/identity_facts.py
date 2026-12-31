@@ -142,7 +142,7 @@ def pack_identity_cut(cut: Any, *, contract: str, authority_id: str,
     if contract not in (FLEET_IDENTITY_FACTS, WORKLOAD_IDENTITY_FACTS):
         raise IdentityCutError("identity_contract_invalid")
     expected_namespace = {
-        FLEET_IDENTITY_FACTS: "harmony:node",
+        FLEET_IDENTITY_FACTS: "yakgrid:node",
         WORKLOAD_IDENTITY_FACTS: "livestack:worker",
     }[contract]
     if resource_namespace != expected_namespace or not _valid_text(authority_id, 220):

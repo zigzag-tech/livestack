@@ -6,7 +6,7 @@ Let's dive into the fascinating world of Livestack and its core concepts, design
 - **LiveWorker**: Workers are the diligent hands that carry out the tasks defined by the specs.
 - **LiveJob**: A job is a specific instance of a spec at work, processing data according to its master plan.
 - **DataStream**: Streams are the lifeblood of the system, carrying data between jobs, ensuring everything flows smoothly.
-- **Liveflow**: The conductor of this orchestra, Liveflow manages the harmony between jobs, workers, specs, and streams.
+- **Liveflow**: The conductor of this orchestra, Liveflow manages the yakgrid between jobs, workers, specs, and streams.
 
 # What is JobSpec?
 

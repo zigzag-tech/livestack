@@ -61,9 +61,9 @@ def _body():
 def _headers(token=TOK_HUB, realm="realm_dev", owner="acct_dev"):
     h = {"Authorization": f"Bearer {token}"}
     if realm is not None:
-        h["X-Harmony-Realm"] = realm
+        h["X-YakGrid-Realm"] = realm
     if owner is not None:
-        h["X-Harmony-Owner"] = owner
+        h["X-YakGrid-Owner"] = owner
     return h
 
 
@@ -71,7 +71,7 @@ def _headers(token=TOK_HUB, realm="realm_dev", owner="acct_dev"):
 
 def test_h06_missing_token_is_401_before_inference():
     svc = _svc()
-    r = _client(svc).post("/v1/decisions", json=_body(), headers={"X-Harmony-Realm": "realm_dev", "X-Harmony-Owner": "acct_dev"})
+    r = _client(svc).post("/v1/decisions", json=_body(), headers={"X-YakGrid-Realm": "realm_dev", "X-YakGrid-Owner": "acct_dev"})
     assert r.status_code == 401
     assert r.json()["cause"] == "unauthorized"
     assert svc._cuda.calls == 0
@@ -120,7 +120,7 @@ def test_h01_architecture_free_request_can_use_either_backend():
     assert r.json()["answers"]["attention"]["choice"] == "question"
     # Force the other backend via diagnostic header.
     other = "mlx" if r.json()["execution"]["backend"] == "cuda" else "cuda"
-    r2 = _client(svc).post("/v1/decisions", json=_body(), headers={**_headers(), "X-Harmony-Backend": other})
+    r2 = _client(svc).post("/v1/decisions", json=_body(), headers={**_headers(), "X-YakGrid-Backend": other})
     assert r2.status_code == 200
     assert r2.json()["execution"]["backend"] == other
 

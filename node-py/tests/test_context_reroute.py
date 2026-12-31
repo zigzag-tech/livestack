@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 CONTEXT_ERROR = ("maximum context length is 16384 tokens but your prompt "
                  "contains at least 40000 input tokens")
@@ -35,18 +35,18 @@ def srv(tmp_path_factory):
          "attributes": {"class": "llm", "params_b": 125, "context_len": 131072}},
     ]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_DEMAND_LOG_AGE_DAYS": "21",
-        "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_DEMAND_LOG_AGE_DAYS": "21",
+        "YAKGRID_DEMAND_LOG_DIR": str(root / "demand"),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
     })
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_reroute", HERE)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_reroute", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_reroute"] = module
+    sys.modules["yakgrid_llm_server_reroute"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -192,7 +192,7 @@ def test_a_callers_other_clauses_ride_the_re_route(srv, upstream):
     client = TestClient(srv.app)
     r = client.post("/v1/chat/completions",
                     json={"model": "require:class=llm", "max_tokens": 8,
-                          "harmony_requires": {"class": "llm", "params_b>=": 9},
+                          "yakgrid_requires": {"class": "llm", "params_b>=": 9},
                           "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200
     assert [b["model"] for b in _Upstream.seen] == ["m/small", "m/wide"]

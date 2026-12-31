@@ -1,4 +1,4 @@
-# Harmony IndexTTS 2.5
+# YakGrid IndexTTS 2.5
 
 Explicit managed CUDA provider, model `IndexTeam/IndexTTS-2.5`. This is not an alias for IndexTTS-2 or VoxCPM. The class is named `IndexTTS2` upstream and package metadata still says 2.0.0: implementation identity is the exact `infer_v2_5.py` source commit plus pinned checkpoint revision, not that stale package version.
 
@@ -30,7 +30,7 @@ Health and capabilities are read-only public metadata. Job routes require the pr
 
 The shared TypeScript client is `core/src/managedTts.ts`. Each control transport is bounded to at most 20 seconds; a transport timeout means unknown execution, never a cancellation receipt. Reconcile the same known job ID. Exact job/request replay does not run inference again, and changed request under an existing job ID refuses 409. Requests have no voice/model fallback.
 
-Every generation obtains a real local Harmony unit lease and exact host/device admission before `manager.run`. The single GPU executor owns model loading, inference, unloading, CUDA synchronization and measured peak allocation. The model is unpinned and yields after idle. A conservative 16 GiB residency/allocator budget is declared independently of measured peaks. Local broker grant is not a claim of fleet/canonical authorization.
+Every generation obtains a real local YakGrid unit lease and exact host/device admission before `manager.run`. The single GPU executor owns model loading, inference, unloading, CUDA synchronization and measured peak allocation. The model is unpinned and yields after idle. A conservative 16 GiB residency/allocator budget is declared independently of measured peaks. Local broker grant is not a claim of fleet/canonical authorization.
 
 Upstream inference is not interruptible through all decoder stages. Cancellation acknowledges a request, then **joins the actual native call and CUDA synchronization** before terminal state or lease release. No bounded physical-cancellation latency is claimed. A restart with any retained nonterminal job refuses until that exact old incarnation is reconciled; no blind restart/retry.
 
@@ -46,7 +46,7 @@ Stage/activate with the independent ZZOPS installed-tree/selector/activation too
 
 Installed executable source initially `33fa772e7e0245d951a59dda68343f0d45b2b75d`, carrier `68682bb20c78e4d44300f76e1d5807a856017be603aaa6a7e11e9ec0bc107fd6`. Exact source import and all 715 installed entries postverified. Python 3.11.13, upstream locked environment plus explicitly retained worker dependencies; native `shared_py` built from the same Livestack source for CPython 3.11. No borrowed Python 3.12 native extension. 30 model files / 8,290,520,027 bytes match pinned metadata and all upstream LFS digests. 339 original source files independently compared after generation.
 
-Initial copied configuration selected GPU0, which was unavailable. Its waiting job was authenticated-cancelled before native synthesis, joined, and released. A paired ZZOPS config update preserved that receipt and moved this worker to physical GPU1 `GPU-ad09a6ed-53fa-ab11-be9a-1ef205b05b97`, Harmony device `node-a/a46c4c2e`. Actual broker admission normally evicted idle managed `flash_next`; no raw process kill or shared broker/PolyTTS restart.
+Initial copied configuration selected GPU0, which was unavailable. Its waiting job was authenticated-cancelled before native synthesis, joined, and released. A paired ZZOPS config update preserved that receipt and moved this worker to physical GPU1 `GPU-ad09a6ed-53fa-ab11-be9a-1ef205b05b97`, YakGrid device `node-a/a46c4c2e`. Actual broker admission normally evicted idle managed `flash_next`; no raw process kill or shared broker/PolyTTS restart.
 
 Same 54-word English paragraph / speaker / seed / emotion controls:
 
@@ -55,7 +55,7 @@ Same 54-word English paragraph / speaker / seed / emotion controls:
 | 1.15 | 360448 | 16.346848 | 198.20 | 039479595088973692e0a404c6e19311593fe0c05c2379d5f167fe4afe4d162a |
 | 1.6 | 501504 | 22.743946 | 142.46 | 83c0cb43600b81fb541ac603b466010af5adfbcf97306b656691f905e79bc754 |
 
-Both native WAVs are 22050 Hz mono PCM16. Actual shared client verified capability/source, retained status, audio bytes and a replay with unchanged result and zero extra generation, then submitted the separately authorized slower performance. Each generation retained actual unit lease, exact Harmony device grant, CUDA executor join and lease release. Peak allocation/reservation were around 6 GiB; declared allocator limit remains independent and conservative. A cold-load status transport timed out at 20 seconds: the same job was reconciled successfully, never blindly resubmitted. No bounded control-response SLA, live active-cancel, crashed-worker recovery, full film, or subjective cadence acceptance is claimed from these samples.
+Both native WAVs are 22050 Hz mono PCM16. Actual shared client verified capability/source, retained status, audio bytes and a replay with unchanged result and zero extra generation, then submitted the separately authorized slower performance. Each generation retained actual unit lease, exact YakGrid device grant, CUDA executor join and lease release. Peak allocation/reservation were around 6 GiB; declared allocator limit remains independent and conservative. A cold-load status transport timed out at 20 seconds: the same job was reconciled successfully, never blindly resubmitted. No bounded control-response SLA, live active-cancel, crashed-worker recovery, full film, or subjective cadence acceptance is claimed from these samples.
 
 Upstream already clamps its waveform before returning PCM16; both samples reach the positive rail for a few samples. Preserve native bytes and audition audibility; post gain cannot undo an upstream clamp. The comparison establishes real duration response, not final dramatic pacing.
 

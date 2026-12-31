@@ -7,12 +7,12 @@ Expose Livestack-owned host identity observations through bounded native streams
 
 ### Requirement: Identity Facts are published by their owning authenticated source
 
-The fleet broker SHALL publish only Harmony node Facts through `livestack.identity-facts.fleet/1`. The workload authority SHALL publish only worker Facts through `livestack.identity-facts.workload/1`. Each state contract SHALL be account-scoped, host-service, and one-per-realm. A producer SHALL register through the authenticated Benchday daemon ingress and Hub authority path before publishing; a local publisher without the authority link SHALL NOT be treated as serving. The fleet contract SHALL be published only by the observe-only fleet broker. Each source SHALL use its explicitly configured Livestack authority id and SHALL NOT infer one from a hostname.
+The fleet broker SHALL publish only YakGrid node Facts through `livestack.identity-facts.fleet/1`. The workload authority SHALL publish only worker Facts through `livestack.identity-facts.workload/1`. Each state contract SHALL be account-scoped, host-service, and one-per-realm. A producer SHALL register through the authenticated Benchday daemon ingress and Hub authority path before publishing; a local publisher without the authority link SHALL NOT be treated as serving. The fleet contract SHALL be published only by the observe-only fleet broker. Each source SHALL use its explicitly configured Livestack authority id and SHALL NOT infer one from a hostname.
 
 #### Scenario: A configured fleet authority publishes
 
 - **WHEN** the observe-only fleet broker has an explicit authority id and authenticated stream authority registration
-- **THEN** it publishes only `harmony:node:` Facts through the fleet identity contract
+- **THEN** it publishes only `yakgrid:node:` Facts through the fleet identity contract
 
 #### Scenario: A host broker attempts fleet publication
 

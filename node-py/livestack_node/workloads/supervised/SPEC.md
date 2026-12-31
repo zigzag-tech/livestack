@@ -22,7 +22,7 @@ sleep primitive, so the escape hatch does not exist in handler code.
     ctx.upload(url, path)                stream a file, a tick per chunk
     ctx.tick(message=None)               explicit liveness (for the rare computation inside a phase)
 
-`mode="report"` (default; `HARMONY_SUPERVISED_MODE` overrides) logs a silence breach and carries on.
+`mode="report"` (default; `YAKGRID_SUPERVISED_MODE` overrides) logs a silence breach and carries on.
 `mode="enforce"` kills the child of `ctx.exec` and raises `SilenceBreach` (Python) / rejects with it (Node).
 
 ## Contract

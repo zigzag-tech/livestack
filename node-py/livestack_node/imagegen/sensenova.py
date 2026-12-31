@@ -1,4 +1,4 @@
-"""SenseNova-U1.5 GGUF runtime, served by the shared Harmony image worker.
+"""SenseNova-U1.5 GGUF runtime, served by the shared YakGrid image worker.
 
 The complete MoT has separate understanding and generation weights. Layer
 streaming keeps the quantized weights in host RAM; admission must therefore
@@ -132,7 +132,7 @@ class SenseNovaRuntime:
 def main():
     import uvicorn
     from .worker import create_app
-    config = json.loads(Path(os.environ["HARMONY_IMAGE_CONFIG"]).read_text())
+    config = json.loads(Path(os.environ["YAKGRID_IMAGE_CONFIG"]).read_text())
     uvicorn.run(create_app(config, runtime_factory=partial(SenseNovaRuntime, config=config)),
                 host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config["port"])
 

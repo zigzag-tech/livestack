@@ -1,0 +1,27 @@
+# YakGrid speech router (node-e-cn relay door): loopback only, behind the relay target yakgrid-asr.
+# Rollback: ~/.local/share/yakgrid-speech-router/rollback.sh
+[Unit]
+Description=YakGrid speech router (relay target yakgrid-asr, loopback 8189)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/yakgrid-speech-router/env
+# Journal lines (router_public_error, router_warming, router_prewarm) must not sit in a pipe buffer.
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/.local/share/yakgrid-speech-router/current/node-py
+WorkingDirectory=%h/.local/share/yakgrid-speech-router/current/node-py/examples/yakgrid-llm
+ExecStart=%h/.local/share/yakgrid-speech-router/venv/bin/python router.py
+Restart=always
+RestartSec=5
+# A stop closes open connections after YAKGRID_ROUTER_GRACEFUL_S (15 s, router.py); this bounds it.
+KillMode=mixed
+TimeoutStopSec=25
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.cache/livestack/demand-speech
+
+[Install]
+WantedBy=default.target

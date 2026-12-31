@@ -25,7 +25,7 @@ def _guided_body():
             "sha256": hashlib.sha256(data).hexdigest(),
         },
         "controlnet_conditioning_scale": 0.8,
-        "harmony_requires": {
+        "yakgrid_requires": {
             "class": "imagegen",
             "task": "text_to_image",
             "depth_guide": True,
@@ -47,10 +47,10 @@ def _generation_settings():
 
 
 def _guided_result(body):
-    requirements = body["harmony_requires"]
+    requirements = body["yakgrid_requires"]
     return {
         "data": [{"b64_json": "png"}],
-        "harmony": {
+        "yakgrid": {
             "model": requirements["model"],
             "revision": requirements["revision"],
             "unit": "qwen_image_2512_depth_nf4",
@@ -73,14 +73,14 @@ def _guided_result(body):
 
 
 def _guided_call(body, calls, result=None, error=None, controlnet_quantization="bf16"):
-    attributes = dict(body["harmony_requires"])
+    attributes = dict(body["yakgrid_requires"])
     attributes.update(_generation_settings())
     attributes["controlnet_quantization"] = controlnet_quantization
 
     def call(base, method, path, request=None, token=None, timeout=None, cancel=None):
         calls.append((base, method, path, request, token))
         if path == "/admit":
-            assert request["requires"] == body["harmony_requires"]
+            assert request["requires"] == body["yakgrid_requires"]
             return {"granted": True, "device_id": "tower/gpu1",
                     "kind": "qwen_image_2512_depth_nf4"}
         if path == "/fleet":
@@ -111,32 +111,32 @@ def setup(tmp_path):
         calls.append((base, method, path, body, token, timeout))
         if path == "/admit":
             assert token == "fleet-secret"
-            assert body["owner"] == "acct_harmony-image"
+            assert body["owner"] == "acct_yakgrid-image"
             assert body["requires"]["params_b>="] == 20
             return {"granted": True, "device_id": "tower/gpu1", "kind": "qwen"}
         if path == "/fleet":
             return {"hosts": {"tower": {"nodes": [{"state": "fresh", "device_id": "tower/gpu1", "peer": "http://tower:8210/livestack", "units": [{"kind": "qwen", "attributes": {"class": "imagegen", "task": "text_to_image", "params_b": 20}}]}]}}}
         assert base == "http://tower:8210"
         assert token == "worker-secret"
-        return {"data": [{"b64_json": "png"}], "harmony": {"unit": "qwen", "device_id": "tower/gpu1"}}
+        return {"data": [{"b64_json": "png"}], "yakgrid": {"unit": "qwen", "device_id": "tower/gpu1"}}
     return config, calls, call
 
 
 def test_gateway_passes_same_prompt_and_records_real_grant(setup):
     config, calls, call = setup
     client = TestClient(create_app(config, call=call))
-    body = {"prompt": "An astronaut tending a garden", "harmony_requires": {"params_b>=": 20}, "seed": 42}
+    body = {"prompt": "An astronaut tending a garden", "yakgrid_requires": {"params_b>=": 20}, "seed": 42}
     response = client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 200
     assert calls[-1][3]["prompt"] == body["prompt"]
     assert calls[-1][3]["seed"] == 42
-    assert response.json()["harmony"]["fleet_grant"]["kind"] == "qwen"
+    assert response.json()["yakgrid"]["fleet_grant"]["kind"] == "qwen"
 
 
 def test_gateway_forwards_configured_generation_timeout(setup):
     config, calls, call = setup
     config["request_timeout_s"] = 7200
-    body = {"prompt": "An astronaut tending a garden", "harmony_requires": {"params_b>=": 20}}
+    body = {"prompt": "An astronaut tending a garden", "yakgrid_requires": {"params_b>=": 20}}
     response = TestClient(create_app(config, call=call)).post(
         "/v1/images/generations", json=body, headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 200
@@ -155,10 +155,10 @@ def test_worker_cannot_return_a_different_model(setup):
     def substitution(*args, **kwargs):
         result = call(*args, **kwargs)
         if args[2] == "/v1/images/generations":
-            result["harmony"]["unit"] = "z-image"
+            result["yakgrid"]["unit"] = "z-image"
         return result
     response = TestClient(create_app(config, call=substitution)).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503
 
@@ -167,15 +167,15 @@ def test_gateway_verifies_int8_controlnet_against_selected_unit_not_request(setu
     config, _, _ = setup
     body = _guided_body()
     result = _guided_result(body)
-    result["harmony"]["depth_guide"]["controlnet_quantization"] = "int8"
+    result["yakgrid"]["depth_guide"]["controlnet_quantization"] = "int8"
     calls = []
     call = _guided_call(body, calls, result=result, controlnet_quantization="int8")
     response = TestClient(create_app(config, call=call)).post(
         "/v1/images/generations", json=body,
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 200, response.text
-    assert "controlnet_quantization" not in body["harmony_requires"]
-    assert response.json()["harmony"]["depth_guide"]["controlnet_quantization"] == "int8"
+    assert "controlnet_quantization" not in body["yakgrid_requires"]
+    assert response.json()["yakgrid"]["depth_guide"]["controlnet_quantization"] == "int8"
 
 
 def test_gateway_serializes_the_validated_guide_as_json(setup):
@@ -194,16 +194,16 @@ def test_gateway_serializes_the_validated_guide_as_json(setup):
     assert forwarded["control_image"] == body["control_image"]
     assert forwarded["controlnet_conditioning_scale"] == 0.8
     json.dumps(forwarded, allow_nan=False)
-    harmony = response.json()["harmony"]
-    assert harmony["generation_settings"] == _generation_settings()
-    assert set(harmony["fleet_grant"]) == {"granted", "device_id", "kind"}
+    yakgrid = response.json()["yakgrid"]
+    assert yakgrid["generation_settings"] == _generation_settings()
+    assert set(yakgrid["fleet_grant"]) == {"granted", "device_id", "kind"}
 
 
 @pytest.mark.parametrize("path,value", [
     (("controlnet_conditioning_scale",), True),
-    (("harmony_requires", "depth_guide"), 1),
-    (("harmony_requires", "task"), "image_to_image"),
-    (("harmony_requires", "class"), "llm"),
+    (("yakgrid_requires", "depth_guide"), 1),
+    (("yakgrid_requires", "task"), "image_to_image"),
+    (("yakgrid_requires", "class"), "llm"),
     (("control_image", "sha256"), "0" * 64),
     (("control_image", "b64_json"), "not base64!"),
 ])
@@ -258,7 +258,7 @@ def test_gateway_rejects_every_guided_evidence_and_setting_mismatch(
     config, _, _ = setup
     body = _guided_body()
     result = _guided_result(body)
-    target = result["harmony"]
+    target = result["yakgrid"]
     for key in path[:-1]:
         target = target[key]
     if missing:
@@ -295,14 +295,14 @@ def test_guided_worker_failure_is_not_retried_or_substituted(setup):
 def test_exclusive_unit_leases_cover_the_worker_call(setup, monkeypatch, device_ids):
     config, _, _ = setup
     config["exclusive_units"] = {"qwen_image_2512_depth_nf4": {
-        "broker": "http://host-broker", "owner": "harmony-image", "device_ids": device_ids,
+        "broker": "http://host-broker", "owner": "yakgrid-image", "device_ids": device_ids,
         "min_free_bytes": {device: 4_000_000_000 + index * 17_000_000_000
                            for index, device in enumerate(device_ids)},
         "wait_timeout_s": 240,
         "ttl_seconds": 120,
     }}
     profile = config["exclusive_units"]["qwen_image_2512_depth_nf4"]
-    body = {**_guided_body(), "harmony_wait_s": 1800}
+    body = {**_guided_body(), "yakgrid_wait_s": 1800}
     original_call = _guided_call(body, [])
     events = []
     forwarded = []
@@ -332,7 +332,7 @@ def test_exclusive_unit_leases_cover_the_worker_call(setup, monkeypatch, device_
         result = original_call(base, method, path, request, token=token)
         if path == "/v1/images/generations":
             forwarded.append(lease_id)
-            result["harmony"]["device_leases"] = [
+            result["yakgrid"]["device_leases"] = [
                 {"lease_id": "device-lease-" + device.rsplit("/", 1)[-1], "device_id": device}
                 for device in device_ids]
         return result
@@ -348,24 +348,24 @@ def test_exclusive_unit_leases_cover_the_worker_call(setup, monkeypatch, device_
     assert [event["device_id"] for event in acquisitions] == sorted(device_ids)
     assert [event["min_free_bytes"] for event in acquisitions] == [
         profile["min_free_bytes"][device] for device in sorted(device_ids)]
-    assert all(event["brokers"] == ["http://host-broker"] and event["owner_id"] == "harmony-image"
+    assert all(event["brokers"] == ["http://host-broker"] and event["owner_id"] == "yakgrid-image"
                for event in acquisitions)
-    # The caller's harmony_wait_s carries over: a busy device queues, not refuses.
-    assert all(0 < event["queue_wait_s"] <= body["harmony_wait_s"] for event in acquisitions)
+    # The caller's yakgrid_wait_s carries over: a busy device queues, not refuses.
+    assert all(0 < event["queue_wait_s"] <= body["yakgrid_wait_s"] for event in acquisitions)
     order = [event if isinstance(event, str) else "acquire" for event in events]
     assert order.index("/fleet") < order.index("acquire")
     assert all(order.index("/v1/images/generations") < order.index("exit:" + device)
                for device in device_ids)
     assert forwarded == [json.dumps([
         "device-lease-" + device.rsplit("/", 1)[-1] for device in device_ids], separators=(",", ":"))]
-    harmony = response.json()["harmony"]
-    assert [grant["device_id"] for grant in harmony["device_grants"]] == device_ids
+    yakgrid = response.json()["yakgrid"]
+    assert [grant["device_id"] for grant in yakgrid["device_grants"]] == device_ids
 
 
 def test_units_without_a_lease_profile_never_take_device_leases(setup, monkeypatch):
     config, calls, call = setup
     config["exclusive_units"] = {"sdxl_depth_int8": {
-        "broker": "http://host-broker", "owner": "harmony-image",
+        "broker": "http://host-broker", "owner": "yakgrid-image",
         "device_ids": ["tower/gpu1"], "min_free_bytes": 1}}
 
     def refuse(*args, **kwargs):
@@ -373,17 +373,17 @@ def test_units_without_a_lease_profile_never_take_device_leases(setup, monkeypat
 
     monkeypatch.setattr("livestack_node.imagegen.gateway.exclusive_lease", refuse)
     response = TestClient(create_app(config, call=call)).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 200, response.text
-    assert "device_grants" not in response.json()["harmony"]
+    assert "device_grants" not in response.json()["yakgrid"]
 
 
 @pytest.mark.parametrize("profile", [
-    {"owner": "harmony-image", "device_ids": ["a"], "min_free_bytes": 1},
-    {"broker": "http://b", "owner": "harmony-image", "device_ids": [], "min_free_bytes": 1},
-    {"broker": "http://b", "owner": "harmony-image", "device_ids": ["a"], "min_free_bytes": {"b": 1}},
-    {"broker": "http://b", "owner": "harmony-image", "device_ids": ["a"], "min_free_bytes": 1, "ttl_seconds": 0},
+    {"owner": "yakgrid-image", "device_ids": ["a"], "min_free_bytes": 1},
+    {"broker": "http://b", "owner": "yakgrid-image", "device_ids": [], "min_free_bytes": 1},
+    {"broker": "http://b", "owner": "yakgrid-image", "device_ids": ["a"], "min_free_bytes": {"b": 1}},
+    {"broker": "http://b", "owner": "yakgrid-image", "device_ids": ["a"], "min_free_bytes": 1, "ttl_seconds": 0},
 ])
 def test_malformed_lease_profiles_are_refused_at_startup(setup, profile):
     config, _, call = setup
@@ -392,10 +392,10 @@ def test_malformed_lease_profiles_are_refused_at_startup(setup, profile):
         create_app(config, call=call)
 
 
-def test_a_request_that_can_wait_says_so_to_harmony_and_is_asked_once(setup):
+def test_a_request_that_can_wait_says_so_to_yakgrid_and_is_asked_once(setup):
     config, calls, call = setup
     client = TestClient(create_app(config, call=call))
-    body = {"prompt": "x", "harmony_requires": {"params_b>=": 20}, "harmony_wait_s": 60}
+    body = {"prompt": "x", "yakgrid_requires": {"params_b>=": 20}, "yakgrid_wait_s": 60}
     assert client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer worker-secret"}).status_code == 200
     admits = [c for c in calls if c[2] == "/admit"]
     assert len(admits) == 1 and admits[0][3]["wait_s"] == 60
@@ -408,10 +408,10 @@ def test_a_request_that_runs_out_of_patience_gets_the_planners_reason(setup):
             return {"granted": False, "reason": "the planner could not place it on any device", "defer_reason": "no unit satisfies"}
         return real(base, method, path, body, token)
     client = TestClient(create_app(config, call=call))
-    body = {"prompt": "x", "harmony_requires": {"params_b>=": 20}, "harmony_wait_s": 12}
+    body = {"prompt": "x", "yakgrid_requires": {"params_b>=": 20}, "yakgrid_wait_s": 12}
     r = client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer worker-secret"})
     assert r.status_code == 503 and "no unit satisfies" in r.json()["detail"]
-    assert client.post("/v1/images/generations", json={**body, "harmony_wait_s": -1}, headers={"Authorization": "Bearer worker-secret"}).status_code == 400
+    assert client.post("/v1/images/generations", json={**body, "yakgrid_wait_s": -1}, headers={"Authorization": "Bearer worker-secret"}).status_code == 400
 
 
 def _principals(tmp_path, config):
@@ -428,21 +428,21 @@ def test_caller_principal_is_admitted_under_its_owner(setup, tmp_path):
     def recording(base, method, path, body=None, token=None, timeout=None, cancel=None):
         if path == "/admit":
             owners.append(body["owner"])
-            body = {**body, "owner": "acct_harmony-image"}
+            body = {**body, "owner": "acct_yakgrid-image"}
         return call(base, method, path, body, token, timeout, cancel)
 
     client = TestClient(create_app(config, call=recording))
-    body = {"prompt": "A frieze", "harmony_requires": {"params_b>=": 20}}
-    headers = {"Authorization": "Bearer histo-caller-secret-0001", "X-Harmony-Owner": "histo:history-scroll"}
+    body = {"prompt": "A frieze", "yakgrid_requires": {"params_b>=": 20}}
+    headers = {"Authorization": "Bearer histo-caller-secret-0001", "X-YakGrid-Owner": "histo:history-scroll"}
     response = client.post("/v1/images/generations", json=body, headers=headers)
     assert response.status_code == 200
     # The broker admits under the gateway's own owner unless its fleet principal relays callers.
-    assert owners == ["acct_harmony-image"]
+    assert owners == ["acct_yakgrid-image"]
     config["admit_as_caller"] = True
     assert TestClient(create_app(config, call=recording)).post("/v1/images/generations", json=body, headers=headers).status_code == 200
-    assert owners == ["acct_harmony-image", "histo:history-scroll"]
-    assert response.json()["harmony"]["owner"] == "histo:history-scroll"
-    assert response.json()["harmony"]["principal"] == "histo"
+    assert owners == ["acct_yakgrid-image", "histo:history-scroll"]
+    assert response.json()["yakgrid"]["owner"] == "histo:history-scroll"
+    assert response.json()["yakgrid"]["principal"] == "histo"
     # The worker token is still the gateway's own credential for the worker call.
     assert calls[-1][4] == "worker-secret"
 
@@ -451,9 +451,9 @@ def test_caller_principal_is_refused_outside_its_prefix_and_unknown_tokens_are_4
     config, calls, call = setup
     _principals(tmp_path, config)
     client = TestClient(create_app(config, call=call))
-    body = {"prompt": "A frieze", "harmony_requires": {"params_b>=": 20}}
-    assert client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer histo-caller-secret-0001", "X-Harmony-Owner": "media-corpus"}).status_code == 403
-    assert client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer nobody", "X-Harmony-Owner": "histo:x"}).status_code == 401
+    body = {"prompt": "A frieze", "yakgrid_requires": {"params_b>=": 20}}
+    assert client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer histo-caller-secret-0001", "X-YakGrid-Owner": "media-corpus"}).status_code == 403
+    assert client.post("/v1/images/generations", json=body, headers={"Authorization": "Bearer nobody", "X-YakGrid-Owner": "histo:x"}).status_code == 401
     assert calls == []
 
 
@@ -461,7 +461,7 @@ def test_worker_token_from_callers_can_be_refused(setup, tmp_path):
     config, calls, call = setup
     _principals(tmp_path, config)
     config["worker_token_callers"] = False
-    response = TestClient(create_app(config, call=call)).post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}}, headers={"Authorization": "Bearer worker-secret"})
+    response = TestClient(create_app(config, call=call)).post("/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}}, headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 401
     assert calls == []
 
@@ -474,7 +474,7 @@ def test_a_503_names_an_error_that_has_no_message(setup):
             raise TimeoutError()
         return call(base, method, path, body, token, timeout, cancel)
 
-    response = TestClient(create_app(config, call=timing_out)).post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}}, headers={"Authorization": "Bearer worker-secret"})
+    response = TestClient(create_app(config, call=timing_out)).post("/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}}, headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503
     assert response.json()["detail"].startswith("TimeoutError during the image request (request ")
 
@@ -537,7 +537,7 @@ def test_a_cut_request_releases_its_leases_within_the_cap(setup, monkeypatch):
         return base_call(base, method, path, body, token=token)
     start = time.monotonic()
     response = TestClient(create_app(config, call=call)).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503 and len(exits) == 1 and exits[0] - start < 10
 
@@ -550,7 +550,7 @@ def _card_agnostic(call, ran_on):
         if args[2] == "/fleet":
             result["hosts"]["tower"]["nodes"][0]["device_candidates"] = ["tower/gpu0", "tower/gpu1"]
         if args[2] == "/v1/images/generations":
-            result["harmony"].update(device_id=ran_on[0], device_ids=list(ran_on))
+            result["yakgrid"].update(device_id=ran_on[0], device_ids=list(ran_on))
         return result
     return wrapped
 
@@ -560,7 +560,7 @@ def test_a_split_whose_primary_is_another_card_of_the_granted_node_is_served(set
     # refused "worker result does not match the fleet grant" because the fleet grant named card 0.
     config, _, call = setup
     response = TestClient(create_app(config, call=_card_agnostic(call, ["tower/gpu0", "tower/gpu1"]))).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 200, response.text
 
@@ -568,7 +568,7 @@ def test_a_split_whose_primary_is_another_card_of_the_granted_node_is_served(set
 def test_a_worker_on_a_card_outside_the_granted_node_is_still_refused(setup):
     config, _, call = setup
     response = TestClient(create_app(config, call=_card_agnostic(call, ["elsewhere/gpu9"]))).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret"})
     assert response.status_code == 503 and "does not match the fleet grant" in response.text
 
@@ -580,17 +580,17 @@ def test_every_refusal_names_the_request_and_the_admission_carries_it(setup):
     def substitution(*args, **kwargs):
         result = call(*args, **kwargs)
         if args[2] == "/v1/images/generations":
-            result["harmony"]["unit"] = "z-image"
+            result["yakgrid"]["unit"] = "z-image"
         return result
     client = TestClient(create_app(config, call=substitution))
-    r = client.post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+    r = client.post("/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
                     headers={"Authorization": "Bearer worker-secret", "X-Request-Id": "hook-cannons-1"})
     assert r.status_code == 503
     assert r.json()["detail"].endswith("(request hook-cannons-1)")
     assert r.headers["x-request-id"] == "hook-cannons-1"
     admit = [c for c in calls if c[2] == "/admit"][-1]
     assert admit[3]["id"] == "hook-cannons-1"
-    r = client.post("/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+    r = client.post("/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
                     headers={"Authorization": "Bearer worker-secret"})
     assert r.status_code == 503 and "(request image-" in r.json()["detail"]
 
@@ -598,6 +598,6 @@ def test_every_refusal_names_the_request_and_the_admission_carries_it(setup):
 def test_a_served_result_names_its_request(setup):
     config, _, call = setup
     r = TestClient(create_app(config, call=call)).post(
-        "/v1/images/generations", json={"prompt": "x", "harmony_requires": {"params_b>=": 20}},
+        "/v1/images/generations", json={"prompt": "x", "yakgrid_requires": {"params_b>=": 20}},
         headers={"Authorization": "Bearer worker-secret", "X-Request-Id": "inset-2"})
-    assert r.status_code == 200 and r.json()["harmony"]["request_id"] == "inset-2"
+    assert r.status_code == 200 and r.json()["yakgrid"]["request_id"] == "inset-2"

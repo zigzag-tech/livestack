@@ -2,8 +2,8 @@
 
 JEMM (huggingface.co/MaestroYan/JEMM, Apache-2.0) is a rank-16 LoRA for
 Qwen3.8-27B trained to make the one-label decision Simple Jev makes by prompting
-the base model. Harmony serves it as the adapter `jemm` beside the base (see
-HARMONY.md, "Unit composition"). This module compiles a choice question into
+the base model. YakGrid serves it as the adapter `jemm` beside the base (see
+YAKGRID.md, "Unit composition"). This module compiles a choice question into
 JEMM's prompt, as its model card specifies it, and turns the permitted label
 logprobs into probabilities with a temperature fitted on OUR served model: the
 card's temperature was fitted on the bf16 base, and ours is int4.
@@ -50,7 +50,7 @@ def render_state(state: Any) -> str:
 
 
 def adapter_model(model: str, adapter: str) -> str:
-    """Route to the adapter the way Harmony selects one: a requirement gains
+    """Route to the adapter the way YakGrid selects one: a requirement gains
     `adapter=<name>`; a caller with no opinion names the adapter."""
     model = (model or "").strip()
     if model.startswith("require:"):
@@ -82,7 +82,7 @@ def request_body(model: str, messages: list, labels: list, adapter: str, top_log
             "chat_template_kwargs": {"enable_thinking": False},
             "temperature": 0, "max_tokens": 1, "logprobs": True, "top_logprobs": top_logprobs,
             "structured_outputs": {"choice": labels}}
-    # vLLM's request priority (harmony starts engines with --scheduling-policy
+    # vLLM's request priority (yakgrid starts engines with --scheduling-policy
     # priority; lower runs sooner, default 0). A caller that does not need the
     # answer now (a shadow comparison) passes a high number so served traffic
     # on the shared card goes first.

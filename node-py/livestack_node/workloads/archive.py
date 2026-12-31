@@ -20,7 +20,7 @@ import tempfile
 
 from .model import WorkloadError, encode
 
-MANIFEST = '.harmony-source.json'
+MANIFEST = '.yakgrid-source.json'
 
 
 def relative_path(value):
@@ -67,7 +67,7 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
         raise WorkloadError('source modes must name every file as 0o644 or 0o755')
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='harmony-capture-', dir=output.parent) as staging:
+    with tempfile.TemporaryDirectory(prefix='yakgrid-capture-', dir=output.parent) as staging:
         stage = Path(staging)/"tree"
         stage.mkdir()
         records, before, total, copies = [], {}, 0, []

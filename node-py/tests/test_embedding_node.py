@@ -2,12 +2,12 @@
 
 MiniLM appears below only as a small ONNX export that exercises the generic node;
 it is a test fixture, not a fleet embedder (the fleet serves EmbeddingGemma 2
-only, see HARMONY.md "The fleet embedder").
+only, see YAKGRID.md "The fleet embedder").
 
 The attach half runs anywhere the facade deps are installed. The serving half
 needs the real ONNX exports (rule: a test against a fake runtime cannot fail on
 anything real) and is skipped where they are absent; on an embedding host it
-finds them through HARMONY_EMBED_TEST_MODEL_DIRS or the local Hugging Face cache.
+finds them through YAKGRID_EMBED_TEST_MODEL_DIRS or the local Hugging Face cache.
 """
 import asyncio
 import base64
@@ -87,11 +87,11 @@ MODELS = {
 
 
 def _local_model_dirs():
-    explicit = os.environ.get("HARMONY_EMBED_TEST_MODEL_DIRS")
+    explicit = os.environ.get("YAKGRID_EMBED_TEST_MODEL_DIRS")
     if explicit:                       # "id=dir,id=dir"
         return dict(pair.split("=", 1) for pair in explicit.split(",") if "=" in pair)
     roots = [os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface"),
-             os.path.expanduser("~/harmony-embed/hf-cache")]
+             os.path.expanduser("~/yakgrid-embed/hf-cache")]
     out = {}
     for model_id, folder in MODELS.items():
         for root in roots:
@@ -111,7 +111,7 @@ def _node(monkeypatch):
         pytest.skip("real q8 ONNX exports not on this host")
     monkeypatch.setenv("LIVESTACK_REGISTER", "0")
     monkeypatch.setenv("LIVESTACK_MACHINE_ID", "box")
-    monkeypatch.setenv("HARMONY_EMBED_THREADS", "2")
+    monkeypatch.setenv("YAKGRID_EMBED_THREADS", "2")
     from livestack_node.embedding.serve import create_app
     return create_app(list(MODELS), model_dirs=dirs, port=None)
 

@@ -1,4 +1,4 @@
-"""LocateAnything adapters for the shared Harmony perception contract.
+"""LocateAnything adapters for the shared YakGrid perception contract.
 
 Runtime-specific loaders are injected so CUDA and MLX dependencies stay on
 their own machines. Both adapters share parsing, validation, coordinate
@@ -34,7 +34,7 @@ def _materialized_image(image: Mapping):
             raise PerceptionContractError("invalid_input", "contentBase64 is not valid base64", 422) from exc
         suffix = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
                   "image/tiff": ".tiff"}[image["mediaType"]]
-        handle = tempfile.NamedTemporaryFile(prefix="harmony-perception-", suffix=suffix, delete=False)
+        handle = tempfile.NamedTemporaryFile(prefix="yakgrid-perception-", suffix=suffix, delete=False)
         handle.write(data)
         handle.close()
         temporary = Path(handle.name)
@@ -204,13 +204,13 @@ class CudaLocateAnythingRuntime:
         inputs = self._runtime._proc_full(image, prompt)
         started = time.perf_counter()
         from transformers import StoppingCriteria, StoppingCriteriaList
-        class HarmonyStop(StoppingCriteria):
+        class YakGridStop(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
                 return bool(control and control.cancelled())
         generated = self._model.generate(
             **inputs, tokenizer=self._tokenizer, generation_mode="slow",
             max_new_tokens=max_tokens, do_sample=False, use_cache=True, repetition_penalty=1.1,
-            stopping_criteria=StoppingCriteriaList([HarmonyStop()]) if control is not None else None,
+            stopping_criteria=StoppingCriteriaList([YakGridStop()]) if control is not None else None,
         )
         torch.cuda.synchronize()
         inference_ms = (time.perf_counter() - started) * 1000
@@ -315,7 +315,7 @@ class MlxLocateAnythingRuntime:
         parent, child = multiprocessing.get_context("spawn").Pipe()
         process = multiprocessing.get_context("spawn").Process(
             target=_mlx_worker, args=(child, self.model_id, self.revision),
-            name="harmony-locateanything-mlx", daemon=True)
+            name="yakgrid-locateanything-mlx", daemon=True)
         process.start()
         child.close()
         self._process, self._connection = process, parent

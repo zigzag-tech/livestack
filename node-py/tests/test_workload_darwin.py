@@ -148,7 +148,7 @@ def verifier(authority, tmp_path):
     assignment = claim(clients, 'builder')
     journal = WorkerJournal(tmp_path/'journal')
     journal.write(dict(assignment=assignment, phase='running'))
-    runtime = '/private/var/harmony-launch-it-'+uuid.uuid4().hex[:12]
+    runtime = '/private/var/yakgrid-launch-it-'+uuid.uuid4().hex[:12]
     registry = runtime+'/registry.json'
     endpoint = runtime+'/verify.sock'
     config = dict(version=1, worker='builder', worker_uid=os.getuid(), host='physical-builder',

@@ -45,7 +45,7 @@ STALE: `schedule()` IS wired via `fleet_admit.py`), `decision-ledger.md` (SHIPPE
 | Decision ledger | SHIPPED — `ledger.py` (bounded JSONL), `emit_rank/admit/placement` in `hostbroker.py`; `emit_admit` does not yet record `lease_id`; no operation records |
 | Phase 5 cross-host warm | gated on owner decision |
 | Wovines (`routine()`/`weave()`, repair turns, handbacks, `RepairRecord`) | SHIPPED in jingway 2026-09-07 |
-| Typed decisions (`server/decisions`, `HarmonyClassifierAdapter`, `defineDecisionRoutine`) | SHIPPED in jingway 2026-09-20; transport is Harmony `POST /v1/classifier` (Simple Jev v1, `livestack_node/decisions/simple_jev.py`) |
+| Typed decisions (`server/decisions`, `YakGridClassifierAdapter`, `defineDecisionRoutine`) | SHIPPED in jingway 2026-09-20; transport is YakGrid `POST /v1/classifier` (Simple Jev v1, `livestack_node/decisions/simple_jev.py`) |
 
 ## 1. The one idea
 
@@ -55,7 +55,7 @@ did not do what the plan said. That loop is today an unstructured tick; it becom
 wovine. Green gate = zero tokens. A red gate climbs a ladder:
 
 1. canned attempts / tier-1 (code)
-2. **Simple Jev leaf** (Harmony resident 27B, `/v1/classifier`) — classifies the failure; code maps the class to a registered recovery workflow
+2. **Simple Jev leaf** (YakGrid resident 27B, `/v1/classifier`) — classifies the failure; code maps the class to a registered recovery workflow
 3. full repair turn with typed handbacks, ending in `report_verdict`
 4. `human_gate`
 
@@ -143,7 +143,7 @@ idleness.
 
 ## 4. The Simple Jev leaf — a classifier, not a chooser
 
-Simple Jev v1 on Harmony's resident 27B (`POST /v1/classifier`) is invoked only for
+Simple Jev v1 on YakGrid's resident 27B (`POST /v1/classifier`) is invoked only for
 an incident whose error class is **unfamiliar** — no registered workflow matched.
 It answers one question: **what kind of failure is this?**
 
@@ -361,7 +361,7 @@ Use the real tokenizer with room for the compiler's system preamble, repeated
 question/options and evidence wrapper. `preflightDecision()` counts required
 evidence/question text; that check alone is not a count of the final compiled
 prompt. Refuse oversized required evidence rather than silently trimming it.
-Make omission of optional history explicit. The Harmony adapter wraps evidence
+Make omission of optional history explicit. The YakGrid adapter wraps evidence
 items into `state`; application code should not duplicate the Simple Jev prompt.
 
 The wire shape in §4 is shorthand, not exact: `simple_jev.py:133,162` returns

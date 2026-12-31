@@ -1,15 +1,15 @@
-# Harmony YuE2 instrumental worker
+# YakGrid YuE2 instrumental worker
 
-This provider attaches a real ManagedUnit to Harmony and serves durable asynchronous music jobs. It uses native YuE2 score planning, semantic generation, synthesis and 48 kHz stereo decoding. All model effects require the actual installed unit/device lease and admitted placement; no raw inference endpoint fallback exists.
+This provider attaches a real ManagedUnit to YakGrid and serves durable asynchronous music jobs. It uses native YuE2 score planning, semantic generation, synthesis and 48 kHz stereo decoding. All model effects require the actual installed unit/device lease and admitted placement; no raw inference endpoint fallback exists.
 
 ## Installed documentary instance (2026-10-19)
 
-- API `http://100.64.215.1:8222`, service `harmony-music-yue2.service` on XC Ubuntu.
-- Local Harmony broker `http://127.0.0.1:8799`; this broker is explicitly auth-disabled. This is local Harmony admission, **not fleet/canonical authorization**.
-- Unit `yue2_instrumental_3b`, physical GPU `GPU-ad09a6ed-53fa-ab11-be9a-1ef205b05b97`, Harmony device `node-a/a46c4c2e` (24 GB RTX3090).
-- Dedicated music-node bearer credential. Tower2 client metadata: `/home/ubuntu/.config/harmony-music/node-j-client.json`. Its token file is private; never retain tokens in plans or evidence.
+- API `http://100.64.215.1:8222`, service `yakgrid-music-yue2.service` on XC Ubuntu.
+- Local YakGrid broker `http://127.0.0.1:8799`; this broker is explicitly auth-disabled. This is local YakGrid admission, **not fleet/canonical authorization**.
+- Unit `yue2_instrumental_3b`, physical GPU `GPU-ad09a6ed-53fa-ab11-be9a-1ef205b05b97`, YakGrid device `node-a/a46c4c2e` (24 GB RTX3090).
+- Dedicated music-node bearer credential. Tower2 client metadata: `/home/ubuntu/.config/yakgrid-music/node-j-client.json`. Its token file is private; never retain tokens in plans or evidence.
 - Current source code `06da5bc567255bdc62cb8bee302be9aa8f133bb2`; runtime asset carrier `c9aea5d34515a08ea34c272dc3768dbac7290a1a9c6b91e52c2908b99fb50b57`. A documentation commit does not change that installed identity.
-- Runtime/model config and isolated venv: `/home/ubuntu/harmony-music/cohorts/yue2-1647252d-20261019`; SQLite/artifacts `/home/ubuntu/harmony-music/jobs-yue2-20261019`.
+- Runtime/model config and isolated venv: `/home/ubuntu/yakgrid-music/cohorts/yue2-1647252d-20261019`; SQLite/artifacts `/home/ubuntu/yakgrid-music/jobs-yue2-20261019`.
 
 The installed owner restriction is `histo:`. This is an explicit installation scope, not a generic principal grant. Provision another scope through reviewed owner policy before using this instance for other apps.
 
@@ -42,7 +42,7 @@ Same job ID and exact request digest replays without inference; changed request 
 
 ## Editable music and actual limits
 
-Native ABC supports tempo, meter, key, section structure, harmony/chords and instrumental melodic voices. Style controls timbre/density/dynamics but does not guarantee them. The instrumental helper moves sounding Vocal notes into Ins; this alone cannot establish no audible voices. Supply exact ABC when meter/key/tempo must be preserved. A real free-composition attempt ignored requested Bb/72/2/4 and returned C/66/4/4; it was rejected, not normalized. An exact-score follow-up preserved Bb/72/2/4 and every input score byte.
+Native ABC supports tempo, meter, key, section structure, yakgrid/chords and instrumental melodic voices. Style controls timbre/density/dynamics but does not guarantee them. The instrumental helper moves sounding Vocal notes into Ins; this alone cannot establish no audible voices. Supply exact ABC when meter/key/tempo must be preserved. A real free-composition attempt ignored requested Bb/72/2/4 and returned C/66/4/4; it was rejected, not normalized. An exact-score follow-up preserved Bb/72/2/4 and every input score byte.
 
 Duration is not an exact API control. Nominal bars/tempo are score timing, **not measured audible beat positions**. Actual outputs were149.358667s for nominal150s and116.598667s for nominal116.666667s. Inspect truncation and decoded duration. Phrase/beat sync needs a measured alignment step or explicitly labelled nominal anchors. Do not stretch/loop silently. The consumer may author trims, repeats, recues and crossfades as explicit score/mix decisions.
 
@@ -56,7 +56,7 @@ Actual normal generation/settlement, completed SQLite reopen and same-job replay
 
 ## Hardware/cohort/license
 
-Official baseline is Linux, Python3.12, BF16-capable NVIDIA24GB. The actual3090 remains that baseline. Config reserves20GiB, with upstream allocator18GiB plus2GiB headroom; it does not change the hardware requirement. Actual Torch peaks (~8.0–8.7GB allocated, ~8.3–9.3GB reserved) are separate measurements, **not complete NVML peak residency**. Capacity comes from real Harmony plans; don't manually evict pinned ASR or busy LLM work.
+Official baseline is Linux, Python3.12, BF16-capable NVIDIA24GB. The actual3090 remains that baseline. Config reserves20GiB, with upstream allocator18GiB plus2GiB headroom; it does not change the hardware requirement. Actual Torch peaks (~8.0–8.7GB allocated, ~8.3–9.3GB reserved) are separate measurements, **not complete NVML peak residency**. Capacity comes from real YakGrid plans; don't manually evict pinned ASR or busy LLM work.
 
 Pinned upstream `1647252d68b70cbead046ffd3f7caf036dde47ee`; `yue2-infer0.1.6` with same-commit instrumental helper. Its release recipe says0.1.5, a recorded discrepancy; actual0.1.6 cohort generated and decoded successfully. Main3B revision `14fc6c6f146441b1dd6363fcb2e01e82a6914cb7`; VAE `9a94e1d0ea9f8087e98f77fa88df4a4068104d2a`. Python3.12.12, Torch2.10.0, Transformers4.57.6. Existing byte-exact shared_py native extension was reused; this is not fresh native package qualification.
 
@@ -64,4 +64,4 @@ Code is Apache2; nested instrumental helper has MIT notice. **Weights are CC BY-
 
 ## Deployment ownership
 
-New service installed through exact ZZOPS installed-stage/select/activate helpers, SHA-pinned source asset carrier and expected-current selector fence. No shared service was restarted. Carrier puts Python source beneath `node_modules/harmony-music-runtime/node-py` as an explicitly declared private source asset, not a fabricated npm dependency install. Disable bytecode writes (`PYTHONDONTWRITEBYTECODE=1`) before importing retained source. Own jobs must be terminal before a cooperative service/source upgrade; the selector fence is not a global consumer drain guarantee.
+New service installed through exact ZZOPS installed-stage/select/activate helpers, SHA-pinned source asset carrier and expected-current selector fence. No shared service was restarted. Carrier puts Python source beneath `node_modules/yakgrid-music-runtime/node-py` as an explicitly declared private source asset, not a fabricated npm dependency install. Disable bytecode writes (`PYTHONDONTWRITEBYTECODE=1`) before importing retained source. Own jobs must be terminal before a cooperative service/source upgrade; the selector fence is not a global consumer drain guarantee.

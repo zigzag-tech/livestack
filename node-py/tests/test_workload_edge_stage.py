@@ -56,7 +56,7 @@ class LossyHandler(BaseHTTPRequestHandler):
             body = bytes([body[0] ^ 1]) + body[1:]
         self.send_response(response.status)
         for key, value in response.getheaders():
-            if key.lower() in ('content-type', 'content-length', 'content-range', 'accept-ranges', 'x-harmony-block-encoding'):
+            if key.lower() in ('content-type', 'content-length', 'content-range', 'accept-ranges', 'x-yakgrid-block-encoding'):
                 self.send_header(key, value)
         self.send_header('Connection', 'close')
         self.end_headers()

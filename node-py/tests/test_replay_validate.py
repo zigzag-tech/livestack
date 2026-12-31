@@ -1,19 +1,19 @@
 """The validator reads vLLM's own stats lines and engine lifetimes correctly,
 and scores agreement the way its report says. The real-data run is the CLI
-(HARMONY.md, "Unit composition"); this pins the parsing and the arithmetic."""
+(YAKGRID.md, "Unit composition"); this pins the parsing and the arithmetic."""
 from livestack_node.replay_validate import compare, parse_journal
 
 LINES = [
-    "100.0 h python[1]: [harmony-llm] vLLM ready: llm_general",
+    "100.0 h python[1]: [yakgrid-llm] vLLM ready: llm_general",
     "110.0 h python[1]: (APIServer pid=2) INFO 09-30 19:57:01 [loggers.py:310] Engine 000: Avg prompt "
     "throughput: 688.5 tokens/s, Avg generation throughput: 23.6 tokens/s, Running: 7 reqs, Waiting: 6 reqs, "
     "Deferred: 1 reqs, GPU KV cache usage: 84.8%, Prefix cache hit rate: 1.4%",
     "120.0 h python[1]: (APIServer pid=2) INFO x Engine 000: Running: 0 reqs, Waiting: 0 reqs, "
     "GPU KV cache usage: 0.0%, Prefix cache hit rate: 1.4%",
-    "130.0 h python[1]: [harmony-llm] stopping vLLM: llm_general",
-    "140.0 h python[1]: [harmony-llm] vLLM ready: llm_general",
-    "150.0 h python[1]: [harmony-llm] vLLM ready: other_unit",
-    "160.0 h python[1]: [harmony-llm] vLLM ready: llm_general",
+    "130.0 h python[1]: [yakgrid-llm] stopping vLLM: llm_general",
+    "140.0 h python[1]: [yakgrid-llm] vLLM ready: llm_general",
+    "150.0 h python[1]: [yakgrid-llm] vLLM ready: other_unit",
+    "160.0 h python[1]: [yakgrid-llm] vLLM ready: llm_general",
 ]
 
 

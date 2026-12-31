@@ -1,5 +1,5 @@
 """placement/v1: a pluggable ranker behind a fixed problem, with default-v1 as
-the baseline and the safety net (openspec harmony-speech-routing)."""
+the baseline and the safety net (openspec yakgrid-speech-routing)."""
 import json
 import time
 
@@ -25,7 +25,7 @@ def log(monkeypatch):
     # rankers also deleted the waiting-cost policy imported during collection.
     monkeypatch.setattr(placement, "_REGISTRY", placement._REGISTRY.copy())
     monkeypatch.setattr(placement, "_LOG", lg)
-    for v in ("HARMONY_PLACEMENT_RANKERS", "HARMONY_PLACEMENT_SHADOW"):
+    for v in ("YAKGRID_PLACEMENT_RANKERS", "YAKGRID_PLACEMENT_SHADOW"):
         monkeypatch.delenv(v, raising=False)
     return lg
 
@@ -106,7 +106,7 @@ def test_a_ranker_can_use_a_new_context_feature_without_breaking_the_default(log
         return {"ranking": [{"id": i, "score": -rtt.get(i, 1e9), "explain": {"net.rtt_ms": rtt.get(i)}} for i in order]}
 
     placement.register("rtt@1", by_rtt)
-    monkeypatch.setenv("HARMONY_PLACEMENT_RANKERS", json.dumps({"polyasr": "rtt@1"}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_RANKERS", json.dumps({"polyasr": "rtt@1"}))
     d = placement.run(p)
     assert d["ranker"] == "rtt@1" and d["chosen"] == "http://a" and d["fallback"] is None
     # the same problem without the feature: the ranker has no opinion, still legal
@@ -136,7 +136,7 @@ def _boom(prob):
 ])
 def test_a_misbehaving_ranker_falls_back_to_the_default_and_says_why(log, monkeypatch, name, fn, why):
     placement.register(name, fn)
-    monkeypatch.setenv("HARMONY_PLACEMENT_RANKERS", json.dumps({"*": name}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_RANKERS", json.dumps({"*": name}))
     p, result = problem()
     d = placement.run(p, budget_s=0.05)
     assert d["ranker"] == "default-v1" and ids(d) == [t["target_id"] for t in result["targets"]]
@@ -146,17 +146,17 @@ def test_a_misbehaving_ranker_falls_back_to_the_default_and_says_why(log, monkey
 
 
 def test_an_unregistered_or_incompatible_ranker_falls_back_visibly(log, monkeypatch):
-    monkeypatch.setenv("HARMONY_PLACEMENT_RANKERS", json.dumps({"polyasr": "missing@9"}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_RANKERS", json.dumps({"polyasr": "missing@9"}))
     assert placement.run(problem()[0])["fallback"] == {"from": "missing@9", "why": "not registered"}
     placement.register("v2only@1", lambda p: {"ranking": []}, accepts=("placement/v2",))
-    monkeypatch.setenv("HARMONY_PLACEMENT_RANKERS", json.dumps({"polyasr": "v2only@1"}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_RANKERS", json.dumps({"polyasr": "v2only@1"}))
     assert "not accepted" in placement.run(problem()[0])["fallback"]["why"]
 
 
 def test_a_ranker_cannot_widen_the_attempt_policy_beyond_the_bounds(log, monkeypatch):
     placement.register("greedy@1", lambda p: {"ranking": [{"id": i} for i in placement.eligible_ids(p)],
                                               "attempt_policy": {"max_attempts": 99, "per_attempt_timeout_s": 2}})
-    monkeypatch.setenv("HARMONY_PLACEMENT_RANKERS", json.dumps({"*": "greedy@1"}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_RANKERS", json.dumps({"*": "greedy@1"}))
     pol = placement.run(problem()[0])["attempt_policy"]
     assert pol["max_attempts"] == placement.ATTEMPTS_MAX and pol["per_attempt_timeout_s"] == 2.0
 
@@ -165,7 +165,7 @@ def test_a_ranker_cannot_widen_the_attempt_policy_beyond_the_bounds(log, monkeyp
 
 def test_a_shadow_ranker_is_logged_and_never_acted_on(log, monkeypatch):
     placement.register("rev@1", lambda p: {"ranking": [{"id": i, "score": 0} for i in reversed(placement.eligible_ids(p))]})
-    monkeypatch.setenv("HARMONY_PLACEMENT_SHADOW", json.dumps({"polyasr": "rev@1"}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_SHADOW", json.dumps({"polyasr": "rev@1"}))
     d = placement.run(problem()[0])
     assert d["ranker"] == "default-v1" and d["chosen"] == "http://b"
     assert d["shadow"]["ranker"] == "rev@1" and [r["id"] for r in d["shadow"]["ranking"]][0] == "http://a"

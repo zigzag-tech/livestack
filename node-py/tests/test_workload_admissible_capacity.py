@@ -37,7 +37,7 @@ def fleet(tmp_path, clock):
     store = WorkloadStore(tmp_path/'authority.db', handlers={E2E, IDLE}, clock=lambda: clock[0])
     # Seven seats beside a model server whose unrealised peak (57 - 40 GiB) is still to come:
     # 20 available - 1 reserve - 17 = 2 GiB free, below one 10 GiB claim.
-    strata = {'harmony-llm': dict(peak_bytes=57*GIB, current_bytes=40*GIB, resident=False)}
+    strata = {'yakgrid-llm': dict(peak_bytes=57*GIB, current_bytes=40*GIB, resident=False)}
     for i in range(7):
         register(store, f'node_g-{i}', 'node-g', host(20*GIB, 60*GIB, strata))
     # Three seats sharing 25 GiB available: 24 free admits two 10 GiB jobs, not three.

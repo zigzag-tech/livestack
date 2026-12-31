@@ -1,0 +1,25 @@
+# YakGrid router: the localhost ingress to the regional LLM fleet.
+#
+# A systemd USER unit (Linux and WSL): `systemctl --user enable --now yakgrid-router`
+# after scripts/yakgrid-router-rollout.sh has laid down the pinned source, venv and
+# env file. Needs `loginctl enable-linger $USER` to survive logout. It binds
+# loopback only (YAKGRID_ROUTER_HOST in the env file); GPU hosts do not run it.
+[Unit]
+Description=YakGrid router (localhost ingress to the regional LLM fleet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/yakgrid-router/env
+Environment=PYTHONPATH=%h/.local/share/yakgrid-router/src/node-py
+WorkingDirectory=%h/.local/share/yakgrid-router/src/node-py/examples/yakgrid-llm
+ExecStart=%h/.local/share/yakgrid-router/venv/bin/python router.py
+Restart=always
+RestartSec=5
+# A stop closes open connections after YAKGRID_ROUTER_GRACEFUL_S (15 s, router.py); this bounds it.
+KillMode=mixed
+TimeoutStopSec=25
+
+[Install]
+WantedBy=default.target

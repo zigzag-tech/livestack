@@ -1,9 +1,9 @@
-# Durable Harmony workloads
+# Durable YakGrid workloads
 
 Status: implementing; companion integration proposal is Benchday
-`openspec/changes/harmony-build-test-capacity`. Approved 2026-09-08.
+`openspec/changes/yakgrid-build-test-capacity`. Approved 2026-09-08.
 
-Harmony owns generic workload admission, resource claims and attempt execution.
+YakGrid owns generic workload admission, resource claims and attempt execution.
 Benchday owns E2E selection/verdicts and release stage dependencies/signing policy.
 The workload service is separate from inference admission: it never converts an
 exception into permission and never invokes GPU load/evict actions.
@@ -164,8 +164,8 @@ without claiming jobs. Native execution does not yet advertise Docker handlers.
 
 ## Current: independently released workload handlers (initial E2E rollout, 2026-10-04)
 
-The paired `harmony-handler-release-registry` and
-`harmony-handler-hot-activation` changes add immutable command-handler packages
+The paired `yakgrid-handler-release-registry` and
+`yakgrid-handler-hot-activation` changes add immutable command-handler packages
 to the existing workload boundary. They keep scheduling, leases, process
 supervision, artifact transfer, and cleanup in the authority and worker. They do
 not hot-import Python into either long-lived process. A compatible release for
@@ -274,7 +274,7 @@ The aarch64 Mac Lima worker remains on legacy execution, and the retired tower
 E2E workers remain offline. Build/release handlers stay explicit on the legacy
 path until a separate target/runtime/caller migration. The separately staged
 Hub/Web policy and admin principal are not part of this rollout. See
-Benchday's `docs/harmony-worker-enrolment.md` for the worker runbook and
+Benchday's `docs/yakgrid-worker-enrolment.md` for the worker runbook and
 drop-in precedence trap.
 
 Production workers require a separate bounded filesystem. The root-only
@@ -298,7 +298,7 @@ release directory under `~/.local/share/livestack-workload-releases/<commit>`.
 Credentials are private files under `~/.config/livestack-workloads`, outside git.
 
 The worker first reported fresh CPU/RAM/disk headroom in observe-only mode, then
-enabled only `harmony.probe.v1`. Job `adff3bf47b554490855d78a9b9935d68` was submitted
+enabled only `yakgrid.probe.v1`. Job `adff3bf47b554490855d78a9b9935d68` was submitted
 from the tower and completed by `node-c-wsl` after the submitting process exited.
 Its returned artifact proved the exact source manifest, attempt identity,
 0.1 CPU quota and 128 MiB memory cap. The real Win One workload/scheduler suite
@@ -613,7 +613,7 @@ publishers. No worker is advertising compressed-input support yet.
 
 ### Encoded blocks preserve queued input identity (2026-09-08)
 
-The private `X-Harmony-Block-Encoding: gzip` negotiation compresses up to 4 MiB
+The private `X-YakGrid-Block-Encoding: gzip` negotiation compresses up to 4 MiB
 of an existing immutable object per response. Content-Range names original
 object offsets; Content-Length names wire bytes under this explicit codec.
 This is not HTTP Content-Encoding and generic clients never receive it without
@@ -646,18 +646,18 @@ principals, no second job broker. Four additions carry it:
   one credential; account provisioning stays the hub's job, not the
   authority's.
 - **The lease on the worker.** The attempt environment carries
-  `HARMONY_OWNER` (the label owner, else the principal id),
-  `HARMONY_FLEET_URL` and `HARMONY_FLEET_TOKEN` (a delegating fleet principal
+  `YAKGRID_OWNER` (the label owner, else the principal id),
+  `YAKGRID_FLEET_URL` and `YAKGRID_FLEET_TOKEN` (a delegating fleet principal
   for the worker, from its configuration). A model-bound handler admits
-  through `POST $HARMONY_FLEET_URL/fleet/admit` with
-  `Authorization: Bearer $HARMONY_FLEET_TOKEN` and `owner: $HARMONY_OWNER`, so
+  through `POST $YAKGRID_FLEET_URL/fleet/admit` with
+  `Authorization: Bearer $YAKGRID_FLEET_TOKEN` and `owner: $YAKGRID_OWNER`, so
   the fleet ledger's Grant names the end user, not the worker; it heartbeats
   and releases the lease. `livestack_node.workloads.lease_helper` does this
   for Python handlers and records admitted lease ids in
-  `$HARMONY_OUTPUT/leases.json`. Attempt cleanup releases every lease still
+  `$YAKGRID_OUTPUT/leases.json`. Attempt cleanup releases every lease still
   recorded there — including after a crashed or killed handler — so fleet
   capacity cannot outlive the attempt. The authority still places by CPU,
-  memory and disk only; GPU residency remains Harmony's question at run time,
+  memory and disk only; GPU residency remains YakGrid's question at run time,
   never the authority's at placement time.
 - **The per-principal cap.** `Principal` gains `max_running` and
   `on_cap: "queue"|"refuse"` (default `queue`). Placement counts running
@@ -675,13 +675,13 @@ principals, no second job broker. Four additions carry it:
   (a capped `max_running: 1` teaching tenant). Handlers reach workers as
   immutable per-application bundles named in the worker configuration; the
   multi-bundle note lives in benchday's
-  `~/benchday/docs/harmony-worker-enrolment.md`.
+  `~/benchday/docs/yakgrid-worker-enrolment.md`.
 
 The wire and the durable state machine stay backward compatible: a caller
 that ignores every new field behaves exactly as before, legacy specs keep
 their idempotency bytes, and old databases gain `jobs.labels` /
 `attempts.progress` columns additively at open. A progress channel rides the
-existing worker heartbeat: a handler writes `$HARMONY_OUTPUT/progress.json`
+existing worker heartbeat: a handler writes `$YAKGRID_OUTPUT/progress.json`
 (`{phase, detail?, fraction?}`, the jingway JobProgressSchema shape), the
 worker forwards it, the store keeps only the latest, and `GET jobs/<id>`
 returns it — absent, not null, when never reported.
@@ -716,7 +716,7 @@ Deployed 2026-10-02 ~02:35–02:50 UTC:
   (workers do not run placement, so f5e4dfa4's change does not apply to them),
   drop-ins `40-host-ledger.conf`; configs (backups `*.bak-hostledger-20261002T*`) lost
   `capacity` and the 4 GiB `memory_reserve_bytes` and gained `host_services` (klein-0/1,
-  harmony-image, polyasr, polytts, harmony-embed-cpu). Rolled through the authority's
+  yakgrid-image, polyasr, polytts, yakgrid-embed-cpu). Rolled through the authority's
   drain (`claim_enabled: false`, restored afterwards), each worker restarted idle.
 - Every other worker is still on its old release and is placed exactly as before.
 
@@ -729,7 +729,7 @@ What the first live decisions said (02:45 UTC, no e2e attempt running on node-f)
   at 5.6–10.0 GiB (the 10.0s are the cgroup cap). The last 20 attempts of ANY outcome
   peaked at 2.5–7.8 GiB because most died in preparation, which is why only successes
   teach (f5e4dfa4).
-- The 14 GiB is `harmony-klein-0`'s load transient (`memory.peak` 16.0 GB, current
+- The 14 GiB is `yakgrid-klein-0`'s load transient (`memory.peak` 16.0 GB, current
   0.9 GB). klein is `ResidencyPolicy.UNPINNED` with `idle_seconds` 900, so it is evicted
   between bursts and every burst after an idle period reloads it through host RAM
   (FLUX.2-klein transformer + text encoder before NF4 quantisation). The transient
@@ -756,15 +756,15 @@ a model load (design §6), and no worker other than node-f's sends `host`.
 - node-f workers: `native-route-bbf4d538+hostledger224dce34`; restarted idle by a
   transient `hostledger-roll-<worker>` unit that waited for `active.json` to vanish.
   `host_services` restored as `{path, residence}` for klein-0/1 (8213/8214),
-  harmony-image (8210), polyasr (8766), polytts (8100), embed-cpu (8220), replacing the
+  yakgrid-image (8210), polyasr (8766), polytts (8100), embed-cpu (8220), replacing the
   coordinator's `[]` stopgap (`*.bak-stopgap-*`; this deploy's backups
   `*.bak-hostledger2-*`). The cache-inflated `host-peaks.json` (klein-0 17.8 GB,
   polytts 12.6, polyasr 6.3) was renamed `*.cache-inflated-<ts>`; the new code learns
   into `host-peaks-nonreclaimable.json`.
-- klein-0/1: `/etc/systemd/system/harmony-klein-{0,1}.service.d/50-idle-sweep.conf`
+- klein-0/1: `/etc/systemd/system/yakgrid-klein-{0,1}.service.d/50-idle-sweep.conf`
   points at `~/.local/share/livestack-releases/imagegen-20260930+idlesweep224dce34`
   (the imagegen release plus ONLY the serve.py idle-sweep hunk; restarted while
-  `/livestack/residence` showed `busy: false`). harmony-image (same release) and the
+  `/livestack/residence` showed `busy: false`). yakgrid-image (same release) and the
   embed node (`embed-9a1b65eb`, which has its own working loop) were not changed.
 
 First readings after the roll (03:00 UTC): services' non-reclaimable figures 0.06–0.64
@@ -834,14 +834,14 @@ and `openspec/changes/typed-outcome-causes-and-blockers`.
   changed that long (`stalled_no_progress`). Deviation from the proposal: both are submission fields, not a handler declaration, because
   the authority is the one that must know them.
 
-## GitHub Actions as a Harmony workload provider (2026-10-03)
+## GitHub Actions as a YakGrid workload provider (2026-10-03)
 
-Harmony may place explicitly configured handlers on a single-assignment,
+YakGrid may place explicitly configured handlers on a single-assignment,
 GitHub-hosted runner. The authority owns the durable job, dispatch outbox,
 correlation id, capacity slot, cancellation and run reconciliation. The
 authority dispatches and inspects the configured workflow with this host's
 existing private GitHub CLI credential. The runner exchanges its GitHub Actions
-OIDC token for a short-lived, fenced Harmony worker credential only after the
+OIDC token for a short-lived, fenced YakGrid worker credential only after the
 authority validates the signing key, repository id, immutable workflow ref and
 SHA, event, actor, live run, attempt, job and correlation through GitHub's API.
 GitHub emits the OIDC `run_attempt` as a canonical decimal string; the verifier
@@ -849,11 +849,11 @@ normalizes that field before comparing it with GitHub's integer API value.
 The runner receives one job and exits. It cannot register as a general worker
 or claim another handler.
 
-The normal Harmony transfer protocol remains the only path for source and
+The normal YakGrid transfer protocol remains the only path for source and
 attempt-scoped artifacts, with its existing size, digest and fence checks.
 Compilation authorization is revalidated against the same live grant before
 each admitted compiler launch. Provider capacity remains occupied until both
-the Harmony job and its GitHub run reach terminal cleanup. A lost dispatch
+the YakGrid job and its GitHub run reach terminal cleanup. A lost dispatch
 response is reconciled by correlation instead of being blindly dispatched a
 second time.
 
@@ -1005,7 +1005,7 @@ Code: `node-py/livestack_node/workloads/upload_grants.py`; tests:
 `workloads.service` recovers the real `WorkloadStore`, constructs its
 owner-scoped `BlobStore`, and passes both into
 `start_for_workload_authority`. With no custom resolver, the factory resolves a
-`harmony.workload/1` `{ref, digest, bytes, media}` request from the authenticated
+`yakgrid.workload/1` `{ref, digest, bytes, media}` request from the authenticated
 principal's CAS namespace. It enforces `application/json`, a one-MiB maximum,
 exact size and SHA-256, valid UTF-8, and a JSON object before invoking normal
 WorkloadStore admission. Body `owner` cannot choose a different principal; the

@@ -359,7 +359,7 @@ def test_real_dockerd_hit_namespaces_and_disabled_baseline(tmp_path):
     p = make_plan(tmp_path, canary_every=0)
     probe1, out1, res1, work1 = attempt(tmp_path, 'a1', p)
     assert res1['exit_code'] == 0 and out1['outcome'] == 'cold-new', (out1, probe1)
-    assert probe1['count'] == 'COUNT=1' and not probe1['had_marker'] and probe1['info_root'] == '/run/harmony/data'
+    assert probe1['count'] == 'COUNT=1' and not probe1['had_marker'] and probe1['info_root'] == '/run/yakgrid/data'
     assert not (work1/'docker-data').exists()                     # the persistent root replaced it
     probe2, out2, res2, _ = attempt(tmp_path, 'a2', p)
     assert out2['outcome'] == 'hit' and out2['bytes'] > 0, out2

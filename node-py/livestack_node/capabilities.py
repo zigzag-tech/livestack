@@ -102,9 +102,9 @@ def main():
     p.add_argument("--of", action="append", default=[], help="a program the result depends on; repeatable")
     p.add_argument("command", nargs=argparse.REMAINDER)
     a = p.parse_args()
-    device = os.environ.get("HARMONY_DEVICE_ID")
+    device = os.environ.get("YAKGRID_DEVICE_ID")
     if not device or not re.fullmatch(r"[a-z0-9-]{1,64}", a.name):
-        p.error("run it on a leased card (HARMONY_DEVICE_ID), with a name of a-z, 0-9 and -")
+        p.error("run it on a leased card (YAKGRID_DEVICE_ID), with a name of a-z, 0-9 and -")
     command = a.command[1:] if a.command[:1] == ["--"] else a.command
     raise SystemExit(0 if prove(a.name, device, a.of, command) else 1)
 

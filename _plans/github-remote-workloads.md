@@ -1,7 +1,7 @@
 # GitHub Actions workload provider operations
 
 This runbook applies to the `github-actions` provider in LiveStack's durable
-workload authority. Harmony remains the scheduler and source of truth; GitHub
+workload authority. YakGrid remains the scheduler and source of truth; GitHub
 supplies one macOS runner for a fixed admitted attempt. The hosted runner does
 not join Headscale and does not receive the authority's GitHub API credential.
 
@@ -25,12 +25,12 @@ needed. A replacement token changes that derived key on the next service start;
 rotate it only while the provider has no active remote attempt.
 
 The runner reaches the authority through
-`https://hs.example.net/harmony-relay`, which is the existing HTTPS edge relay
-backed by `harmony-edge-tunnel.service` and its outbound SSH reverse tunnel.
+`https://hs.example.net/yakgrid-relay`, which is the existing HTTPS edge relay
+backed by `yakgrid-edge-tunnel.service` and its outbound SSH reverse tunnel.
 Copy the existing `key` from
 `~/.config/livestack-workloads/edge-relay.json` into the GitHub
-`ios-release` environment secret `HARMONY_EDGE_KEY`. Do not copy its admin
-token. The edge key gates relay transport only: Harmony still validates the
+`ios-release` environment secret `YAKGRID_EDGE_KEY`. Do not copy its admin
+token. The edge key gates relay transport only: YakGrid still validates the
 GitHub OIDC bootstrap and the attempt-scoped worker token.
 
 The relay forwards only `POST /v1/workloads/github/bootstrap`, the fixed
@@ -43,8 +43,8 @@ authority stays bound to `100.64.215.1:8810` on Headscale.
 
 The GitHub worker's source and artifact transfers use `object_relay` pointed at
 the same public relay URL and authenticated with the existing
-`HARMONY_EDGE_KEY`. The attempt-scoped worker token still authenticates the
-transfer to Harmony; the edge key only admits the relay hop. Keep both headers
+`YAKGRID_EDGE_KEY`. The attempt-scoped worker token still authenticates the
+transfer to YakGrid; the edge key only admits the relay hop. Keep both headers
 on relay object requests so the relay can strip its key before forwarding.
 
 The six existing Apple signing values remain repository-level GitHub secrets;
@@ -62,14 +62,14 @@ never move an existing tag. The current target is
 allowlist before dispatch. Set both `workflow_ref` values to:
 
 ```
-settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/tags/benchday-ios-remote-v7
+settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/tags/benchday-ios-remote-v7
 ```
 
 The provider's `workflow_path` is
-`.github/workflows/release-ios-harmony.yml`; its `workflow_id` is the fixed
+`.github/workflows/release-ios-yakgrid.yml`; its `workflow_id` is the fixed
 numeric ID returned by GitHub. Identity configuration also pins the repository
 id, workflow id, exact tag commit SHA, `workflow_dispatch`, job name,
-correlation prefix, audience `harmony`, and the approved actor id (the existing
+correlation prefix, audience `yakgrid`, and the approved actor id (the existing
 `settinghead` account). Before dispatch, the authority confirms the tag is a
 lightweight tag pointing directly to an allowlisted commit. GitHub OIDC
 encodes `run_attempt` as a canonical decimal string; the verifier normalizes
@@ -102,19 +102,19 @@ the existing GitHub repository and the landed tag; do not print credentials.
         "resources": {"cpu": 3, "memory_bytes": 9663676416, "disk_bytes": 12884901888},
         "labels": {"os": "macos", "signing": "apple"},
         "slots": 1,
-        "workflow_path": ".github/workflows/release-ios-harmony.yml",
-        "workflow_ref": "settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/tags/benchday-ios-remote-v7",
+        "workflow_path": ".github/workflows/release-ios-yakgrid.yml",
+        "workflow_ref": "settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/tags/benchday-ios-remote-v7",
         "workflow_id": 12345678,
         "identity": {
           "repository": "settinghead/benchday",
           "repository_id": "REPOSITORY_ID",
-          "workflow_ref": "settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/tags/benchday-ios-remote-v7",
+          "workflow_ref": "settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/tags/benchday-ios-remote-v7",
           "workflow_id": 12345678,
           "workflow_sha": ["ff7f825d2cd3a71e42bff49adf9c64dddc2ae9a9"],
           "event_name": "workflow_dispatch",
           "job_name": "Build and upload iOS",
-          "audience": "harmony",
-          "correlation_prefix": "Harmony iOS release ",
+          "audience": "yakgrid",
+          "correlation_prefix": "YakGrid iOS release ",
           "actor_ids": ["794516"]
         },
         "token_file": "/home/ubuntu/.config/livestack-workloads/github-token",
@@ -159,7 +159,7 @@ current expiry and advance the policy revision when adding this entry.
    relay code. Preserve the current workload state directory and database.
 2. Verify `gh auth status` and the non-secret GitHub identity, then write the
    existing CLI token to its private local file. Copy the existing edge key to
-   `HARMONY_EDGE_KEY` in the tag-restricted environment. Do not create an App,
+   `YAKGRID_EDGE_KEY` in the tag-restricted environment. Do not create an App,
    Headscale node, pre-auth key, or Tailscale federation secret.
 3. Back up the authority config and compilation policy. Add the exact provider
    mapping and the matching virtual-host compilation grant. Keep all current
@@ -170,7 +170,7 @@ current expiry and advance the policy revision when adding this entry.
    tests, confirm unlisted routes, missing keys, and control bodies over 64 KiB
    stop before forwarding, and that the edge key is stripped. The authority
    remains inaccessible outside its private Headscale address.
-5. Use `publish-ios.sh --no-upload` as the hosted macOS proof. Confirm Harmony
+5. Use `publish-ios.sh --no-upload` as the hosted macOS proof. Confirm YakGrid
    binds the live run and job, issues one fenced token, returns a digest-verified
    IPA, cleans signing material, and reconciles the terminal state. Confirm no
    local or Mac worker compiled the iOS handler.
@@ -179,6 +179,6 @@ current expiry and advance the policy revision when adding this entry.
    updates the cadence ledger.
 
 If GitHub or the relay is unavailable, the provider fails closed and the
-attempt remains visible in Harmony. Diagnose its workload reason before
+attempt remains visible in YakGrid. Diagnose its workload reason before
 retrying. Do not bypass OIDC, use an unrestricted mesh route, or fall back to a
 local or Mac build.

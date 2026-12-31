@@ -50,7 +50,7 @@ def share(broker, device_id, owner, vram_bytes):
     body = json.dumps({'device_id': device_id, 'owner': owner, 'vram_bytes': vram_bytes}).encode()
     # Longer than a heartbeat's: the broker reads every node on the host first. A grant whose
     # answer is lost lapses by itself.
-    _status, _headers, raw = transport.dial(broker.rstrip('/'), 'POST', '/harmony/gpu/share',
+    _status, _headers, raw = transport.dial(broker.rstrip('/'), 'POST', '/yakgrid/gpu/share',
         headers={'Content-Type': 'application/json'}, body=body, timeout=60)
     return json.loads(raw), broker.rstrip('/')
 
@@ -80,7 +80,7 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         raise ValueError('a command and heartbeat interval under60seconds required')
     request_id = 'exclusive-run-' + uuid.uuid4().hex
     if not shared:
-        print(f'Waiting for Harmony to drain {device_id}', file=sys.stderr, flush=True)
+        print(f'Waiting for YakGrid to drain {device_id}', file=sys.stderr, flush=True)
     claim = {'device_id': device_id, 'owner': owner, 'vram_bytes': min_free_bytes}
     # A broker that restarted takes the claim up again from the heartbeat.
     beat_post = (lambda url, body: _post(url, {**body, 'shared': claim})) if shared else _post
@@ -159,8 +159,8 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         busy.update(grant.get('busy') or [])
         if beat.get('ok') is not True:
             raise LeaseLost('initial lease heartbeat refused')
-        env = os.environ | {'HARMONY_DEVICE_LEASE_ID': lease, 'HARMONY_DEVICE_ID': device_id,
-            'HARMONY_LEASE_OWNER': owner, 'HARMONY_BROKER_URL': authority}
+        env = os.environ | {'YAKGRID_DEVICE_LEASE_ID': lease, 'YAKGRID_DEVICE_ID': device_id,
+            'YAKGRID_LEASE_OWNER': owner, 'YAKGRID_BROKER_URL': authority}
         child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(9,) if _has_fd9() else ())
         started = time.monotonic()
         print(json.dumps({'state': 'shared' if shared else 'exclusive', 'device_id': device_id, 'lease_id': lease,
@@ -211,14 +211,14 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
 def job_name(owner, command):
     """The same program with the same arguments is the same job, wherever it runs."""
     # A caller's own start marker is new on each try (`gpu_run.remote_script`).
-    text = re.sub(r'harmony-gpu-(started|quiet)-\S+', '', '\0'.join(command))
+    text = re.sub(r'yakgrid-gpu-(started|quiet)-\S+', '', '\0'.join(command))
     return f'run:{owner}:' + hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _tell(broker, body):
     """Best effort: a broker without the endpoint, or none, changes nothing for the program."""
     try:
-        _post(broker.rstrip('/') + '/harmony/faults', body)
+        _post(broker.rstrip('/') + '/yakgrid/faults', body)
     except Exception:
         pass
 
@@ -249,7 +249,7 @@ def main():
             min_free_bytes=int(args.min_free_gib * 2**30), wait_seconds=args.wait_seconds,
             max_seconds=args.max_seconds, shared=args.shared)
     except (LeaseLost, OSError, ValueError) as exc:
-        print(f'Harmony exclusive run failed: {exc}', file=sys.stderr)
+        print(f'YakGrid exclusive run failed: {exc}', file=sys.stderr)
         status = 75
     raise SystemExit(status)
 

@@ -41,7 +41,7 @@ def test_real_identity_failures_still_refuse_as_before(tmp_path, monkeypatch, cg
 
 
 def guard_env(monkeypatch, tmp_path, outcomes):
-    monkeypatch.setenv('HARMONY_OUTPUT', str(tmp_path))
+    monkeypatch.setenv('YAKGRID_OUTPUT', str(tmp_path))
     calls = []
     def fake_verify(request, registry_path=None):
         calls.append(1)

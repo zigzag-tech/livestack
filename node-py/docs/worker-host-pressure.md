@@ -1,6 +1,6 @@
 # Worker host pressure (workers inside a VM)
 
-A Harmony worker reports `available.memory_bytes` from `/proc/meminfo`. Inside a
+A YakGrid worker reports `available.memory_bytes` from `/proc/meminfo`. Inside a
 VM that is the **guest's** view: on 2026-09-28 a Lima guest reported ~15 GB
 available while a leaking emulator held 32 GB of its 36 GB macOS host. The host
 swapped, the guest missed lease renewals, and every attempt ended

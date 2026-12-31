@@ -8,11 +8,11 @@ from unit_queue import QueueFull, UnitQueue, wait_budget
 
 
 def test_wait_budget_validates_wire_numbers():
-    assert wait_budget({"harmony_max_wait_s": 0}) == 0
-    assert wait_budget({"harmony_max_wait_s": 12.5}) == 12.5
+    assert wait_budget({"yakgrid_max_wait_s": 0}) == 0
+    assert wait_budget({"yakgrid_max_wait_s": 12.5}) == 12.5
     for value in [True, -1, float("nan"), float("inf"), "10", 3601]:
         with pytest.raises(ValueError):
-            wait_budget({"harmony_max_wait_s": value})
+            wait_budget({"yakgrid_max_wait_s": value})
 
 
 def test_estimate_refuses_an_impossible_wait_without_enqueuing():

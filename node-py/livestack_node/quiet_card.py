@@ -30,7 +30,7 @@ REFUSED = 75
 STEP_S = 1.0
 WINDOW_S = 5.0        # a mean over this long above the limit is a disturbance; shorter bursts are not seen
 GAP_S = 5.0           # samples further apart than this leave the time between them unmeasured
-MARK = 'HARMONY_QUIET_RUN'
+MARK = 'YAKGRID_QUIET_RUN'
 NOT_FOUND = 6         # NVML: no process used the card since the last question
 
 

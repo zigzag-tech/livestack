@@ -106,7 +106,7 @@ Self-update is **opt-in per worker**: absent or `"enabled": false` is a clean `{
 | `launchd_label`, `plist` | plist defaults to `~/Library/LaunchAgents/<label>.plist` | macOS LaunchAgent label and plist path. |
 | `service_name` | `LivestackWorkloadWorker` | Windows SCM service name. |
 | `verifier_service_name` | `LivestackCompilationVerifier` | Windows ONLY: SCM service name of the compilation verifier sharing the worker's release `PYTHONPATH`. Co-switched when installed; `null` or `""` disables co-switch. Non-1060 `sc.exe query` errors fail closed (never silently skip an unqueriable verifier). |
-| `releases_dir` | parent of current release dir (or `~/.local/share/livestack-workload-releases` / `C:\harmony\releases`) | Where new immutable `livestack-<sha8>` dirs and `.stage-*` dirs live (always same filesystem). |
+| `releases_dir` | parent of current release dir (or `~/.local/share/livestack-workload-releases` / `C:\yakgrid\releases`) | Where new immutable `livestack-<sha8>` dirs and `.stage-*` dirs live (always same filesystem). |
 | `override_reconciler` | `false` | Linux: if `<unit>.service.d/~rollout-release.conf` exists, self-update defers `reconciler_managed` unless true. |
 | `health_timeout_seconds` | `180` (5..3600) | Post-switch health budget before automatic rollback. |
 | `rollback_health_timeout_seconds` | `90` (5..1800) | Budget to confirm rolled-back service healthy again. |
@@ -210,7 +210,7 @@ semantics. `worker.lock` is NOT used as a busy signal because the worker holds i
 |---|---|---|---|
 | Linux user systemd | `<unit>.service.d/~self-update-release.conf` with `Environment=PYTHONPATH=<new>/node-py[:other existing non-node-py entries]` | `systemctl --user daemon-reload` + `systemctl --user restart <unit>` | Runs from separate `livestack-worker-self-update.service` timer unit, not the worker unit. |
 | macOS launchd | `EnvironmentVariables.PYTHONPATH` in worker plist via `plistlib` (plist backed up first, mode kept) | `launchctl bootout gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> <plist>` (never `kickstart`, which reuses cached plist) | Runs from separate `io.livestack.worker-self-update` LaunchAgent. |
-| Windows SCM | BOTH the worker service and (when installed and enabled) `LivestackCompilationVerifier`: `HKLM\SYSTEM\CurrentControlSet\Services\<service>\Environment` `REG_MULTI_SZ` `PYTHONPATH=...` via `winreg` (preserves `PYTHONDONTWRITEBYTECODE=1` etc.) + worker config JSON `harmony.probe.v1` argv release prefix and `labels.release` (config backed up first, mode kept). Verifier JSON config (journal/pipe/token) is NEVER read or modified. | Ordered: `sc.exe stop` worker (poll until `STOPPED`) -> stop verifier (poll until `STOPPED`) -> `start` verifier (poll until `RUNNING`) -> `start` worker (poll until `RUNNING`). A non-1062/timeout stop failure raises rather than starting over a running worker. | Runs from separate Scheduled Task as `SYSTEM` (`install-windows-task.ps1`), outside the SCM service process. |
+| Windows SCM | BOTH the worker service and (when installed and enabled) `LivestackCompilationVerifier`: `HKLM\SYSTEM\CurrentControlSet\Services\<service>\Environment` `REG_MULTI_SZ` `PYTHONPATH=...` via `winreg` (preserves `PYTHONDONTWRITEBYTECODE=1` etc.) + worker config JSON `yakgrid.probe.v1` argv release prefix and `labels.release` (config backed up first, mode kept). Verifier JSON config (journal/pipe/token) is NEVER read or modified. | Ordered: `sc.exe stop` worker (poll until `STOPPED`) -> stop verifier (poll until `STOPPED`) -> `start` verifier (poll until `RUNNING`) -> `start` worker (poll until `RUNNING`). A non-1062/timeout stop failure raises rather than starting over a running worker. | Runs from separate Scheduled Task as `SYSTEM` (`install-windows-task.ps1`), outside the SCM service process. |
 
 #### Linux drop-in naming and reconciler interaction
 
@@ -250,7 +250,7 @@ installed service, self-update therefore:
 
 **Windows staging ACLs:** both the `.stage-livestack-<sha8>-<pid>` directory and the final
 `livestack-<sha8>` directory are direct children of `releases_dir` — which defaults to the parent of the
-current release's `node-py` (`C:\harmony\releases`) — never inside worker `state_dir` or `C:\ProgramData\livestack`.
+current release's `node-py` (`C:\yakgrid\releases`) — never inside worker `state_dir` or `C:\ProgramData\livestack`.
 They therefore inherit the release store's DACL (`install-worker.ps1` grants the worker service account
 `(OI)(CI)RX` on that parent directory, and Python's `os.chmod` on Windows only touches the read-only bit, not
 DACLs). Staging is renamed on the same filesystem inside `releases_dir`, so the service account inherits RX
@@ -265,7 +265,7 @@ fails health and rolls back to the previous release.
   All worker directory-fsync sites now call `fsutil.fsync_dir(path)` (`workloads/fsutil.py`), which is a
   no-op when `os.name == 'nt'` (NTFS journals the rename — same rule as `input_cache` and `WorkerJournal`).
 - `HandlerPackageStore`'s privacy check (`_private_directory`) only rejects ACEs of UNTRUSTED SIDs, so a
-  `handler-releases` DACL granting rights ONLY to `SYSTEM` and `Administrators` (no ACE for `harmony-worker`,
+  `handler-releases` DACL granting rights ONLY to `SYSTEM` and `Administrators` (no ACE for `yakgrid-worker`,
   created by an admin pre-creation with non-inherited ACL) passed privacy validation and then failed every
   write. `HandlerPackageStore.__init__` now ALSO runs an effective read/write probe (list directory entries +
   create/remove a `.store-access-probe-<pid>` file) and refuses startup with a named
@@ -274,7 +274,7 @@ fails health and rolls back to the previous release.
   with `'M'` (`SYSTEM`/`Administrators` Full, service account `Modify`, `(OI)(CI)` inheritance) and runs
   `icacls /reset /t /c` so stale non-inherited child package ACLs re-inherit.
 - Operator fix on an already-affected Windows host (or re-run `install-worker.ps1`, which now sets it):
-  `icacls "C:\harmony\state\<worker>\handler-releases" /reset /t /c` (re-inherits the parent `state` DACL that
+  `icacls "C:\yakgrid\state\<worker>\handler-releases" /reset /t /c` (re-inherits the parent `state` DACL that
   grants the service account `Modify`), then `sc.exe start LivestackWorkloadWorker`.
 
 Self-update replaces only the `<release>/node-py` entry and preserves other `PYTHONPATH` components outside it
@@ -305,7 +305,7 @@ also run `python3 -m livestack_node.workloads.self_update --config ... --daemon`
 ### macOS (launchd LaunchAgent, stock `/usr/bin/python3`)
 
 ```bash
-# In worker.json self_update: {"enabled": true, "update_pubkey": "<hex>", "launchd_label": "io.livestack.harmony-worker.node-b-apple", "plist": "..."}
+# In worker.json self_update: {"enabled": true, "update_pubkey": "<hex>", "launchd_label": "io.livestack.yakgrid-worker.node-b-apple", "plist": "..."}
 bash node-py/deploy/self-update/install-self-update.sh \
     --config /path/to/worker.json --launchd --python /usr/bin/python3
 # Uses label io.livestack.worker-self-update by default (separate from the worker's own label).
@@ -317,13 +317,13 @@ From an elevated Windows PowerShell 5.1 console on the worker host:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File node-py\deploy\self-update\install-windows-task.ps1 `
-    -Config C:\harmony\config\xc-win-1-native.json -Python 'C:\Program Files\Python312\python.exe' -RunNow
+    -Config C:\yakgrid\config\xc-win-1-native.json -Python 'C:\Program Files\Python312\python.exe' -RunNow
 Get-ScheduledTaskInfo -TaskName LivestackWorkerSelfUpdate
 ```
 
 The task XML has `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>` and a boot trigger repeating every
 `IntervalMinutes` (default 15, no Duration = indefinite). `SYSTEM` can write the service's HKLM `Environment`
-value and ACL'd config JSON. `C:\harmony\self-update\self-update-launcher.py` holds the stable entry point.
+value and ACL'd config JSON. `C:\yakgrid\self-update\self-update-launcher.py` holds the stable entry point.
 
 ## Known limitations
 

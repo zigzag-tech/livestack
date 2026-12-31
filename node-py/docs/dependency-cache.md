@@ -37,14 +37,14 @@ The worker cannot restore before the handler starts: a job's source is often not
 until the handler has materialised it (Benchday's ZZOPS archive is `app/` plus sibling dependency groups
 that the handler merges into one tree, and any extra file in the raw layout is refused). So the handler asks:
 
-1. `HARMONY_DEPENDENCY_CACHE_HANDSHAKE` names a directory. Absent = no cache; install as usual.
+1. `YAKGRID_DEPENDENCY_CACHE_HANDSHAKE` names a directory. Absent = no cache; install as usual.
 2. When its tree is ready, the handler writes `<dir>/request.json` `{"version": 1, "root": "<absolute tree root>"}`
    (atomic rename). `root` must lie inside the attempt's source directory and contain `.livestack/dependency-cache.json`.
 3. The worker (polling every 0.2 s while the attempt runs) restores what matches and writes `<dir>/response.json`
    `{"version": 1, "outcome": "restored"|"skipped"|"error", "audit": false, "components": [{"path": "hub/node_modules", "outcome": "reused", "key": "<64 hex>", "digest": "<64 hex>"}]}`
    once. `key` and `digest` are what the tree was served under; a handler that ships what it builds puts them in its receipt. The handler waits for it (bounded) and does not install the trees named `reused`. On timeout it installs
    everything (cold).
-4. After every install succeeded, the handler writes `$HARMONY_OUTPUT/dependency-cache-commit.json`:
+4. After every install succeeded, the handler writes `$YAKGRID_OUTPUT/dependency-cache-commit.json`:
    `{"version": 1, "paths": ["hub/node_modules", ...], "replace": [...]}`. Never for trees later pruned or mutated. The worker stores
    the committed trees that missed, reading them from the `root` the handler gave, and only when the attempt `succeeded`.
    `replace` (optional, a subset of `paths`) names restored trees the handler found wrong and rebuilt cold; those are stored over the entry.

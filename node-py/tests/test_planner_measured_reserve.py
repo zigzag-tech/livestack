@@ -6,7 +6,7 @@ node-a (2026-09-28) the 27B's card measures 25.30e9 B with the default
 2 GB reserve; the engine measured 25.24e9 B held and 24.61e9 B minimum. Charging
 the reserve on top made the unit unplaceable on its own card, and a resident
 one would have been shed by step 0 (`free` < 0).
-Numbers are the production ones from HARMONY.md, "Unit composition"."""
+Numbers are the production ones from YAKGRID.md, "Unit composition"."""
 from livestack_node.hostbroker import RestPeer
 from livestack_node.planner import (Defer, Device, Evict, Grant, Load, Placement, Request,
                                     Residency, Unit, WorldState, plan)

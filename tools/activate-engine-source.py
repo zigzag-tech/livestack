@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the reviewed Harmony engine-source operator command from this checkout."""
+"""Run the reviewed YakGrid engine-source operator command from this checkout."""
 from pathlib import Path
 import sys
 

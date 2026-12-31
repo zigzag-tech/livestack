@@ -1,4 +1,4 @@
-"""Closed v1 contract for independently released Harmony command handlers."""
+"""Closed v1 contract for independently released YakGrid command handlers."""
 from __future__ import annotations
 
 import hashlib
@@ -8,7 +8,7 @@ import unicodedata
 
 from .model import WorkloadError
 
-FORMAT = 'harmony-handler-package.v1'
+FORMAT = 'yakgrid-handler-package.v1'
 MAX_PACKAGE_BYTES = 2 * 1024**3
 MAX_PACKAGE_FILES = 10_000
 MAX_MANIFEST_BYTES = 4 * 1024**2

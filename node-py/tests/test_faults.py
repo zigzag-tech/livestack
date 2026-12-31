@@ -406,7 +406,7 @@ def test_an_observer_that_may_be_the_broken_one_accuses_nobody(book, clock, reac
 @pytest.mark.parametrize("how,kind", [("refused", "broker-down"), ("hung", "broker-hung")])
 def test_a_dead_broker_on_a_living_host_is_the_brokers_fault(book, clock, how, kind):
     look(host_watch(book, {"b": "ok", "c": "ok", "d": "ok", "e": how}, {}), clock)
-    assert book.out("host:e") is None and kind in book.out("service:e/harmony-broker")
+    assert book.out("host:e") is None and kind in book.out("service:e/yakgrid-broker")
 
 
 def test_a_card_fault_that_grows_into_a_host_fault_keeps_both(book, clock):
@@ -792,10 +792,10 @@ def test_one_answer_of_a_host_is_one_reading(book, clock):
     for _ in range(20):
         w.check()
         clock.t += 15
-    assert not book.out("service:c/harmony-broker")
+    assert not book.out("service:c/yakgrid-broker")
     w.hosts = lambda: ["b"]                 # c was taken off the fleet list
     w.check()
-    assert book.state("service:c/harmony-broker") == "healthy"
+    assert book.state("service:c/yakgrid-broker") == "healthy"
 
 
 # -- cards that were changed while the machine was off ------------------------

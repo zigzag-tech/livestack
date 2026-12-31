@@ -13,7 +13,7 @@ from .worker import WorkloadWorker
 
 
 class RemoteWorkloadFailed(RuntimeError):
-    """Single-assignment remote invocation ended without Harmony success."""
+    """Single-assignment remote invocation ended without YakGrid success."""
 
 
 class SustainedWorkerFault(RuntimeError):

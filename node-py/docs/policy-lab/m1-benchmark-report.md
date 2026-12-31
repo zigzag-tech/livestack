@@ -1,10 +1,10 @@
-# Harmony policy lab M1 synthetic benchmark
+# YakGrid policy lab M1 synthetic benchmark
 
 Evidence level: **synthetic-only**. Qualification: **none**.
 
 All S01-S32 fixtures have independent mechanics/invariant tests against the
 explicit analytic profiles. The comparison surface includes the pinned current
-Harmony adapter, nearest-ready, warm-first, least-predicted-queue, and the
+YakGrid adapter, nearest-ready, warm-first, least-predicted-queue, and the
 total-latency/demand-aware experimental policy.
 
 This report is uncalibrated. It makes no claim about real two-region latency,

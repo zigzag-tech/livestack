@@ -1,6 +1,6 @@
 """Every imagegen entry point binds where LIVESTACK_LISTEN_HOST says.
 
-A Harmony process-node facade runs the worker privately on loopback and refuses
+A YakGrid process-node facade runs the worker privately on loopback and refuses
 a worker listening anywhere else (process_node_worker_must_listen_on_loopback).
 """
 import importlib
@@ -10,10 +10,10 @@ import pytest
 
 
 @pytest.mark.parametrize("module, env", [
-    ("livestack_node.imagegen.worker", "HARMONY_IMAGE_CONFIG"),
-    ("livestack_node.imagegen.klein", "HARMONY_IMAGE_CONFIG"),
-    ("livestack_node.imagegen.sensenova", "HARMONY_IMAGE_CONFIG"),
-    ("livestack_node.imagegen.gateway", "HARMONY_IMAGE_GATEWAY_CONFIG"),
+    ("livestack_node.imagegen.worker", "YAKGRID_IMAGE_CONFIG"),
+    ("livestack_node.imagegen.klein", "YAKGRID_IMAGE_CONFIG"),
+    ("livestack_node.imagegen.sensenova", "YAKGRID_IMAGE_CONFIG"),
+    ("livestack_node.imagegen.gateway", "YAKGRID_IMAGE_GATEWAY_CONFIG"),
 ])
 @pytest.mark.parametrize("listen, expected", [("127.0.0.1", "127.0.0.1"), (None, "0.0.0.0")])
 def test_entry_point_binds_the_configured_listen_host(tmp_path, monkeypatch, module, env, listen, expected):

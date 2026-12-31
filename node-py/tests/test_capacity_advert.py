@@ -42,7 +42,7 @@ def test_the_fleet_advert_merges_linked_hosts(monkeypatch):
             return {"host": "b", "cards": [{"device": "b/0"}]}
         raise OSError("down")
     monkeypatch.setattr(hostd, "_http_json", fake)
-    doc = TestClient(hostd.build_app(b)).get("/harmony/capacity?scope=fleet").json()
+    doc = TestClient(hostd.build_app(b)).get("/yakgrid/capacity?scope=fleet").json()
     assert [a["host"] for a in doc["adverts"]] == ["a", "b"] and doc["unreachable"][0]["host"] == "c"
 
 

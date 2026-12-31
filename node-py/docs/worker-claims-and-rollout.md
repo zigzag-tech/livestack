@@ -174,14 +174,14 @@ and nothing else is touched); only the `<release>/node-py` entry of PYTHONPATH c
 
 **Exclusive device fences (2026-12-23, openspec `rollout-honors-device-fences`).** A host where
 `fenced_exclusive_run` holds the host broker's exclusive lease (e.g. a training run on zz-tower0) is never
-staged, drained or switched. The host helper reads `http://127.0.0.1:8799/harmony/device-leases` on every
+staged, drained or switched. The host helper reads `http://127.0.0.1:8799/yakgrid/device-leases` on every
 `status`. The executor waits with `host_fenced:<device>:<owner>`, or `host_fence_unknown:<reason>` when it
 cannot tell (hostd installed but down, timeout, bad answer). It reads again before `drain`, and `switch` on the
 host refuses on its own just before the restart. A fence met after selection aborts the roll, gives the worker
 back and does not count as an attempt. `no_broker` (connection refused and no `livestack-hostd` unit installed) is
 the only unreachable case read as "no fence". There is no override: roll the host after the fence ends. `rollback`
 does not read fences, because it restores the previous release. Rolling a host by hand follows the same rule: read
-`curl -s 127.0.0.1:8799/harmony/device-leases` on the host before draining and stop if any lease is listed.
+`curl -s 127.0.0.1:8799/yakgrid/device-leases` on the host before draining and stop if any lease is listed.
 For the observe planner, set `"report_device_fences": true` in a worker's config once its authority has this
 change (an older authority refuses the key). The roster then carries `device_fences`, and `rollout.plan` skips the
 worker as `host_fenced:...`, or as `host_fence_unknown` while it does not report.
@@ -308,7 +308,7 @@ the same limits. `run_gate` now runs the failed test ids once more by themselves
 `node-c-wsl-2` went silent at about 13:37 UTC (its last log line was a handler-registry
 activation, 21:37:24 local) and stayed so until a manual restart at 14:47 UTC. The authority saw it OFFLINE
 for over 6 minutes yet had handed it `e2e.full` job 2f5f3bdd; one of its sockets sat in
-CLOSE-WAIT; the host was idle (no `harmony-work-*` unit was ever started for the job). Its sibling
+CLOSE-WAIT; the host was idle (no `yakgrid-work-*` unit was ever started for the job). Its sibling
 recovered by itself.
 
 **What the evidence rules out.** The worker has no long-poll or event stream: it polls
@@ -355,7 +355,7 @@ system-bus connections until UID 1000 reached dbus-daemon's `max_connections_per
 (`dbus-daemon: The maximum number of active connections for UID 1000 has been reached`). From then on every
 `systemctl --system ...` of that user failed with `No buffer space available`. `WorkloadWorker.step()` runs
 `reconcile()` before `register()`; with an attempt in the journal, `reconcile()` calls `_stop()` →
-`systemctl --system show harmony-work-...`, which raised on every step. `serve()` logged `worker waiting after
+`systemctl --system show yakgrid-work-...`, which raised on every step. `serve()` logged `worker waiting after
 CalledProcessError ... exit status 1` (stderr was dropped) and retried forever, never reaching `worker/report`:
 the authority saw silence, the host saw an active unit, and the restart re-read the same journal and failed
 the same way. Workers without a journaled attempt (`node-f-release`, `e2e-5`) kept reporting, which is why
@@ -371,7 +371,7 @@ only part of the host went dark.
   Exiting never loses work: the journal is reconciled by the next process, as after a watchdog exit (70).
 - The roster warns `silent_while_work_waits` for a configured, previously registered worker that has stopped
   reporting while queued jobs it serves have waited past `IDLE_WAIT_SECONDS`, naming its host and the number
-  of waiting jobs, so a silent worker is surfaced in `harmony-roster.mjs --queue` rather than discovered from
+  of waiting jobs, so a silent worker is surfaced in `yakgrid-roster.mjs --queue` rather than discovered from
   an agent complaint.
 
 **Rollout.** Workers pick up the fix on their next livestack release roll; the roster warning needs an

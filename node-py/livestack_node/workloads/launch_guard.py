@@ -117,7 +117,7 @@ def require_compilations(compilation_classes, *, registry_path=REGISTRY):
         raise WorkloadError('compilation_launch_class_invalid', 403)
     compilation_class = compilation_classes[0]
     request = None
-    output = os.environ.get('HARMONY_OUTPUT')
+    output = os.environ.get('YAKGRID_OUTPUT')
     try:
         request = environment_request(compilation_class)
         receipt = _verify(request, registry_path, compilation_classes)

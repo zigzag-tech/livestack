@@ -165,7 +165,7 @@ def inner(monkeypatch, command, **quiet):
     joined, join = [], gpu_run.shlex.join
     monkeypatch.setattr(gpu_run.shlex, "join", lambda words: joined.append(list(words)) or join(words))
     gpu_run.remote_script({"device": "a/0", "share": True, **MB}, "u", owner="qa", vram_gib=3, workdir="~/", max_seconds=60,
-                          marker="harmony-gpu-started-u", command=command, quiet={"limit": 20, "patience": 20, "stop": True, **quiet})
+                          marker="yakgrid-gpu-started-u", command=command, quiet={"limit": 20, "patience": 20, "stop": True, **quiet})
     monkeypatch.undo()
     return joined[-1][-1]
 
@@ -173,7 +173,7 @@ def inner(monkeypatch, command, **quiet):
 def test_the_monitor_travels_with_the_job_and_says_unknown_without_a_card(monkeypatch):
     done = subprocess.run(["/bin/sh", "-c", inner(monkeypatch, ["sh", "-c", "echo out; exit 7"])], capture_output=True, text=True,
                           env={**os.environ, "CUDA_VISIBLE_DEVICES": "GPU-none", "PYTHONPATH": "/nowhere"}, cwd="/")
-    lines = [l for l in done.stderr.splitlines() if l.startswith("harmony-gpu-quiet-u ")]
+    lines = [l for l in done.stderr.splitlines() if l.startswith("yakgrid-gpu-quiet-u ")]
     before, after = (json.loads(l.split(" ", 1)[1]) for l in lines)
     assert (done.returncode, done.stdout) == (7, "out\n")
     assert (before["verdict"], after["verdict"], after["exit"], after["stopped"]) == ("unknown", "unknown", 7, False)
@@ -189,18 +189,18 @@ def test_a_disturbed_program_is_told_to_stop_and_may_tidy_up(tmp_path):
 
 
 def test_the_report_is_taken_out_of_the_programs_output(monkeypatch, capfdbinary):
-    text = ("import sys;e=sys.stderr;e.write('harmony-gpu-started-U\\n');e.write('open line');"
-            "e.write('harmony-gpu-quiet-U {\"verdict\": \"quiet\", \"exit\": 0}\\n');"
+    text = ("import sys;e=sys.stderr;e.write('yakgrid-gpu-started-U\\n');e.write('open line');"
+            "e.write('yakgrid-gpu-quiet-U {\"verdict\": \"quiet\", \"exit\": 0}\\n');"
             "e.write('{\"state\": \"shared-ended\", \"beside_busy\": [\"llm\"]}\\n');print('result')")
     monkeypatch.setattr(gpu_run, "remote_script", lambda choice, unit, marker, **_: marker)
-    monkeypatch.setattr(gpu_run, "_argv", lambda _a, script: [sys.executable, "-c", text.replace("U", script.removeprefix("harmony-gpu-started-"))]
-                        if script.startswith("harmony") else ["false"])
+    monkeypatch.setattr(gpu_run, "_argv", lambda _a, script: [sys.executable, "-c", text.replace("U", script.removeprefix("yakgrid-gpu-started-"))]
+                        if script.startswith("yakgrid") else ["false"])
     report = {}
     with open(os.devnull, "wb") as out:
         assert gpu_run.attempt({"broker": "http://127.0.0.1:1"}, "", stdout=out, report=report) == (True, 0)
     assert report == {"verdict": "quiet", "exit": 0, "models": ["llm"]}
     shown = capfdbinary.readouterr().err
-    assert b"open line\n" in shown and b"harmony-gpu-quiet" not in shown
+    assert b"open line\n" in shown and b"yakgrid-gpu-quiet" not in shown
 
 
 def test_the_output_is_judged_here(tmp_path):

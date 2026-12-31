@@ -1,6 +1,6 @@
 """Guard a *requester* router archive update on Linux.
 
-Used only by harmony-router-rollout.sh. The requester has one TCP listener
+Used only by yakgrid-router-rollout.sh. The requester has one TCP listener
 and no model units. A connection from this router to another host is not a
 local reader. Serving processes must use the host broker's drain instead.
 """
@@ -25,8 +25,8 @@ import urllib.request
 MAX_BYTES = 64 << 20
 MAX_ENTRIES = 4096
 PORT = 8188
-SERVICE = "harmony-router.service"
-ROUTER = Path("node-py/examples/harmony-llm")
+SERVICE = "yakgrid-router.service"
+ROUTER = Path("node-py/examples/yakgrid-llm")
 UNIT = ROUTER / "systemd/router" / SERVICE
 HANDOFF = ROUTER / "requester_listener.py"
 PROTOCOL = "exec-v1"
@@ -177,10 +177,10 @@ def health(rev, name, fleet, region, *, previous=None):
 
 
 def settings(name, fleet, region, rev):
-    return (f"HARMONY_LLM_FLEET_URL={fleet}\nLIVESTACK_NODE_REGION={region}\n"
-            f"HARMONY_ROUTER_HOST=127.0.0.1\nHARMONY_ROUTER_PORT={PORT}\n"
-            f"HARMONY_ROUTER_ID=router-{name}\nHARMONY_DEMAND_LOG_AGE_DAYS=21\n"
-            f"HARMONY_ROUTER_REV={rev}\n")
+    return (f"YAKGRID_LLM_FLEET_URL={fleet}\nLIVESTACK_NODE_REGION={region}\n"
+            f"YAKGRID_ROUTER_HOST=127.0.0.1\nYAKGRID_ROUTER_PORT={PORT}\n"
+            f"YAKGRID_ROUTER_ID=router-{name}\nYAKGRID_DEMAND_LOG_AGE_DAYS=21\n"
+            f"YAKGRID_ROUTER_REV={rev}\n")
 
 
 def verify_tree(src, rev, digest):
@@ -191,12 +191,12 @@ def verify_tree(src, rev, digest):
 def apply(name, fleet, region, prior, rev, prior_sig, new_sig, data, *, check=False):
     import fcntl
     home = Path.home()
-    base = home / ".local/share/harmony-router"
+    base = home / ".local/share/yakgrid-router"
     src = base / "src"
-    env = home / ".config/harmony-router/env"
+    env = home / ".config/yakgrid-router/env"
     unit = home / ".config/systemd/user" / SERVICE
     retained = base / "activation-recovery"
-    require(sys.platform == "linux" and not (base.parent / "harmony-fleetd").exists(),
+    require(sys.platform == "linux" and not (base.parent / "yakgrid-fleetd").exists(),
             "expected a Linux archive requester without fleetd")
     for path in (base, src, env, unit):
         require(path.resolve(strict=True) == path and path.stat().st_uid == os.getuid(),

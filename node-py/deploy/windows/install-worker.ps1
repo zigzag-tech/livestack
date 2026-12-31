@@ -20,16 +20,16 @@
   It never starts the service: start it after reading the config once more.
 
 .EXAMPLE
-  .\install-worker.ps1 -WorkerId node-c-native -Release C:\harmony\releases\livestack-dba3fc37\node-py `
-      -Config C:\harmony\staging\node-c-native.json -WorkspaceGB 100
+  .\install-worker.ps1 -WorkerId node-c-native -Release C:\yakgrid\releases\livestack-dba3fc37\node-py `
+      -Config C:\yakgrid\staging\node-c-native.json -WorkspaceGB 100
 #>
 param(
   [Parameter(Mandatory)][string]$WorkerId,
   [Parameter(Mandatory)][string]$Release,      # ...\node-py of an immutable release
   [Parameter(Mandatory)][string]$Config,       # worker config to install (holds the token)
   [int]$WorkspaceGB = 100,
-  [string]$Root = 'C:\harmony',
-  [string]$Account = 'harmony-worker',
+  [string]$Root = 'C:\yakgrid',
+  [string]$Account = 'yakgrid-worker',
   [string]$Python = 'C:\Program Files\Python312\python.exe',
   [string]$ServiceName = 'LivestackWorkloadWorker'
 )

@@ -1,9 +1,9 @@
-"""A Harmony multimodal embedding node: EmbeddingGemma 2 behind ``POST /v1/embeddings``.
+"""A YakGrid multimodal embedding node: EmbeddingGemma 2 behind ``POST /v1/embeddings``.
 
     python -m livestack_node.embedding.serve_gemma
 
 llama-server (pinned build, GGUF + mmproj) does the inference; this process is
-the Harmony side of it, the way ``harmony-llm`` wraps vLLM: it announces one
+the YakGrid side of it, the way ``yakgrid-llm`` wraps vLLM: it announces one
 ``class=embed`` unit, starts the engine on demand, stops it when idle, admits
 work in two lanes and names every failure.
 
@@ -22,21 +22,21 @@ frame-indexing run cannot starve a query; a full lane answers 503 ``busy``
 naming the lane, never a wait that looks like latency.
 
 Environment (all read at start):
-  HARMONY_GEMMA_BIN         llama-server binary                       (required)
-  HARMONY_GEMMA_MODEL       embeddinggemma-2 GGUF                     (required)
-  HARMONY_GEMMA_MMPROJ      mmproj GGUF                               (required)
-  HARMONY_GEMMA_MODEL_ID    the id requests name   default google/embeddinggemma-2
-  HARMONY_GEMMA_QUANT       tag stored with vectors default q8_0
-  HARMONY_GEMMA_DIM         default output dim      default 512
-  HARMONY_GEMMA_BACKEND     cpu | vulkan            default cpu
-  HARMONY_GEMMA_VK_DEVICE   Vulkan device index     default 0
-  HARMONY_GEMMA_THREADS     cpu threads             default 4
-  HARMONY_GEMMA_CTX         context = -b            default 8192
-  HARMONY_GEMMA_UBATCH      -ub = longest input, tokens   default 1536
-  HARMONY_GEMMA_PORT        facade port             default 8230
-  HARMONY_GEMMA_UPSTREAM_PORT  engine port (127.0.0.1 only)  default 8231
-  HARMONY_GEMMA_IDLE_SECONDS   default 900
-  HARMONY_GEMMA_HOST_ID     default "<hostname>-gemma"
+  YAKGRID_GEMMA_BIN         llama-server binary                       (required)
+  YAKGRID_GEMMA_MODEL       embeddinggemma-2 GGUF                     (required)
+  YAKGRID_GEMMA_MMPROJ      mmproj GGUF                               (required)
+  YAKGRID_GEMMA_MODEL_ID    the id requests name   default google/embeddinggemma-2
+  YAKGRID_GEMMA_QUANT       tag stored with vectors default q8_0
+  YAKGRID_GEMMA_DIM         default output dim      default 512
+  YAKGRID_GEMMA_BACKEND     cpu | vulkan            default cpu
+  YAKGRID_GEMMA_VK_DEVICE   Vulkan device index     default 0
+  YAKGRID_GEMMA_THREADS     cpu threads             default 4
+  YAKGRID_GEMMA_CTX         context = -b            default 8192
+  YAKGRID_GEMMA_UBATCH      -ub = longest input, tokens   default 1536
+  YAKGRID_GEMMA_PORT        facade port             default 8230
+  YAKGRID_GEMMA_UPSTREAM_PORT  engine port (127.0.0.1 only)  default 8231
+  YAKGRID_GEMMA_IDLE_SECONDS   default 900
+  YAKGRID_GEMMA_HOST_ID     default "<hostname>-gemma"
 """
 from __future__ import annotations
 
@@ -244,26 +244,26 @@ def create_app(*, port: Optional[int] = None):
             raise RuntimeError(f"{name} is required")
         return value
 
-    binary, model_path, mmproj = need("HARMONY_GEMMA_BIN"), need("HARMONY_GEMMA_MODEL"), need("HARMONY_GEMMA_MMPROJ")
+    binary, model_path, mmproj = need("YAKGRID_GEMMA_BIN"), need("YAKGRID_GEMMA_MODEL"), need("YAKGRID_GEMMA_MMPROJ")
     for path in (binary, model_path, mmproj):
         if not os.path.exists(path):
             raise RuntimeError(f"{path} does not exist")
-    model_id = os.environ.get("HARMONY_GEMMA_MODEL_ID", "google/embeddinggemma-2")
-    quant = os.environ.get("HARMONY_GEMMA_QUANT", "q8_0")
-    default_dim = int(os.environ.get("HARMONY_GEMMA_DIM", "512"))
+    model_id = os.environ.get("YAKGRID_GEMMA_MODEL_ID", "google/embeddinggemma-2")
+    quant = os.environ.get("YAKGRID_GEMMA_QUANT", "q8_0")
+    default_dim = int(os.environ.get("YAKGRID_GEMMA_DIM", "512"))
     if default_dim not in DIMS:
-        raise RuntimeError(f"HARMONY_GEMMA_DIM must be one of {DIMS}")
-    backend = os.environ.get("HARMONY_GEMMA_BACKEND", "cpu").strip().lower()
+        raise RuntimeError(f"YAKGRID_GEMMA_DIM must be one of {DIMS}")
+    backend = os.environ.get("YAKGRID_GEMMA_BACKEND", "cpu").strip().lower()
     if backend not in ("cpu", "vulkan", "metal"):
-        raise RuntimeError("HARMONY_GEMMA_BACKEND must be cpu, vulkan or metal")
-    vk_device = os.environ.get("HARMONY_GEMMA_VK_DEVICE", "0")
-    threads = int(os.environ.get("HARMONY_GEMMA_THREADS", "4"))
-    ctx = int(os.environ.get("HARMONY_GEMMA_CTX", "8192"))
-    ubatch = int(os.environ.get("HARMONY_GEMMA_UBATCH", "1536"))
-    port = port if port is not None else int(os.environ.get("HARMONY_GEMMA_PORT", "8230"))
-    upstream_port = int(os.environ.get("HARMONY_GEMMA_UPSTREAM_PORT", "8231"))
-    idle_seconds = int(os.environ.get("HARMONY_GEMMA_IDLE_SECONDS", "900"))
-    host_id = os.environ.get("HARMONY_GEMMA_HOST_ID") or f"{socket.gethostname()}-gemma"
+        raise RuntimeError("YAKGRID_GEMMA_BACKEND must be cpu, vulkan or metal")
+    vk_device = os.environ.get("YAKGRID_GEMMA_VK_DEVICE", "0")
+    threads = int(os.environ.get("YAKGRID_GEMMA_THREADS", "4"))
+    ctx = int(os.environ.get("YAKGRID_GEMMA_CTX", "8192"))
+    ubatch = int(os.environ.get("YAKGRID_GEMMA_UBATCH", "1536"))
+    port = port if port is not None else int(os.environ.get("YAKGRID_GEMMA_PORT", "8230"))
+    upstream_port = int(os.environ.get("YAKGRID_GEMMA_UPSTREAM_PORT", "8231"))
+    idle_seconds = int(os.environ.get("YAKGRID_GEMMA_IDLE_SECONDS", "900"))
+    host_id = os.environ.get("YAKGRID_GEMMA_HOST_ID") or f"{socket.gethostname()}-gemma"
 
     env = engine_env(binary, dict(os.environ), backend=backend, vk_device=vk_device)
     argv = engine_argv(binary, model_path, mmproj, backend=backend, threads=threads, ctx=ctx,
@@ -375,18 +375,18 @@ def create_app(*, port: Optional[int] = None):
                    for i, v in enumerate(encode_vectors(matrix, encoding))]
         return JSONResponse({"object": "list", "data": payload, "model": model_id,
                              "usage": {"prompt_tokens": 0, "total_tokens": 0}},
-                            headers={"x-harmony-unit": unit_name, "x-compute-ms": f"{compute_ms:.1f}",
-                                     "x-harmony-lane": lane})
+                            headers={"x-yakgrid-unit": unit_name, "x-compute-ms": f"{compute_ms:.1f}",
+                                     "x-yakgrid-lane": lane})
 
     attach_kwargs = {}
     if backend == "vulkan":
         # No CUDA/MLX meter reads a Vulkan card; report none rather than a wrong one.
         # The device id is `{machine}/vk<n>`, NOT `{host_id}/...`: the hub's fleet
-        # roster (plugins-v2/harmony.fleet-source) keeps a node whose host id is not
+        # roster (plugins-v2/yakgrid.fleet-source) keeps a node whose host id is not
         # the vantage host's only when its device id starts with `{machine}/`, so a
         # `node-f-gemma/vk1` node was silently absent from the hub's view and
         # every Gemma request answered "no fleet node satisfies" (2026-10-12).
-        # A managed process receives the exact physical device from Harmony.
+        # A managed process receives the exact physical device from YakGrid.
         device_id = os.environ.get("LIVESTACK_DEVICE_ID") or f"{_machine_name(host_id)}/vk{vk_device}"
         attach_kwargs = {"device_meter": None, "device_id": device_id}
     elif backend == "metal":
@@ -404,7 +404,7 @@ def create_app(*, port: Optional[int] = None):
 
 def main():
     import uvicorn
-    port = int(os.environ.get("HARMONY_GEMMA_PORT", "8230"))
+    port = int(os.environ.get("YAKGRID_GEMMA_PORT", "8230"))
     uvicorn.run(create_app(port=port), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=port, workers=1)
 
 

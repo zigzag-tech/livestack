@@ -25,7 +25,7 @@ DEVICES = ["tower/gpu1", "tower/gpu0"]
 def _leased(config, body, events, *, refuse=None, on_enter=None, worker=None, residence=None):
     """Configure a two-device lease profile and return (lease factory, call)."""
     config["exclusive_units"] = {"qwen_image_2512_depth_nf4": {
-        "broker": "http://host-broker", "owner": "harmony-image", "device_ids": DEVICES,
+        "broker": "http://host-broker", "owner": "yakgrid-image", "device_ids": DEVICES,
         "min_free_bytes": 1, "wait_timeout_s": 240, "ttl_seconds": 120}}
     original = _guided_call(body, [])
 
@@ -57,7 +57,7 @@ def _leased(config, body, events, *, refuse=None, on_enter=None, worker=None, re
                 worker(cancel)
         result = original(base, method, path, request, token=token)
         if path == "/v1/images/generations":
-            result["harmony"]["device_leases"] = [
+            result["yakgrid"]["device_leases"] = [
                 {"lease_id": "device-lease-" + device[-1], "device_id": device} for device in DEVICES]
         return result
 
@@ -72,7 +72,7 @@ def _post(client_app, body):
 
 def test_a_refused_second_device_releases_the_first(setup, monkeypatch):  # noqa: F811
     config, _, _ = setup
-    body = {**_guided_body(), "harmony_wait_s": 60}
+    body = {**_guided_body(), "yakgrid_wait_s": 60}
     events = []
     Lease, call = _leased(config, body, events, refuse="tower/gpu1")
     monkeypatch.setattr("livestack_node.imagegen.gateway.exclusive_lease", lambda *a, **kw: Lease(kw))
@@ -83,11 +83,11 @@ def test_a_refused_second_device_releases_the_first(setup, monkeypatch):  # noqa
 
 def test_a_failed_worker_call_releases_every_lease(setup, monkeypatch):  # noqa: F811
     config, _, _ = setup
-    body = {**_guided_body(), "harmony_wait_s": 60}
+    body = {**_guided_body(), "yakgrid_wait_s": 60}
     events = []
 
     def worker(cancel):
-        raise RuntimeError("Harmony HTTP 500: out of memory")
+        raise RuntimeError("YakGrid HTTP 500: out of memory")
 
     Lease, call = _leased(config, body, events, worker=worker)
     monkeypatch.setattr("livestack_node.imagegen.gateway.exclusive_lease", lambda *a, **kw: Lease(kw))
@@ -139,7 +139,7 @@ def _wait_for_cancel(cancel, limit=10.0):
 
 def test_a_caller_that_hangs_up_while_queued_stops_the_lease_wait(setup, gateway, monkeypatch):  # noqa: F811
     config, _, _ = setup
-    body = {**_guided_body(), "harmony_wait_s": 3600}
+    body = {**_guided_body(), "yakgrid_wait_s": 3600}
     events, waiting, cut = [], threading.Event(), []
 
     def on_enter(device, cancel):
@@ -165,7 +165,7 @@ def test_a_caller_that_hangs_up_while_queued_stops_the_lease_wait(setup, gateway
 
 def test_a_caller_that_hangs_up_mid_generation_cuts_it_and_releases(setup, gateway, monkeypatch):  # noqa: F811
     config, _, _ = setup
-    body = {**_guided_body(), "harmony_wait_s": 3600}
+    body = {**_guided_body(), "yakgrid_wait_s": 3600}
     events, running = [], threading.Event()
 
     def worker(cancel):
@@ -189,7 +189,7 @@ def test_a_cut_worker_call_keeps_the_leases_until_the_worker_is_idle(setup, gate
     memory as external and timed out at 240 s. The leases now outlive the cut
     until the worker's facade reports every unit idle."""
     config, _, _ = setup
-    body = {**_guided_body(), "harmony_wait_s": 3600}
+    body = {**_guided_body(), "yakgrid_wait_s": 3600}
     events, running = [], threading.Event()
     reports = iter([True, True, False])
 
@@ -264,7 +264,7 @@ def test_a_stalled_upstream_is_cut_and_answered_504_within_the_total_limit(setup
     from livestack_node.imagegen.gateway import json_call
     started = time.monotonic()
     response = _post(create_app(config, call=lambda *a, **kw: json_call(*a, **{**kw, "timeout": 600})),
-                     {"prompt": "x", "width": 512, "height": 512, "harmony_wait_s": 1})
+                     {"prompt": "x", "width": 512, "height": 512, "yakgrid_wait_s": 1})
     assert response.status_code == 504 and "limit" in response.json()["detail"]
     assert time.monotonic() - started < 5
     deadline = time.monotonic() + 5

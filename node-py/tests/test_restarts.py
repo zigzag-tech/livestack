@@ -90,12 +90,12 @@ class Host:
         assert self.http.post(f"/lease/{grant['lease_id']}/release").json()["ok"]
 
     def ask(self, **more):
-        r = self.http.post("/harmony/restarts", json={"by": "ops", "why": "new release", **more})
+        r = self.http.post("/yakgrid/restarts", json={"by": "ops", "why": "new release", **more})
         assert r.status_code == 200, r.text
         return r.json()
 
     def row(self, rid):
-        return next(r for r in self.http.get("/harmony/restarts").json()["restarts"] if r["id"] == rid)
+        return next(r for r in self.http.get("/yakgrid/restarts").json()["restarts"] if r["id"] == rid)
 
     def until(self, rid, *states, s=8):
         end = time.time() + s
@@ -133,7 +133,7 @@ def test_it_waits_restarts_and_lets_the_line_in_again(host):
     assert r["state"] == "waiting" and "train-1 on gpu0" in r["says"]
     time.sleep(.15)
     assert host.row(r["id"])["state"] == "waiting" and not host.orders
-    assert host.http.get("/harmony/admissions").json()["draining"] is None           # nothing is fenced meanwhile
+    assert host.http.get("/yakgrid/admissions").json()["draining"] is None           # nothing is fenced meanwhile
     assert host.http.post(f"/lease/{job['lease_id']}/heartbeat").json()["restart_wanted"]["why"] == "new release"
     old, answer = later(host.lease, "train-2", wait_s=30)                            # an older client, in line
     time.sleep(.1)
@@ -156,7 +156,7 @@ def test_it_waits_restarts_and_lets_the_line_in_again(host):
     quick.join(5)
     assert second["got"]["granted"]
     host.release(second["got"])
-    assert not host.http.get("/harmony/admissions").json()["restarts"]
+    assert not host.http.get("/yakgrid/admissions").json()["restarts"]
 
 
 def test_no_claim_gets_between_the_end_of_a_job_and_the_hold(host, monkeypatch):
@@ -171,7 +171,7 @@ def test_no_claim_gets_between_the_end_of_a_job_and_the_hold(host, monkeypatch):
         begin = host.broker.exclusive_store.begin
         monkeypatch.setattr(host.broker.exclusive_store, "begin", lambda *a: [begin(*a), began.append(a[0])][0])
         claims = [later(host.lease, f"next-{turn}-{i}", wait_s=1.0) for i in range(4)]
-        shares = [later(lambda: host.http.post("/harmony/gpu/share", json={"device_id": "gpu0", "owner": "s", "vram_bytes": 1000}).json())]
+        shares = [later(lambda: host.http.post("/yakgrid/gpu/share", json={"device_id": "gpu0", "owner": "s", "vram_bytes": 1000}).json())]
         time.sleep(.02 * (turn % 4))
         if turn % 2:
             host.release(job)
@@ -242,15 +242,15 @@ def test_asked_twice_is_one_request_and_it_can_be_cancelled(host):
     a, b = host.ask(expires_s=100), host.ask(by="other", expires_s=5000)
     assert a["id"] == b["id"] and b["already"] and not a["already"]
     assert b["asked_by"] == ["ops", "other"] and b["expires"] > a["expires"]
-    url = f"/harmony/restarts/{a['id']}/cancel"
+    url = f"/yakgrid/restarts/{a['id']}/cancel"
     assert host.http.post(url, json={"by": "stranger"}).status_code == 409
     assert host.http.post(url, json={"by": "other"}).json()["state"] == "cancelled"
     assert "restart_wanted" not in host.http.post(f"/lease/{job['lease_id']}/heartbeat").json()
     host.release(job)
     assert host.lease("next")["granted"] and not host.orders
     for bad in ({}, {"by": "x"}, {"by": "x", "why": "y", "expires_s": -1}, {"by": "x", "why": "y", "hold_s": 9e9}, {"by": "x", "why": "y", "expires_s": True}):
-        assert host.http.post("/harmony/restarts", json=bad).status_code == 400
-    assert host.http.post("/harmony/restarts", json={"by": "x", "why": "y", "service": "sshd"}).status_code == 404
+        assert host.http.post("/yakgrid/restarts", json=bad).status_code == 400
+    assert host.http.post("/yakgrid/restarts", json={"by": "x", "why": "y", "service": "sshd"}).status_code == 404
 
 
 def test_cancelled_during_the_hold_the_line_moves_on(host):
@@ -263,11 +263,11 @@ def test_cancelled_during_the_hold_the_line_moves_on(host):
     t, out = later(host.lease, "next", wait_s=10)
     time.sleep(.1)
     host.broker.plan_and_apply([])
-    assert not out and host.http.get("/harmony/capacity").json()["cards"][0]["leased"] == "restarting"
-    host.http.post(f"/harmony/restarts/{r['id']}/cancel", json={"by": "ops"})
+    assert not out and host.http.get("/yakgrid/capacity").json()["cards"][0]["leased"] == "restarting"
+    host.http.post(f"/yakgrid/restarts/{r['id']}/cancel", json={"by": "ops"})
     t.join(5)
     assert out["got"]["granted"]
-    assert host.http.get("/harmony/admissions").json()["draining"] is None
+    assert host.http.get("/yakgrid/admissions").json()["draining"] is None
 
 
 def test_a_job_that_never_ends_lets_the_request_lapse_and_says_so(host):
@@ -322,7 +322,7 @@ def test_a_long_job_that_began_meanwhile_costs_one_bounded_hold(monkeypatch, tmp
 
 def test_a_shared_job_is_waited_for_and_none_begins_in_the_hold(host):
     ask = {"device_id": "gpu0", "owner": "browser", "vram_bytes": 3000}
-    g = host.http.post("/harmony/gpu/share", json=ask).json()
+    g = host.http.post("/yakgrid/gpu/share", json=ask).json()
     assert g["granted"]
     r = host.ask()
     assert "browser on part of gpu0" in r["says"]
@@ -331,7 +331,7 @@ def test_a_shared_job_is_waited_for_and_none_begins_in_the_hold(host):
     host.guard.busy = ["speech.service: busy"]
     host.release(g)
     host.until(r["id"], "holding")
-    refused = host.http.post("/harmony/gpu/share", json=ask).json()
+    refused = host.http.post("/yakgrid/gpu/share", json=ask).json()
     assert refused["granted"] is False and refused["held"] and refused["lease_id"] is None
     # The runner of a program that is at work takes its claim up again (its broker restarted).
     beat = host.http.post("/lease/shared-lease-x/heartbeat", json={"shared": ask}).json()
@@ -380,8 +380,8 @@ def test_a_model_load_is_told_to_ask_again_but_a_leaseholders_own_is_not(monkeyp
 def test_a_crash_or_reboot_meets_a_request_for_the_broker_and_keeps_one_for_a_service(host):
     host.lease("job")
     r = host.ask()
-    host.broker.peers[0]._snap = {"service": "harmony-image.service"}
-    s = host.ask(service="harmony-image")
+    host.broker.peers[0]._snap = {"service": "yakgrid-image.service"}
+    s = host.ask(service="yakgrid-image")
     assert s["id"] != r["id"] and s["scope"] == "node"
     host.guard.error = "still starting"
     monkey = drain_actions.node_busy
@@ -416,7 +416,7 @@ def test_an_order_systemd_refuses_or_forgets_lifts_the_hold(host, monkeypatch):
     r = host.ask()
     assert "still runs" in host.until(r["id"], "failed")["said"]
     assert host.lease("next-2")["granted"]
-    assert host.http.get("/harmony/admissions").json()["draining"] is None
+    assert host.http.get("/yakgrid/admissions").json()["draining"] is None
 
 
 @pytest.mark.parametrize("code", [-15, 143])
@@ -435,25 +435,25 @@ def test_a_service_is_restarted_by_an_ordinary_drain_once_idle(host, monkeypatch
     busy = [["1 request(s) in flight"]]
     monkeypatch.setattr(drain_actions, "node_busy", lambda url, timeout=5.0: list(busy[0]))
     monkeypatch.setattr(drain_actions, "probe", lambda url, timeout=5.0: {"ready": True})
-    host.broker.peers[0]._snap = {"service": "harmony-image.service"}
+    host.broker.peers[0]._snap = {"service": "yakgrid-image.service"}
     host.http.post("/admit", json={"kind": "unit0", "owner": "x"})              # the broker has seen the node
     host.lease("training")                                                       # not that service's work
-    r = host.ask(service="harmony-image")
+    r = host.ask(service="yakgrid-image")
     time.sleep(.15)
     assert host.row(r["id"])["state"] == "waiting" and "in flight" in host.row(r["id"])["says"] and not host.orders
     busy[0] = []
     host.until(r["id"], "done")
-    assert host.orders == [["restart", "harmony-image.service"]]
+    assert host.orders == [["restart", "yakgrid-image.service"]]
 
 
 def test_a_drain_somebody_opened_by_hand_goes_first(host):
     job = host.lease("job")
     r = host.ask()
-    d = host.http.post("/harmony/drain", json={"reason": "by hand"}).json()
+    d = host.http.post("/yakgrid/drain", json={"reason": "by hand"}).json()
     host.release(job)
     time.sleep(.15)
     assert host.row(r["id"])["state"] == "waiting" and not host.orders
-    host.http.delete(f"/harmony/drain/{d['drain_id']}")
+    host.http.delete(f"/yakgrid/drain/{d['drain_id']}")
     host.until(r["id"], "restarting")
 
 
@@ -473,7 +473,7 @@ def test_the_file_older_facades_read_never_holds_a_state_they_refuse(host, tmp_p
 def test_it_is_on_the_fleet_page_in_faults_and_with_the_other_brokers(host):
     host.lease("job")
     r = host.ask()
-    for doc in (host.http.get("/harmony/faults").json(), host.http.get("/peers").json(), host.http.get("/harmony/admissions").json()):
+    for doc in (host.http.get("/yakgrid/faults").json(), host.http.get("/peers").json(), host.http.get("/yakgrid/admissions").json()):
         assert [x["id"] for x in doc["restarts"]] == [r["id"]]
     host.broker.peer_faults["other"] = {"restarts": [{"id": "restart-far", "says": "restart of the broker on other"}, "junk"]}
     assert [x["id"] for x in host.broker.fleet_view()["restarts"]] == [r["id"], "restart-far"]

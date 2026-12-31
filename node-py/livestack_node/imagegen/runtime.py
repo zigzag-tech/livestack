@@ -99,7 +99,7 @@ GIB = 1 << 30
 
 
 def granted_memory(offload, environ=None):
-    """`{logical GPU index: bytes}` the transformer may take on each card Harmony granted.
+    """`{logical GPU index: bytes}` the transformer may take on each card YakGrid granted.
 
     `strategy: granted` names no card and no per-card size: the process node starts the
     worker on the planned cards (CUDA ordinal i = LIVESTACK_DEVICE_IDS[i]) and passes what
@@ -113,7 +113,7 @@ def granted_memory(offload, environ=None):
         budgets = json.loads(env["LIVESTACK_DEVICE_BUDGETS"])
     except (KeyError, ValueError) as exc:
         raise DepthConfigurationError(
-            "offload strategy=granted needs the cards Harmony granted "
+            "offload strategy=granted needs the cards YakGrid granted "
             "(LIVESTACK_DEVICE_IDS / LIVESTACK_DEVICE_BUDGETS from the process node)") from exc
     memory = {}
     for index, device in enumerate(ids):
@@ -151,7 +151,7 @@ def validate_offload(offload):
     if offload is None:
         return None
     if isinstance(offload, dict) and offload.get("strategy") == "granted":
-        # GPU-only on the cards Harmony granted; nothing on CPU or disk (flux2.py refuses
+        # GPU-only on the cards YakGrid granted; nothing on CPU or disk (flux2.py refuses
         # a device map that puts anything there).
         # `host_ram_gib` is the one exception, and it is explicit: blocks beyond the grant stay in
         # host RAM, up to this much, and the unit says placement=offloaded. It then takes `card_gib` of the

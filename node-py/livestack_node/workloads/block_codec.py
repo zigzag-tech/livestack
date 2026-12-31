@@ -4,7 +4,7 @@ import zlib
 from .model import WorkloadError
 
 BLOCK_BYTES = 4*1024*1024
-HEADER = 'X-Harmony-Block-Encoding'
+HEADER = 'X-YakGrid-Block-Encoding'
 
 
 class DurationExceeded(WorkloadError):

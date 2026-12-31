@@ -84,7 +84,7 @@ def resource_usage(workspace=None, baseline=None):
     path = Path('/sys/fs/cgroup')/group.lstrip('/')
     if path.name == 'supervisor':
         path = path.parent
-    if not re.fullmatch(r'harmony-work-[a-f0-9]{16}-[a-f0-9]{32}\.service', path.name):
+    if not re.fullmatch(r'yakgrid-work-[a-f0-9]{16}-[a-f0-9]{32}\.service', path.name):
         return {}
     result = sample(path, workspace, baseline)
     if 'disk_delta_bytes' in result:

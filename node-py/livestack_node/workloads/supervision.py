@@ -77,7 +77,7 @@ class WorkerJournal:
 
 class SystemdExecutor:
     def __init__(self, worker_id):
-        self.prefix = 'harmony-work-' + hashlib.sha256(worker_id.encode()).hexdigest()[:16] + '-'
+        self.prefix = 'yakgrid-work-' + hashlib.sha256(worker_id.encode()).hexdigest()[:16] + '-'
         self.manager_attempt = None
         self.manager = None
 

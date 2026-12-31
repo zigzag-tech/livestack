@@ -1,4 +1,4 @@
-"""A Harmony embedding node on the CPU: ``POST /v1/embeddings``, OpenAI-shaped.
+"""A YakGrid embedding node on the CPU: ``POST /v1/embeddings``, OpenAI-shaped.
 
     python -m livestack_node.embedding.serve
 
@@ -11,18 +11,18 @@ Each model is one unit with ``class=embed``, ``model=<hub id>``, ``quant`` and
 and nothing it matches can take room on a card. This is the GENERIC ONNX CPU
 node and has no default model. The fleet's only embedder is EmbeddingGemma 2 at
 512 dims -- deploy ``livestack_node.embedding.serve_gemma`` for that; do not
-point fleet callers at anything this node serves (HARMONY.md, "The fleet
+point fleet callers at anything this node serves (YAKGRID.md, "The fleet
 embedder").
 
 Environment (all optional except the models):
 
-  HARMONY_EMBED_MODELS        comma-separated Hugging Face ids (ONNX exports
+  YAKGRID_EMBED_MODELS        comma-separated Hugging Face ids (ONNX exports
                               with tokenizer.json, e.g. the Xenova ones)
-  HARMONY_EMBED_QUANT         q8 (default) | fp32
-  HARMONY_EMBED_THREADS       intra-op threads per model (default 4)
-  HARMONY_EMBED_IDLE_SECONDS  unload a model idle this long (default 900)
-  HARMONY_EMBED_PORT          default 8220
-  HARMONY_EMBED_HOST_ID       default "<hostname>-embed"
+  YAKGRID_EMBED_QUANT         q8 (default) | fp32
+  YAKGRID_EMBED_THREADS       intra-op threads per model (default 4)
+  YAKGRID_EMBED_IDLE_SECONDS  unload a model idle this long (default 900)
+  YAKGRID_EMBED_PORT          default 8220
+  YAKGRID_EMBED_HOST_ID       default "<hostname>-embed"
   HF_HOME / HF_HUB_OFFLINE    where the model files are; offline after deploy
 
 Announcing to brokers uses the usual LIVESTACK_* variables (see serve.attach).
@@ -94,16 +94,16 @@ def create_app(models: Optional[List[str]] = None, *, model_dirs: Optional[Dict[
     from fastapi.responses import JSONResponse
 
     models = models if models is not None else [
-        m.strip() for m in os.environ.get("HARMONY_EMBED_MODELS", "").split(",") if m.strip()]
+        m.strip() for m in os.environ.get("YAKGRID_EMBED_MODELS", "").split(",") if m.strip()]
     if not models:
-        raise RuntimeError("HARMONY_EMBED_MODELS names no model")
-    quant = os.environ.get("HARMONY_EMBED_QUANT", "q8").strip()
+        raise RuntimeError("YAKGRID_EMBED_MODELS names no model")
+    quant = os.environ.get("YAKGRID_EMBED_QUANT", "q8").strip()
     if quant not in ONNX_FILES:
-        raise RuntimeError(f"HARMONY_EMBED_QUANT must be one of {sorted(ONNX_FILES)}")
-    threads = int(os.environ.get("HARMONY_EMBED_THREADS", "4"))
-    idle_seconds = int(os.environ.get("HARMONY_EMBED_IDLE_SECONDS", "900"))
-    port = port if port is not None else int(os.environ.get("HARMONY_EMBED_PORT", "8220"))
-    host_id = os.environ.get("HARMONY_EMBED_HOST_ID") or f"{socket.gethostname()}-embed"
+        raise RuntimeError(f"YAKGRID_EMBED_QUANT must be one of {sorted(ONNX_FILES)}")
+    threads = int(os.environ.get("YAKGRID_EMBED_THREADS", "4"))
+    idle_seconds = int(os.environ.get("YAKGRID_EMBED_IDLE_SECONDS", "900"))
+    port = port if port is not None else int(os.environ.get("YAKGRID_EMBED_PORT", "8220"))
+    host_id = os.environ.get("YAKGRID_EMBED_HOST_ID") or f"{socket.gethostname()}-embed"
 
     dirs = dict(model_dirs or {})
     for model_id in models:
@@ -248,7 +248,7 @@ def create_app(models: Optional[List[str]] = None, *, model_dirs: Optional[Dict[
         return JSONResponse(
             {"object": "list", "data": data, "model": model_id,
              "usage": {"prompt_tokens": 0, "total_tokens": 0}},
-            headers={"x-harmony-unit": name, "x-compute-ms": f"{compute_ms:.1f}"})
+            headers={"x-yakgrid-unit": name, "x-compute-ms": f"{compute_ms:.1f}"})
 
     manager, coordinator = attach(
         app, host_id=host_id, kind="embed", units=units, idle_seconds=idle_seconds,
@@ -266,7 +266,7 @@ def create_app(models: Optional[List[str]] = None, *, model_dirs: Optional[Dict[
 
 def main():
     import uvicorn
-    port = int(os.environ.get("HARMONY_EMBED_PORT", "8220"))
+    port = int(os.environ.get("YAKGRID_EMBED_PORT", "8220"))
     uvicorn.run(create_app(port=port), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=port, workers=1)
 
 

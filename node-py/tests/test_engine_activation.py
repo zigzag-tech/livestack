@@ -45,7 +45,7 @@ def setup(tmp_path):
     args = SimpleNamespace(source_rev=rev, source_root=str(source), python=sys.executable,
         artifacts=str(artifacts / 'receipt.json'), units_file=str(units),
         expected_units_sha256=digest(units.read_bytes()), expected_source_rev='old',
-        unit='flash_next', operation_dir=str(operations / 'one'), service='harmony-llm.service')
+        unit='flash_next', operation_dir=str(operations / 'one'), service='yakgrid-llm.service')
     return args
 
 

@@ -1,9 +1,9 @@
 """Fleet residency lease for workload handlers that need a model on the worker.
 
-A GPU-bound handler admits through $HARMONY_FLEET_URL/fleet/admit under
-$HARMONY_OWNER, heartbeats the lease it gets back, and releases it when the
+A GPU-bound handler admits through $YAKGRID_FLEET_URL/fleet/admit under
+$YAKGRID_OWNER, heartbeats the lease it gets back, and releases it when the
 job ends. Leases the handler admitted are recorded in
-$HARMONY_OUTPUT/leases.json; the worker's cleanup releases any still recorded
+$YAKGRID_OUTPUT/leases.json; the worker's cleanup releases any still recorded
 there even if the handler crashed, so capacity cannot outlive the attempt.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ def _post(url, token, body):
 
 
 def _record_lease(lease_id, output_dir=None):
-    path = Path(output_dir or os.environ.get('HARMONY_OUTPUT', ''))/'leases.json'
+    path = Path(output_dir or os.environ.get('YAKGRID_OUTPUT', ''))/'leases.json'
     try:
         leases = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -56,7 +56,7 @@ def admit(fleet_url, token, owner, kind, *, regions=(), sla='batch', estimate_s=
     """Admit a residency lease under `owner`; the fleet ledger's Grant names
     `owner`, not the worker. Refusal raises WorkloadError with the broker's
     status (429 for account quota). The lease id is recorded in
-    <output_dir>/leases.json (default $HARMONY_OUTPUT) for attempt cleanup."""
+    <output_dir>/leases.json (default $YAKGRID_OUTPUT) for attempt cleanup."""
     body = {'kind': kind, 'owner': owner, 'sla': sla, 'estimate': {'duration_s': estimate_s}}
     if regions:
         body['regions'] = ','.join(regions)
@@ -117,7 +117,7 @@ PROGRESS_MIN_INTERVAL = 1.0
 
 
 def _write_progress(value):
-    path = Path(os.environ['HARMONY_OUTPUT'])/'progress.json'
+    path = Path(os.environ['YAKGRID_OUTPUT'])/'progress.json'
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(value))
     os.replace(temporary, path)

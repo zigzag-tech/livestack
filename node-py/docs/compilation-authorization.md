@@ -115,8 +115,8 @@ the selected immutable SDK. Its root-owned configuration (mode 0600) carries:
   "machine_id": "replace-with-local-32-character-machine-id",
   "authority": "http://127.0.0.1:8802",
   "token": "protected-worker-credential",
-  "journal": "/var/lib/harmony/slot/active.json",
-  "socket": "/run/harmony-launch-slot/verify.sock"
+  "journal": "/var/lib/yakgrid/slot/active.json",
+  "socket": "/run/yakgrid-launch-slot/verify.sock"
 }
 ```
 
@@ -128,7 +128,7 @@ be root-owned and unwritable by callers. A service restart must occur after the
 previous listener stops; a leftover socket refuses a second listener.
 
 `/etc/livestack/compilation-launch.json` is a root-owned registry (at most 16 KiB,
-128 slots) with `{"version":1,"slots":{"enrolled-worker-slot":"/run/harmony-launch-slot/verify.sock"}}`.
+128 slots) with `{"version":1,"slots":{"enrolled-worker-slot":"/run/yakgrid-launch-slot/verify.sock"}}`.
 It cannot be replaced through a writable parent directory. The consumer
 authenticates the connected server's kernel root identity, rather than trusting
 an environment-selected endpoint. The root verifier uses kernel peer PID/UID,
@@ -177,7 +177,7 @@ Provision the declaration with the matching SDK only after draining the slot
 and verifying completion and cleanup of its accepted work. The real private
 Docker control in `test_native_docker_host_route.py` verifies container-to-native
 HTTP and kernel peer identity; its explicit fixture declaration is
-`HARMONY_TEST_NATIVE_HOST_ADDRESS`. The route is one fixed configuration value,
+`YAKGRID_TEST_NATIVE_HOST_ADDRESS`. The route is one fixed configuration value,
 with constant work for validation and no discovery scan or stored history.
 
 Both Docker backends classify exit 75 as infrastructure, preserving bounded

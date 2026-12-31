@@ -1,4 +1,4 @@
-# Isolated CUDA worker environment for the PaddleOCR-VL Harmony provider.
+# Isolated CUDA worker environment for the PaddleOCR-VL YakGrid provider.
 # Install torch/torchvision from https://download.pytorch.org/whl/cu129 first.
 torch==2.11.0+cu129
 torchvision==0.26.0+cu129

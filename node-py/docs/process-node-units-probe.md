@@ -1,6 +1,6 @@
 # Process node: `units_probe` — announce only the units that can load
 
-A Harmony process node (`livestack_node/process_node.py`) announces the `units` rows of its JSON
+A YakGrid process node (`livestack_node/process_node.py`) announces the `units` rows of its JSON
 config. That list is hand-kept, and the GPU worker is not running when the node announces (it starts
 lazily on a warm), so nothing checked it: node-g and node-h advertised polytts `cosyvoice`,
 `dots` and `qwen` with no model files for them, and a broker would evict real work to warm a load

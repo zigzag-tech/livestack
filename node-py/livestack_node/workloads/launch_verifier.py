@@ -143,7 +143,7 @@ def process_identity(pid):
 
 
 def owned_group(config, attempt, deadline):
-    unit = 'harmony-work-'+hashlib.sha256(config['worker'].encode()).hexdigest()[:16]+'-'+attempt+'.service'
+    unit = 'yakgrid-work-'+hashlib.sha256(config['worker'].encode()).hexdigest()[:16]+'-'+attempt+'.service'
     uid = config['worker_uid']
     account = pwd.getpwuid(uid).pw_name
     commands = [
@@ -196,7 +196,7 @@ def authority_receipt(config, request, deadline):
             # verify-compilation is a read, so a lost connection is retried
             # inside this launch's wall deadline; an authority answer never is.
             # One try over node-c-wsl's 230 ms / ~10%-loss path refused
-            # launches mid-attempt (2026-10-02, docs/harmony-worker-enrolment.md).
+            # launches mid-attempt (2026-10-02, docs/yakgrid-worker-enrolment.md).
             logging.warning('compilation_authority_transport_retry: failure=%s %s',
                             type(error).__name__, str(error)[:200])
             time.sleep(min(.2, remaining(deadline)))

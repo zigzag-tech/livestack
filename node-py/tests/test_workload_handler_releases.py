@@ -15,7 +15,7 @@ from livestack_node.workloads.handler_release import (
 from livestack_node.workloads.model import WorkloadError
 
 
-FIXTURE = Path(__file__).parent / 'fixtures' / 'harmony-handler-release-v1'
+FIXTURE = Path(__file__).parent / 'fixtures' / 'yakgrid-handler-release-v1'
 RELEASE_DIGEST = '0c86a76fb84316c50bf284c4e7b53b3ff9767febc631c777d2c6799e1658f93b'
 INPUT_DIGEST = '0' * 64
 
@@ -36,7 +36,7 @@ def test_shared_v1_fixture_has_canonical_release_identity():
 
 
 @pytest.mark.parametrize('mutate,reason', [
-    (lambda value: value.update(format='harmony-handler-package.v99'), 'handler_package_format_unsupported'),
+    (lambda value: value.update(format='yakgrid-handler-package.v99'), 'handler_package_format_unsupported'),
     (lambda value: value['files'][0].update(path='../handler.mjs'), 'handler_manifest_invalid_file_path'),
     (lambda value: value['files'][0].update(size=MAX_PACKAGE_BYTES + 1), 'handler_manifest_invalid_file_size'),
     (lambda value: value['files'][0].update(sha256='f' * 64), 'handler_release_digest_mismatch'),

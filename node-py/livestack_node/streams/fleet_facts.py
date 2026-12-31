@@ -1,15 +1,15 @@
-"""`harmony.fleet/2` and `harmony.jobs/1` bodies, derived from the broker's own views.
+"""`yakgrid.fleet/2` and `yakgrid.jobs/1` bodies, derived from the broker's own views.
 
-`harmony.fleet/2` is governed (one-per-realm): one body per host, the daemon stamps the subject.
-The body is the catalog's `harmony_fleet_2`. It is derived from `GET /fleet` and `GET /status` exactly
-as the Stage 1 adapter (benchday plugins-v2/harmony.fleet-source, `fleet_body`) derives it; the body
+`yakgrid.fleet/2` is governed (one-per-realm): one body per host, the daemon stamps the subject.
+The body is the catalog's `yakgrid_fleet_2`. It is derived from `GET /fleet` and `GET /status` exactly
+as the Stage 1 adapter (benchday plugins-v2/yakgrid.fleet-source, `fleet_body`) derives it; the body
 builder `_body` below is a line-for-line port of that function, and `adapter_body` exposes the port so
 the parity test can pin it.
 
 READ THIS BEFORE TRUSTING PARITY ON A LIVE BROKER. The adapter reads FLAT keys (`fleet.units`,
 `fleet.devices`, `fleet.degraded`, `fleet.demand`, `status.kinds`, `status.node_state`) that the real
 broker does not emit: `/fleet` nests rows as `hosts.<host>.nodes[]` and `/status` has `peers[]`
-(each with `units[]`, `device_mem`) and a LIST `membership`. Against a live Harmony the adapter therefore
+(each with `units[]`, `device_mem`) and a LIST `membership`. Against a live YakGrid the adapter therefore
 yields empty units/devices and `membership_state: suspect` (its `is_object()` test is false for a list).
 `normalise` below maps the real shape onto the flat keys the body builder reads, and passes a view that
 is already flat through untouched, so the two agree on the adapter's input and differ (correctly) on the
@@ -21,7 +21,7 @@ broker's real output. Deviations from the adapter, all deliberate:
   `degraded` names `counters_unavailable` rather than letting a zero read as measured (rule 13);
 * `node_state` and `membership_state` are derived from the nodes' membership rows, not from absent keys.
 
-`harmony.jobs/1` (multi-subject, plain `publish`, key `job`) maps workload-authority jobs onto the
+`yakgrid.jobs/1` (multi-subject, plain `publish`, key `job`) maps workload-authority jobs onto the
 catalog body; see `job_body`.
 
 Standard library only; relative imports only.
@@ -163,7 +163,7 @@ def normalise(fleet: dict, status: dict, now_s: float) -> Tuple[dict, dict, str]
 
 
 def fleet_body(fleet: dict, status: dict, now_s: float) -> dict:
-    """The `harmony.fleet/2` body for this broker's host from the real `/fleet` and `/status` documents."""
+    """The `yakgrid.fleet/2` body for this broker's host from the real `/fleet` and `/status` documents."""
     flat, flat_status, host = normalise(fleet, status, now_s)
     state = flat_status.get("membership_state")
     if state is None:
@@ -175,7 +175,7 @@ def fleet_body(fleet: dict, status: dict, now_s: float) -> dict:
     return body
 
 
-# --- harmony.jobs/1 -----------------------------------------------------------------------------
+# --- yakgrid.jobs/1 -----------------------------------------------------------------------------
 
 JOB_STATES = ("queued", "placed", "running", "succeeded", "failed", "cancelled", "expired")
 
@@ -187,7 +187,7 @@ def _requires(spec: dict) -> str:
 
 
 def job_body(job: dict, now_ms: int) -> dict:
-    """The `harmony.jobs/1` body for one workload-authority job (the shape `WorkloadStore._job` returns)."""
+    """The `yakgrid.jobs/1` body for one workload-authority job (the shape `WorkloadStore._job` returns)."""
     from .workload_authority import classify_job  # local import keeps module import order trivial
     spec = job.get("spec") or {}
     raw_state = job.get("state", "queued")

@@ -1,7 +1,7 @@
-"""Adding a model to Harmony, served by the fleet broker (MCP + plain HTTP).
+"""Adding a model to YakGrid, served by the fleet broker (MCP + plain HTTP).
 
 An agent anywhere on the fleet that wants to add a model (or anything else
-Harmony should run) needs three things it cannot see from its own machine:
+YakGrid should run) needs three things it cannot see from its own machine:
 
 * the RUNBOOK, i.e. which of the routes applies and where the config lives;
 * the VOCABULARY, i.e. which attribute names and values units declare today, so a
@@ -45,7 +45,7 @@ GIB = 1024 ** 3
 ROUTED_CLASSES = {"llm": "chat/completions, completions", "embed": "embeddings"}
 # The planner never offers a unit declaring one of these to demand that does not
 # name it. Taken from the planner, not repeated: a copy here lacked `upscale`, `trial`
-# and the `unguided` exception, so harmony_match_need told callers a plain request
+# and the `unguided` exception, so yakgrid_match_need told callers a plain request
 # pinning FLUX.2-dev matched no unit while the broker would have served it (2026-12-17).
 SPECIALIST_ONLY_ATTRS = _SPECIALIST_ONLY_ATTRS
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -129,24 +129,24 @@ def vocabulary(view: Mapping) -> dict:
 # --------------------------------------------------------------------------- needs
 
 def _load_request_language():
-    """The ONE `require:` parser lives with the harmony-llm facade; reuse it, never fork it."""
+    """The ONE `require:` parser lives with the yakgrid-llm facade; reuse it, never fork it."""
     import importlib.util
-    path = Path(__file__).resolve().parent.parent / "examples" / "harmony-llm" / "request_language.py"
-    spec = importlib.util.spec_from_file_location("_harmony_request_language", path)
+    path = Path(__file__).resolve().parent.parent / "examples" / "yakgrid-llm" / "request_language.py"
+    spec = importlib.util.spec_from_file_location("_yakgrid_request_language", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
 def parse_need(need: Any) -> dict:
-    """`"require:class=llm,params_b=[20,]"` or a `harmony_requires` dict -> flat clauses."""
+    """`"require:class=llm,params_b=[20,]"` or a `yakgrid_requires` dict -> flat clauses."""
     if isinstance(need, Mapping) and need:
-        body = {"harmony_requires": dict(need)}
+        body = {"yakgrid_requires": dict(need)}
     elif isinstance(need, str) and need.strip():
         s = need.strip()
         body = {"model": s if s.startswith("require:") else "require:" + s}
     else:
-        raise ValueError("need is empty: give `require:class=...` or a harmony_requires object")
+        raise ValueError("need is empty: give `require:class=...` or a yakgrid_requires object")
     rl = _load_request_language()
     try:
         return rl.requirement_from(body) or {}
@@ -171,7 +171,7 @@ def match(view: Mapping, need: Any, *, extra_unit: Optional[dict] = None) -> dic
     """Which declared units satisfy a need, and why the others do not.
 
     The candidate SET, not the ranking: which one actually serves also depends on
-    residency, load and distance (`POST /harmony/route` on a router answers that).
+    residency, load and distance (`POST /yakgrid/route` on a router answers that).
     """
     requires = parse_need(need)
     units = _units(view)
@@ -414,17 +414,17 @@ def runbook_text(name: str) -> str:
 # --------------------------------------------------------------------------- MCP
 
 TOOLS = [
-    {"name": "harmony_runbook",
-     "description": ("Read a Harmony runbook. START HERE before adding a model or anything else for the fleet "
+    {"name": "yakgrid_runbook",
+     "description": ("Read a YakGrid runbook. START HERE before adding a model or anything else for the fleet "
                      "to run: `add-model` says which route applies (LLM unit, attach() server, image worker, "
                      "CPU workload handler), where the config lives, and how to verify."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "default": "add-model"}}}},
-    {"name": "harmony_vocabulary",
+    {"name": "yakgrid_vocabulary",
      "description": ("The attribute names/values units declare today, the classes, the kinds per host, and "
                      "each GPU's tenants and free memory. Use it to name a new unit's attributes so "
                      "callers' existing requests find it."),
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "harmony_plan_unit",
+    {"name": "yakgrid_plan_unit",
      "description": ("Check a PROPOSED unit against the live fleet before writing config: required fields, "
                      "kind collisions, new or misspelt attributes, whether it fits each card beside its "
                      "tenants (and what would be evicted), and which caller needs would select it. Read-only."),
@@ -437,12 +437,12 @@ TOOLS = [
          "priority": {"type": "integer", "default": 100, "description": "lower numbers take precedence"},
          "exclusive_device": {"type": "boolean"},
          "caller_need": {"type": "string", "description": "the require: string callers will send"}}}},
-    {"name": "harmony_match_need",
+    {"name": "yakgrid_match_need",
      "description": ("Which declared units a caller's need selects (`require:class=llm,aa_index>=20` or a "
-                     "harmony_requires object), why the others do not, and whether any clause is "
+                     "yakgrid_requires object), why the others do not, and whether any clause is "
                      "inexpressible. Use after deploying to prove the new unit is reachable."),
      "inputSchema": {"type": "object", "required": ["need"], "properties": {
-         "need": {"description": "require: string or harmony_requires object"}}}},
+         "need": {"description": "require: string or yakgrid_requires object"}}}},
 ]
 
 
@@ -453,13 +453,13 @@ def _text(obj: Any) -> dict:
 
 def call_tool(view_fn: Callable[[], Mapping], name: str, args: Mapping) -> dict:
     try:
-        if name == "harmony_runbook":
+        if name == "yakgrid_runbook":
             return _text(runbook_text(str(args.get("name") or "add-model")))
-        if name == "harmony_vocabulary":
+        if name == "yakgrid_vocabulary":
             return _text(vocabulary(view_fn()))
-        if name == "harmony_plan_unit":
+        if name == "yakgrid_plan_unit":
             return _text(plan_unit(view_fn(), args))
-        if name == "harmony_match_need":
+        if name == "yakgrid_match_need":
             return _text(match(view_fn(), args.get("need")))
     except KeyError as exc:
         return {**_text(f"unknown runbook {exc}; have: {', '.join(runbooks())}"), "isError": True}
@@ -481,10 +481,10 @@ def handle_rpc(view_fn: Callable[[], Mapping], msg: Mapping, *, revision: str = 
         asked = params.get("protocolVersion")
         return ok({"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                   "serverInfo": {"name": "harmony", "version": revision},
-                   "instructions": ("Harmony fleet broker. To add a model or anything the fleet should run: "
-                                    "read harmony_runbook first, then harmony_vocabulary and harmony_plan_unit "
-                                    "before writing config, and harmony_match_need to verify.")})
+                   "serverInfo": {"name": "yakgrid", "version": revision},
+                   "instructions": ("YakGrid fleet broker. To add a model or anything the fleet should run: "
+                                    "read yakgrid_runbook first, then yakgrid_vocabulary and yakgrid_plan_unit "
+                                    "before writing config, and yakgrid_match_need to verify.")})
     if method == "ping":
         return ok({})
     if method == "tools/list":
@@ -492,7 +492,7 @@ def handle_rpc(view_fn: Callable[[], Mapping], msg: Mapping, *, revision: str = 
     if method == "tools/call":
         return ok(call_tool(view_fn, params.get("name"), params.get("arguments") or {}))
     if method == "resources/list":
-        return ok({"resources": [{"uri": f"harmony://runbooks/{n}", "name": f"runbook: {n}",
+        return ok({"resources": [{"uri": f"yakgrid://runbooks/{n}", "name": f"runbook: {n}",
                                   "mimeType": "text/markdown"} for n in runbooks()]})
     if method == "resources/read":
         name = str(params.get("uri", "")).rsplit("/", 1)[-1]
@@ -502,20 +502,20 @@ def handle_rpc(view_fn: Callable[[], Mapping], msg: Mapping, *, revision: str = 
         except KeyError:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"no runbook {name!r}"}}
     if method == "prompts/list":
-        return ok({"prompts": [{"name": "add-model", "description": "Add a model or workload to Harmony",
+        return ok({"prompts": [{"name": "add-model", "description": "Add a model or workload to YakGrid",
                                 "arguments": [{"name": "what", "description": "the model or job to add"}]}]})
     if method == "prompts/get":
         what = (params.get("arguments") or {}).get("what") or "(describe the model or job)"
         return ok({"messages": [{"role": "user", "content": {"type": "text", "text":
-                   f"Add this to Harmony: {what}\n\nFollow the runbook below exactly.\n\n"
+                   f"Add this to YakGrid: {what}\n\nFollow the runbook below exactly.\n\n"
                    + runbook_text("add-model")}}]})
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
 
 
 def revision() -> str:
     """The broker's code revision: git when it runs from a checkout, else the revision an archive
-    install declares (HARMONY_FLEETD_REV / HARMONY_ROUTER_REV, set by harmony-router-rollout.sh)."""
-    declared = os.environ.get("HARMONY_FLEETD_REV") or os.environ.get("HARMONY_ROUTER_REV")
+    install declares (YAKGRID_FLEETD_REV / YAKGRID_ROUTER_REV, set by yakgrid-router-rollout.sh)."""
+    declared = os.environ.get("YAKGRID_FLEETD_REV") or os.environ.get("YAKGRID_ROUTER_REV")
     try:
         import subprocess
         rev = subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "--short=8", "HEAD"],
@@ -531,7 +531,7 @@ class MergedView:
     A regional broker seeds only what its routers need (the cn one: LLM and embed
     nodes), while the image, OCR and speech nodes announce to the na broker.
     Adding a model needs the WHOLE fleet, so the views named in
-    HARMONY_MCP_VIEWS (comma-separated `/fleet` URLs) are fetched in the
+    YAKGRID_MCP_VIEWS (comma-separated `/fleet` URLs) are fetched in the
     background every `ttl_s` and merged in. A node already in this broker's view
     wins. A view that cannot be fetched is reported under `sources`, never
     silently dropped.
@@ -583,7 +583,7 @@ def mount(app, view_fn: Callable[[], Mapping], *, lease_peers=None) -> None:
     from fastapi import Body, HTTPException, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, Response
     rev = revision()
-    urls = [u.strip() for u in os.environ.get("HARMONY_MCP_VIEWS", "").split(",") if u.strip()]
+    urls = [u.strip() for u in os.environ.get("YAKGRID_MCP_VIEWS", "").split(",") if u.strip()]
     view_fn = MergedView(view_fn, urls) if urls else view_fn
 
     async def plan_view(proposals):
@@ -609,7 +609,7 @@ def mount(app, view_fn: Callable[[], Mapping], *, lease_peers=None) -> None:
         for message in calls:
             params = message.get("params") or {}
             if (message.get("id") is not None and message.get("method") == "tools/call"
-                    and params.get("name") == "harmony_plan_unit"):
+                    and params.get("name") == "yakgrid_plan_unit"):
                 proposals.append(params.get("arguments") or {})
         snapshot = await plan_view(proposals) if proposals else None
 

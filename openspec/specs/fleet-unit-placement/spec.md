@@ -14,7 +14,7 @@ The fleet broker SHALL keep a catalog of units, each identified by a content has
 - **WHEN** a unit is added to the catalog with host requirements two cards of at least 24 GB
 - **THEN** every host meeting those requirements is a placement candidate, without a file on that host naming the unit
 
-### Requirement: Harmony picks the host
+### Requirement: YakGrid picks the host
 
 For demand no resident unit serves, the fleet broker SHALL rank qualifying hosts by weight-fetch time, measured load time, the host broker's own eviction cost, and distance to the demand, and SHALL send a placement intent to the best host. A host broker MAY refuse an intent its reservation ledger cannot hold within the request's budget; the fleet broker SHALL then try the next host. Every placement decision SHALL be a decision-ledger record naming each candidate's cost.
 

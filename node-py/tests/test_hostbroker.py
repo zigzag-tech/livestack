@@ -303,7 +303,7 @@ class _LeakyPeer:
 
 
 def test_a_leaking_peer_is_asked_to_return_its_pool():
-    """Detection alone could not fix the outage: Harmony's only lever is evicting
+    """Detection alone could not fix the outage: YakGrid's only lever is evicting
     units, and the leaked memory belonged to no unit. Reclaim is the lever."""
     from livestack_node.hostbroker import HostBroker
     b = HostBroker()
@@ -1234,7 +1234,7 @@ def _two_card_discovered_host():
 
 
 def test_a_node_that_goes_silent_while_loading_still_holds_its_card():
-    # harmony-llm's facade BLOCKS during a cold load, so the node that is loading
+    # yakgrid-llm's facade BLOCKS during a cold load, so the node that is loading
     # drops out of discovery entirely. The in-flight record must keep both the
     # placement and its device alive, or the planner sees no copy anywhere and
     # warms a second one on the card that is still answering.
@@ -1432,7 +1432,7 @@ def test_a_unit_its_owner_says_is_gone_is_not_remembered_resident():
 
 
 def test_a_unit_reported_stopped_is_absent_whoever_owns_residence():
-    # harmony-llm's `resident` is a health probe, so its absence is only a sample;
+    # yakgrid-llm's `resident` is a health probe, so its absence is only a sample;
     # but a unit it reports `stopped` has no engine process at all. Remembering it
     # resident granted flash_next "resident" onto a card an image worker had since
     # filled (xc-tower-ubuntu 2026-12-02).
@@ -1635,7 +1635,7 @@ def test_exclusive_busy_tenant_is_not_evicted_and_release_allows_retry():
 
 
 def test_exclusive_busy_tenant_waits_within_the_callers_window():
-    """node-a 2026-11-03: inpainting with harmony_wait_s 3600 was
+    """node-a 2026-11-03: inpainting with yakgrid_wait_s 3600 was
     refused after the 240 s drain bound because asr was busy. A tenant that is
     finishing its work holds the drain up to the caller's window; only a stuck
     drain is bounded by wait_timeout_s."""

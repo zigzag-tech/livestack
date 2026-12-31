@@ -142,7 +142,7 @@ class LocalGpus:
             return
         self.state, self.cards, self.detail = read_cards()
         if self.state != 'unreadable':
-            self.log(f'[harmony] NVIDIA driver reads again: {self.view()}')
+            self.log(f'[yakgrid] NVIDIA driver reads again: {self.view()}')
 
     def watch(self, retry_s=30.0):
         def loop():
@@ -163,7 +163,7 @@ class LocalGpus:
                else f"card is not in this host (found {', '.join(self.cards.values()) or 'no card'})")
         if (device_id, self.state) not in self._told:
             self._told.add((device_id, self.state))
-            self.log(f'[harmony] device {device_id} refused: {why}')
+            self.log(f'[yakgrid] device {device_id} refused: {why}')
         return why
 
     def view(self):
@@ -184,7 +184,7 @@ class LocalGpus:
         if len(self.cards) == 1:
             [(suffix, card)] = self.cards.items()
             out[f"{gone[0].rpartition('/')[0]}/{suffix}"] = card
-        self.log(f"[harmony] LIVESTACK_DEVICE_METERS names {', '.join(gone)}, not in this host; found "
+        self.log(f"[yakgrid] LIVESTACK_DEVICE_METERS names {', '.join(gone)}, not in this host; found "
                  f"{', '.join(self.cards.values()) or 'no card'}; metering {sorted(out) or 'nothing'}")
         return out
 

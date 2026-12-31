@@ -7,7 +7,7 @@ each engine lifetime through `composition_replay` for the live composition. It
 samples the model at the timestamps of vLLM's 10-second stats lines and reports
 agreement on running sequences, waiting (yes/no) and KV usage. Waiting samples
 are bucketed by the engine's own KV usage, so slot-bound and prefill-bound
-queueing can be told apart. Lifetimes are delimited by harmony-llm's `vLLM ready`
+queueing can be told apart. Lifetimes are delimited by yakgrid-llm's `vLLM ready`
 / `stopping vLLM` lines; a `systemctl restart` logs no stop, so a second ready
 closes the previous lifetime.
 
@@ -121,7 +121,7 @@ traffic with these values, bf16 chips-only queues *more* than fp8 chips-only (2,
 971: a thin margin. `jemm` is unused by production traffic, and its adapter slot takes
 ~1 GiB of KV pool. Proposal only; applying it is the owner's call.
 
-**Fitted values survive restarts.** A harmony-llm restart re-measured the engine and
+**Fitted values survive restarts.** A yakgrid-llm restart re-measured the engine and
 replaced the whole measured row, wiping the fitted state pages and service rates (the
 composer silently fell back to `service:blended`). `_record_measurement` now carries
 the fitted fields (`_FITTED_KEYS`) forward.
@@ -129,7 +129,7 @@ the fitted fields (`_FITTED_KEYS`) forward.
 ## Also found: llm_general was down 2026-09-30 05:29–15:42 EDT
 
 The host broker evicted `llm_general` three times ("preempted by
-qwen_image_2512 (prio 30)", equal priority, UNPINNED and idle). harmony-llm's
+qwen_image_2512 (prio 30)", equal priority, UNPINNED and idle). yakgrid-llm's
 fallback ("broker temporarily forgot {...}; using locally declared llm_general")
 then restarted vLLM without admission about every 40 s, and the broker's reconcile
 evicted it each time (05:30–05:57). The unit stayed down until 15:42. Not caused
@@ -144,7 +144,7 @@ of its own.
   a reply with no readable reason counts as a refusal.
 - A failed vLLM start is not respawned for 30 s, doubling to 10 min; a load the
   broker explicitly grants skips that wait.
-- `/admit` replies now carry `defer_reason` (host broker, `main`); harmony-llm
+- `/admit` replies now carry `defer_reason` (host broker, `main`); yakgrid-llm
   also reads it from the plan summary that the deployed broker release already
   sends.
-- Tests: `tests/test_harmony_llm_fallback.py`.
+- Tests: `tests/test_yakgrid_llm_fallback.py`.

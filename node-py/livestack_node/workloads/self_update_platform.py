@@ -327,7 +327,7 @@ class WindowsScmBackend:
 
     Release pointer for each service is REG_MULTI_SZ `Environment` (`PYTHONPATH=...`) under
     HKLM\\SYSTEM\\CurrentControlSet\\Services\\<service>. Also rewrites worker config JSON
-    `harmony.probe.v1` argv paths and `labels.release` (config backed up first). The verifier's
+    `yakgrid.probe.v1` argv paths and `labels.release` (config backed up first). The verifier's
     own JSON config (journal, pipe, tokens) is NEVER read or modified.
 
     When a `verifier_service_name` is configured (default `LivestackCompilationVerifier`; None or
@@ -439,7 +439,7 @@ class WindowsScmBackend:
             return value
 
         handlers = body.get('handlers') or {}
-        probe = handlers.get('harmony.probe.v1')
+        probe = handlers.get('yakgrid.probe.v1')
         if isinstance(probe, dict) and isinstance(probe.get('argv'), list):
             probe['argv'] = [rewrite(a) for a in probe['argv']]
         labels = body.get('labels')
@@ -493,7 +493,7 @@ class WindowsScmBackend:
                 raise PlatformError('prepare failed and restore failed: ' + type(restore_error).__name__)
             raise exc
         # Staging and final release dirs are direct children of releases_dir (parent of <release>/node-py):
-        # both inherit the release store's ACL (e.g. C:\harmony\releases Users/service RX), never a SYSTEM-only dir.
+        # both inherit the release store's ACL (e.g. C:\yakgrid\releases Users/service RX), never a SYSTEM-only dir.
         logging.info('self_update windows: staged release under %s; worker services switched: %s',
                      Path(str(new_node_py)).parent.parent,
                      [s for s in (self.service_name, verifier) if s])

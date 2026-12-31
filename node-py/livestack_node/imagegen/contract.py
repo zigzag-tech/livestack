@@ -103,31 +103,31 @@ def _validate_references(body: dict, req: dict) -> dict:
         raise ValueError(f"reference_images exceed the {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB total decoded limit")
     asked = req.get(_REFERENCE_NEED, 0)
     if type(asked) is not int or asked < 0:
-        raise ValueError(f"harmony_requires.{_REFERENCE_NEED} must be a nonnegative integer")
+        raise ValueError(f"yakgrid_requires.{_REFERENCE_NEED} must be a nonnegative integer")
     return {_REFERENCE_NEED: max(asked, len(references))}
 
 
 def _validate_guided_requirements(req: dict) -> None:
     missing = [key for key in _GUIDED_REQUIREMENTS if key not in req]
     if missing:
-        raise ValueError(f"guided harmony_requires is missing exact identity: {', '.join(missing)}")
+        raise ValueError(f"guided yakgrid_requires is missing exact identity: {', '.join(missing)}")
     for key in ("model", "controlnet_model", "quantization"):
         if not isinstance(req[key], str) or not req[key]:
-            raise ValueError(f"guided harmony_requires.{key} must be a nonempty string")
+            raise ValueError(f"guided yakgrid_requires.{key} must be a nonempty string")
     for key in ("revision", "controlnet_revision"):
         if not isinstance(req[key], str) or _REVISION.fullmatch(req[key]) is None:
-            raise ValueError(f"guided harmony_requires.{key} must be a full lowercase revision")
+            raise ValueError(f"guided yakgrid_requires.{key} must be a full lowercase revision")
     if (not isinstance(req["controlnet_config_sha256"], str)
             or _SHA256.fullmatch(req["controlnet_config_sha256"]) is None):
-        raise ValueError("guided harmony_requires.controlnet_config_sha256 must be lowercase SHA-256")
+        raise ValueError("guided yakgrid_requires.controlnet_config_sha256 must be lowercase SHA-256")
 
 
 def _validate_upscale_request(body: dict, req: dict, wait) -> dict:
     req = dict(req)
     if req.get("task", "upscale") != "upscale":
-        raise ValueError("harmony_requires must describe task=upscale")
+        raise ValueError("yakgrid_requires must describe task=upscale")
     if "upscale" in req and req["upscale"] is not True:
-        raise ValueError("harmony_requires.upscale is derived from an init_image and a scale; do not state it otherwise")
+        raise ValueError("yakgrid_requires.upscale is derived from an init_image and a scale; do not state it otherwise")
     forbidden = [key for key in ("prompt", "control_image", "mask_image", "reference_images") if key in body]
     if forbidden:
         raise ValueError(f"an upscale request takes no {' or '.join(forbidden)}")
@@ -149,21 +149,21 @@ def _validate_upscale_request(body: dict, req: dict, wait) -> dict:
             raise ValueError(f"{key} is derived from init_image and scale; send either the image or the size, not both")
     out = dict(body)
     out.update(width=width, height=height, scale=factor, seed=0, init_size=list(size))
-    out["harmony_wait_s"] = wait
+    out["yakgrid_wait_s"] = wait
     #: Derived like `inpaint`: an init image and a scale make the task, and the specialist attribute
     #: keeps ordinary `class=imagegen` generation demand off a unit that cannot do it.
-    out["harmony_requires"] = {"class": "imagegen", **req, "task": "upscale", "upscale": True}
+    out["yakgrid_requires"] = {"class": "imagegen", **req, "task": "upscale", "upscale": True}
     return out
 
 
 def validate_request(body: dict) -> dict:
-    # How long the caller can wait for Harmony to find room (seconds): a busy or just-restarted fleet is not a refusal.
-    wait = body.get("harmony_wait_s", 0)
+    # How long the caller can wait for YakGrid to find room (seconds): a busy or just-restarted fleet is not a refusal.
+    wait = body.get("yakgrid_wait_s", 0)
     if type(wait) not in (int, float) or not 0 <= wait <= 3600:
-        raise ValueError("harmony_wait_s must be a number of seconds between 0 and 3600")
-    req = body.get("harmony_requires", {})
+        raise ValueError("yakgrid_wait_s must be a number of seconds between 0 and 3600")
+    req = body.get("yakgrid_requires", {})
     if not isinstance(req, dict) or req.get("class", "imagegen") != "imagegen":
-        raise ValueError("harmony_requires must describe class=imagegen")
+        raise ValueError("yakgrid_requires must describe class=imagegen")
     # The task is derived from what is sent, never declared: an init image and a mask are inpainting
     # (white in the mask is repainted, black kept; outpainting is a blank canvas under a white mask),
     # an init image with a scale is upscaling, and everything else is text to image.
@@ -194,15 +194,15 @@ def validate_request(body: dict) -> dict:
     if type(seed) is not int or not 0 <= seed < 2**63:
         raise ValueError("seed must be an integer between 0 and 2**63-1")
     if req.get("task", task) != task:
-        raise ValueError(f"harmony_requires must describe task={task}" + (" (send init_image and mask_image to inpaint)" if req.get("task") == "inpaint" else ""))
+        raise ValueError(f"yakgrid_requires must describe task={task}" + (" (send init_image and mask_image to inpaint)" if req.get("task") == "inpaint" else ""))
     if "inpaint" in req and req["inpaint"] is not (task == "inpaint"):
-        raise ValueError("harmony_requires.inpaint is derived from init_image and mask_image; do not state it otherwise")
+        raise ValueError("yakgrid_requires.inpaint is derived from init_image and mask_image; do not state it otherwise")
     if task == "inpaint" and ("control_image" in body or "depth_guide" in req):
         raise ValueError("an inpaint request cannot also be depth-guided")
     if task == "inpaint" and "reference_images" in body:
         raise ValueError("an inpaint request takes no reference_images")
     if "depth_guide" in req and req["depth_guide"] is not True:
-        raise ValueError("harmony_requires.depth_guide must be literal JSON true")
+        raise ValueError("yakgrid_requires.depth_guide must be literal JSON true")
 
     guided_keys = ("control_image" in body, "controlnet_conditioning_scale" in body,
                    "depth_guide" in req)
@@ -231,11 +231,11 @@ def validate_request(body: dict) -> dict:
         # ControlNet pipeline rejects a non-float scale with a TypeError mid-request (node-a
         # 2026-11-01 12:43:19, HTTP 500 through the ingress). Normalise once here, for every runtime.
         out["controlnet_conditioning_scale"] = float(body["controlnet_conditioning_scale"])
-    out["harmony_wait_s"] = wait
+    out["yakgrid_wait_s"] = wait
     if task == "inpaint":
         for name in ("init_image", "mask_image"):
             _validate_png(body[name], dimensions["width"], dimensions["height"], name)
-    out["harmony_requires"] = {"class": "imagegen", **req, "task": task, **({"inpaint": True} if task == "inpaint" else {}),
+    out["yakgrid_requires"] = {"class": "imagegen", **req, "task": task, **({"inpaint": True} if task == "inpaint" else {}),
                                **references_need}
     return out
 
@@ -250,7 +250,7 @@ def resolve_worker(view: dict, grant: dict, requirements: dict) -> dict:
         # The planner says WHY it deferred (`defer_reason`); a bare "could not place it" leaves the caller guessing between
         # a registration gap, a full device and a refusal to respect.
         why = grant.get("defer_reason")
-        raise RuntimeError((grant.get("reason") or "Harmony did not grant a concrete image unit") + (f": {why}" if why else ""))
+        raise RuntimeError((grant.get("reason") or "YakGrid did not grant a concrete image unit") + (f": {why}" if why else ""))
     matches = []
     for host, data in view.get("hosts", {}).items():
         for node in data.get("nodes", []):

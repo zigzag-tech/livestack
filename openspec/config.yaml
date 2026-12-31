@@ -2,9 +2,9 @@ schema: spec-driven
 
 # Project context — shown to AI when creating artifacts.
 context: |
-  Livestack: the fleet's job broker (gateway), content stores, and Harmony —
+  Livestack: the fleet's job broker (gateway), content stores, and YakGrid —
   the declarative inference broker / GPU-residency arbiter. A caller says what
-  it NEEDS; Harmony picks the model, makes room, loads it, serves.
+  it NEEDS; YakGrid picks the model, makes room, loads it, serves.
 
   Two pure brains in node-py/livestack_node/: planner.py (`plan()`, what is
   resident where) and fleet_scheduler.py (`schedule()`, run now / queue /
@@ -18,7 +18,7 @@ context: |
   - Host brokers are the sole residency authorities (_plans/fleet-broker.md §1).
   - Every placement/routing decision leaves a ledger record (_plans/decision-ledger.md).
   - Absence and failure must not look alike: unknown is never zero.
-  - Design records live in _plans/*.md; HARMONY.md is the operator reference.
+  - Design records live in _plans/*.md; YAKGRID.md is the operator reference.
 
 rules:
   proposal:

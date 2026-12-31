@@ -5,7 +5,7 @@ small Unix-socket server that speaks its local API byte for byte (one JSON line;
 `roster` -> roster JSON, `connect` -> `ok\\n` + spliced stream or `err ...\\n`;
 meshlink rust/meshlinkd/src/run.rs `api`), because a real daemon needs an enrolled
 identity. `test_live_meshlinkd_stream` runs the same dial against the host's real
-meshlinkd when LIVESTACK_MESHLINK_LIVE_TARGET names a service (e.g. `harmony@<host>`)."""
+meshlinkd when LIVESTACK_MESHLINK_LIVE_TARGET names a service (e.g. `yakgrid@<host>`)."""
 import hashlib
 import json
 import os
@@ -108,8 +108,8 @@ def fleet(tmp_path, monkeypatch):
     port = authority.server_port
     sockdir = tempfile.mkdtemp(prefix='ml')  # AF_UNIX paths are short; tmp_path may not fit
     daemon = Meshlinkd(os.path.join(sockdir, 'meshlinkd.sock'),
-                       {('node-a', 'harmony-workloads'): port, ('node-a', 'harmony-objects'): port},
-                       {'node-a': ['harmony-workloads', 'harmony-objects', 'ssh'], 'node-b': ['ssh']})
+                       {('node-a', 'yakgrid-workloads'): port, ('node-a', 'yakgrid-objects'): port},
+                       {'node-a': ['yakgrid-workloads', 'yakgrid-objects', 'ssh'], 'node-b': ['ssh']})
     serve(daemon)
     monkeypatch.setenv(meshlink_dial.SOCKET_ENV, daemon.server_address)
     monkeypatch.setattr(meshlink_dial, 'RESOLVER', meshlink_dial.Resolver())
@@ -139,19 +139,19 @@ def blob(root, size, name):
 
 def test_submitter_and_worker_move_a_job_over_meshlink(fleet):
     # Before this change WorkloadClient refused any non-http(s) authority URL.
-    caller = WorkloadClient('meshlink://harmony-workloads@node-a', 'a'*32)
+    caller = WorkloadClient('meshlink://yakgrid-workloads@node-a', 'a'*32)
     # 9 MiB: more than one resumable chunk, so the chunked upload path runs over the stream.
     source, digest = blob(fleet.root, 9*1024*1024, 'in.bin')
-    uploaded = InputTransfer(WorkloadClient('meshlink://harmony-objects@node-a', 'a'*32)).put(source)
+    uploaded = InputTransfer(WorkloadClient('meshlink://yakgrid-objects@node-a', 'a'*32)).put(source)
     assert uploaded == {'digest': digest, 'size': source.stat().st_size}
     caller.submit(dict(version=1, key='one', handler='test.v1', input_digest=digest, need={'cpu': 1}))
 
     # The worker names only the service; the roster says which host exposes it.
-    worker = WorkloadClient('meshlink://harmony-workloads', 'w'*32)
+    worker = WorkloadClient('meshlink://yakgrid-workloads', 'w'*32)
     worker.request('worker/report', dict(boot='b1', report=dict(
         capacity={'cpu': 2}, available={'cpu': 2}, labels={}, handlers=['test.v1'], ready=True)))
     assignment = worker.request('worker/claim', {'boot': 'b1'})['assignment']
-    transfer = InputTransfer(WorkloadClient('meshlink://harmony-objects', 'w'*32, timeout=60), authority_parallel=4)
+    transfer = InputTransfer(WorkloadClient('meshlink://yakgrid-objects', 'w'*32, timeout=60), authority_parallel=4)
     fetched = transfer.get(digest, fleet.root/'out/in.bin', assignment=assignment)
     assert hashlib.sha256(fetched.read_bytes()).hexdigest() == digest
     assert [e['route'] for e in transfer.last_trail if e['outcome'] == 'ok'] == ['meshlink']
@@ -160,8 +160,8 @@ def test_submitter_and_worker_move_a_job_over_meshlink(fleet):
     assert transfer.put(artifact, assignment=assignment)['digest'] == artifact_digest
     assert transfer.health()['single_route'] is False
 
-    assert fleet.daemon.connects('harmony-workloads') >= 1
-    assert fleet.daemon.connects('harmony-objects') >= 3
+    assert fleet.daemon.connects('yakgrid-workloads') >= 1
+    assert fleet.daemon.connects('yakgrid-objects') >= 3
     # Control requests reuse one kept stream; the roster was read once for both services.
     assert sum(1 for op in fleet.daemon.ops if op['op'] == 'roster') == 2
 
@@ -169,8 +169,8 @@ def test_submitter_and_worker_move_a_job_over_meshlink(fleet):
 def test_worker_runs_a_job_with_control_and_objects_on_separate_meshlink_services(fleet, tmp_path):
     script = tmp_path/'handler.py'
     script.write_text("import os, pathlib\n"
-                      "pathlib.Path(os.environ['HARMONY_OUTPUT'], 'artifact').write_text(pathlib.Path('input').read_text())\n")
-    config = dict(authority='meshlink://harmony-workloads', object_authority='meshlink://harmony-objects',
+                      "pathlib.Path(os.environ['YAKGRID_OUTPUT'], 'artifact').write_text(pathlib.Path('input').read_text())\n")
+    config = dict(authority='meshlink://yakgrid-workloads', object_authority='meshlink://yakgrid-objects',
         token='w'*32, worker='cn-1', state_dir=str(tmp_path/'state'), workspace=str(tmp_path/'workspace'),
         require_dedicated_filesystem=False, lease_interval=.2, handler_runtimes={'python3': sys.executable},
         capacity={'cpu': 1, 'memory_bytes': 128*1024**2, 'disk_bytes': 64*1024**2},
@@ -181,11 +181,11 @@ def test_worker_runs_a_job_with_control_and_objects_on_separate_meshlink_service
     source.mkdir()
     (source/'input').write_text('carried over meshlink')
     capture(source, ['input'], tmp_path/'source.tar')
-    caller = WorkloadClient('meshlink://harmony-workloads@node-a', 'a'*32)
+    caller = WorkloadClient('meshlink://yakgrid-workloads@node-a', 'a'*32)
     digest = InputTransfer(caller).put(tmp_path/'source.tar')['digest']
     job = caller.submit(dict(version=1, key='w', handler='test.v1', input_digest=digest,
                              need={'cpu': .1, 'memory_bytes': 64*1024**2, 'disk_bytes': 16*1024**2}))
-    before = fleet.daemon.connects('harmony-objects')
+    before = fleet.daemon.connects('yakgrid-objects')
     worker = WorkloadWorker(config)
     try:
         assert [(r.name, r.descriptor.kind) for r in worker.transfer.routes.routes] == [('meshlink', 'meshlink')]
@@ -198,14 +198,14 @@ def test_worker_runs_a_job_with_control_and_objects_on_separate_meshlink_service
     returned = InputTransfer(caller).get(artifact['digest'], tmp_path/'returned')
     assert returned.read_text() == 'carried over meshlink'
     # Input download and artifact upload both rode the objects service.
-    assert fleet.daemon.connects('harmony-objects') >= before+2
+    assert fleet.daemon.connects('yakgrid-objects') >= before+2
 
 
 def test_refused_stream_falls_through_to_the_edge_relay(fleet):
-    fleet.daemon.refuse.add('harmony-objects')
+    fleet.daemon.refuse.add('yakgrid-objects')
     url = fleet.relay()
     source, digest = blob(fleet.root, 1024*1024, 'in.bin')
-    transfer = InputTransfer(WorkloadClient('meshlink://harmony-objects@node-a', 'a'*32),
+    transfer = InputTransfer(WorkloadClient('meshlink://yakgrid-objects@node-a', 'a'*32),
                              doors=[dict(name='ashburn', client=WorkloadClient(url, 'a'*32), key=KEY, parallel=2)])
     assert transfer.put(source)['digest'] == digest
     outcomes = [(e['route'], e['outcome']) for e in transfer.last_trail if e['outcome'] in ('ok', 'failed')]
@@ -227,14 +227,14 @@ def test_http_authority_keeps_the_doors_first(fleet):
 def test_missing_daemon_is_named(fleet, monkeypatch):
     monkeypatch.setenv(meshlink_dial.SOCKET_ENV, str(fleet.root/'absent.sock'))
     with pytest.raises(urllib.error.URLError) as raised:
-        WorkloadClient('meshlink://harmony-workloads@node-a', 'a'*32).request('capabilities')
+        WorkloadClient('meshlink://yakgrid-workloads@node-a', 'a'*32).request('capabilities')
     assert 'meshlink_unavailable' in str(raised.value) and 'absent.sock' in str(raised.value)
 
 
 def test_ambiguous_and_missing_services_are_named_and_send_nothing(fleet):
-    fleet.daemon.roster_hosts['node-b'].append('harmony-workloads')
+    fleet.daemon.roster_hosts['node-b'].append('yakgrid-workloads')
     with pytest.raises(urllib.error.URLError) as raised:
-        transport.dial('meshlink://harmony-workloads', 'GET', '/v1/workloads/capabilities')
+        transport.dial('meshlink://yakgrid-workloads', 'GET', '/v1/workloads/capabilities')
     assert 'meshlink_ambiguous' in str(raised.value) and 'node-a, node-b' in str(raised.value)
     with pytest.raises(urllib.error.URLError) as raised:
         transport.dial('meshlink://nothing-here', 'GET', '/')
@@ -244,17 +244,17 @@ def test_ambiguous_and_missing_services_are_named_and_send_nothing(fleet):
 
 def test_unpinned_resolution_is_dropped_when_the_host_refuses(fleet):
     resolver = meshlink_dial.RESOLVER
-    assert resolver.label('harmony-objects', 5) == 'node-a'
-    fleet.daemon.refuse.add('harmony-objects')
+    assert resolver.label('yakgrid-objects', 5) == 'node-a'
+    fleet.daemon.refuse.add('yakgrid-objects')
     with pytest.raises(meshlink_dial.MeshlinkDialError):
-        meshlink_dial.open_stream('harmony-objects', None, 5)
+        meshlink_dial.open_stream('yakgrid-objects', None, 5)
     reads = sum(1 for op in fleet.daemon.ops if op['op'] == 'roster')
-    resolver.label('harmony-objects', 5)
+    resolver.label('yakgrid-objects', 5)
     assert sum(1 for op in fleet.daemon.ops if op['op'] == 'roster') == reads+1
 
 
 def test_bad_meshlink_urls_are_refused_at_construction():
-    for url in ('meshlink://Harmony@node-a', 'meshlink://harmony@node-a:80', 'meshlink://@node-a'):
+    for url in ('meshlink://YakGrid@node-a', 'meshlink://yakgrid@node-a:80', 'meshlink://@node-a'):
         with pytest.raises(ValueError):
             WorkloadClient(url, 'a'*32)
 

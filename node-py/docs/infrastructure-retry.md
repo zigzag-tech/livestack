@@ -43,8 +43,8 @@ worker exists the same worker is used (a job is never stranded).
 ### Across a job boundary
 
 A caller that creates a NEW job after one failed (Benchday's cargo retry) passes
-the hint as two job labels: `harmony.avoid.worker` (one worker id) and
-`harmony.avoid.signature` (one signature). Same rule, expiring `AVOID_SECONDS`
+the hint as two job labels: `yakgrid.avoid.worker` (one worker id) and
+`yakgrid.avoid.signature` (one signature). Same rule, expiring `AVOID_SECONDS`
 after the new job's `created`. Labels are already bounded (64 keys, 256 chars).
 The failed job's view gives both values: `attempts[-1].worker` and
 `failure_signature`.

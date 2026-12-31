@@ -1,4 +1,4 @@
-"""Run a Harmony perception node with persistent, admitted model adapters."""
+"""Run a YakGrid perception node with persistent, admitted model adapters."""
 from __future__ import annotations
 
 import json
@@ -34,17 +34,17 @@ def _post_json(url: str, payload: dict, token: str | None = None, timeout: float
             body=json.dumps(payload).encode(), timeout=timeout)
         return json.loads(raw)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise PerceptionContractError("unavailable", f"Harmony admission failed: {exc}", 503, retryable=True) from exc
+        raise PerceptionContractError("unavailable", f"YakGrid admission failed: {exc}", 503, retryable=True) from exc
 
 
 def create_app():
-    host_id = os.environ.get("HARMONY_PERCEPTION_HOST_ID", "node-a-perception")
-    port = int(os.environ.get("HARMONY_PERCEPTION_PORT", "8200"))
-    broker = os.environ.get("HARMONY_PERCEPTION_BROKER", "http://127.0.0.1:8799").rstrip("/")
-    broker_token = os.environ.get("HARMONY_PERCEPTION_BROKER_TOKEN") or None
-    backend_name = os.environ.get("HARMONY_PERCEPTION_BACKEND", "cuda").strip().lower()
+    host_id = os.environ.get("YAKGRID_PERCEPTION_HOST_ID", "node-a-perception")
+    port = int(os.environ.get("YAKGRID_PERCEPTION_PORT", "8200"))
+    broker = os.environ.get("YAKGRID_PERCEPTION_BROKER", "http://127.0.0.1:8799").rstrip("/")
+    broker_token = os.environ.get("YAKGRID_PERCEPTION_BROKER_TOKEN") or None
+    backend_name = os.environ.get("YAKGRID_PERCEPTION_BACKEND", "cuda").strip().lower()
     if backend_name not in ("cuda", "mlx"):
-        raise RuntimeError("HARMONY_PERCEPTION_BACKEND must be cuda or mlx")
+        raise RuntimeError("YAKGRID_PERCEPTION_BACKEND must be cuda or mlx")
     unit = LOCATEANYTHING_CUDA_UNIT if backend_name == "cuda" else LOCATEANYTHING_MLX_UNIT
     snapshot = os.environ.get("LOCATEANYTHING_SNAPSHOT")
     default_revision = ("c32291ca5e996f5a7a485845b4f57a233936bba0" if backend_name == "cuda"
@@ -56,12 +56,12 @@ def create_app():
     busy = counting()
     gpu_lock = threading.Lock()
     holder: dict[str, object] = {}
-    remote_routes = load_remote_routes(os.environ.get("HARMONY_PERCEPTION_REMOTE_ROUTES_FILE"))
+    remote_routes = load_remote_routes(os.environ.get("YAKGRID_PERCEPTION_REMOTE_ROUTES_FILE"))
     # Metal model lifecycle calls must remain on one owned thread. Running MLX
     # initialization in an arbitrary AnyIO request worker can block inside the
     # provider loader; the same executor also makes warm/infer/evict ordering
     # explicit. CUDA keeps its existing direct execution path.
-    mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="harmony-mlx") \
+    mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yakgrid-mlx") \
         if backend_name == "mlx" else None
 
     def accelerator_call(fn):
@@ -96,18 +96,18 @@ def create_app():
     )}
 
     principals = principals_from_env(
-        file_var="HARMONY_PERCEPTION_TOKENS_FILE",
-        inline_var="HARMONY_PERCEPTION_TOKENS",
+        file_var="YAKGRID_PERCEPTION_TOKENS_FILE",
+        inline_var="YAKGRID_PERCEPTION_TOKENS",
         log=lambda message: print(message, flush=True),
     )
     if not principals:
-        raise RuntimeError("Harmony perception ingress requires at least one configured principal")
+        raise RuntimeError("YakGrid perception ingress requires at least one configured principal")
 
     def admit(*, request, owner, realm):
         required = request.get("requirements", {})
         remote = matching_route(remote_routes, required)
         if remote is not None:
-            return {"backend": f"remote:{remote['name']}", "device": "harmony-federated",
+            return {"backend": f"remote:{remote['name']}", "device": "yakgrid-federated",
                     "queue_ms": 0, "owner": owner, "realm": realm}
         wanted_model = required.get("model")
         if wanted_model not in (None, model_id, unit):
@@ -118,7 +118,7 @@ def create_app():
             f"{broker}/admit", broker_admission_payload(request["requestId"], owner, unit, wait_s=deadline_wait_s(request)), broker_token,
         )
         if not result.get("granted"):
-            raise PerceptionContractError("unavailable", result.get("reason", "Harmony refused capacity"), 503, retryable=True)
+            raise PerceptionContractError("unavailable", result.get("reason", "YakGrid refused capacity"), 503, retryable=True)
         return {"backend": backend_name,
                 "device": result.get("device_id") or ("cuda:0" if backend_name == "cuda" else "mlx0"),
                 "queue_ms": 0,
@@ -147,9 +147,9 @@ def create_app():
 
     manager, coordinator = attach(
         app, host_id=host_id, kind="perception", units=units,
-        idle_seconds=int(os.environ.get("HARMONY_PERCEPTION_IDLE_SECONDS", "900")),
+        idle_seconds=int(os.environ.get("YAKGRID_PERCEPTION_IDLE_SECONDS", "900")),
         coload=True, gpu_call=accelerator_call, port=port, in_flight=busy,
-        device_id=os.environ.get("HARMONY_PERCEPTION_DEVICE_ID") or None,
+        device_id=os.environ.get("YAKGRID_PERCEPTION_DEVICE_ID") or None,
     )
     holder["manager"] = manager
     app.state.perception_manager = manager
@@ -159,7 +159,7 @@ def create_app():
 
 def main():
     import uvicorn
-    port = int(os.environ.get("HARMONY_PERCEPTION_PORT", "8200"))
+    port = int(os.environ.get("YAKGRID_PERCEPTION_PORT", "8200"))
     uvicorn.run(create_app(), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=port, workers=1)
 
 

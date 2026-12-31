@@ -19,7 +19,7 @@ from livestack_node.warm_gate import gate, WarmBusyError
 class WarmGateTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.environment = patch.dict(os.environ, HARMONY_WARM_FENCE_DIR=self.temporary.name)
+        self.environment = patch.dict(os.environ, YAKGRID_WARM_FENCE_DIR=self.temporary.name)
         self.environment.start()
         self.original = AsyncMock(return_value={'resident': ['drama3_unconditioned']})
         self.module = SimpleNamespace(ProcessNode=type('Node', (), {'warm': self.original}))
@@ -109,7 +109,7 @@ class WarmGateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_actual_installed_provider_refuses_before_starting_model(self):
         # Local integration with the exact runtime involved in the host OOM.
-        runtime = Path('/home/ubuntu/.local/share/harmony-process-node/releases/admit-wait/process_node.py')
+        runtime = Path('/home/ubuntu/.local/share/yakgrid-process-node/releases/admit-wait/process_node.py')
         if not runtime.exists():
             self.skipTest('host-specific installed runtime unavailable')
         spec = importlib.util.spec_from_file_location('_warm_gate_actual_runtime_test', runtime)

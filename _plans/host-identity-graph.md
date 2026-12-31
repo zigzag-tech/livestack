@@ -23,16 +23,16 @@ ids, hostnames, URLs, or device labels.
 
 ## Source contracts
 
-### Harmony fleet broker
+### YakGrid fleet broker
 
-Each Harmony node may be configured with:
+Each YakGrid node may be configured with:
 - `LIVESTACK_IDENTITY_NODE_ID`: a stable, operator-assigned id for the node;
 - `BENCHDAY_HOST_ID`: the corresponding explicit Benchday host id.
 
 When both values validate, the node's capability response includes these
 explicit ids and a present status. The node does not create a Fact or assign
 snapshot fences. The fleet broker uses its last successful capability
-observation to create a Fact v1 edge from `harmony:node:<node-id>` to
+observation to create a Fact v1 edge from `yakgrid:node:<node-id>` to
 `benchday:host:<host-id>`. It omits stale reports and ambiguous node ids.
 The Fact authority is the fleet broker's configured
 `LIVESTACK_IDENTITY_AUTHORITY_ID`; the broker assigns the process generation
@@ -67,6 +67,6 @@ that a read changes neither placements nor the ledger.
 ## Rollout
 
 Keep existing `/fleet`, capability, workload registration, and dispatch
-contracts compatible. Configure one test Harmony node and one test workload
+contracts compatible. Configure one test YakGrid node and one test workload
 principal before enabling Benchday ingestion. Unconfigured resources remain
 visible through current views and resolve to unknown in Benchday.

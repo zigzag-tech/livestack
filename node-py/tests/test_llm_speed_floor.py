@@ -11,7 +11,7 @@ import sys
 import httpx
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "harmony-llm"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "yakgrid-llm"))
 
 import fleet_route as fr  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -59,7 +59,7 @@ def _why(result, name):
 def test_the_floor_is_an_ordinary_clause_in_both_spellings():
     assert requirement_from({"model": "require:class=llm,decode_tok_s>=20"}) == {
         "class": "llm", "decode_tok_s>=": 20}
-    assert requirement_from({"harmony_requires": {"class": "llm", "decode_tok_s": "[20,]"}}) == {
+    assert requirement_from({"yakgrid_requires": {"class": "llm", "decode_tok_s": "[20,]"}}) == {
         "class": "llm", "decode_tok_s>=": 20}
 
 
@@ -68,7 +68,7 @@ def test_the_floor_is_an_ordinary_clause_in_both_spellings():
     {"decode_tok_s>=": True}, {"decode_tok_s>=": -1}, {"decode_tok_s>=": float("inf")}])
 def test_a_floor_that_is_not_a_floor_is_refused(clause):
     with pytest.raises(HTTPException) as e:
-        requirement_from({"harmony_requires": {"class": "llm", **clause}})
+        requirement_from({"yakgrid_requires": {"class": "llm", **clause}})
     assert e.value.status_code == 400
 
 
@@ -262,11 +262,11 @@ def srv(tmp_path_factory):
         {"name": "q_long", "model": "m", "port": 8198, "footprint_gb": 1, "attributes": {**attrs, "model": "M"}},
         {"name": "other", "model": "n", "port": 8199, "footprint_gb": 1, "attributes": {**attrs, "model": "N"}}]))
     with pytest.MonkeyPatch.context() as env:
-        env.setenv("HARMONY_LLM_UNITS_FILE", str(units))
-        path = os.path.join(os.path.dirname(__file__), "..", "examples", "harmony-llm", "server.py")
-        spec = importlib.util.spec_from_file_location("harmony_llm_server_floor", path)
+        env.setenv("YAKGRID_LLM_UNITS_FILE", str(units))
+        path = os.path.join(os.path.dirname(__file__), "..", "examples", "yakgrid-llm", "server.py")
+        spec = importlib.util.spec_from_file_location("yakgrid_llm_server_floor", path)
         module = importlib.util.module_from_spec(spec)
-        sys.modules["harmony_llm_server_floor"] = module
+        sys.modules["yakgrid_llm_server_floor"] = module
         spec.loader.exec_module(module)
         yield module
 
@@ -291,7 +291,7 @@ def _post(srv, monkeypatch, speeds, floor):
     monkeypatch.setattr(srv, "admit", admit)
     monkeypatch.setattr(srv, "MULTI_NODE", True)
     r = TestClient(srv.app).post("/v1/chat/completions", json={
-        "model": f"require:class=llm,decode_tok_s>={floor}", "max_tokens": 5, "harmony_max_wait_s": 0,
+        "model": f"require:class=llm,decode_tok_s>={floor}", "max_tokens": 5, "yakgrid_max_wait_s": 0,
         "messages": [{"role": "user", "content": "hi"}]})
     return calls, r
 

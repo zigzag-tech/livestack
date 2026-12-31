@@ -3,7 +3,7 @@
 
 Copy this ONE file to a fixed path outside release directories (e.g.
 `~/.local/libexec/livestack-self-update/self-update-launcher.py` or
-`C:\\harmony\\self-update\\self-update-launcher.py`) and point the timer/unit/plist/task at it.
+`C:\\yakgrid\\self-update\\self-update-launcher.py`) and point the timer/unit/plist/task at it.
 Release directories are immutable and pruned by retention; pointing a timer's PYTHONPATH at a
 release dir would break the timer after that release is pruned. Instead the launcher finds the
 release PYTHONPATH the worker service itself currently uses (unit Environment, plist
@@ -103,7 +103,7 @@ def find_updater_pythonpath(cfg, system=None):
     releases_dir = su.get('releases_dir')
     if not releases_dir:
         if system == 'windows':
-            releases_dir = r'C:\harmony\releases'
+            releases_dir = r'C:\yakgrid\releases'
         else:
             releases_dir = str(Path.home() / '.local' / 'share' / 'livestack-workload-releases')
     fallback = _newest_self_update_node_py(releases_dir)

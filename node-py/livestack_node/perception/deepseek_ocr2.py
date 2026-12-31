@@ -59,7 +59,7 @@ class DeepSeekOCR2Adapter:
                         if right <= left or bottom <= top:
                             raise PerceptionContractError("invalid_input", "empty OCR region", 422)
                         handle = tempfile.NamedTemporaryFile(
-                            prefix="harmony-ocr-region-", suffix=".png", delete=False)
+                            prefix="yakgrid-ocr-region-", suffix=".png", delete=False)
                         crop_path = Path(handle.name)
                         handle.close()
                         with Image.open(source) as opened:
@@ -134,19 +134,19 @@ class DeepSeekOCR2Runtime:
 
         def bounded_generate(*args, **kwargs):
             from transformers import StoppingCriteria, StoppingCriteriaList
-            class HarmonyStop(StoppingCriteria):
+            class YakGridStop(StoppingCriteria):
                 def __call__(self, input_ids, scores, **inner_kwargs):
                     return bool(control and control.cancelled())
             kwargs["max_new_tokens"] = min(int(kwargs.get("max_new_tokens", max_tokens)),
                                             max_tokens)
             existing = list(kwargs.get("stopping_criteria") or [])
-            kwargs["stopping_criteria"] = StoppingCriteriaList(existing + [HarmonyStop()])
+            kwargs["stopping_criteria"] = StoppingCriteriaList(existing + [YakGridStop()])
             return original_generate(*args, **kwargs)
 
         self._model.generate = bounded_generate
         started = time.perf_counter()
         try:
-            with tempfile.TemporaryDirectory(prefix="harmony-deepseek-ocr2-") as output:
+            with tempfile.TemporaryDirectory(prefix="yakgrid-deepseek-ocr2-") as output:
                 raw = self._model.infer(
                     self._tokenizer, prompt=prompt, image_file=str(path), output_path=output,
                     base_size=1024, image_size=768, crop_mode=True,

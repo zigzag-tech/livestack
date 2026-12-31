@@ -1,4 +1,4 @@
-# Harmony policy lab source map
+# YakGrid policy lab source map
 
 Snapshot date: 2026-09-17. This is an implementation boundary record, not a
 claim that consumer instrumentation is enabled.

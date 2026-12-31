@@ -22,7 +22,7 @@ and bursting to restore it is a spending loop with an outage for a trigger.
 ### Requirement: The classifier classifies; code chooses the workflow
 
 For an incident with no registered workflow, the system MAY ask Simple Jev (on the
-model Harmony already serves, via `POST /v1/classifier`) one `choice` question
+model YakGrid already serves, via `POST /v1/classifier`) one `choice` question
 `failure_class` over `capacity_shortage`, `request_or_workload_fault`,
 `provider_fault`, `uncertain_effect`, `needs_investigation`. Code SHALL map the
 accepted class to exactly one registered workflow. A classifier answer SHALL NOT

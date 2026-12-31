@@ -1,4 +1,4 @@
-# Harmony routing policy lab handoff
+# YakGrid routing policy lab handoff
 
 Status: the offline lab and M0–M5 contract fixtures are implemented. Live routing was
 not changed. Authorized profiling and a held-out measured replay were performed through

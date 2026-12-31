@@ -56,7 +56,7 @@ footprint = {"vram_bytes": 10e9}                     # today
 `_fits(need, free)` holds iff it fits on **every** dimension, so the binding
 constraint is whichever runs out first. GPU residence is just the first tenant.
 
-**Shipped 2026-10-02 (harmony-engine-units): the dimension ROUTING.** A card's
+**Shipped 2026-10-02 (yakgrid-engine-units): the dimension ROUTING.** A card's
 capacity is its own; host RAM is shared by every device on the machine.
 `HOST_DIMS = {"ram_bytes"}` routes those dimensions to the HOST pool
 (`WorldState.hosts` — measured free, reserve off the top, loading claims
@@ -65,7 +65,7 @@ not swap the host. Eviction returns `ram_bytes` to the pool; a host nobody
 measures is UNMEASURED (a `ram_bytes` unit is refused `host memory unmeasured`,
 units without one place as before). And a unit may claim a whole DEVICE
 (`Unit.exclusive_device`): charged the device's entire capacity, admitted only
-when every other tenant can leave. See `_plans/harmony-engine-units.md`.
+when every other tenant can leave. See `_plans/yakgrid-engine-units.md`.
 
 ### Critical correctness note (the actual OOM cause)
 The OOM was **activation** memory (a 270 s align chunk needed 522 MB *transient*),
@@ -73,10 +73,10 @@ not weights. So:
 - `Unit.footprint` MUST be `measured_weights + peak_activation_headroom`, not just
   resident weights. Measure `torch.cuda.max_memory_allocated` delta on first real
   run and cache it.
-  **Stale for vLLM units (2026-09-28):** harmony-llm declared `footprint_gb` and
+  **Stale for vLLM units (2026-09-28):** yakgrid-llm declared `footprint_gb` and
   measured nothing. It now reports the engine's own startup breakdown (weights,
   activation, KV, CUDA graphs) as the footprint, and `unknown` when that does not
-  parse. See openspec `harmony-placement-foundation` and HARMONY.md, "Unit composition".
+  parse. See openspec `yakgrid-placement-foundation` and YAKGRID.md, "Unit composition".
 - `Device.reserved` carries permanent slack the planner never allocates.
 - Grants are verified against **real** free VRAM (NVML) before load — trust but
   verify; other tenants (a stray notebook, gnome-shell) exist.

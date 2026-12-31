@@ -1,5 +1,5 @@
 """klein runtime: the parts that run without a GPU. The GPU path is verified on
-node-f by a real generation (deploy record in examples/harmony-image/README.md)."""
+node-f by a real generation (deploy record in examples/yakgrid-image/README.md)."""
 from types import SimpleNamespace
 
 import pytest

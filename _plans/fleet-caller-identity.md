@@ -9,7 +9,7 @@ number. Written 2026-09-20 from source and from the running NA fleet.
 
 ## Why
 
-Harmony's identity story is one endpoint deep, and that endpoint was measured
+YakGrid's identity story is one endpoint deep, and that endpoint was measured
 wrong.
 
 - **`LIVESTACK_FLEET_TOKENS` on the production fleetd — corrected 2026-09-20.** The
@@ -34,8 +34,8 @@ wrong.
   `POST /model/warm|evict|reclaim` (`facade.py:367-400`) are open to anything that can reach
   the port. The dashboard refuses to offer those levers on "one card, one master" grounds;
   the HTTP surface underneath does not.
-- **The app identity is erased at the LLM proxy.** `examples/harmony-llm/server.py:1135-1137`
-  admits every request as `owner_id=f"harmony-llm:{HOST_ID}"`. benchday and attune reach the
+- **The app identity is erased at the LLM proxy.** `examples/yakgrid-llm/server.py:1135-1137`
+  admits every request as `owner_id=f"yakgrid-llm:{HOST_ID}"`. benchday and attune reach the
   planner as the same owner; `client.admit()` (`client.py:118-127`) sends no credential.
 - **The planner never reads `owner`.** `planner.py:189` is its only mention. Demand is summed
   per kind (`hostbroker.py:757`), so "attune has had the card ten minutes, give benchday a
@@ -46,7 +46,7 @@ wrong.
   because the ledger could not say who needed the room.
 - **`min_residency_s`, `reload_cost` and `priority` are not declarable per unit.** They exist
   on `planner.Unit` (`planner.py:95-98`) but are absent from the unit-file schema
-  (`examples/harmony-llm/server.py:172-194`), from `ManagedUnit` (`manager.py:84-96`), from
+  (`examples/yakgrid-llm/server.py:172-194`), from `ManagedUnit` (`manager.py:84-96`), from
   `/residence` (`facade.py:433-452`) and from `hostbroker.py:1397-1409`. A 27B whose measured
   reload is ~50 s is protected for 15 s and tie-broken at `reload_cost=1.0`, the same as a
   0.6B embedder. Every UNPINNED LLM is priority 30 (`_RES_TO_PRIO`, `hostbroker.py:1324`).
@@ -59,13 +59,13 @@ wrong.
   fleet broker's own distances or `unknown`, which sorts last.
 
 Two applications and N users are about to share this fleet through two hubs. None of the
-above can be worked around above Harmony: a hub that authenticates a person has nowhere to
+above can be worked around above YakGrid: a hub that authenticates a person has nowhere to
 put that fact.
 
 ## Requirements (restated from the umbrella; owned here and nowhere else)
 
 ### Requirement: Every fleet write carries an authenticated principal
-Harmony SHALL require a principal on every endpoint that changes what is resident or who
+YakGrid SHALL require a principal on every endpoint that changes what is resident or who
 holds capacity: fleet `/fleet/admit`, host `/admit`, node `/livestack/lease` and
 `/model/{warm,evict,reclaim}`. The owner recorded for the request SHALL come from the
 credential (a fixed principal) or from the credential's delegation prefix (a delegating
@@ -80,7 +80,7 @@ principal), never from the request body alone. Read endpoints (`/fleet`, `/fleet
   nothing evicted.
 
 ### Requirement: The owner travels through the engines
-An engine fronted by Harmony (harmony-llm, polytts, polyasr) SHALL read an inbound owner
+An engine fronted by YakGrid (yakgrid-llm, polytts, polyasr) SHALL read an inbound owner
 header, pass it as the owner of its host admission, and SHALL NOT substitute its own identity
 for a caller that supplied one. A request without an owner header SHALL be admitted as the
 engine's own identity and marked as such in the ledger.
@@ -150,15 +150,15 @@ another.
 
 ## Design
 
-### The owner header: `X-Harmony-Owner`
+### The owner header: `X-YakGrid-Owner`
 
-One header, `X-Harmony-Owner: <owner>`, carried on every request to an engine's public
+One header, `X-YakGrid-Owner: <owner>`, carried on every request to an engine's public
 surface (`/v1/chat/completions`, `/tts`, `/v1/align/...`), on hostd `/admit`, and on the node
 facade. Not `Authorization`: the engines already accept an `Authorization` for their own API
-keys (harmony-llm forwards the OpenAI-style bearer to vLLM), and overloading it would make an
+keys (yakgrid-llm forwards the OpenAI-style bearer to vLLM), and overloading it would make an
 API key and an owner assertion the same string. Not a body field: `/v1/chat/completions` is an
 OpenAI-shaped body a caller's SDK owns, and `extra_body` is already spoken for by
-`harmony_requires`. A header survives every SDK, every proxy, and the relay.
+`yakgrid_requires`. A header survives every SDK, every proxy, and the relay.
 
 The header is an **assertion, not a credential**: the engine forwards it to hostd `/admit`
 with the engine's own token, and hostd resolves the owner through `fleet_auth.resolve_owner`
@@ -166,18 +166,18 @@ against the engine's principal, which is *delegating* with the prefix the engine
 to speak for. On this fleet the engines are hub-shared, so their prefix is `""` (any owner)
 — an engine reachable only on the mesh is trusted to relay what a hub asserted. A public
 engine would get a narrower prefix. Absent header ⇒ owner is the engine's own fixed name
-(`harmony-llm:<host>`, today's behaviour) and the Grant is marked `owner_asserted: false`.
+(`yakgrid-llm:<host>`, today's behaviour) and the Grant is marked `owner_asserted: false`.
 
 ### Per requirement
 
 | Requirement | Where it lands |
 |---|---|
 | Every fleet write carries a principal | `hostd.py` `/admit`: add `authorization: str = Header(None)`, resolve through `fleet_auth.authenticate` exactly as `/fleet/admit` (`hostd.py:389-410`) does; `facade.py` `/lease`, `/model/warm`, `/model/evict`, `/model/reclaim`: a node-level principal table (`LIVESTACK_NODE_TOKENS_FILE`, same JSON shape) checked by a small dependency; read endpoints record `principal` when present. One shared `principals_from_env()` reads `LIVESTACK_FLEET_TOKENS_FILE` first (a mode-0600 JSON file) and the inline env second, because the one secret in the system should not be the one setting that is inline JSON (`hostd.py:47` already warns about systemd quote-stripping). |
-| Owner through the engines | `examples/harmony-llm/server.py:1135`: `owner_id = request.headers.get("x-harmony-owner") or f"harmony-llm:{HOST_ID}"`; `client.admit(..., token=, owner_asserted=)` adds `Authorization` and passes the owner in the body for hostd to resolve (`client.py:118-127`). polytts (`voxlert/cli/polytts/server.py`) and polyasr (`polyasr/server.py`) do the same at their `admit`/lease call, in their own repositories, against the header name fixed here. |
+| Owner through the engines | `examples/yakgrid-llm/server.py:1135`: `owner_id = request.headers.get("x-yakgrid-owner") or f"yakgrid-llm:{HOST_ID}"`; `client.admit(..., token=, owner_asserted=)` adds `Authorization` and passes the owner in the body for hostd to resolve (`client.py:118-127`). polytts (`voxlert/cli/polytts/server.py`) and polyasr (`polyasr/server.py`) do the same at their `admit`/lease call, in their own repositories, against the header name fixed here. |
 | Loads and evictions attributable | `planner.py:231-243`: `Load` and `Evict` gain `caused_by: str = ""` (the owner of the `Request` whose planning produced the action; rule-0 sheds carry `"pressure"`); `hostbroker._emit_plan` (`hostbroker.py:1295`) writes `request={"request_id": a.request_id}` for Grant/Defer and `request={"caused_by": a.caused_by}` for Load/Evict. Existing readers of `request.owner` on Grant records: none in this repository (verified by grep); the rename is recorded in `decision-ledger.md`. |
 | Region on admission | `hostd.py` `/fleet/admit`: accept `regions` (and `allow_unknown_region`) and apply `client.eligible_targets` to the view's nodes before `fleet_admit.admit`, recording the rejected rows in the admit ledger record the same way `/fleet/rank` records `region_policy`. `hostbroker.py:1207` stops hard-coding `region=None` on Candidate rows. |
 | Ceilings per owner and per prefix | `fleet_scheduler.quota_for` (`fleet_scheduler.py:315-320`): longest-prefix match over `account_quotas` keys that end in `:`; `over_quota` computes `held` as the sum of usage over owners with that prefix and names it as `aggregate` in the reason. Configuration stays `LIVESTACK_ACCOUNT_QUOTAS`, e.g. `{"attune:": 4, "attune:acct_a": 2, "benchday:": 6}`; `GET /fleet` reports both the exact and the prefix ceilings in force. |
-| Unit economics declarable | unit file (`examples/harmony-llm/server.py:172-194`) reads `min_residency_s`, `reload_cost`, `priority`; `ManagedUnit` (`manager.py:84-96`) carries them; `/residence` (`facade.py:433-452`) emits them when set; `RestPeer.units()` (`hostbroker.py:1397-1409`) passes them into `Unit(...)`, with an explicit `priority` from the node outranking `_RES_TO_PRIO`. `HARMONY.md` and `examples/harmony-llm/llm-units.example.json` show the 27B declared with its measured reload. |
+| Unit economics declarable | unit file (`examples/yakgrid-llm/server.py:172-194`) reads `min_residency_s`, `reload_cost`, `priority`; `ManagedUnit` (`manager.py:84-96`) carries them; `/residence` (`facade.py:433-452`) emits them when set; `RestPeer.units()` (`hostbroker.py:1397-1409`) passes them into `Unit(...)`, with an explicit `priority` from the node outranking `_RES_TO_PRIO`. `YAKGRID.md` and `examples/yakgrid-llm/llm-units.example.json` show the 27B declared with its measured reload. |
 | Ranking from a declared origin | `fleet_rank.distance_to` gains scope `region:<r>`: the median of the links rows of hosts in region `r` to the node's host; `fleet_view()` gains `relays` from `LIVESTACK_RELAYS` (`{"<id>": {"region": "na", "links": {...}}}`) measured by the same `measure_links` loop; the rank response carries `vantage_used`. |
 | Tokens with inventory and rehearsal | operations section below; no code beyond `LIVESTACK_FLEET_TOKENS_FILE`. |
 | Scope is a grant read by the fleet | `fleet_admit.targets_from_view`: a node row may carry `scope: {"kind": "owner"|"org"|"realm", "id": ...}` (from its announce, `announce.py`, set by the operator or the enrolling hub); a target whose scope does not admit the request's owner is rejected with `filtered: scoped to <kind> <id>`. The hub records the grant; the node announces it; the broker enforces it. |
@@ -187,7 +187,7 @@ engine would get a narrower prefix. Absent header ⇒ owner is the engine's own 
 The planner's decision logic (rule 0/rule 1, contention cost, cold-node fallback) does not
 read `owner`. Fairness between apps is the fleet broker's (ceiling + fair share + EDF) and
 stays there; the host broker keeps deciding residency by kind, demand and economics. That is
-the two-brains rule in `HARMONY.md` and this plan does not touch it.
+the two-brains rule in `YAKGRID.md` and this plan does not touch it.
 
 ## Caller inventory (measured 2026-09-20, 48 h of journals on node-a)
 
@@ -195,12 +195,12 @@ Source addresses seen by each service, with who they are. This is the list that 
 
 | Source | Seen by | Requests / 48 h | Who |
 |---|---|---|---|
-| `127.0.0.1` | harmony-llm 117k, gpu0 40k, polytts 26k, polyasr 27k+4k, fleetd `POST /peers` 34k, hostd `POST /admit` 7.5k | | the node's own announce loop, hostd probes, harmony-llm's own admits, local scripts |
-| `100.64.215.1` | harmony-llm 69k, gpu0 68k, polytts 64k, polyasr 70k+36k, fleetd `GET /fleet` 729 | | node-a talking to itself by mesh address: the benchday daemon's engine probes, the fleet page, the repair agent |
-| `100.64.219.1` | harmony-llm 33k, gpu0 7.7k, polytts 1.1k, fleetd `GET /fleet/rank` 15k, hostd `GET /peers` 28k | | **attune** on node-b (supply loop, embeddings, plan/translate, the Mac's own polytts announcing) |
-| `100.64.218.1` | harmony-llm 727, polyasr 3.7k+1.8k | | **benchday hub** (`public-a`): title chain, ASR finalize |
+| `127.0.0.1` | yakgrid-llm 117k, gpu0 40k, polytts 26k, polyasr 27k+4k, fleetd `POST /peers` 34k, hostd `POST /admit` 7.5k | | the node's own announce loop, hostd probes, yakgrid-llm's own admits, local scripts |
+| `100.64.215.1` | yakgrid-llm 69k, gpu0 68k, polytts 64k, polyasr 70k+36k, fleetd `GET /fleet` 729 | | node-a talking to itself by mesh address: the benchday daemon's engine probes, the fleet page, the repair agent |
+| `100.64.219.1` | yakgrid-llm 33k, gpu0 7.7k, polytts 1.1k, fleetd `GET /fleet/rank` 15k, hostd `GET /peers` 28k | | **attune** on node-b (supply loop, embeddings, plan/translate, the Mac's own polytts announcing) |
+| `100.64.218.1` | yakgrid-llm 727, polyasr 3.7k+1.8k | | **benchday hub** (`public-a`): title chain, ASR finalize |
 | `100.64.202.1` | polyasr 2.7k+1.2k, gpu0 18 | | **node-e**: media-corpus ingest and the relay's ASR targets |
-| `100.64.241.1` | harmony-llm 2.4k, polytts 45, fleetd rank 13, hostd `GET /peers` 23k | | **node-d**: CN node announcing and reading peers; a CN caller of the NA 27B (benchday's chips or a script — identify) |
+| `100.64.241.1` | yakgrid-llm 2.4k, polytts 45, fleetd rank 13, hostd `GET /peers` 23k | | **node-d**: CN node announcing and reading peers; a CN caller of the NA 27B (benchday's chips or a script — identify) |
 | `10.0.0.244` (MAC `78:e6:1c:1c:e7:86` at measure time), `10.0.0.94`, `10.0.0.71` (MAC `9c:53:22:6a:de:07`) | polyasr 2.9k+1.4k, 1.9k+1k, 123+119 | | **Resolved 2026-09-20 (R.1):** `10.0.0.94` is node-a itself (`ip -4 addr` shows `10.0.0.94/24` on eno1; the Mac Studio's arp names it `node-a` and its `/etc/hosts` maps `10.0.0.94` → node-a) — local clients reaching polyasr via the LAN address, all `GET /health`. `10.0.0.244` at measure time was an **Honor Android phone** (OUI `78:e6:1c` = Honor Device Co., Ltd., registered 2024-04-26): the phone polls `GET /health` (2.8k/48 h) and posts `POST /v1/audio/transcriptions` — the direct engine route from phones. The fleet's Honor devices are the `phone-a` pair (see CN table), so this is the user's Honor Magic phone on the Vaughan LAN. `10.0.0.71` is a **TP-Link Systems device** (OUI `9c:53:22`, registered 2022-09-21 — an access point/router, not a phone): node-a's neighbour table shows that one MAC answering ARP for five IPs (`10.0.0.25`, `.45`, `.71`, `.113`, `.244`), i.e. a TP-Link AP/NAT box that phone traffic transits — its 170 health polls are phone/app traffic seen at the AP's address. As of 2026-09-20 evening the TP-Link MAC answers for `.244` too (the Honor phone's lease moved or it now associates via the AP); the Honor MAC was captured in the NA journals at measure time. |
 
 ### CN half (measured 2026-09-20 on node-d)
@@ -242,12 +242,12 @@ Principals to issue, from the inventory:
 | `attune` | delegating | `attune:` |
 
 (Row name corrected 2026-12-22 from `attune-hub` to `attune`: the principal actually issued in
-NA `/etc/harmony/fleet-principals.json` is `{"name":"attune","delegate_prefix":"attune:"}`,
+NA `/etc/yakgrid/fleet-principals.json` is `{"name":"attune","delegate_prefix":"attune:"}`,
 carrying token env `ATTUNE_FLEET_TOKEN` and verified admitting with `principal=attune` on the
 NA broker; `attune-hub` is the separate Livestack workload-authority caller principal id.)
 | `media-corpus` | fixed | `media-corpus` |
 | `sorbonne` | fixed | `sorbonne` (the gateway tenant; becomes a workload principal too) |
-| `harmony-llm@<host>`, `polytts@<host>`, `polyasr@<host>` | delegating | `""` (engines relay asserted owners) |
+| `yakgrid-llm@<host>`, `polytts@<host>`, `polyasr@<host>` | delegating | `""` (engines relay asserted owners) |
 | `fleet-ops` | fixed | `ops` (scripts, the fleet page's levers) |
 
 ## Tasks
@@ -264,8 +264,8 @@ Session-sized; each carries its verification. Letters group by requirement.
 ### B. Owner through the engines
 
 - [x] B.1 `client.admit(kind, owner_id, *, token, requires)` sends `Authorization` → verify: `tests/test_client_admit.py` asserts the header; existing callers without a token still work while hostd has no principals. Done 2026-09-20 (commit `2b92dcb`, 4 passed).
-- [x] B.2 harmony-llm reads `X-Harmony-Owner`, admits with it, marks `owner_asserted` → verify: two requests with two headers against one unit produce two Grant records with two owners (`tests/test_harmony_llm_owner.py`, in-process against a fake broker). Done 2026-09-20 (commits `2b92dcb`+`d53165e`, 3 passed, real broker+planner+ledger in-process; Grant gained `owner`/`owner_asserted`).
-- [x] B.3 The header name and semantics documented in `HARMONY.md` ("Who is asking" section) and in `examples/harmony-llm/README.md`; polytts and polyasr changes filed in their repositories against that section → verify: both repositories' READMEs name `X-Harmony-Owner`. Done 2026-09-20 (HARMONY.md + harmony-llm README in `2b92dcb`; polytts README `f482d7b`, polyasr README `0627cef`). Deficiency: polytts and polyasr are passive nodes with no admit call of their own — the identity-bearing surface is the lease `owner_id` made by their callers; READMEs record that instead of inventing a hook.
+- [x] B.2 yakgrid-llm reads `X-YakGrid-Owner`, admits with it, marks `owner_asserted` → verify: two requests with two headers against one unit produce two Grant records with two owners (`tests/test_yakgrid_llm_owner.py`, in-process against a fake broker). Done 2026-09-20 (commits `2b92dcb`+`d53165e`, 3 passed, real broker+planner+ledger in-process; Grant gained `owner`/`owner_asserted`).
+- [x] B.3 The header name and semantics documented in `YAKGRID.md` ("Who is asking" section) and in `examples/yakgrid-llm/README.md`; polytts and polyasr changes filed in their repositories against that section → verify: both repositories' READMEs name `X-YakGrid-Owner`. Done 2026-09-20 (YAKGRID.md + yakgrid-llm README in `2b92dcb`; polytts README `f482d7b`, polyasr README `0627cef`). Deficiency: polytts and polyasr are passive nodes with no admit call of their own — the identity-bearing surface is the lease `owner_id` made by their callers; READMEs record that instead of inventing a hook.
 
 ### C. Attributable ledger
 
@@ -285,7 +285,7 @@ Session-sized; each carries its verification. Letters group by requirement.
 
 ### F. Declarable unit economics
 
-- [x] F.1 Unit file → `ManagedUnit` → `/residence` → `Unit` carries `min_residency_s`, `reload_cost`, `priority` → verify: `tests/test_unit_economics_roundtrip.py`; `examples/harmony-llm/llm-units.example.json` shows the 27B with `min_residency_s: 60, reload_cost: 4`. Done 2026-09-20 (commit `8917ac2`, 4 passed; node-declared priority outranks `_RES_TO_PRIO`, operator `_priorities` still wins; absent = byte-for-byte defaults).
+- [x] F.1 Unit file → `ManagedUnit` → `/residence` → `Unit` carries `min_residency_s`, `reload_cost`, `priority` → verify: `tests/test_unit_economics_roundtrip.py`; `examples/yakgrid-llm/llm-units.example.json` shows the 27B with `min_residency_s: 60, reload_cost: 4`. Done 2026-09-20 (commit `8917ac2`, 4 passed; node-declared priority outranks `_RES_TO_PRIO`, operator `_priorities` still wins; absent = byte-for-byte defaults).
 - [x] F.2 Planner honours a node-declared priority over `_RES_TO_PRIO` → verify: `tests/test_planner_declared_priority.py` — two UNPINNED LLMs with priorities 20 and 30: the 30 yields. Done 2026-09-20 (commit `8917ac2`, 3 passed).
 - [ ] F.3 Declare the 27B's measured reload on node-a's unit files → verify: `/residence` on both cards shows the fields; `GET /plan` after a 20 s-old load with a pending embedder shows a Defer naming the residency floor. Mechanism done 2026-09-20 (commit `8917ac2`: the residency-floor Defer reason did not exist and was added, `residency floor: llm27 loaded 20s ago is protected for 60s (min_residency_s)`, tested); the operator half on node-a is part of the rollout (R.2/R.4).
 
@@ -312,20 +312,20 @@ Session-sized; each carries its verification. Letters group by requirement.
       `title-from-the-local-card` §8/D1 line and is filed there, not patched around here. The
       old `hub` row is removed from NA only after the CN rehearsal passes. What remains for
       R.2: distribute each caller's token (`ATTUNE_FLEET_TOKEN` in the Mac's attune `.env`,
-      `BENCHDAY_FLEET_TOKEN` on the hub, `HARMONY_LLM_FLEET_TOKEN` / engine tokens on their
+      `BENCHDAY_FLEET_TOKEN` on the hub, `YAKGRID_LLM_FLEET_TOKEN` / engine tokens on their
       hosts, media-corpus's ingest env) and watch each caller log a successful admit under its
       principal name.
       **Sequencing corrected 2026-09-21.** The remaining half of R.2 cannot be verified before
       R.4: every caller in the table (attune on node-b, the benchday hub on public-a,
-      harmony-llm on node-a, media-corpus's ingest) admits against the **NA** broker,
+      yakgrid-llm on node-a, media-corpus's ingest) admits against the **NA** broker,
       which still holds the Sep-5 `hub`/`acct_` table. Handing those callers their new tokens
       before NA's table is replaced turns each of them into a 401 — the table and the callers'
       tokens are one atomic switch, and that switch is R.4. What R.2 could deliver
       independently, and did, is the table itself and its correctness (the `"*"` fix recorded
       under R.3). The rest is carried into R.4 rather than left as a half-applied rollout.
-      Finding recorded while distributing: of the six engine principals only **harmony-llm**
-      has an admit call of its own (`HARMONY_LLM_FLEET_TOKEN`,
-      `examples/harmony-llm/server.py:639`). polytts and polyasr are passive nodes — B.3
+      Finding recorded while distributing: of the six engine principals only **yakgrid-llm**
+      has an admit call of its own (`YAKGRID_LLM_FLEET_TOKEN`,
+      `examples/yakgrid-llm/server.py:639`). polytts and polyasr are passive nodes — B.3
       already records that their identity-bearing surface is the lease `owner_id` their
       callers make, not an admit of their own — so `polytts@*` / `polyasr@*` belong to the
       node-facade token surface (`LIVESTACK_NODE_TOKENS_FILE`, task A.3), not to `/admit`.
@@ -343,12 +343,12 @@ Session-sized; each carries its verification. Letters group by requirement.
       `~/.local/share/livestack-releases/393b97fdef12eedf98746c0af15cd6a0c6aa1701/`, with
       `livestack-hostd.service.d/40-release.conf` pointing `PYTHONPATH` at it. A RELEASE
       DIRECTORY rather than a pull, because that host's `~/livestack` carries another agent's
-      22 uncommitted lines in `examples/harmony-llm/server.py` and a merge would have touched
+      22 uncommitted lines in `examples/yakgrid-llm/server.py` and a merge would have touched
       that file. **No tokens file was added and no auth changed**: `GET :8799/fleet` reports
       `auth.required: false` before and after; `:8801` keeps its Sep-5 table
       (`hub`, `media-corpus`) untouched.
       The deliberate reload, on the live 27B (`llm_title`, 22.5 GB, `params_b: 27`,
-      `quant: int4`, resident on `node-a-gpu1` = harmony-llm's card): an admit for
+      `quant: int4`, resident on `node-a-gpu1` = yakgrid-llm's card): an admit for
       `llm_tiny` shed it, then an admit for `llm_title` as `owner=ops-title` brought it back
       (`plan: load llm_title@node-a/a46c4c2e … (loaded on demand)`). Ledger grew
       261 → 270 lines. Then, **from the ledger alone, no journal consulted**:

@@ -2,7 +2,7 @@
 
 OFF by default: a host broker serves and fetches weights only with
 LIVESTACK_WEIGHT_FETCH=on, and nothing fetches on its own; a fetch is asked for by hand
-(`POST /harmony/units/<id>/fetch`). Weights are a Hugging Face snapshot (the unit's
+(`POST /yakgrid/units/<id>/fetch`). Weights are a Hugging Face snapshot (the unit's
 `model` attribute, at its `revision` or the cached `refs/main`), copied into the receiving
 host's Hugging Face cache in the same layout (blobs + snapshot symlinks), so an engine
 pinned to that model and revision finds them offline.
@@ -139,7 +139,7 @@ def fetch(source: str, model: str, revision: str, files: list, *, hub: Optional[
                 tmp.unlink()
 
             def url_for(src, rel=rel):
-                return (f"{src.rstrip('/')}/harmony/weights/file?model={urllib.parse.quote(model)}"
+                return (f"{src.rstrip('/')}/yakgrid/weights/file?model={urllib.parse.quote(model)}"
                         f"&revision={revision}&path={urllib.parse.quote(rel)}")
             done += _pull(url_for, tmp, size, opener=opener, sources=sources, progress=progress,
                           done=done, cancelled=cancelled, sleep=sleep)
@@ -346,7 +346,7 @@ def fetch_path(source: str, root: str, files: list, *, progress=None, opener=Non
             tmp.unlink()
 
         def url_for(src, rel=rel):
-            return (f"{src.rstrip('/')}/harmony/weights/path-file?"
+            return (f"{src.rstrip('/')}/yakgrid/weights/path-file?"
                     + (f"unit_id={unit_id}" if unit_id else f"root={urllib.parse.quote(root)}")
                     + f"&path={urllib.parse.quote(rel)}")
         done += _pull(url_for, tmp, size, opener=opener, sources=sources, progress=progress,

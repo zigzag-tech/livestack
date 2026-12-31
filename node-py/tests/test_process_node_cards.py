@@ -100,5 +100,5 @@ def test_inventory_ids_match_the_id_a_pinned_worker_reports(monkeypatch):
         stdout = 'GPU-ad09a6ed-53fa-ab11-be9a-1ef205b05b97, 24576, 8160\n'
     monkeypatch.setattr(subprocess, 'run', lambda *a, **k: Done())
     [card] = gpu_inventory('xc-tower-ubuntu')
-    assert card['id'] == 'xc-tower-ubuntu/a46c4c2e'     # what Harmony reports for that card today
+    assert card['id'] == 'xc-tower-ubuntu/a46c4c2e'     # what YakGrid reports for that card today
     assert card['free'] == {'vram_bytes': 8160 * 1048576}
