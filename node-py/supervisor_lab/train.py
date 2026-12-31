@@ -1,0 +1,82 @@
+"""Stage 1, copy the searching teacher; stage 2, reinforce the model's own better lines.
+
+    python -m supervisor_lab.train sft DATA.jsonl.gz OUT --model LiquidAI/LFM2.5-350M
+    python -m supervisor_lab.train rl  DATA.jsonl.gz OUT --model SFT_OUT
+Stage 1 draws its target from every line the teacher scored, weighted by saving, so near-ties are
+not taught as mistakes. Stage 2 scores each sampled line in imagined futures (never the real one);
+the reward is the saving against `none`, squashed; an invalid line gets -1."""
+import argparse
+import base64
+import gzip
+import json
+import math
+import pickle
+import random
+from multiprocessing import Pool
+
+import torch
+
+from . import commands, teacher
+from .model import batch, load, logp, write
+
+
+def rows(path):
+    with gzip.open(path, "rt") as f:
+        return [json.loads(l) for l in f]
+
+
+def target(x, r, temp=20.0):
+    ls = [l for l, v in x["scores"].items() if v >= x["scores"].get(x["best"], 0) - 3 * temp]
+    top = max(x["scores"][l] for l in ls)
+    w = [math.exp((x["scores"][l] - top) / temp) for l in ls]
+    return x["best"] if x["best"] == "none" else r.choices(ls, w)[0]
+
+
+def reward(a):
+    state, line, seed = a
+    try:
+        sim = pickle.loads(gzip.decompress(base64.b64decode(state)))
+        if line == "none":
+            return 0.0
+        if commands.apply(sim.fork(), line):
+            return -1.0
+        return math.tanh(teacher.score(sim, [line], 4, 1200, seed)[line][0] / 100)
+    except Exception:                               # a line that breaks the world is a bad line
+        return -1.0
+
+
+def main():
+    p = argparse.ArgumentParser(); p.add_argument("stage", choices=("sft", "rl")); p.add_argument("data"); p.add_argument("out")
+    p.add_argument("--model", default="LiquidAI/LFM2.5-350M"); p.add_argument("--steps", type=int, default=1500)
+    p.add_argument("--bs", type=int, default=8); p.add_argument("--lr", type=float); p.add_argument("--n", type=int, default=6)
+    p.add_argument("--procs", type=int, default=8); p.add_argument("--seed", type=int, default=0)
+    a = p.parse_args(); r = random.Random(a.seed); torch.manual_seed(a.seed)
+    data = rows(a.data)
+    assert min(x["seed"] for x in data) >= 10_000, "test worlds in the training data"
+    tok, m = load(a.model); m.train()
+    lr = a.lr or (5e-5 if a.stage == "sft" else 1e-5)
+    opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=.01)
+    pool = Pool(a.procs) if a.stage == "rl" else None
+    for step in range(a.steps):
+        for g in opt.param_groups:
+            g["lr"] = lr * min(1, (step + 1) / 50) * (1 - step / a.steps)
+        xs = r.sample(data, min(a.bs, len(data)))
+        if a.stage == "sft":
+            ids, att, lab = batch(tok, [(x["text"], target(x, r)) for x in xs], m.device)
+            loss = -logp(m, ids, att, lab).mean(); say = ""
+        else:
+            m.eval(); lines = write(tok, m, [x["text"] for x in xs], True, a.n); m.train()
+            R = torch.tensor(pool.map(reward, [(x["state"], lines[i * a.n + k], step) for i, x in enumerate(xs)
+                                               for k in range(a.n)])).view(-1, a.n)
+            adv = (R - R.mean(1, keepdim=True)).view(-1).to(m.device)
+            ids, att, lab = batch(tok, [(x["text"], lines[i * a.n + k]) for i, x in enumerate(xs)
+                                        for k in range(a.n)], m.device)
+            loss = -(adv * logp(m, ids, att, lab)).mean(); say = f" reward {R.mean():.3f}"
+        loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad()
+        if step % 20 == 0:
+            print(f"step {step} loss {loss.item():.4f}{say}", flush=True)
+    m.save_pretrained(a.out); tok.save_pretrained(a.out)
+
+
+if __name__ == "__main__":
+    main()

@@ -95,7 +95,7 @@ class Sim:
         self.learn = learn         # mechanical: remember measured memory, as the node ledger does
         self.idle = idle
         self.policy = policy or PlannerPolicy()
-        self.now = 0.0
+        self.now, self.retry_s = 0.0, RETRY_S
         self.jobs: Dict[str, Job] = {}
         self.res: Dict[tuple, Resident] = {}
         self.cons: Dict[str, Constraint] = {}
@@ -347,7 +347,7 @@ class Sim:
                 self._apply(plan(self.world(js, extra, queued), self.policy))
         if any(j.state == "waiting" for j in self.jobs.values()) and self._plan_at is None:
             nxt = [j.held_until for j in self.jobs.values() if j.held_until > self.now]
-            self._plan_at = self.now + RETRY_S
+            self._plan_at = self.now + self.retry_s
             if nxt and not [j for j in self.jobs.values() if j.state == "waiting" and not self.paused(j)]:
                 self._plan_at = max(self._plan_at, min(nxt) + .01)
             self.push(self._plan_at, "plan")

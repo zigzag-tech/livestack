@@ -110,6 +110,7 @@ def imagine(s: Sim, seed: int, ahead: float) -> Sim:
     The fork's hidden truths and its real future are thrown away and drawn again, so a teacher
     that searches over these never profits from knowing what only the simulator knows."""
     r, f = random.Random(seed), s.fork()
+    f.retry_s = 30.0                                # coarser than the world it imagines, and faster
     keep = [e for e in f.q if e[2] in ("plan", "impatient", "idle")]
     now = f.now
     for sp in f.specs.values():
