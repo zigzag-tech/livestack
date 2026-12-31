@@ -170,6 +170,29 @@ def test_a_request_without_the_edge_key_is_refused_before_any_bytes_move(fleet):
         EdgeForwarder(('127.0.0.1', 0), 'http://127.0.0.1:9', server.budget, ADMIN, ADMIN)
 
 
+def test_a_key_change_accepts_both_keys_and_names_who_still_uses_the_previous_one(fleet, caplog):
+    previous = 'p'*32
+    server, _t, url = fleet.make(previous_edge_key=previous)
+
+    def status(key):
+        request = urllib.request.Request(f'{url}/v1/workloads/objects/{"f"*64}', headers={
+            'Authorization': 'Bearer '+'a'*32, 'X-Edge-Key': key})
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request)
+        return error.value.code
+
+    assert status(KEY) == 404  # through the relay; the authority has no such object
+    assert 'previous key' not in caplog.text
+    assert [status(previous), status(previous)] == [404, 404]
+    assert status('x'*32) == 401
+    named = [r.getMessage() for r in caplog.records if 'previous key' in r.getMessage()]
+    assert named == [f"edge previous key still used by 127.0.0.1 token {hashlib.sha256(b'a'*32).hexdigest()[:8]}"]
+    assert previous not in caplog.text and 'a'*32 not in caplog.text
+    for bad in (KEY, ADMIN, 'short'):
+        with pytest.raises(ValueError):
+            EdgeForwarder(('127.0.0.1', 0), 'http://127.0.0.1:9', server.budget, ADMIN, KEY, previous_edge_key=bad)
+
+
 def test_remote_control_body_limit_refuses_before_forwarding(fleet):
     server, _t, url = fleet.make()
     request = urllib.request.Request(url+'/v1/workloads/worker/report', method='POST',

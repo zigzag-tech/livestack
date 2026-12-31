@@ -156,3 +156,13 @@ answered in 0.3-0.8 s, and `pip download cryptography==48.0.1` took 2.9 s throug
 Registries are verified by their clients (npm integrity, pip hashes, cargo checksums), so a mirror
 cannot change a pinned dependency's bytes. Docker's registry mirror is host daemon configuration
 (`/etc/docker/daemon.json` `registry-mirrors`), not handler environment.
+
+## Changing a door's key
+
+Every caller of a door holds its one `edge_key`, so replacing it in one step cuts them all off. Instead:
+
+1. In the relay's config set `edge_key` to the new key and `previous_edge_key` to the old one, and restart the relay while no
+   transfer is open. Both keys work.
+2. Move the callers (worker `object_relay.key` and `edge_key`, CI secrets), each restarted while idle.
+3. The relay logs `edge previous key still used by <address> token <sha256 prefix of the caller's own token>`, at most once an hour
+   per caller. When a full day of normal work logs none, remove `previous_edge_key` and restart the relay.

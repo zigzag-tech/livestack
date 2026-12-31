@@ -331,9 +331,11 @@ class EdgeForwarder(BoundedRequests, ThreadingHTTPServer):
     max_connections = 4
 
     def __init__(self, address, upstream, budget, admin_token, edge_key, *, timeout=60, max_connections=None,
-                 grant_limits=None, early_reject_seconds=1.5, stager=None):
+                 grant_limits=None, early_reject_seconds=1.5, stager=None, previous_edge_key=None):
         if len(admin_token) < 32 or len(edge_key) < 32 or admin_token == edge_key:
             raise ValueError('admin token and edge key must be distinct and strong')
+        if previous_edge_key is not None and (len(previous_edge_key) < 32 or previous_edge_key in (edge_key, admin_token)):
+            raise ValueError('previous edge key must be strong and distinct from the edge key and admin token')
         parsed = urlparse(upstream)
         if parsed.scheme != 'http' or not parsed.hostname or not parsed.port:
             raise ValueError('upstream must be http://host:port')
@@ -343,11 +345,27 @@ class EdgeForwarder(BoundedRequests, ThreadingHTTPServer):
             self.max_connections = max_connections
         self.configure_connections()
         self.upstream, self.budget, self.admin_token, self.edge_key, self.timeout = (parsed.hostname, parsed.port), budget, admin_token, edge_key, timeout
+        self.previous_edge_key, self._previous_key_logged = previous_edge_key, {}
         self._reported_exhausted = False
         self.grant_limits, self.early_reject_seconds = grant_limits or GrantLimits(), early_reject_seconds
         self._crossed = set()
         self.stager = stager
         super().__init__(address, Handler)
+
+    def accepts_edge_key(self, presented, caller):
+        """The current key, or during a key change the previous one. Each caller still on the previous key is logged at
+        most once an hour, so the log says who is left before `previous_edge_key` is removed."""
+        if hmac.compare_digest(presented.encode(), self.edge_key.encode()):
+            return True
+        if self.previous_edge_key is None or not hmac.compare_digest(presented.encode(), self.previous_edge_key.encode()):
+            return False
+        now = time.monotonic()
+        if now - self._previous_key_logged.get(caller, -3600) >= 3600:
+            if len(self._previous_key_logged) >= 256:
+                self._previous_key_logged.clear()
+            self._previous_key_logged[caller] = now
+            logging.warning('edge previous key still used by %s', caller)
+        return True
         if stager:
             threading.Thread(target=self._sweep_stage, daemon=True).start()
 
@@ -431,6 +449,12 @@ class Handler(BaseHTTPRequestHandler):
         if hmac.compare_digest(header.encode(), ('Bearer '+self.server.admin_token).encode()):
             body.update(month=budget.month(), used_bytes=budget.used(), cap_bytes=budget.cap)
         self.reply(200, body)
+
+    def caller_name(self):
+        """The address, plus a short fingerprint of the caller's own token: behind nginx every address can be loopback, and
+        an operator finds the worker by hashing the tokens in the worker configs. Never the token."""
+        token = self.headers.get('Authorization', '').removeprefix('Bearer ')
+        return f"{self.client_ip()} token {hashlib.sha256(token.encode()).hexdigest()[:8] if token else 'none'}"
 
     def client_ip(self):
         """Behind Caddy the peer is loopback and Caddy appends the real address to X-Forwarded-For: the
@@ -677,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
         # Before anything is read or forwarded: the endpoint is public, and an
         # unauthenticated PUT body would otherwise be streamed to the authority
         # (spending the byte budget) before the authority could refuse it.
-        if not hmac.compare_digest(self.headers.get('X-Edge-Key', '').encode(), server.edge_key.encode()):
+        if not server.accepts_edge_key(self.headers.get('X-Edge-Key', ''), self.caller_name()):
             return self.reply(401, {'error': 'edge key required'})
         if self.headers.get('Transfer-Encoding'):
             return self.reply(400, {'error': 'transfer encoding is not supported'})
@@ -767,7 +791,7 @@ def main():
     server = EdgeForwarder((config.get('bind', '127.0.0.1'), config.get('port', 8803)), config['upstream'],
                            Budget(root/'budget.sqlite', config.get('budget_bytes', 600*10**9)),
                            config['admin_token'], config['edge_key'], timeout=config.get('timeout', 60),
-                           max_connections=config.get('max_connections'),
+                           max_connections=config.get('max_connections'), previous_edge_key=config.get('previous_edge_key'),
                            stager=Stager(config['stage_dir'], **config.get('stage', {})) if config.get('stage_dir') else None)
     logging.info('edge relay on %s -> %s', server.server_address, config['upstream'])
     try:
