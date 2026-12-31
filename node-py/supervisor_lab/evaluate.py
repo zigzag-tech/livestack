@@ -25,7 +25,7 @@ def main():
             n = dict(lines=0, bad=0, silent=0); took = []
 
             def decide(vs):
-                t = time.time(); ls = write(tok, m, [text(s, last) for s, last in vs]); took.append(time.time() - t)
+                t = time.time(); ls = [l for k in range(0, len(vs), 32) for l in write(tok, m, [text(s, last) for s, last in vs[k:k + 32]])]; took.append(time.time() - t)
                 for (s, _), l in zip(vs, ls):
                     n["lines"] += 1; n["silent"] += l == "none"; n["bad"] += bool(commands.apply(s.fork(), l))
                 return ls

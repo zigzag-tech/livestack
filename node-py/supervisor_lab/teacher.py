@@ -17,7 +17,7 @@ def score(sim: Sim, lines, futures=6, ahead=1200.0, seed=0):
         for l in ["none"] + [l for l in lines if l != "none"]:
             x = w.fork()
             if l != "none" and commands.apply(x, l):
-                rows[l].append(-1e6)
+                rows[l].append(0.0)                 # refused in this future: it changes nothing
                 continue
             x.run(sim.now + ahead)
             c = x.total() + .5 * x.n["loads"]       # a nudge against pointless churn

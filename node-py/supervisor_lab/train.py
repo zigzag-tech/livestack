@@ -4,7 +4,8 @@
     python -m supervisor_lab.train rl  DATA.jsonl.gz OUT --model SFT_OUT
 Stage 1 draws its target from every line the teacher scored, weighted by saving, so near-ties are
 not taught as mistakes. Stage 2 scores each sampled line in imagined futures (never the real one);
-the reward is the saving against `none`, squashed; an invalid line gets -1."""
+the reward is the saving against `none`, squashed; an invalid line gets -1. It raises the expected
+reward WITHIN the set of candidate lines. Plain REINFORCE collapsed into gibberish after 400 steps."""
 import argparse
 import base64
 import gzip
@@ -54,7 +55,7 @@ def main():
     p.add_argument("--model", default="LiquidAI/LFM2.5-350M"); p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--bs", type=int, default=8); p.add_argument("--lr", type=float); p.add_argument("--n", type=int, default=6)
     p.add_argument("--procs", type=int, default=8); p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--slice", type=int, default=4)
+    p.add_argument("--anchor", type=float, default=.1); p.add_argument("--slice", type=int, default=4)
     a = p.parse_args(); r = random.Random(a.seed); torch.manual_seed(a.seed)
     data = rows(a.data)
     assert min(x["seed"] for x in data) >= 10_000, "test worlds in the training data"
@@ -65,19 +66,38 @@ def main():
     for step in range(a.steps):
         for g in opt.param_groups:
             g["lr"] = lr * min(1, (step + 1) / 50) * (1 - step / a.steps)
-        xs = r.sample(data, min(a.bs, len(data)))
+        xs = r.sample(data, min(a.bs, len(data))); total = 0.0; say = ""; todo = []
         if a.stage == "sft":
-            pairs = [(x["text"], target(x, r)) for x in xs]
-            w = torch.ones(len(pairs)); say = ""
+            groups = [[(x["text"], target(x, r))] for x in xs]
         else:
             m.eval(); lines = write(tok, m, [x["text"] for x in xs], True, a.n); m.train()
-            R = torch.tensor(pool.map(reward, [(x["state"], lines[i * a.n + k], a.seed * 10_000 + step) for i, x in enumerate(xs)
-                                               for k in range(a.n)])).view(-1, a.n)
-            w = (R - R.mean(1, keepdim=True)).view(-1); say = f" reward {R.mean():.3f}"
-            pairs = [(x["text"], lines[i * a.n + k]) for i, x in enumerate(xs) for k in range(a.n)]
-        total = 0.0
-        for i in range(0, len(pairs), a.slice):     # gradients add up: same step, less memory
-            loss = -(w[i:i + a.slice].to(m.device) * logp(m, *batch(tok, pairs[i:i + a.slice], m.device))).sum() / len(pairs)
+            groups, known = [], []
+            for i, x in enumerate(xs):              # its own lines, beside those the teacher scored
+                mine = list(dict.fromkeys(lines[i * a.n:(i + 1) * a.n]))
+                known.append({l: math.tanh(v / 100) for l, v in x["scores"].items()} | {"none": 0.0})
+                groups.append([(x["text"], l) for l in dict.fromkeys([*mine, *known[-1]])])
+            ask = [(i, l) for i, g in enumerate(groups) for _, l in g if l not in known[i]]
+            for (i, l), v in zip(ask, pool.map(reward, [(xs[i]["state"], l, a.seed * 10_000 + step) for i, l in ask], 1)):
+                known[i][l] = v
+            R = [known[i][l] for i in range(len(xs)) for l in lines[i * a.n:(i + 1) * a.n]]
+            say = f" reward {sum(R) / len(R):.3f}"
+        for i, g in enumerate(groups):
+            # Slices of one group share a softmax, so its gradient is taken in two passes: weights, then sums.
+            if a.stage == "sft":
+                w = [-1.0]
+            else:
+                with torch.no_grad():
+                    lp = torch.cat([logp(m, *batch(tok, g[k:k + 8], m.device)) for k in range(0, len(g), 8)])
+                q = lp.softmax(0); v = torch.tensor([known[i][l] for _, l in g], device=q.device)
+                w = (-(q * (v - (q * v).sum()))).tolist()   # d/dlogp of -sum(q v): bounded, fades with q
+                g = g + [(xs[i]["text"], target(xs[i], r))]
+                w.append(-a.anchor)                 # keep copying the teacher a little: stays in the language
+            todo += zip(g, w)
+        todo.sort(key=lambda t: len(t[0][0]))
+        for k in range(0, len(todo), a.slice):
+            part = todo[k:k + a.slice]
+            loss = (torch.tensor([w for _, w in part], device=m.device)
+                    * logp(m, *batch(tok, [g for g, _ in part], m.device))).sum() / len(xs)
             loss.backward(); total += loss.item()
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad()
         if step % 20 == 0:
