@@ -15,7 +15,7 @@ from livestack_node.membership import MembershipPolicy
 @pytest.fixture
 def facades():
     data = SimpleNamespace(
-        cold=set(), reserved=set(), embedding=set(), language=set(), unready=set(), stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
+        cold=set(), reserved=set(), embedding=set(), language=set(), unready=set(), descriptors={}, stalled=set(), failed=set(), nodes={}, reads=Counter(), high=0, live=0,
         fast=threading.Event(), pending=threading.Event(), arrived=threading.Event(), release=threading.Event(),
         lock=threading.Lock(),
     )
@@ -45,7 +45,7 @@ def facades():
                     self.send_error(503)
                     return
                 node = str(data.nodes.get(n, n))
-                encoded = json.dumps(dict(
+                reply = dict(
                     kind='embed' if n in data.embedding else 'llm',
                     **({'device_busy': 'device_reserved'} if n in data.reserved else {}),
                     ready=n not in data.unready, detail='available', host_id='host-' + node, device_id='gpu-' + node, node_id='node-' + node,
@@ -54,7 +54,10 @@ def facades():
                                             if n in data.embedding else
                                             {'class': 'llm'} if n in data.language else {}),
                                 footprint={'vram_bytes': 1024})],
-                )).encode()
+                )
+                if self.path.endswith('/capability'):
+                    reply.update(data.descriptors.get(n, {}))
+                encoded = json.dumps(reply).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(encoded)))
@@ -291,6 +294,131 @@ def test_lease_evidence_gap_is_not_cold_admission(facades, monkeypatch, gap):
     target, record = route(broker.fleet_view())
     assert target == peer.base.removesuffix('/livestack')
     assert record['expect'] == 'cold'
+
+
+def unloaded_language():
+    # Same narrow empty descriptor as a language facade without a running engine.
+    return dict(kind='llm', ready=False, detail='no unit resident', units=['model-0'], resident=[])
+
+
+def test_cold_route_survives_an_unrelated_descriptor_stall(facades, monkeypatch):
+    import time
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    from fleet_route import choose
+
+    peer, slow = facades.peers[:2]
+    facades.language.add(0)
+    facades.cold.add(0)
+    facades.descriptors[0] = unloaded_language()
+    broker = HostBroker(peers=[peer, slow], dispatch=False)
+    broker.roster.register(peer.base, host_id='host-0', kinds=['llm'])
+    broker.capability_ttl_s = 1.5
+    broker.snapshot()
+
+    def cold(view):
+        node = readiness(view)[peer.base]
+        target, record = choose(view, {'class': 'llm'}, [], 'http://router')
+        assert target == peer.base.removesuffix('/livestack'), record.get('filtered')
+        assert record['expect'] == 'cold'
+        assert node['ready'] is False and not node['units'][0]['resident']
+
+    cold(broker.fleet_view())
+    facades.reads.clear()
+    facades.stalled.add(1)
+    broker.probe_ms.pop(slow.base)
+    broker._capability_at[slow.base] -= 2
+    first = broker._capability_at[peer.base]
+    with ThreadPoolExecutor(1) as worker:
+        owner = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(1)
+            cold(broker.fleet_view())
+            # A reader just beyond the first TTL must have actual new evidence.
+            facades.release.wait(max(0, first + 1.55 - time.time()))
+            assert not owner.done()
+            cold(broker.fleet_view())
+            assert first + .99 <= broker._capability_at[peer.base] < first + 1.5
+            assert facades.reads == {0: 1, 1: 1}
+        finally:
+            facades.release.set()
+        cold(owner.result(timeout=3))
+
+
+@pytest.mark.parametrize('result', ['warm', 'held', 'failed'])
+def test_cold_renewal_still_expires_and_respects_the_next_observation(facades, monkeypatch, result):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    from fleet_route import choose
+
+    peer = facades.peers[0]
+    facades.language.add(0)
+    facades.cold.add(0)
+    facades.descriptors[0] = unloaded_language()
+    broker = HostBroker(peers=[peer], dispatch=False)
+    broker.roster.register(peer.base, host_id='host-0', kinds=['llm'])
+    broker.capability_ttl_s = 15
+    broker.snapshot()
+
+    def route(view):
+        return choose(view, {'class': 'llm'}, [], 'http://router')
+
+    assert route(broker.fleet_view())[1]['expect'] == 'cold'
+    if result == 'warm':
+        facades.cold.clear()
+        facades.descriptors.clear()
+        broker.snapshot()
+    elif result == 'held':
+        facades.reserved.add(0)
+    else:
+        facades.failed.add(0)
+    facades.reads.clear()
+    facades.stalled.add(0)
+    broker._capability_at[peer.base] -= 11
+    with ThreadPoolExecutor(1) as worker:
+        refreshing = worker.submit(broker.fleet_view)
+        try:
+            assert facades.pending.wait(1)
+            assert not readiness(broker.fleet_view())[peer.base]['ready']
+            broker._capability_at[peer.base] -= 5
+            target, record = route(broker.fleet_view())
+            assert target is None and 'capability_pending' in record['filtered'][0]['reason']
+        finally:
+            facades.release.set()
+        view = refreshing.result(timeout=3)
+    target, record = route(view)
+    if result == 'warm':
+        assert target == peer.base.removesuffix('/livestack')
+        assert record['expect'] == 'warm'
+    else:
+        reason = 'device_reserved' if result == 'held' else 'capability_failed'
+        assert target is None and reason in record['filtered'][0]['reason']
+        broker._capability_at[peer.base] -= 11
+        assert route(broker.fleet_view())[0] is None
+    assert facades.reads == {0: 1}
+
+
+def test_only_explicit_measured_cold_language_workers_get_early_reads(facades):
+    cases = [
+        {}, {'detail': 'no unit resident; foreign listener'}, {'device_busy': 'leased'},
+        {'resident': ['model-0']}, {'detail': 'readiness probe failed'}, {'units': []},
+        {'kind': 'embed'}, {'ready': None}, {'units': [None]}, {'resident': None}, {},
+    ]
+    peers = facades.peers[:len(cases)]
+    for i, overrides in enumerate(cases):
+        facades.descriptors[i] = {**unloaded_language(), 'units': ['model-' + str(i)], **overrides}
+        facades.cold.add(i)
+    broker = HostBroker(peers=peers, dispatch=False)
+    broker.capability_ttl_s = 15
+    broker.snapshot()
+    broker.fleet_view()
+    broker.probe_ms.pop(peers[-1].base)
+    facades.reads.clear()
+    for peer in peers:
+        broker._capability_at[peer.base] -= 11
+    view = broker.fleet_view()
+    assert facades.reads == {0: 1}
+    assert all(node['ready'] is False or node['ready'] is None for node in readiness(view).values())
 
 
 def test_concurrent_view_shows_available_proof_without_blocking_or_duplicate_probes(facades):
