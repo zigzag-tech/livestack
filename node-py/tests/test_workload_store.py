@@ -712,12 +712,13 @@ def test_infrastructure_retry_returns_to_the_same_worker_when_no_other_can_run_i
     assert again and again['fence'] == 2
 
 
-def test_avoid_labels_carry_the_rule_across_a_new_job(harness):
+@pytest.mark.parametrize('product', ['yakgrid', 'harmony'])
+def test_avoid_labels_carry_the_rule_across_a_new_job(harness, product):
     store, _, _ = harness
     register(store, 'w1', 'host1', handlers=['test.v1'])
     register(store, 'w2', 'host2')
-    store.submit('owner', request(labels={'yakgrid.avoid.worker': 'w1',
-                                          'yakgrid.avoid.signature': 'URLError-deadbeef'}))
+    store.submit('owner', request(labels={f'{product}.avoid.worker': 'w1',
+                                          f'{product}.avoid.signature': 'URLError-deadbeef'}))
     assert store.claim('w1', 'boot1') is None
     assert store.claim('w2', 'boot1')['fence'] == 1
 

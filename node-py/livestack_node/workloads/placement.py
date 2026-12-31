@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from ..fleet_scheduler import Admit, FleetState, Job, Sla, Target, Tier, schedule
 from ..ledger import new_decision_id
-from .model import AVOID_LABEL_SIGNATURE, AVOID_LABEL_WORKER, WorkloadError, encode, failure_signature
+from .model import AVOID_LABELS, WorkloadError, encode, failure_signature
 from .decision_records import admission_record
 from . import claims, host_health, build_delivery
 
@@ -391,9 +391,10 @@ def _avoided(db, row, now):
             if sig:
                 out[a["worker"]] = (sig, f"attempt {a['fence']}")
     labels = json.loads(row["labels"] or "{}")
-    worker, sig = labels.get(AVOID_LABEL_WORKER), labels.get(AVOID_LABEL_SIGNATURE)
-    if worker and sig and now - row["created"] < AVOID_SECONDS:
-        out.setdefault(worker, (sig, "the previous job's last attempt"))
+    for worker_label, signature_label in AVOID_LABELS:
+        worker, sig = labels.get(worker_label), labels.get(signature_label)
+        if worker and sig and now - row["created"] < AVOID_SECONDS:
+            out.setdefault(worker, (sig, "the previous job's last attempt"))
     return out
 
 

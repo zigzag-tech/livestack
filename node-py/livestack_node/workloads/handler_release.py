@@ -9,6 +9,8 @@ import unicodedata
 from .model import WorkloadError
 
 FORMAT = 'yakgrid-handler-package.v1'
+# Installed releases keep the format they were published with: it is part of their digest.
+FORMATS = (FORMAT, 'harmony-handler-package.v1')
 MAX_PACKAGE_BYTES = 2 * 1024**3
 MAX_PACKAGE_FILES = 10_000
 MAX_MANIFEST_BYTES = 4 * 1024**2
@@ -70,7 +72,7 @@ def validate_manifest(manifest, expected_digest=None):
     """
     if not isinstance(manifest, dict):
         _fail('handler_manifest_invalid_object')
-    if manifest.get('format') != FORMAT:
+    if manifest.get('format') not in FORMATS:
         _fail('handler_package_format_unsupported')
     if not _MANIFEST_KEYS <= set(manifest) <= _MANIFEST_KEYS | _OPTIONAL_KEYS:
         _fail('handler_manifest_unknown_or_missing_fields')

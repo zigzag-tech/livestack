@@ -87,3 +87,24 @@ def test_modes_that_do_not_name_exactly_the_files_are_refused(tmp_path, modes):
     with pytest.raises(WorkloadError, match='modes'):
         capture(root, ['file'], tmp_path/'a.tar', modes=modes)
     assert not (tmp_path/'a.tar').exists()
+
+
+def test_an_archive_with_the_old_manifest_name_unpacks_and_one_with_both_is_refused(tmp_path):
+    """Archives and submitters outlive the Harmony -> YakGrid rename."""
+    root = tmp_path/'source'
+    root.mkdir()
+    (root/'main.py').write_text('x')
+    capture(root, ['main.py'], tmp_path/'new.tar', provenance={'commit': '123'})
+
+    def rewrite(target, names):
+        with tarfile.open(tmp_path/'new.tar') as old, tarfile.open(tmp_path/target, 'w') as out:
+            for member in old:
+                body = old.extractfile(member).read()
+                for name in (names if member.name == '.yakgrid-source.json' else [member.name]):
+                    member.name = name
+                    out.addfile(member, BytesIO(body))
+        return file_digest(tmp_path/target)
+    unpack(tmp_path/'old.tar', tmp_path/'tree', rewrite('old.tar', ['.harmony-source.json']))
+    assert sorted(p.name for p in (tmp_path/'tree').iterdir()) == ['.harmony-source.json', 'main.py']
+    with pytest.raises(WorkloadError, match='invalid source manifest'):
+        unpack(tmp_path/'two.tar', tmp_path/'tree2', rewrite('two.tar', ['.harmony-source.json', '.yakgrid-source.json']))

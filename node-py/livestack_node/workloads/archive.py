@@ -21,6 +21,13 @@ import tempfile
 from .model import WorkloadError, encode
 
 MANIFEST = '.yakgrid-source.json'
+# Read-only: archives captured before the Harmony -> YakGrid rename, or by a client not yet renamed.
+MANIFESTS = (MANIFEST, '.harmony-source.json')
+
+
+def manifest_name(root):
+    """The manifest name this captured tree carries (the current one when it carries none, or both)."""
+    return next((name for name in MANIFESTS if (Path(root)/name).is_file()), MANIFEST)
 
 
 def relative_path(value):
@@ -61,7 +68,7 @@ def capture(root, paths, output, *, provenance=None, max_bytes=2*1024**3, max_fi
         raise WorkloadError("unsupported source compression")
     root = Path(root).resolve()
     names = sorted(set(paths))
-    if not names or len(names) > max_files or MANIFEST in names:
+    if not names or len(names) > max_files or set(MANIFESTS) & set(names):
         raise WorkloadError('invalid or oversized source file set')
     if modes is not None and (set(modes) != set(names) or any(m not in (0o644, 0o755) for m in modes.values())):
         raise WorkloadError('source modes must name every file as 0o644 or 0o755')
@@ -156,7 +163,8 @@ def unpack(bundle, destination, expected_digest, *, max_bytes=20*1024**3, max_fi
                 with closing(archive.extractfile(member)) as stream, target.open('xb') as out:
                     shutil.copyfileobj(stream, out, 1024*1024)
                 target.chmod(0o755 if member.mode & 0o111 else 0o644)
-        metadata = stage/MANIFEST
+        name = manifest_name(stage)
+        metadata = stage/name
         if not metadata.is_file() or metadata.stat().st_size > 16*1024*1024:
             raise WorkloadError('source manifest absent or too large')
         try:
@@ -165,7 +173,7 @@ def unpack(bundle, destination, expected_digest, *, max_bytes=20*1024**3, max_fi
             if manifest['version'] != 1 or not isinstance(records, list):
                 raise ValueError('unknown manifest')
             expected = {r['path'] for r in records}
-            if len(expected) != len(records) or expected | {MANIFEST} != seen:
+            if len(expected) != len(records) or expected | {name} != seen or expected & set(MANIFESTS):
                 raise ValueError('manifest file set mismatch')
             for record in records:
                 rel = relative_path(record['path'])

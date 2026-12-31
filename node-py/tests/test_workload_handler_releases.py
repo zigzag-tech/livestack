@@ -35,6 +35,13 @@ def test_shared_v1_fixture_has_canonical_release_identity():
         value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
 
 
+def test_a_release_published_under_the_old_format_name_keeps_its_identity():
+    value = manifest()
+    value['format'] = 'harmony-handler-package.v1'
+    digest = hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    assert validate_manifest(value, digest)['release_digest'] == digest
+
+
 @pytest.mark.parametrize('mutate,reason', [
     (lambda value: value.update(format='yakgrid-handler-package.v99'), 'handler_package_format_unsupported'),
     (lambda value: value['files'][0].update(path='../handler.mjs'), 'handler_manifest_invalid_file_path'),

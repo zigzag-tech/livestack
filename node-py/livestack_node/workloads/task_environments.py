@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from .archive import MANIFEST, file_digest, relative_path
+from .archive import MANIFESTS, file_digest, manifest_name, relative_path
 from .environment_receipts import REUSE_REASONS
 from .model import WorkloadError, encode, name
 from .fsutil import fsync_dir
@@ -223,7 +223,7 @@ def _read_marker(directory):
 
 
 def _manifest(source):
-    path = Path(source) / MANIFEST
+    path = Path(source) / manifest_name(source)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024**2:
         raise WorkloadError('captured source manifest is missing or oversized', 409)
     try:
@@ -240,7 +240,7 @@ def _manifest(source):
             raise WorkloadError('captured source manifest record is invalid', 409)
         rel = _relative(record['path'], 'captured source path')
         digest = record['sha256']
-        if (rel == MANIFEST or rel in by_path or type(record['size']) is not int or record['size'] < 0 or
+        if (rel in MANIFESTS or rel in by_path or type(record['size']) is not int or record['size'] < 0 or
                 record['mode'] not in (0o644, 0o755) or not isinstance(digest, str) or
                 not re.fullmatch('[a-f0-9]{64}', digest)):
             raise WorkloadError('captured source manifest record is invalid', 409)
@@ -250,6 +250,7 @@ def _manifest(source):
 
 def _sync_source(incoming, destination, components):
     records, raw_manifest = _manifest(incoming)
+    manifest = manifest_name(incoming)
     source_links = _source_links(incoming)
     resolved_cache_paths = _resolved_cache_paths(components, source_links)
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -257,7 +258,7 @@ def _sync_source(incoming, destination, components):
     for rel in records:
         if any(rel == root or rel.startswith(root + '/') for root in cache_roots):
             raise WorkloadError('captured source overlaps a retained cache component', 409)
-    keep_files = set(records) | {MANIFEST}
+    keep_files = set(records) | {manifest}
     keep_dirs = set()
     for rel in keep_files:
         parts = PurePosixPath(rel).parts[:-1]
@@ -322,9 +323,9 @@ def _sync_source(incoming, destination, components):
             shutil.copyfile(src, temporary)
             temporary.chmod(record['mode'])
             os.replace(temporary, target)
-    mirror_manifest = destination / MANIFEST
+    mirror_manifest = destination / manifest
     if not mirror_manifest.exists() or mirror_manifest.is_symlink() or mirror_manifest.read_bytes() != raw_manifest:
-        temporary = mirror_manifest.with_name(MANIFEST + '.sync-tmp')
+        temporary = mirror_manifest.with_name(manifest + '.sync-tmp')
         temporary.write_bytes(raw_manifest)
         temporary.chmod(0o600)
         os.replace(temporary, mirror_manifest)
@@ -1170,7 +1171,7 @@ class TaskEnvironmentStore:
         if hashlib.sha256(raw_manifest).hexdigest() != prepared['manifest_digest']:
             raise WorkloadError('handler removed the captured source manifest', 409)
         expected_links = _source_links(root)
-        expected = set(prepared['source_integrity']) | set(expected_links) | {MANIFEST}
+        expected = set(prepared['source_integrity']) | set(expected_links) | {manifest_name(root)}
         for rel, link_target in expected_links.items():
             path = _inside(root, rel)
             try:
