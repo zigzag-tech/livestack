@@ -174,7 +174,7 @@ class WorkloadWorker:
             self.executor = LaunchdExecutor(config['worker'], state_dir=config.get('launchd_state_dir'))
         else:
             self.executor = (JobObjectExecutor if self.windows else SystemdExecutor)(config['worker'])
-        self._cpu_load = windows_proc.CpuLoad() if self.windows else None
+        self._cpu_load = (windows_proc.CpuLoad() if self.windows else darwin_proc.CpuLoad() if self.darwin else None)
         if self.darwin and config.get('host_pressure') is None and not config.get('remote_capacity_authoritative'):
             # The only memory reading a macOS worker has; without it absence of
             # a reading would look like absence of pressure.
@@ -655,7 +655,7 @@ class WorkloadWorker:
         return found
 
     def _busy_cpus(self):
-        if not self.windows:
+        if self._cpu_load is None:
             return os.getloadavg()[0]
         busy = self._cpu_load.sample(os.cpu_count() or 1)
         # Unknown (first sample) is charged as a fully busy host, never as idle.

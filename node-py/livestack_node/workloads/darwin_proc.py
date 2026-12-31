@@ -31,6 +31,46 @@ MAX_PIDS = 65536
 MAX_TREE = 4096
 
 
+HOST_CPU_LOAD_INFO = 3
+CPU_TICK_MASK = 0xFFFFFFFF
+
+
+def cpu_ticks():
+    """(user, system, idle, nice) ticks summed over all CPUs since boot, each a wrapping uint32 (host_statistics)."""
+    global _HOST_PORT
+    lib = ctypes.CDLL(ctypes.util.find_library('System') or '/usr/lib/libSystem.B.dylib', use_errno=True)
+    if _HOST_PORT is None:
+        lib.mach_host_self.restype = ctypes.c_uint32
+        _HOST_PORT = lib.mach_host_self()  # Each call adds a port reference, so ask once per process.
+    ticks, count = (ctypes.c_uint32*4)(), ctypes.c_uint32(4)
+    lib.host_statistics.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    code = lib.host_statistics(_HOST_PORT, HOST_CPU_LOAD_INFO, ctypes.byref(ticks), ctypes.byref(count))
+    if code != 0 or count.value != 4:
+        raise OSError('host_statistics(HOST_CPU_LOAD_INFO) failed: %d' % code)
+    return tuple(ticks)
+
+
+_HOST_PORT = None
+
+
+class CpuLoad:
+    """Busy CPUs averaged since the previous sample. Not loadavg: macOS counts every waiting background thread in it,
+    so Spotlight reindexing on 4 of 14 cores read as load 29 and offered no CPU for hours (2026-12-31).
+    The first sample has no interval and reports None: unknown, never zero."""
+
+    def __init__(self):
+        self.previous = None
+
+    def sample(self, cpus):
+        now = cpu_ticks()
+        previous, self.previous = self.previous, now
+        if previous is None:
+            return None
+        user, system, idle, nice = ((b-a) & CPU_TICK_MASK for a, b in zip(previous, now))
+        total = user+system+idle+nice
+        return cpus*(total-idle)/total if total else None
+
+
 class _BsdInfo(ctypes.Structure):
     _fields_ = [('pbi_flags', ctypes.c_uint32), ('pbi_status', ctypes.c_uint32),
                 ('pbi_xstatus', ctypes.c_uint32), ('pbi_pid', ctypes.c_uint32),
