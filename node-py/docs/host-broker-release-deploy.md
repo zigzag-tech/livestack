@@ -561,5 +561,7 @@ could not load: configs named folders that no longer existed. After any such mov
 - Declared launch recipes keep old paths. Declare them again from the live files (`unit_catalog --import`, `--import-llm-units`),
   or regenerated files bring the old paths back. Backups: `~/.cache/livestack/unit-catalog-<host>.json.pre-yakgrid-recipes-20261231`.
 
-**xc-mac-studio still runs the old names** (hostd 5896c833 and its four process nodes agree with each other). Other brokers get 404
-for its units. hostd and the four services must be moved in one step, while nobody dictates.
+**xc-mac-studio** moved on 2026-12-31 at 10:10 EST, in 7 s: hostd, polytts, both polyasr nodes and the embedding node together,
+because a broker answers only one of `/harmony/` and `/yakgrid/`. Same releases, renamed in copies ending in `-yakgrid`
+(`hostd-main-5896c833-yakgrid`, `main-…-yakgrid`, `gemma-metal-0cfcd631-yakgrid`). `~/polyasr/harmony_units.py` keeps its name until
+that checkout is updated; the node configs name it. Undo: the plists and node files in `~/.local/share/yakgrid-mac-switch/before/`.
