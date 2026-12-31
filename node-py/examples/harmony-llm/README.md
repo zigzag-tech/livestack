@@ -92,6 +92,17 @@ flight or loading, as the node itself reports it. See `HARMONY.md`, "Restarting 
   address). Otherwise it would load a second copy on its own card and be
   choosing placement again.
 
+## Routing a multipart alignment to a specific model
+
+Clients that need one exact model can set their server base to
+`http://127.0.0.1:8188/models/org/model-name` and upload to `/v1/align`.
+The router limits every attempt to an `align` provider advertising
+`inventory.align_model = org/model-name`. It forwards the original multipart
+body to `/v1/align` and returns 503 if no matching provider can serve.
+The form's `model` field alone cannot select the aligner loaded at a provider.
+Plain `/v1/align` keeps its existing placement. Upload audio bytes because a
+remote provider cannot open a local manifest.
+
 ## Resident-model classifier
 
 `POST /v1/classifier` implements the open Simple Jev v1 text-classification

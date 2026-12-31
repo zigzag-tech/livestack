@@ -801,6 +801,14 @@ async def models(request: Request):
     return {"object": "list", "data": data}
 
 
+@app.post("/models/{align_model:path}/v1/align")
+async def align_on_model(align_model: str, request: Request):
+    """Only the node's configured aligner determines the model that runs."""
+    if not align_model.strip("/ "):
+        raise HTTPException(status_code=400, detail="alignment model is required")
+    return await proxy("align", request)
+
+
 @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
 async def proxy(path: str, request: Request):
     # PER-ACCOUNT ISOLATION. Nothing in this process is keyed by, or shared
@@ -844,15 +852,13 @@ TTS_MOUNT = "/tts"
 TTS_KIND = "polytts"
 
 
-def _tts_view(view: dict, voice_id: str) -> dict:
-    """A shallow copy of `view` holding only nodes advertising `voice_id`."""
-    if not voice_id:
-        return view
+def _inventory_view(view: dict, key: str, value: str) -> dict:
+    """Keep only nodes advertising the requested value, including on retry."""
     return {
         **view,
         "hosts": {
             hid: {**h, "nodes": [n for n in (h.get("nodes") or [])
-                                 if inventory_satisfies(n.get("inventory"), "voice", voice_id)]}
+                                 if inventory_satisfies(n.get("inventory"), key, value)]}
             for hid, h in (view.get("hosts") or {}).items()
         },
     }
@@ -1046,7 +1052,12 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     view = _request_view(kind, body, path, wire_bytes=len(raw))
     if is_tts:
         voice_id = str(body.get("voice_id") or "").strip() if isinstance(body, dict) else ""
-        view = _tts_view(view, voice_id)
+        if voice_id:
+            view = _inventory_view(view, "voice", voice_id)
+    elif path == "align" and "align_model" in request.path_params:
+        # PolyASR also serves plain transcription. Rank the alignment unit itself.
+        kind = "align"
+        view = _inventory_view(view, "align_model", request.path_params["align_model"])
     tokens = _expected_tokens(body, path)
     single = _single_classifier(path, body)
     bounded = _bounded_generation(path, body)

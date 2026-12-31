@@ -385,8 +385,9 @@ class _SpeechNode:
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
-    def row(self, region="na", in_flight=0):
-        return {"peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
+    def row(self, region="na", in_flight=0, align_model=None):
+        return {"inventory": {"align_model": align_model} if align_model else {},
+                "peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
                 "kinds": ["polyasr"], "region": region, "detail": "Harmony process-managed provider",
                 "load": {"in_flight": in_flight},
                 "units": [{"kind": "asr", "resident": True}, {"kind": "align", "resident": False}]}
@@ -439,6 +440,31 @@ def test_forced_alignment_is_placed_on_a_polyasr_node(speech):
     r = client.post("/v1/align", files=_WAV, data={"language": "English"})
     assert r.status_code == 200 and ok.got[0]["path"] == "/v1/align"
     assert [a["result"].split(":")[0] for a in routes.rows[-1]["fleet_route"]["attempts"]] == ["busy", "ok"]
+
+
+def test_alignment_model_limits_first_try_and_failover_without_changing_plain_uploads(speech):
+    client, (other, busy, missing, ok), routes = speech(
+        ({}, {"align_model": "other/m", "in_flight": 0}),
+        ({"busy": True}, {"align_model": "org/m", "in_flight": 1}),
+        ({}, {"in_flight": 2}),
+        ({}, {"align_model": "org/m", "in_flight": 3}),
+    )
+    r = client.post("/models/org/m/v1/align", files=_WAV, data={"language": "English"})
+    assert r.status_code == 200 and not other.got and not missing.got
+    assert len(busy.got) == len(ok.got) == 1
+    assert busy.got[0]["raw"] == ok.got[0]["raw"]
+    assert busy.got[0]["path"] == ok.got[0]["path"] == "/v1/align"
+    assert [a["result"].split(":")[0] for a in routes.rows[-1]["fleet_route"]["attempts"]] == ["busy", "ok"]
+    assert client.post("/v1/align", files=_WAV).status_code == 200
+    assert len(other.got) == 1
+
+
+def test_alignment_model_never_falls_back_to_an_unqualified_node(speech):
+    client, (other, missing), _ = speech(({}, {"align_model": "org/m2"}), ({}, {}))
+    r = client.post("/models/org/m/v1/align", files=_WAV)
+    assert r.status_code == 503
+    assert client.post("/models//v1/align", files=_WAV).status_code == 400
+    assert not other.got and not missing.got
 
 
 def test_a_plain_503_is_also_failed_over_but_not_called_busy(speech):
