@@ -1,6 +1,7 @@
 """Dependency cache: real directories, real cp, real flock. No dockerd is needed."""
 import json
 import os
+import tarfile
 import shutil
 from pathlib import Path
 
@@ -169,8 +170,8 @@ def test_damaged_entry_is_dropped_and_treated_as_a_miss(tmp_path):
     cold.restore(first)
     run_handler(first, tmp_path/'o', ROOTS)
     cold.save(first, tmp_path/'o')
-    victim = next((Path(cfg['path'])).glob('*/entries/*/data/dep/index.js'))
-    victim.unlink()        # structural damage (a lost file) is detected; same-size edits are bounded by refresh_every
+    victim = next((Path(cfg['path'])).glob('*/entries/*/data.tar'))
+    os.truncate(victim, victim.stat().st_size - 512)
     second = make_source(tmp_path, 'two')
     records = attempt(cfg, 'a2').restore(second)
     assert sorted(r['outcome'] for r in records) == ['miss', 'reused', 'reused']
@@ -205,13 +206,13 @@ def test_scheduled_refresh_runs_cold_and_replaces_the_entry(tmp_path):
     (tmp_path/'o2').mkdir()
     (tmp_path/'o2'/dc.COMMIT_FILE).write_text(json.dumps(dict(version=1, paths=[r + '/node_modules' for r in ROOTS])))
     assert {r['outcome'] for r in two.save(second, tmp_path/'o2')} == {'saved'}
-    entries = list(Path(cfg['path']).glob('*/entries/*/data/dep/index.js'))
-    assert len(entries) == 3 and {e.read_text() for e in entries} == {'fresh'}
+    entries = list(Path(cfg['path']).glob('*/entries/*/data.tar'))
+    assert len(entries) == 3 and {contents(e, './dep/index.js') for e in entries} == {b'fresh'}
 
 
 def test_least_recently_used_entry_is_evicted_to_stay_under_the_bound(tmp_path):
     cfg = config(tmp_path, max_bytes=64*1024**2)
-    cfg['max_bytes'] = 3 * 8192 + 100          # an entry here is two 4 KiB files: room for three
+    cfg['max_bytes'] = 3 * 10240 + 100         # an entry here is one minimal 10 KiB archive: room for three
     sources = []
     for index in range(6):
         source = make_source(tmp_path, 's%d' % index, lock='lock-%d' % index)
@@ -407,6 +408,26 @@ def test_an_alias_whose_target_leaves_the_source_is_refused(tmp_path):
 
 # ------------------------------------------------- integrity (openspec dependency-cache-integrity)
 
+def contents(archive, name):
+    with tarfile.open(archive) as tar:
+        return tar.extractfile(name).read()
+
+
+def test_an_entry_an_older_release_stored_as_a_tree_is_a_miss_and_is_replaced(tmp_path):
+    cfg = config(tmp_path)
+    seeded(tmp_path, cfg)
+    for archive in Path(cfg['path']).glob('*/entries/*/data.tar'):
+        archive.unlink()
+        (archive.parent/'data').mkdir()
+    source = make_source(tmp_path, 'two')
+    later = attempt(cfg, 'a2')
+    assert {r['reason'] for r in later.restore(source)} == {'no-entry'}
+    run_handler(source, tmp_path/'o2', ROOTS)
+    assert {r['outcome'] for r in later.save(source, tmp_path/'o2')} == {'saved'}
+    assert not list(Path(cfg['path']).glob('*/entries/*/data'))
+    assert {r['outcome'] for r in attempt(cfg, 'a3').restore(make_source(tmp_path, 'three'))} == {'reused'}
+
+
 def seeded(tmp_path, cfg, name='one'):
     source = make_source(tmp_path, name)
     cold = attempt(cfg, 'a-' + name)
@@ -419,9 +440,13 @@ def seeded(tmp_path, cfg, name='one'):
 def test_a_same_size_poisoned_entry_is_refused_and_dropped(tmp_path):
     cfg = config(tmp_path)
     seeded(tmp_path, cfg)
-    victim = next(Path(cfg['path']).glob('*/entries/*/data/dep/index.js'))
+    victim = next(Path(cfg['path']).glob('*/entries/*/data.tar'))
     stamp = victim.stat()
-    victim.write_text('y')                      # same length, different byte
+    with tarfile.open(victim) as tar:
+        offset = tar.getmember('./dep/index.js').offset_data
+    with open(victim, 'r+b') as handle:         # same length, different byte in one file of the tree
+        handle.seek(offset)
+        handle.write(b'y')
     os.utime(victim, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     assert victim.stat().st_size == stamp.st_size
     records = attempt(cfg, 'a2').restore(make_source(tmp_path, 'two'))
@@ -544,12 +569,10 @@ def test_the_store_is_hidden_from_native_attempts_only(tmp_path):
     assert Worker._store_isolation(stub, None, None) == {}                              # not opted in: nothing to hide
 
 
-def test_macos_has_no_sandbox_to_hide_the_store_in_and_copies_without_reflink(tmp_path):
+def test_macos_has_no_sandbox_to_hide_the_store_in(tmp_path):
     from livestack_node.workloads.worker import WorkloadWorker as Worker
     cfg = config(tmp_path)
     stub = worker_stub(cfg)
     stub.darwin = True
     opted_in = attempt_for(cfg, dict(argv=['/bin/sh'], dependency_cache=True))
     assert Worker._store_isolation(stub, opted_in, None) == {}     # LaunchdExecutor takes no inaccessible_paths
-    assert dc._copy_argv('a', 'b', 'darwin') == ['cp', '-a', '--', 'a', 'b']
-    assert dc._copy_argv('a', 'b', 'linux') == ['cp', '-a', '--reflink=auto', '--', 'a', 'b']
