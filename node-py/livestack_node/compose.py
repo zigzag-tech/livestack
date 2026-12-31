@@ -7,7 +7,7 @@ and later join what actually happened to it. Proposes; never applies.
 
 The pure parts live in `composition.py` (feasible, cost, composer) and
 `composition_replay.py` (the admission model). This module is the loop around
-them: read each harmony-llm node's `/composition/facts`, build a
+them: read each yakgrid-llm node's `/composition/facts`, build a
 `CompositionState`, run the composer, write ONE ledger decision with the facts
 stored as its snapshot (so the decision can be re-run, not only read), and
 return the proposal as a diff of the units file a person would apply.
@@ -15,7 +15,7 @@ return the proposal as a diff of the units file a person would apply.
 It writes to its own ledger file (`composition-<host>.jsonl`, same writer and
 bounds as the decision ledger) rather than the host broker's, because the CLI
 and the broker are separate processes and the writer's rotation is not
-multi-process safe. See openspec change `harmony-placement-foundation`.
+multi-process safe. See openspec change `yakgrid-placement-foundation`.
 """
 from __future__ import annotations
 
@@ -436,7 +436,7 @@ def from_env():
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Propose a composition (never applies).")
-    ap.add_argument("--facts", action="append", help="harmony-llm /composition/facts URL (repeatable)")
+    ap.add_argument("--facts", action="append", help="yakgrid-llm /composition/facts URL (repeatable)")
     ap.add_argument("--outcomes", action="store_true", help="join outcomes to past proposals")
     ap.add_argument("--replay", metavar="DECISION_ID")
     ap.add_argument("--no-record", action="store_true", help="print only; write no ledger row")

@@ -1,24 +1,24 @@
 ## Purpose
 
-This capability lets operators publish and activate compatible workload handler code independently while Harmony keeps durable authority, worker sessions, leases, and accepted job behavior intact.
+This capability lets operators publish and activate compatible workload handler code independently while YakGrid keeps durable authority, worker sessions, leases, and accepted job behavior intact.
 
 ## Requirements
 
 ### Requirement: Handler releases are immutable and operator authorized
 
-Harmony SHALL accept a release only through an authenticated operator action and SHALL verify a closed versioned manifest, canonical content digest, complete file inventory, runtime identity, and handler contract before registering it. The manifest MAY provide a bounded fixed argument list for its relative entry point. Package metadata SHALL NOT grant permissions, select arbitrary executables or transport endpoints, or expand caller, host, signing, or compilation policy. Package extraction SHALL reject duplicate names, absolute paths, parent traversal, links, special files, undeclared files, and digest or size mismatches.
+YakGrid SHALL accept a release only through an authenticated operator action and SHALL verify a closed versioned manifest, canonical content digest, complete file inventory, runtime identity, and handler contract before registering it. The manifest MAY provide a bounded fixed argument list for its relative entry point. Package metadata SHALL NOT grant permissions, select arbitrary executables or transport endpoints, or expand caller, host, signing, or compilation policy. Package extraction SHALL reject duplicate names, absolute paths, parent traversal, links, special files, undeclared files, and digest or size mismatches.
 
 #### Scenario: An operator stages a valid package
 - **WHEN** an authorized operator stages a package whose canonical manifest and complete file inventory verify
-- **THEN** Harmony records its immutable handler ID, release digest, execution contract, payload and result schemas, runtime requirements, and declared outputs
+- **THEN** YakGrid records its immutable handler ID, release digest, execution contract, payload and result schemas, runtime requirements, and declared outputs
 
 #### Scenario: A package tries to escape its installation root
 - **WHEN** a staged archive contains a traversal path, link, duplicate path, undeclared file, or mismatched digest
-- **THEN** Harmony refuses it before registration, leaves the effective registry unchanged, and records the named validation refusal
+- **THEN** YakGrid refuses it before registration, leaves the effective registry unchanged, and records the named validation refusal
 
 #### Scenario: An untrusted caller tries to register a release
 - **WHEN** a caller submits a release registration or activation request
-- **THEN** Harmony refuses the request and preserves the operator-owned catalog and policy
+- **THEN** YakGrid refuses the request and preserves the operator-owned catalog and policy
 
 ### Requirement: Registry activation is atomic and available without core restart
 
@@ -30,7 +30,7 @@ An authorized operator SHALL stage, activate, and roll back releases through the
 
 #### Scenario: Concurrent activation uses a stale generation
 - **WHEN** an operator activates a release against an expected generation that has already changed
-- **THEN** Harmony returns a generation conflict and preserves the currently committed generation
+- **THEN** YakGrid returns a generation conflict and preserves the currently committed generation
 
 #### Scenario: A worker crashes at the activation boundary
 - **WHEN** a worker recovers with a crash before or after its durable registry pointer commit
@@ -38,19 +38,19 @@ An authorized operator SHALL stage, activate, and roll back releases through the
 
 #### Scenario: An activation acknowledgment is lost
 - **WHEN** an operator retries the same activation request ID after its response was lost
-- **THEN** Harmony returns the original receipt without creating another generation or changing a job's pinned release
+- **THEN** YakGrid returns the original receipt without creating another generation or changing a job's pinned release
 
 ### Requirement: Accepted jobs preserve submitted intent and exact release identity
 
-For release-aware submissions, Harmony SHALL resolve either an explicitly named installed digest or the selected default inside the job acceptance transaction. It SHALL persist the original submitted intent separately from the resolved release identity. Repeating an idempotency key with the same intent SHALL return the original job after a default changes; reusing that key with changed intent SHALL be refused. All attempts and infrastructure retries SHALL retain the accepted digest and contract identities.
+For release-aware submissions, YakGrid SHALL resolve either an explicitly named installed digest or the selected default inside the job acceptance transaction. It SHALL persist the original submitted intent separately from the resolved release identity. Repeating an idempotency key with the same intent SHALL return the original job after a default changes; reusing that key with changed intent SHALL be refused. All attempts and infrastructure retries SHALL retain the accepted digest and contract identities.
 
 #### Scenario: A default changes after a submission reply is lost
 - **WHEN** a caller repeats the same default-based idempotency key after the default moves from A to B
-- **THEN** Harmony returns the existing job pinned to A
+- **THEN** YakGrid returns the existing job pinned to A
 
 #### Scenario: A caller changes release intent under an existing key
 - **WHEN** a caller repeats an idempotency key but changes from default selection to an explicit release or selects a different digest
-- **THEN** Harmony refuses the submission as changed intent and creates no second job
+- **THEN** YakGrid refuses the submission as changed intent and creates no second job
 
 #### Scenario: An infrastructure retry follows activation
 - **WHEN** an A attempt fails as infrastructure after B becomes default
@@ -58,7 +58,7 @@ For release-aware submissions, Harmony SHALL resolve either an explicitly named 
 
 ### Requirement: Placement uses exact worker release inventories
 
-Release-aware workers SHALL report bounded inventories of verified installed handler digests and supported contract versions. Harmony SHALL assign a pinned job only to a fresh eligible worker that advertises its exact release and contract. Missing, stale, unsupported, or conflicting inventory SHALL produce a named wait or refusal and SHALL NOT fall back to a handler name, newer default, or legacy worker. Each placement decision SHALL retain its requested and selected release identities and outcome in the durable workload record.
+Release-aware workers SHALL report bounded inventories of verified installed handler digests and supported contract versions. YakGrid SHALL assign a pinned job only to a fresh eligible worker that advertises its exact release and contract. Missing, stale, unsupported, or conflicting inventory SHALL produce a named wait or refusal and SHALL NOT fall back to a handler name, newer default, or legacy worker. Each placement decision SHALL retain its requested and selected release identities and outcome in the durable workload record.
 
 #### Scenario: Only legacy workers are available
 - **WHEN** a release-aware job is queued and every eligible worker lacks its required release digest
@@ -74,7 +74,7 @@ Release-aware workers SHALL report bounded inventories of verified installed han
 
 ### Requirement: One pinned descriptor governs an attempt and its result
 
-Harmony SHALL resolve one immutable release descriptor for each assigned attempt and SHALL use that descriptor for preparation, launch, exit classification, declared artifact selection, upload, cleanup, and recovery. The worker journal and authority attempt record SHALL carry the job, attempt, fence, worker boot, release digest, and contract identities. The authority SHALL bind completion to those stored identities and SHALL expose them with the terminal result; missing or mismatched identity SHALL not complete a release-aware job. Legacy jobs SHALL remain distinguishable and SHALL NOT be reported as release-pinned.
+YakGrid SHALL resolve one immutable release descriptor for each assigned attempt and SHALL use that descriptor for preparation, launch, exit classification, declared artifact selection, upload, cleanup, and recovery. The worker journal and authority attempt record SHALL carry the job, attempt, fence, worker boot, release digest, and contract identities. The authority SHALL bind completion to those stored identities and SHALL expose them with the terminal result; missing or mismatched identity SHALL not complete a release-aware job. Legacy jobs SHALL remain distinguishable and SHALL NOT be reported as release-pinned.
 
 #### Scenario: A replacement changes exit and output policy
 - **WHEN** release B changes infrastructure exit codes and output declarations while an A attempt runs

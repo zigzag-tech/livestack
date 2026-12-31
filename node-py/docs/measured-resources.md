@@ -113,7 +113,7 @@ Measured (authority `resource_history`, succeeded attempts, last 50; GiB):
 
 Not lowered: every `need` (cgroup cap; cache-inclusive peaks sit at the cap), the arm64 and
 Apple daemon figures (16 / 12 GiB), declarations of handlers that state an `admit`.
-Model servers: `harmony-image` was not resident, so peak 16.3 - current 3.5 = 12.8 GiB was
+Model servers: `yakgrid-image` was not resident, so peak 16.3 - current 3.5 = 12.8 GiB was
 reserved for a possible reload; that is the design's load-transient term and is unchanged.
 
 ## Cores: the same rule, with a measured PEAK (2026-10-11, follow-up)

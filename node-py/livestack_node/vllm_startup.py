@@ -8,7 +8,7 @@ this module reads it.
 
 Pure: text in, `MeasuredCost` out. `composition_hash` is here too because a
 measurement is only meaningful for the exact composition that produced it, and
-both harmony-llm (which measures) and the host broker (which proposes) must
+both yakgrid-llm (which measures) and the host broker (which proposes) must
 compute the same id without trusting each other's bookkeeping.
 """
 from __future__ import annotations
@@ -211,7 +211,7 @@ def _flag(args: list, name: str) -> Optional[str]:
 def key_from_launch(model: str, args: list, adapters: Mapping[str, int],
                     engine_version: str = "") -> CompositionKey:
     """The key for a `vllm serve` launch line. `adapters` is name -> rank, as
-    harmony-llm already resolves it from each adapter's own config."""
+    yakgrid-llm already resolves it from each adapter's own config."""
     return CompositionKey(
         base=model,
         adapters=tuple(sorted((str(n), int(r)) for n, r in adapters.items())),

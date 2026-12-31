@@ -1,4 +1,4 @@
-"""`harmony.workload/1`: the fleet broker as the one-per-realm authority for workload intents.
+"""`yakgrid.workload/1`: the fleet broker as the one-per-realm authority for workload intents.
 
 The ladder is `submitted < admitted < placed < running < done`; the terminals other than `done` are
 `refused`, `failed`, `cancelled` and `expired`. EVERY terminal partial carries an `attribution`
@@ -58,7 +58,7 @@ from ..workloads.causes import completion_success_metadata
 from ..workloads.result_manifest import workload_result_manifest
 
 REANNOUNCE_PACE_S = 0.025  # <= 40 frames/s: the ingress budget is 50/s per connection
-CONTRACT = "harmony.workload/1"
+CONTRACT = "yakgrid.workload/1"
 LADDER = ("submitted", "admitted", "placed", "running", "done")
 TERMINAL_BAD = ("refused", "failed", "cancelled", "expired")
 TERMINAL = ("done",) + TERMINAL_BAD
@@ -237,7 +237,7 @@ Publish = Callable[[dict], Awaitable[Any]]  # sends an `intent_partial` frame (s
 
 
 class WorkloadAuthority:
-    """Handles `write` frames for harmony.workload/1 and publishes every later rung."""
+    """Handles `write` frames for yakgrid.workload/1 and publishes every later rung."""
 
     def __init__(self, ledger: IntentLedger, backend: Any, publish: Publish, source: str,
                  clock: Optional[Clock] = None, log: Callable[[str], None] = lambda _m: None) -> None:

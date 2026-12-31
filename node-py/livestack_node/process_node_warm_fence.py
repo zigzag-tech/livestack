@@ -56,7 +56,7 @@ def main():
     args = parser.parse_args()
     if hashlib.sha256(args.runtime.read_bytes()).hexdigest() != args.runtime_sha256:
         raise ValueError('source-pinned existing provider runtime required')
-    spec = importlib.util.spec_from_file_location('_harmony_pinned_process_node', args.runtime)
+    spec = importlib.util.spec_from_file_location('_yakgrid_pinned_process_node', args.runtime)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     install(module)

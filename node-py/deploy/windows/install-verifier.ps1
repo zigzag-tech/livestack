@@ -21,7 +21,7 @@
 param(
   [Parameter(Mandatory)][string]$Release,      # ...\node-py of an immutable release
   [Parameter(Mandatory)][string]$Config,
-  [string]$Account = 'harmony-worker',
+  [string]$Account = 'yakgrid-worker',
   [string]$Python = 'C:\Program Files\Python312\python.exe',
   [string]$ServiceName = 'LivestackCompilationVerifier'
 )

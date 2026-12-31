@@ -129,9 +129,9 @@ def test_the_plan_names_the_broken_card_and_chooses_the_other(web):
     b, client = web
     b.plan_and_apply([])
     b.faults.cards = {A: {"uuid": "GPU-a", "pci": "1"}, B: {"uuid": "GPU-b", "pci": "2"}}
-    before = client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
+    before = client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
     hard(b, before["chosen"]["device"])
-    after = client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
+    after = client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
     assert after["chosen"]["device"] not in (None, before["chosen"]["device"])
     row = next(r for r in after["ranked"] if r["device"] == before["chosen"]["device"])
     assert "Xid 120" in row["why_not"] and "waits" not in row
@@ -147,7 +147,7 @@ def test_a_held_admission_is_answered_when_every_card_for_it_is_out(web):
 
 def test_faults_can_be_seen_claimed_reported_and_returned(web):
     b, client = web
-    url = "/harmony/faults"
+    url = "/yakgrid/faults"
     assert client.get(url).json()["parts"] == []
     assert client.post(url, json={"action": "repair", "part": "host:box", "by": "a", "why": "driver"}).status_code == 200
     second = client.post(url, json={"action": "repair", "part": "host:box", "by": "b", "why": "driver"})
@@ -157,7 +157,7 @@ def test_faults_can_be_seen_claimed_reported_and_returned(web):
     client.post(url, json={"action": "return", "part": "host:box", "by": "a", "why": "done"})
     got = client.post(url, json={"action": "report", "part": f"device:{A}", "by": "histo", "why": "loss is NaN; right on another card"})
     assert got.json()["kind"] == "wrong-result" and got.json()["state"] == "fenced"
-    assert A in client.get("/harmony/device-leases").json()["out_of_service"]
+    assert A in client.get("/yakgrid/device-leases").json()["out_of_service"]
     assert client.post(url, json={"action": "return", "part": f"device:{A}", "by": "a", "why": "x"}).status_code == 409
     for body in ({"action": "retire", "part": "gpu", "by": "a", "why": "x"}, {"action": "erase", "part": f"device:{A}", "by": "a", "why": "x"},
                  {"action": "retire", "part": f"device:{A}", "why": "x"}):
@@ -172,7 +172,7 @@ def test_the_work_a_card_did_before_its_fault_is_listed(web):
     b.faults.recheck = b.work_done
     hard(b, B)
     for _ in range(100):
-        doc = client.get("/harmony/faults/work", params={"part": f"device:{B}"}).json()
+        doc = client.get("/yakgrid/faults/work", params={"part": f"device:{B}"}).json()
         if doc["at_fence"]:
             break
         time.sleep(0.02)
@@ -210,9 +210,9 @@ def test_the_broker_starts_and_serves_with_a_dead_gpu(tmp_path, monkeypatch):
         gpu.check()
         clock[0] += 15
     client = TestClient(hostd.build_app(b))
-    assert "No devices" in client.get("/harmony/faults").json()["parts"][0]["out"]
-    assert client.get("/harmony/capacity").json()["cards"][0]["out"] and not b.snapshot().devices
-    assert client.post("/harmony/gpu/facts", json={}).json()["cpus"]        # CPU work still finds this host
+    assert "No devices" in client.get("/yakgrid/faults").json()["parts"][0]["out"]
+    assert client.get("/yakgrid/capacity").json()["cards"][0]["out"] and not b.snapshot().devices
+    assert client.post("/yakgrid/gpu/facts", json={}).json()["cpus"]        # CPU work still finds this host
 
 
 # -- the ranking -------------------------------------------------------------
@@ -275,7 +275,7 @@ def test_a_host_found_down_costs_a_plan_nothing(web, monkeypatch):
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0: asked.append(url) or {"host": "far"})
     for _ in range(3):
         b.faults.observe("host:far", "link", False, "unreachable", "by two", confirm_s=0)
-    doc = client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
+    doc = client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 5}}).json()
     assert not asked and doc["unreachable"][0]["gap"] == "out-of-service"
 
 
@@ -375,8 +375,8 @@ def test_an_ordinary_failure_keeps_its_status_and_is_counted_once(monkeypatch):
     assert runs("raise SystemExit(3)", beat=50) == 3
     told = [b for u, b in sent if u == "faults"]
     assert len(told) == 1 and told[0]["ok"] is False and told[0]["part"] == "device:a/0" and told[0]["job"].startswith("run:me:")
-    assert exclusive_run.job_name("me", ["sh", "-c", "echo harmony-gpu-started-harmony-gpu-1; x"]) == \
-        exclusive_run.job_name("me", ["sh", "-c", "echo harmony-gpu-started-harmony-gpu-2; x"])
+    assert exclusive_run.job_name("me", ["sh", "-c", "echo yakgrid-gpu-started-yakgrid-gpu-1; x"]) == \
+        exclusive_run.job_name("me", ["sh", "-c", "echo yakgrid-gpu-started-yakgrid-gpu-2; x"])
 
 
 # -- brokers of an older release in the same fleet --------------------------------
@@ -413,7 +413,7 @@ def test_an_old_broker_is_healthy_and_does_not_stop_the_others_from_calling_a_ho
     run = fleet(monkeypatch, two, {"old": {"host_id": "old", **OLD_PEERS}, "b": new, "dead": DOWN})
     run()
     assert "unreachable" in two.faults.out("host:dead")
-    assert not two.faults.out("host:old") and not two.faults.out("service:old/harmony-broker")
+    assert not two.faults.out("host:old") and not two.faults.out("service:old/yakgrid-broker")
 
 
 def test_with_only_old_brokers_around_nobody_is_accused(two, monkeypatch):
@@ -432,11 +432,11 @@ def test_a_claim_on_a_host_with_an_old_broker_is_written_into_new_plans(web, mon
     monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5: json.loads(json.dumps(big)))
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0: {"host": "old", "os": "linux", "gpus": {"0": "GPU-o"}, "runner": {}})
     ask = {"owner": "me", "need": {"vram_gib": 23}}
-    row = lambda: next(r for r in client.post("/harmony/gpu/plan", json=ask).json()["ranked"] if r["device"] == "old/0")
+    row = lambda: next(r for r in client.post("/yakgrid/gpu/plan", json=ask).json()["ranked"] if r["device"] == "old/0")
     assert row()["fits"]
-    client.post("/harmony/faults", json={"action": "repair", "part": "host:old", "by": "ada", "why": "fan"})
+    client.post("/yakgrid/faults", json={"action": "repair", "part": "host:old", "by": "ada", "why": "fan"})
     assert not row()["fits"] and "repair by ada" in row()["why_not"]
-    mine = client.get("/harmony/capacity").json()
+    mine = client.get("/yakgrid/capacity").json()
     rows = host_run.rank_hosts({"ram_gib": 1, "cpus": 1, "paths": []}, {"box": (mine, {"cpus": 1, "runner": {}}), "old": (big, {"cpus": 9, "runner": {}})})
     assert "ada" in next(r for r in rows if r["host"] == "old")["why_not"]
 
@@ -445,13 +445,13 @@ def test_a_claim_on_a_host_with_an_old_broker_is_written_into_new_plans(web, mon
 def test_a_shared_program_is_told_of_the_fault_and_new_shares_are_refused(web):
     b, client = web
     share = {"device_id": B, "owner": "shot", "vram_bytes": GB}
-    lease = client.post("/harmony/gpu/share", json=share).json()
+    lease = client.post("/yakgrid/gpu/share", json=share).json()
     assert lease["granted"], lease
     beat = lambda: client.post(f"/lease/{lease['lease_id']}/heartbeat", json={"shared": share}).json()
     assert "device_fault" not in beat()
     hard(b, B)
     assert beat()["device_fault"]["hard"] and beat()["ok"]
-    assert client.post("/harmony/gpu/share", json=share).status_code == 400
+    assert client.post("/yakgrid/gpu/share", json=share).status_code == 400
 
 
 def test_a_shared_jobs_failure_is_not_held_against_the_card(monkeypatch):
@@ -478,7 +478,7 @@ def test_a_quiet_run_whose_card_fails_goes_to_another(capsys):
 
 def test_a_note_is_history_and_changes_nothing(web):
     b, client = web
-    url = "/harmony/faults"
+    url = "/yakgrid/faults"
     body = {"action": "note", "part": f"device:{A}", "by": "me", "why": "halted on driver 620; 10 min test passed on 595", "at": 1798570000}
     got = client.post(url, json=body).json()
     assert got["state"] == "healthy" and got["out"] is None and not b.device_out(A)
@@ -504,15 +504,15 @@ def test_a_change_is_told_and_read_again_and_a_lost_message_costs_one_round(two,
     rev = two.fault_rev
     said["faults"] = {}
     client = TestClient(hostd.build_app(two))
-    assert client.post("/harmony/faults/changed", json={"host": "stranger"}).json() == {"ok": False}
-    assert client.post("/harmony/faults/changed", json={"host": "far"}).json() == {"ok": True} and two.fault_hints == {"far"}
+    assert client.post("/yakgrid/faults/changed", json={"host": "stranger"}).json() == {"ok": False}
+    assert client.post("/yakgrid/faults/changed", json={"host": "far"}).json() == {"ok": True} and two.fault_hints == {"far"}
     two.measure_links(only={"far"})             # what the message leads to, or else the next round
     assert two.device_out("far/0") is None and two.fault_rev > rev
     two.faults.changed = two.fault_moved
     hard(two, A)
     assert two.fault_changed.is_set() and two.replan.is_set()
     two.tell_faults()
-    assert sent == [("http://far:1/harmony/faults/changed", {"host": "box"})]
+    assert sent == [("http://far:1/yakgrid/faults/changed", {"host": "box"})]
 
 
 def test_an_answer_asked_for_earlier_does_not_undo_a_later_one(two, monkeypatch):
@@ -543,7 +543,7 @@ def test_what_a_host_said_earlier_does_not_hold_back_what_it_offers_now(web, mon
     b.peer_faults["up"] = {"faults": {"device:up/0": {"state": "fenced", "out": "driver-hung"}, "host:up": {"state": "fenced", "out": "disk"}}}
     monkeypatch.setattr(hostd, "_http_json", lambda url, timeout=5: {**advert(url.split("//")[1].split(":")[0], card(url.split("//")[1].split(":")[0] + "/0")), "engines": []})
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0: {"host": url.split("//")[1].split(":")[0], "os": "linux", "gpus": {"0": "GPU-o"}, "runner": {}})
-    rows = {r["device"]: r for r in client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 23}}).json()["ranked"]}
+    rows = {r["device"]: r for r in client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 23}}).json()["ranked"]}
     assert rows["up/0"]["fits"] and rows["old/0"]["fits"]
 
 
@@ -552,7 +552,7 @@ def test_a_card_that_came_back_is_offered_before_the_next_plan(web):
     b.faults.changed = b.fault_moved
     b.faults.observe(f"device:{A}", "driver", False, "driver-hung", "x", sure=True)
     b.plan_and_apply([])
-    ask = lambda: next(r for r in client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 1}}).json()["ranked"] if r["device"] == A)
+    ask = lambda: next(r for r in client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 1}}).json()["ranked"] if r["device"] == A)
     assert ask()["out"]
     b.faults.act(f"device:{A}", "return", "me", "fine")
     b.faults.clock = lambda: time.time() + 30
@@ -565,7 +565,7 @@ def test_a_waiting_program_is_woken_by_the_change_and_not_by_its_timer(web):
     rev = b.fault_rev
     threading.Timer(0.3, lambda: b.fault_moved("x")).start()
     began = time.monotonic()
-    assert client.get(f"/harmony/faults/wait?rev={rev}&timeout=20").json()["rev"] > rev
+    assert client.get(f"/yakgrid/faults/wait?rev={rev}&timeout=20").json()["rev"] > rev
     assert time.monotonic() - began < 3
     slept = []
     gpu_run.wait_for_change({"asked": "http://127.0.0.1:9", "rev": 1}, 10, slept.append)
@@ -585,14 +585,14 @@ def test_a_job_waits_for_a_host_that_is_restarting(capsys):
 
 def test_recheck_over_http(web, monkeypatch, tmp_path):
     b, client = web
-    assert client.post("/harmony/faults/recheck").json()["parts"] == []
+    assert client.post("/yakgrid/faults/recheck").json()["parts"] == []
     d = fd.DiskDetector(b.faults, "box", str(tmp_path), run=lambda *_: (0, "", ""), usage=lambda _p: type("U", (), {"free": GB // 2}))
     b.fault_watch = fd.FaultWatch(b.faults, [d])
     try:
         b.faults.observe("host:box", "disk", False, "disk", "x", sure=True)
-        doc = client.post("/harmony/faults/recheck", json={"part": "host:box"}).json()
+        doc = client.post("/yakgrid/faults/recheck", json={"part": "host:box"}).json()
         assert "needs 4.5 GiB more free" in doc["parts"][0]["clears"]
-        assert client.post("/harmony/faults/recheck", json={"part": "rm -rf"}).status_code == 400
+        assert client.post("/yakgrid/faults/recheck", json={"part": "rm -rf"}).status_code == 400
     finally:
         b.fault_watch = None
 
@@ -601,9 +601,9 @@ def test_a_broker_that_does_not_know_out_waits_for_a_card_that_will_be_back(web)
     """What an older `rank` reads: size, then `leased`. "Not measured" would end the job there."""
     b, client = web
     b.plan_and_apply([])
-    client.get("/harmony/capacity")
+    client.get("/yakgrid/capacity")
     b.faults.observe(f"device:{A}", "driver", False, "driver-hung", "x", sure=True)
     hard(b, B)
-    rows = {c["device"]: c for c in client.get("/harmony/capacity").json()["cards"]}
+    rows = {c["device"]: c for c in client.get("/yakgrid/capacity").json()["cards"]}
     assert rows[A]["capacity"]["vram_bytes"] == 24 * GB and rows[A]["leased"] and rows[A]["measured_free"] == {"vram_bytes": 0.0}
     assert rows[B]["leased"] is None and not rows[B]["returns"]

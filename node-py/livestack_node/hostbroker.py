@@ -524,7 +524,7 @@ class HostBroker:
         # plain admissions held by hostd (`wait_s`) used to queue in separate
         # lines, so a FLUX job that arrived after a waiting TTS request took
         # the device every time a lease ended (node-a, 2026-11-02/03;
-        # see HARMONY.md "One arrival order per device"). Both lines now record
+        # see YAKGRID.md "One arrival order per device"). Both lines now record
         # when each waiter arrived, and each yields to an older waiter of the
         # other line that can be served on the same device.
         # exclusive request id -> arrival (guarded by _exclusive_condition).
@@ -747,7 +747,7 @@ class HostBroker:
         def one(entry):
             base = entry.split("=", 1)[-1].rstrip("/")
             try:
-                _http(f"{base}/harmony/faults/changed", {"host": self.host_id}, timeout=3)
+                _http(f"{base}/yakgrid/faults/changed", {"host": self.host_id}, timeout=3)
             except Exception:
                 pass
         entries = [e for e in self.link_peers if (self.reach.get(e.split("=", 1)[0]) or {}).get("how") in (None, "ok")]
@@ -854,7 +854,7 @@ class HostBroker:
     # -- host pool -----------------------------------------------------------
     #
     # Host RAM is shared by every device on the machine and is planned the same
-    # way VRAM is (harmony-engine-units design §3): measured free, one reserve
+    # way VRAM is (yakgrid-engine-units design §3): measured free, one reserve
     # off the top, claims subtracted until the measurement reflects them.
     HOST_RAM_RESERVE_BYTES = 1 << 30
 
@@ -892,7 +892,7 @@ class HostBroker:
             if hid not in freshest or at > freshest[hid][0]:
                 freshest[hid] = (at, float(avail))
         if self.dispatch and self.host_id and self.host_id not in freshest:
-            # No node here reports the host's RAM (an older harmony-llm does not), but
+            # No node here reports the host's RAM (an older yakgrid-llm does not), but
             # this broker runs ON the host: read it here rather than call it
             # unmeasured and refuse every `ram_bytes` unit (zz-whitby 2026-12-02,
             # inkling_mini "host memory unmeasured" on a broker upgrade).
@@ -1357,7 +1357,7 @@ class HostBroker:
                     # Something happened: say so, and ask again on the normal
                     # cadence — the next attempt may well recover more.
                     self._reclaim_backoff[key] = self.reclaim_interval_s
-                    print(f"[harmony] reclaim peer={key} unexplained="
+                    print(f"[yakgrid] reclaim peer={key} unexplained="
                           f"{unexplained / 1e9:.1f}GB freed={freed / 1e9:.1f}GB",
                           flush=True)
                 else:
@@ -1370,12 +1370,12 @@ class HostBroker:
                     if wait >= self.reclaim_backoff_max_s:
                         pass          # capped: already said, do not say it again
                     else:
-                        print(f"[harmony] reclaim peer={key} returned nothing of "
+                        print(f"[yakgrid] reclaim peer={key} returned nothing of "
                               f"{unexplained / 1e9:.1f}GB (fragmented="
                               f"{int(leak.get('fragmented_bytes', 0)) / 1e9:.1f}GB)"
                               f" — retrying in {wait:.0f}s", flush=True)
             except Exception as exc:
-                print(f"[harmony] reclaim failed peer={getattr(peer, 'base', '?')}: {exc}", flush=True)
+                print(f"[yakgrid] reclaim failed peer={getattr(peer, 'base', '?')}: {exc}", flush=True)
         return acted
 
     # -- world assembly (soft state: re-snapshot peers every time) ------------
@@ -2007,7 +2007,7 @@ class HostBroker:
     def _in_flight_devices(self) -> Dict[str, str]:
         """device_id -> host_id for cards holding a load we dispatched.
 
-        A NODE GOES SILENT WHILE IT LOADS. harmony-llm's facade blocks on a cold
+        A NODE GOES SILENT WHILE IT LOADS. yakgrid-llm's facade blocks on a cold
         start ("facade stopped answering"), so the peer that is busy loading
         drops out of discovery — and with it the only evidence its card exists.
         The in-flight placement was then discarded as belonging to an unknown
@@ -2253,12 +2253,12 @@ class HostBroker:
         just granted, under its residency floor) the drain deadline rolls
         forward, up to the caller's own window (arrival + ``queue_wait_s``).
         Observed 2026-11-03 on node-a: histo inpainting requests
-        with ``harmony_wait_s: 3600`` were refused after 240 s with
+        with ``yakgrid_wait_s: 3600`` were refused after 240 s with
         "exclusive admission refused: timeout" because the asr tenant on the
         device reported busy, and the client's retries repeated it every ~5 min.
 
         Observed 2026-11-02 on node-a: two FLUX.2 depth requests sent
-        back to back; the second carried ``harmony_wait_s: 1800`` and was
+        back to back; the second carried ``yakgrid_wait_s: 1800`` and was
         refused immediately with ``other_owner`` because this path never
         queued. Callers describe the job; they must not sequence GPU work.
 
@@ -3073,7 +3073,7 @@ class HostBroker:
                 counts["stale_observation"] += 1
                 continue
             relation = {
-                "resource_namespace": "harmony:node",
+                "resource_namespace": "yakgrid:node",
                 "resource_id": identity_id,
                 "host_id": host_id,
                 "observed_at_ms": observed_at_ms,
@@ -3582,7 +3582,7 @@ class HostBroker:
             decision = {"Evict": "evict", "Load": "load",
                         "Grant": "grant", "Defer": "defer", "Yield": "yield"}[type(a).__name__]
             # What the reader needs beside the reason to audit a PLACEMENT
-            # (harmony-engine-units design §6): the host-pool arithmetic behind
+            # (yakgrid-engine-units design §6): the host-pool arithmetic behind
             # a `ram_bytes` unit, the whole-device claim and the tenants evicted
             # to satisfy it, and which engine (and pinned rev) was loaded. Only
             # what applies is emitted, so a record for anything else is
@@ -3788,14 +3788,14 @@ def relays_from_env(env=None) -> Dict[str, dict]:
         if not isinstance(parsed, dict):
             raise ValueError("not a JSON object")
     except Exception as e:
-        print(f"[harmony] LIVESTACK_RELAYS={raw!r} is not a JSON object of "
+        print(f"[yakgrid] LIVESTACK_RELAYS={raw!r} is not a JSON object of "
               f"relay -> {{region, links}} ({e}) — relay vantages answer "
               f"'unknown' until it is fixed", flush=True)
         return {}
     out: Dict[str, dict] = {}
     for rid, spec in parsed.items():
         if not isinstance(spec, dict) or not isinstance(spec.get("links"), dict):
-            print(f"[harmony] LIVESTACK_RELAYS entry {rid!r} skipped: needs "
+            print(f"[yakgrid] LIVESTACK_RELAYS entry {rid!r} skipped: needs "
                   f"{{'region': ..., 'links': {{host: ms}}}}", flush=True)
             continue
         out[str(rid)] = {
@@ -4060,7 +4060,7 @@ class RestPeer:
         that does not say so: their absence stays a sample."""
         snap = self._s() or {}
         # A unit whose node reports it `stopped` (no engine process at all, e.g.
-        # harmony-llm after its own idle sweep) is absent whoever the authority.
+        # yakgrid-llm after its own idle sweep) is absent whoever the authority.
         stopped = frozenset(u["kind"] for u in snap.get("units", [])
                             if u.get("stopped") and not u.get("resident"))
         if snap.get("residence_authority") != "owner":

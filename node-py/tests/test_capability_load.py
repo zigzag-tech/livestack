@@ -159,7 +159,7 @@ def test_cuda_meter_defaults_to_the_process_device_not_zero():
 # -- in_flight is a contract, not a workaround --------------------------------
 
 def test_a_server_supplied_counter_wins_and_says_so():
-    """polyasr streams and harmony-llm proxies; neither takes a lease per
+    """polyasr streams and yakgrid-llm proxies; neither takes a lease per
     request, so the lease-derived count reads 0 while the engine is saturated.
     The engine's own counter is the truth, and `in_flight_source` is how a
     consumer knows it is looking at one."""
@@ -195,7 +195,7 @@ def test_a_counter_that_throws_falls_back_and_relabels():
 
 
 def test_a_readiness_supplied_count_is_still_the_servers_own():
-    """The legacy path polyasr/harmony-llm used before `in_flight=`. A number
+    """The legacy path polyasr/yakgrid-llm used before `in_flight=`. A number
     the server supplied is a server number however it arrived; labelling it
     "leases" would have a consumer discount a count it should trust."""
     app, _ = make_app(device_meter=lambda: _mem(100, 40),

@@ -8,7 +8,7 @@ retirement by `~/unchain/openspec/changes/render-as-workload-handlers/`. Written
 
 ## Why
 
-The fleet has four job brokers for one GPU pool: Harmony (residency), this authority
+The fleet has four job brokers for one GPU pool: YakGrid (residency), this authority
 (benchday's E2E and release train, `/v1/workloads/` on node-a `:8810`, three enrolled
 workers), unchain's portable socket.io gateway on node-e `:3125` (render, TTS, ASR,
 delivery, and an `attune.produce_item` spec that nobody serves), and jingway's socket.io
@@ -84,26 +84,26 @@ which is the hub's job.
 ### The lease on the worker
 
 `worker.execute` (`worker.py:208-260`) already builds the attempt environment
-(`HARMONY_INPUT`, `HARMONY_OUTPUT`, `HARMONY_REQUEST`, `HARMONY_ATTEMPT`). It gains:
+(`YAKGRID_INPUT`, `YAKGRID_OUTPUT`, `YAKGRID_REQUEST`, `YAKGRID_ATTEMPT`). It gains:
 
-- `HARMONY_OWNER` = `job.labels.owner` or the principal id, from the assignment;
-- `HARMONY_FLEET_URL` and `HARMONY_FLEET_TOKEN` from the worker's configuration — a
+- `YAKGRID_OWNER` = `job.labels.owner` or the principal id, from the assignment;
+- `YAKGRID_FLEET_URL` and `YAKGRID_FLEET_TOKEN` from the worker's configuration — a
   *delegating* fleet principal for the worker whose prefix is the union of the app prefixes
   it serves (an attune-only worker gets `attune:`; a shared worker gets `""`), issued under
   `fleet-caller-identity.md` R.2.
 
-A handler that needs a model calls `POST $HARMONY_FLEET_URL/fleet/admit` with
-`Authorization: Bearer $HARMONY_FLEET_TOKEN`, `owner: $HARMONY_OWNER`, `kind`, `regions`,
-heartbeats the lease it gets back, and sends `X-Harmony-Owner: $HARMONY_OWNER` on every
+A handler that needs a model calls `POST $YAKGRID_FLEET_URL/fleet/admit` with
+`Authorization: Bearer $YAKGRID_FLEET_TOKEN`, `owner: $YAKGRID_OWNER`, `kind`, `regions`,
+heartbeats the lease it gets back, and sends `X-YakGrid-Owner: $YAKGRID_OWNER` on every
 engine request under it. `livestack_node.workloads.lease_helper` (new, ~60 lines) does this
 for Python handlers; the TypeScript handlers get the same from jingway's adapter package.
 The attempt's cleanup releases any lease still held (`store.complete` → the worker's
 `_completion_from_exit` calls release with the lease ids the handler wrote to
-`$HARMONY_OUTPUT/leases.json`), so a crashed handler cannot hold capacity past its attempt.
+`$YAKGRID_OUTPUT/leases.json`), so a crashed handler cannot hold capacity past its attempt.
 
 Nothing in `placement.py` reads GPU state. A job that wants a GPU box says so with a
 `selector` label the worker advertises (`labels.gpu: "rtx3090"`, already the mechanism), and
-whether the model is resident is Harmony's answer at run time, not the authority's at
+whether the model is resident is YakGrid's answer at run time, not the authority's at
 placement time. Two questions, two authorities.
 
 ### The per-principal cap
@@ -135,7 +135,7 @@ count.
 ```
 
 Handlers are installed on workers the way `benchday_handler_release` is today
-(`~/benchday/docs/harmony-worker-enrolment.md`): an immutable bundle per application named in
+(`~/benchday/docs/yakgrid-worker-enrolment.md`): an immutable bundle per application named in
 the worker's configuration, never a checkout. The bundle format is unchanged; what is new is
 that three applications' bundles sit on one worker.
 
@@ -148,10 +148,10 @@ that ignores every field added here behaves exactly as today.
 ## Tasks
 
 - [x] J.1 `labels` on submission with the reserved `owner` key; `delegate_prefix` on `Principal`; 403 outside the prefix; labels persisted and returned → verify: `tests/test_workload_labels.py` — attune-hub submits with `owner=attune:acct_a` (accepted), with `owner=benchday:acct_b` (403), unchain (no prefix) with any `owner` (403). Done 2026-09-20 (commit `940c4ac`, 6 passed; refusals reuse `fleet_auth.resolve_owner` so the two surfaces can't drift; ≤16-label cap enforced in submission after the 64-cap helper).
-- [x] J.2 Attempt environment carries `HARMONY_OWNER`, `HARMONY_FLEET_URL`, `HARMONY_FLEET_TOKEN`; `lease_helper` admits, heartbeats, releases; cleanup releases leftovers from `leases.json` → verify: `tests/test_worker_lease_env.py` against a fake fleet broker — the Grant names the label owner; a handler killed mid-run leaves no live lease. Done 2026-09-20 (commit `940c4ac`, 3 passed incl. a real-systemd kill test; `lease_helper` is ~100 lines not ~60 because cleanup + progress live there too; cleanup is worker-side — the authority holds no fleet credential — and tolerates a dead broker via lease TTL; a SIGTERM-killed handler requeues by existing semantics, the lease guarantee is what the test pins).
+- [x] J.2 Attempt environment carries `YAKGRID_OWNER`, `YAKGRID_FLEET_URL`, `YAKGRID_FLEET_TOKEN`; `lease_helper` admits, heartbeats, releases; cleanup releases leftovers from `leases.json` → verify: `tests/test_worker_lease_env.py` against a fake fleet broker — the Grant names the label owner; a handler killed mid-run leaves no live lease. Done 2026-09-20 (commit `940c4ac`, 3 passed incl. a real-systemd kill test; `lease_helper` is ~100 lines not ~60 because cleanup + progress live there too; cleanup is worker-side — the authority holds no fleet credential — and tolerates a dead broker via lease TTL; a SIGTERM-killed handler requeues by existing semantics, the lease guarantee is what the test pins).
 - [x] J.3 `max_running` + `on_cap` on `Principal`; placement skips capped principals without blocking others; 429 on `refuse` → verify: `tests/test_placement_principal_cap.py` — the umbrella scenario (40 queued at cap 2, one thumbnail from another principal placed next). Done 2026-09-20 (commit `940c4ac`, 3 passed — the 40 queued jobs carried HIGHER priority than the thumbnail and still never blocked it).
 - [x] J.4 Caller job list reports cap and running count → verify: `GET jobs` body has `principal: {max_running, running}`. Done 2026-09-20 (commit `940c4ac`, asserted in the cap test file).
-- [x] J.5 `durable-workloads.md` gains a "Three applications" section naming the label, the env, the cap and the principal table; `~/benchday/docs/harmony-worker-enrolment.md` gains the multi-bundle note (filed in benchday) → verify: both documents name `labels.owner` and `HARMONY_OWNER`. Done 2026-09-20 for the livestack half (commit `34d9dc3`); the benchday half of this task moves with benchday's execution change.
+- [x] J.5 `durable-workloads.md` gains a "Three applications" section naming the label, the env, the cap and the principal table; `~/benchday/docs/yakgrid-worker-enrolment.md` gains the multi-bundle note (filed in benchday) → verify: both documents name `labels.owner` and `YAKGRID_OWNER`. Done 2026-09-20 for the livestack half (commit `34d9dc3`); the benchday half of this task moves with benchday's execution change.
 - [x] J.6 Production `authority.json` gains the four principals above; an attune handler bundle and the unchain bundle are installed on `node-a-e2e-1` → verify: `python3 -m json.tool ~/.config/livestack-workloads/authority.json` lists four caller principals; the worker's `report` advertises `attune.produce_item` and `unchain.render_chunk`.
       **Blocked on the SAME NA deploy as fleet-caller-identity R.4, measured 2026-09-21 — this
       is a sequencing fact, not a missing task.** The live authority
@@ -165,7 +165,7 @@ that ignores every field added here behaves exactly as today.
       not writing them: the cap would read as configured and enforce nothing.
       Live state recorded for the cutover: 10 principals (`benchday-owner` caller;
       `policy-lab-profiler` caller; 8 workers incl. `node-a-e2e-1/2`, `node-c-wsl`,
-      `node-a-stager`, `node-b-harmony`), handler allowlist of 10 specs, none of them
+      `node-a-stager`, `node-b-yakgrid`), handler allowlist of 10 specs, none of them
       `attune.*` or `unchain.*`, no principal carrying any of the three new fields.
       Cutover order, once R.4's NA deploy lands (livestack main is pushed — `27ff335` — so the
       deploy is a pull + a new release directory + repointing the unit):
@@ -190,7 +190,7 @@ that ignores every field added here behaves exactly as today.
       1. **Release published**: `git archive HEAD` of livestack `10bc915` unpacked to
          `~/.local/share/livestack-workload-releases/5eaeeb6ec620a94c3c7d04dc5840e0b044d79326/`
          on node-a — built from node-d's checkout rather than by pulling theirs,
-         which carries an unrelated uncommitted edit to `examples/harmony-llm/server.py`.
+         which carries an unrelated uncommitted edit to `examples/yakgrid-llm/server.py`.
          The unit's `PYTHONPATH` was repointed from `93976e0c…` and the old unit and config
          were backed up beside themselves first.
       2. **Restarted**: `systemctl --user restart livestack-workload-authority` → active,

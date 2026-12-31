@@ -1,28 +1,28 @@
-# Add a model (or anything else) for Harmony to run
+# Add a model (or anything else) for YakGrid to run
 
 You are an agent on some fleet machine, and something new should be served by the
 fleet: a model, an engine, or a job type. This runbook is served by the fleet
-broker (MCP tool `harmony_runbook`, or `GET /runbooks/add-model`). Its source is
+broker (MCP tool `yakgrid_runbook`, or `GET /runbooks/add-model`). Its source is
 `livestack/node-py/livestack_node/runbooks/add-model.md`: edit it there, and
 redeploy the broker to update every agent.
 
 **The one rule: callers state a NEED and never name a host, card or unit.**
 "Adding" therefore means declaring a unit whose attributes answer the needs
 callers will write. Everything else (discovery, loading, eviction, leases,
-routing) Harmony already does.
+routing) YakGrid already does.
 
 ## 1. Pick the route
 
 | What you are adding | Route | Where it is declared |
 | --- | --- | --- |
-| An LLM or embedder that vLLM or Strata can serve | **A. Units file** (config only, no code) | the unit catalog, generated to `/etc/harmony/generated/llm-units.json` on the GPU host and served by `harmony-llm` (`node-py/examples/harmony-llm/`) |
+| An LLM or embedder that vLLM or Strata can serve | **A. Units file** (config only, no code) | the unit catalog, generated to `/etc/yakgrid/generated/llm-units.json` on the GPU host and served by `yakgrid-llm` (`node-py/examples/yakgrid-llm/`) |
 | Any other model behind a Python server (ASR, TTS, OCR, a custom engine) | **B. `attach()` node** | the server's own `units=[...]` passed to `livestack_node.attach(...)` |
-| An image model (generation, editing, upscaling) on Diffusers or similar | **C. Image worker** | a worker config for `livestack_node.imagegen` (`node-py/examples/harmony-image/README.md`) |
-| Your own GPU program (training, an experiment), not a served model | `python -m livestack_node.gpu_run` with the need; Harmony picks the card | nothing to declare (HARMONY.md, "Raw GPU time, asked for by need") |
-| A CPU job (build, test, render, batch work), not a resident model | **D. Workload handler** | a handler on the workload authority's workers (benchday `docs/harmony-worker-enrolment.md`) |
+| An image model (generation, editing, upscaling) on Diffusers or similar | **C. Image worker** | a worker config for `livestack_node.imagegen` (`node-py/examples/yakgrid-image/README.md`) |
+| Your own GPU program (training, an experiment), not a served model | `python -m livestack_node.gpu_run` with the need; YakGrid picks the card | nothing to declare (YAKGRID.md, "Raw GPU time, asked for by need") |
+| A CPU job (build, test, render, batch work), not a resident model | **D. Workload handler** | a handler on the workload authority's workers (benchday `docs/yakgrid-worker-enrolment.md`) |
 
 A one-off program of your own is none of these: `gpu_run` (needs a GPU) and `host_run` (RAM and cores only) place it by need
-(livestack `HARMONY.md`).
+(livestack `YAKGRID.md`).
 
 If more than one fits, prefer the higher row: it means less code and fewer moving parts.
 
@@ -30,9 +30,9 @@ If more than one fits, prefer the higher row: it means less code and fewer movin
 
 Call these first, and paste what they return into your notes:
 
-1. `harmony_vocabulary`: today's classes, attribute names and values, kinds per
+1. `yakgrid_vocabulary`: today's classes, attribute names and values, kinds per
    host, and every card's tenants and free memory.
-2. `harmony_plan_unit` with your proposal:
+2. `yakgrid_plan_unit` with your proposal:
    `{kind, host, attributes: {class, ...}, footprint: {vram_gb, ram_gb}, priority?, exclusive_device?, caller_need?}`.
    Fix every `error`. Read every `warning`, and either act on it or say why not.
    It reports:
@@ -70,7 +70,7 @@ Choosing attributes:
   when no existing name says it.
 - **`class` is required.** The localhost router forwards only `llm` (chat and
   completions) and `embed` (embeddings). A new class needs an ingress (route C
-  has one), or a router path added in `examples/harmony-llm/router.py`.
+  has one), or a router path added in `examples/yakgrid-llm/router.py`.
 - **Specialists must not catch generic demand.** If your unit answers general
   requests badly (OCR, depth guidance, inpainting), declare its specialist
   attribute. Only demand that names that attribute may reach it
@@ -83,7 +83,7 @@ Choosing attributes:
   attribute when callers should reach it.
 - **Thinking is two things.** `thinking: true` only if the engine separates
   reasoning (vLLM `--reasoning-parser`). Otherwise narration leaks into
-  `content` (benchday `docs/livestack-harmony.md`).
+  `content` (benchday `docs/livestack-yakgrid.md`).
 - **`priority`: a LOWER number is MORE important** (ASR 10, `flash_next` 110). A unit
   may preempt only residents with a larger number. A trial or low-value unit needs a
   number above every production unit on its card, or production demand is refused
@@ -116,27 +116,27 @@ Choosing attributes:
 
 ## 4. Write it as tracked config, never only on the host
 
-The host copy is applied FROM the repo. An untracked edit under `/etc/harmony`
+The host copy is applied FROM the repo. An untracked edit under `/etc/yakgrid`
 is flagged `drift: unexplained`, which wakes the overlord.
 
 - **Route A**: LLM units are generated from the unit catalog (since 2026-12-03).
-  Never edit `/etc/harmony/generated/llm-units.json` by hand. On the GPU host:
+  Never edit `/etc/yakgrid/generated/llm-units.json` by hand. On the GPU host:
   1. Copy the live file, change the unit, and declare it:
      `python -m livestack_node.unit_catalog --import-llm-units <file> --host <host> --node http://<mesh-ip>:8188/livestack`.
   2. Regenerate: `python -m livestack_node.catalog_node --host-id <host> --host-files --out <dir>`.
      Diff `<dir>/llm-units.json` against the live file; only your change should differ.
-  3. Back up the live file to `/etc/harmony/backups/`, then
-     `sudo install -m 644 <dir>/llm-units.json /etc/harmony/generated/llm-units.json`.
-  4. Restart with `harmony-llm-safe-restart` (section 5). Commit the generated copy to
-     `xc-setup/config/machines/<host>/harmony-llm-generated/llm-units.json`.
-  The old `harmony-brokers/llm-units.json` files are no longer what runs.
+  3. Back up the live file to `/etc/yakgrid/backups/`, then
+     `sudo install -m 644 <dir>/llm-units.json /etc/yakgrid/generated/llm-units.json`.
+  4. Restart with `yakgrid-llm-safe-restart` (section 5). Commit the generated copy to
+     `xc-setup/config/machines/<host>/yakgrid-llm-generated/llm-units.json`.
+  The old `yakgrid-brokers/llm-units.json` files are no longer what runs.
 - **Route B**: the server lives in its own repo (polytts, polyasr, ...). Its
   systemd unit goes in `xc-setup/config/machines/<host>/systemd-user/` and is
   applied with `scripts/machine-config.py apply --host <host>`. That tool never
   restarts anything.
 - **Route C**: the worker JSON and systemd unit go under
-  `xc-setup/config/machines/<host>/` like the existing `harmony-image*.json`.
-- **Route D**: follow benchday `docs/harmony-worker-enrolment.md`. Its handler
+  `xc-setup/config/machines/<host>/` like the existing `yakgrid-image*.json`.
+- **Route D**: follow benchday `docs/yakgrid-worker-enrolment.md`. Its handler
   release and worker config are immutable artifacts, not checkouts.
 - Credentials never go in the repo (`<redacted>`; `machine-config.py` restores
   the host's own value).
@@ -147,7 +147,7 @@ is flagged `drift: unexplained`, which wakes the overlord.
   the node's `/livestack/capability`, or the fleet view's `busy`.
 - A node that serves steady traffic may never look idle. Fence it, so callers
   are sent elsewhere while it drains:
-  `sudo harmony-llm-safe-restart --fence http://127.0.0.1:8799 --node-url http://<mesh-ip>:8188/livestack --wait-s 540`.
+  `sudo yakgrid-llm-safe-restart --fence http://127.0.0.1:8799 --node-url http://<mesh-ip>:8188/livestack --wait-s 540`.
 - Restart only the service you changed. A node announces itself to its broker
   on start, and every 30 s after, so membership needs no other step.
 - Never restart the shared brokers (`livestack-hostd`, the fleet brokers) to
@@ -155,11 +155,11 @@ is flagged `drift: unexplained`, which wakes the overlord.
 
 ## 6. Prove it
 
-1. `harmony_match_need` with the need callers will send. Your unit must appear
+1. `yakgrid_match_need` with the need callers will send. Your unit must appear
    in `matches`, and `inexpressible` must be absent.
 2. From a machine with a router, ask where the request would go, then send one
    real request:
-   - `POST http://127.0.0.1:8188/harmony/route` with the request body returns
+   - `POST http://127.0.0.1:8188/yakgrid/route` with the request body returns
      the chosen node, without sending anything;
    - then send one real request and check the answer, not just the status code.
 3. The first real request may cold-load the model. Expect the measured
@@ -170,6 +170,6 @@ is flagged `drift: unexplained`, which wakes the overlord.
 - Commit the config with a message that says what the unit is, its measured
   footprint, and the proof from step 6.
 - If callers need to know (a new class, a new attribute), add one line to
-  livestack `HARMONY.md` beside the units it joins.
+  livestack `YAKGRID.md` beside the units it joins.
 - If this runbook was wrong or missing a step, fix it in the same change. That
   is how the next agent gets it right.

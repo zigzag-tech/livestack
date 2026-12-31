@@ -1,7 +1,7 @@
 # livestack-node (Python)
 
 When several of these nodes share one host's GPU, the multi-node arbitration
-layer that plans residence across them by priority is **Harmony** (the
+layer that plans residence across them by priority is **YakGrid** (the
 `hostd` broker, `python -m livestack_node.hostd`). This package is the
 per-node half of that system.
 
@@ -32,14 +32,14 @@ whatever is neither leased nor pinned.
 The one-call wiring of ports 2–4 is `attach()` (`serve.py`); polyasr and
 polytts both call it identically.
 
-## The Harmony broker layer also lives here
+## The YakGrid broker layer also lives here
 
-Besides the per-node kit, the package carries Harmony's broker/planner side:
+Besides the per-node kit, the package carries YakGrid's broker/planner side:
 `hostd.py`/`hostbroker.py` (the broker daemon and its peers), `membership.py`,
 `announce.py` (node self-registration), `planner.py` (cross-node placement),
 `meters.py`/`measure.py` (device metering, activation measurement),
 `provision.py`/`provision_runpod.py` (rent-a-box), and
-`fleet_dispatch.py`/`fleet_scheduler.py`. See `../HARMONY.md` for that layer —
+`fleet_dispatch.py`/`fleet_scheduler.py`. See `../YAKGRID.md` for that layer —
 this README covers the per-node half.
 
 ## How the old mechanisms collapse into leases

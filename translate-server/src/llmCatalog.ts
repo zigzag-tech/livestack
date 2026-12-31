@@ -68,7 +68,7 @@ const resolver = createCatalogResolver({
     tag: "local",
   }),
   getBaseEmbeddingConfig: () => ({
-    provider: "harmony",
+    provider: "yakgrid",
     modelName: "google/embeddinggemma-2",
     tag: "local",
   }),

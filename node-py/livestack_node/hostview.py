@@ -1,4 +1,4 @@
-"""The measured view of one host, for every Harmony planner that places work on it.
+"""The measured view of one host, for every YakGrid planner that places work on it.
 
 Stdlib only: workload workers run on the system python3. Every reader takes its
 root (`proc`, `cgroup_root`) so tests drive it with real files in a temp tree.
@@ -7,7 +7,7 @@ Why this exists (openspec/changes/host-memory-ledger): on 2026-10-02 node-f
 swapped 17 GiB and every e2e attempt there failed at startup. Placement charged
 two e2e attempts their 4 GiB `admit` while each reached 10 GiB, and the image
 model server's 16 GB host-RAM transient was in no ledger at all. This module
-reports what the host has (MemAvailable, PSI, swap-in) and what every Harmony
+reports what the host has (MemAvailable, PSI, swap-in) and what every YakGrid
 tenant on it holds now and has been seen to reach.
 
 Unknown is never zero: a reading that cannot be taken is None.
@@ -21,8 +21,8 @@ import re
 import time
 from urllib.request import urlopen
 
-# harmony-work-<sha256(worker)[:16]>-<attempt id>.service (supervision.py).
-ATTEMPT_UNIT = re.compile(r'harmony-work-[0-9a-f]{16}-([0-9a-f]{32})\.service')
+# yakgrid-work-<sha256(worker)[:16]>-<attempt id>.service (supervision.py).
+ATTEMPT_UNIT = re.compile(r'yakgrid-work-[0-9a-f]{16}-([0-9a-f]{32})\.service')
 MAX_SERVICES = 32
 MAX_ATTEMPTS = 64
 RESIDENCE_TIMEOUT_S = 1.0
@@ -109,7 +109,7 @@ def cgroup_nonreclaimable(path):
 
     Not memory.current/memory.peak: those count page cache, which MemAvailable
     already treats as available. Measured on node-f 2026-10-02 02:52 UTC:
-    harmony-klein-0 after a load read memory.current 17.8 GB with anon 1.36 GB
+    yakgrid-klein-0 after a load read memory.current 17.8 GB with anon 1.36 GB
     and no swap; the "16 GB peak" was the 14.8 GB of safetensors in page cache.
     Charging it on top of MemAvailable counted the same reclaimable pages twice.
     """
@@ -143,7 +143,7 @@ def user_app_slice(cgroup_root='/sys/fs/cgroup', uid=None):
 
 def attempt_memory(cgroup_root='/sys/fs/cgroup', attempts_dir=None):
     """Attempt id -> non-reclaimable bytes, for every running task attempt's
-    cgroup (`harmony-work-*-<attempt>.service`) in this user's app slice and in
+    cgroup (`yakgrid-work-*-<attempt>.service`) in this user's app slice and in
     system.slice. Shared by the workers' report and the host broker's ledger
     reading, so both sides measure attempts the same way."""
     cgroup_root = Path(cgroup_root)
@@ -167,8 +167,8 @@ def attempt_memory(cgroup_root='/sys/fs/cgroup', attempts_dir=None):
 class HostView:
     """Samples the host for a worker report and remembers what it has learned.
 
-    services: cgroup paths relative to cgroup_root of model servers Harmony runs on
-    this host (e.g. "system.slice/harmony-klein-0.service"). Their learned peak is
+    services: cgroup paths relative to cgroup_root of model servers YakGrid runs on
+    this host (e.g. "system.slice/yakgrid-klein-0.service"). Their learned peak is
     the max non-reclaimable memory ever sampled, persisted in peaks_path so a
     restart does not forget a transient.
     """

@@ -160,7 +160,7 @@ class LeaseKeeper:
         # No process can start without a fresh grant. The authority may be
         # mid-restart at the moment of the claim: retry briefly, never forever.
         retry_transient(self.renew, 'initial lease grant', budget=self.start_retry_seconds)
-        self.thread = Thread(target=self._loop, daemon=True, name='harmony-lease')
+        self.thread = Thread(target=self._loop, daemon=True, name='yakgrid-lease')
         self.thread.start()
         return self
 

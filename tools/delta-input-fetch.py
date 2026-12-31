@@ -3,7 +3,7 @@
 
 A worker `input_mirror` command (livestack_node/workloads/input_mirror.py), called as
 
-    delta-input-fetch.py --source [user@host:]/authority/objects --state DIR [--timeout N] [--harmony-gzip] [--reference FILE] <sha256> <destination>
+    delta-input-fetch.py --source [user@host:]/authority/objects --state DIR [--timeout N] [--yakgrid-gzip] [--reference FILE] <sha256> <destination>
 
 Consecutive captured sources are nearly identical (measured 2026-12-10: 311 MB objects 51 KB apart), yet every
 fetch moved the whole object. On a slow long-RTT path that is most of a build's wall time. This keeps ONE copy of the
@@ -11,7 +11,7 @@ last object (`DIR/basis`) and lets rsync send only the blocks that changed.
 
 It never weakens anything: the digest is checked here before the copy becomes the basis and again by the worker, and
 any non-zero exit makes the worker use its normal authority routes. `--source` is read over ssh with the host's own
-login, so use it only between hosts that already trust each other. In --harmony-gzip mode the basis is the uncompressed
+login, so use it only between hosts that already trust each other. In --yakgrid-gzip mode the basis is the uncompressed
 archive. Each fetch uses a private working directory. Later fetches reclaim stale work after a timeout.
 """
 import argparse
@@ -29,7 +29,7 @@ import time
 
 STALE_SECONDS = 3600
 
-# The Harmony gzip stream is deterministic, but an early edit can change
+# The YakGrid gzip stream is deterministic, but an early edit can change
 # most of its compressed blocks. Give rsync the tar bytes on both ends.
 # This runs as an SSH rsync sender on the trusted object host. Nothing is
 # installed there. No paths from the archive are opened or extracted.
@@ -62,7 +62,7 @@ def sha256(path):
     return hasher.hexdigest()
 
 
-def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *, harmony_gzip=False, reference=None):
+def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *, yakgrid_gzip=False, reference=None):
     if not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('digest must be 64 lowercase hex characters')
     state = Path(state).expanduser()
@@ -85,9 +85,9 @@ def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *
             with Path(reference).expanduser().open('rb') as src, target.open('ab') as dst:
                 shutil.copyfileobj(src, dst, 1024*1024)
         command = [rsync, '-z', '--timeout=60']
-        if harmony_gzip:
+        if yakgrid_gzip:
             if ':' not in source:
-                raise ValueError('--harmony-gzip needs an SSH source')
+                raise ValueError('--yakgrid-gzip needs an SSH source')
             command += ['--rsync-path=python3 -c '+shlex.quote(GZIP_SENDER)]
         if ':' in source:
             # -F /dev/null: a person's ssh config must not decide whether a service can fetch. On the first Mac it
@@ -98,13 +98,13 @@ def fetch(source, state, digest, destination, timeout, rsync='/usr/bin/rsync', *
                        stdin=subprocess.DEVNULL)
         payload = target
         if sha256(target) != digest:
-            if harmony_gzip:
+            if yakgrid_gzip:
                 payload = Path(work)/'encoded'
                 # Match workloads.archive.capture exactly, including the empty filename.
                 with target.open('rb') as src, payload.open('xb') as raw:
                     with gzip.GzipFile(filename='', mode='wb', fileobj=raw, compresslevel=3, mtime=0) as dst:
                         shutil.copyfileobj(src, dst, 1024*1024)
-            if not harmony_gzip or sha256(payload) != digest:
+            if not yakgrid_gzip or sha256(payload) != digest:
                 raise ValueError('fetched object does not match its digest')
         shutil.copyfile(payload, destination)
         os.replace(target, basis)
@@ -115,15 +115,15 @@ def main():
     parser.add_argument('--source', required=True)
     parser.add_argument('--state', required=True)
     parser.add_argument('--timeout', type=int, default=240)
-    parser.add_argument('--harmony-gzip', action='store_true',
-                        help='compare uncompressed Harmony archives via an SSH sender with Python 3')
+    parser.add_argument('--yakgrid-gzip', action='store_true',
+                        help='compare uncompressed YakGrid archives via an SSH sender with Python 3')
     parser.add_argument('--reference', help='file of extra local comparison bytes for alternating archive layouts')
     parser.add_argument('digest')
     parser.add_argument('destination')
     args = parser.parse_args()
     try:
         fetch(args.source, args.state, args.digest, args.destination, args.timeout,
-              harmony_gzip=args.harmony_gzip, reference=args.reference)
+              yakgrid_gzip=args.yakgrid_gzip, reference=args.reference)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print('delta input fetch failed: %s' % error, file=sys.stderr)
         return 1

@@ -1,9 +1,9 @@
-# Fleet Broker — one Harmony that can see every host
+# Fleet Broker — one YakGrid that can see every host
 
 **Status:** DESIGN, ready for implementation handoff. Nothing in this document
 is built. 2026-09-05.
 
-**Companions:** `harmony-gaps-2026-09.md` is the evidence this answers.
+**Companions:** `yakgrid-gaps-2026-09.md` is the evidence this answers.
 `decision-ledger.md` is the retrospection requirement every phase here must
 satisfy — read it before implementing any phase, because each phase adds an
 emitter to it. Builds on `peer-membership.md` (who exists) and
@@ -46,7 +46,7 @@ Live topology measured from node-a (Vaughan, ON), `GET /livestack/residence`:
 | node-b :8100 (polytts) | **unreachable — binds 127.0.0.1 only** |
 | node-a (local) ×4 | ~2 ms |
 
-That table *is* the fleet's topology, and nothing in Harmony can see it.
+That table *is* the fleet's topology, and nothing in YakGrid can see it.
 
 ---
 
@@ -157,7 +157,7 @@ lease-derived count is used **and** the report carries
 "0 because this node cannot see its own work." Provide a helper context
 manager `livestack_node.counting()` that servers wrap handlers in.
 **Migrate:** polyasr `cuda/server.py` and the MLX `server.py` (both currently
-supply it via `readiness()`; move to the new argument), polytts, harmony-llm.
+supply it via `readiness()`; move to the new argument), polytts, yakgrid-llm.
 **Tests:** extend `tests/test_capability_load.py`.
 
 ### 0.5 The meter must agree with the node's device
@@ -717,7 +717,7 @@ Each is one PR; each names its tests and its ledger obligation.
 
 - [x] 0.1 membership: announce registers, snapshot certifies — `membership.py`, `peer-membership.md`, tests
 - [x] 0.2 registrar self-probe — `announce.py`, new `test_announce.py`
-- [x] 0.3 node-supplied `device_id`; units keyed `(kind, peer)` — `facade.py`, `serve.py`, `hostbroker.py`, tests; migrate polyasr/polytts/harmony-llm units to pass nothing (derived) and verify
+- [x] 0.3 node-supplied `device_id`; units keyed `(kind, peer)` — `facade.py`, `serve.py`, `hostbroker.py`, tests; migrate polyasr/polytts/yakgrid-llm units to pass nothing (derived) and verify
 - [x] 0.4 `in_flight` contract + `in_flight_source` — `serve.py`, `facade.py`, migrate four servers, tests
 - [x] 0.5 meter/device agreement — `meters.py`, `serve.py`, tests
 - [x] 0.6 port picker fixes to `route.rs` + wasm — Rust tests ported from `load_distribution_test.dart`
@@ -730,7 +730,7 @@ Each is one PR; each names its tests and its ledger obligation.
 - [x] 3b media-corpus digest steps call `/fleet/admit`; fallback path; caller-side ledger record on `fleet_unavailable` ✅ shipped in `xc-setup` `media_corpus/broker.py`; all three paths verified on node_d. **Left OFF in the crontab** — see §5.4 for the throughput-model gap that makes turning it on the operator's call
 - [x] 4 multi-URL `LIVESTACK_BROKER_URL`
 - [ ] 5 warm-only cross-host, gated on owner's decision
-- [x] docs: `HARMONY.md` gains a "Fleet" section; benchday `docs/route-load-balancing.md` points here; storage-bounds inventory rows for every new store (`decision-ledger.md` §6)
+- [x] docs: `YAKGRID.md` gains a "Fleet" section; benchday `docs/route-load-balancing.md` points here; storage-bounds inventory rows for every new store (`decision-ledger.md` §6)
 
 ## 9a. What Phase 0 exposed (2026-09-05) — open, not fixed here
 
@@ -741,14 +741,14 @@ scope of the items that revealed them, and each is an operator decision.
    "polyasr server B (CUDA cuda:1) — node-a GPU1" and sets
    `CUDA_VISIBLE_DEVICES=0`. With derived device ids this is now legible rather
    than inferred: 8766 and 8767 both report `node-a/4bac2869`, while
-   harmony-llm on 8188 reports `.../a46c4c2e`. So the two ASR engines share one
+   yakgrid-llm on 8188 reports `.../a46c4c2e`. So the two ASR engines share one
    3090 and the second card holds only the LLM — which is the opposite of what
    the fleet's own naming says, and it means "two engines compete as a pair"
    (§8.5) is true of latency but not of capacity. The hub compounds the naming:
    `BENCHDAY_ASR_TARGETS` calls 8767 `node-a-gpu1-asr`.
 2. **The fake `host_id`s can now be retired, but they are load-bearing.**
    `POLYASR_HOST_ID=node-a-b` and
-   `HARMONY_LLM_HOST_ID=node-a-gpu1` were workarounds for the
+   `YAKGRID_LLM_HOST_ID=node-a-gpu1` were workarounds for the
    `{host_id}/gpu0` template and are no longer needed for device identity. They
    are NOT free to change: the hub's speech target ids and the region grants
    fixed in 0.7 are keyed to those names. Retiring them is one coordinated
@@ -772,12 +772,12 @@ scope of the items that revealed them, and each is an operator decision.
 
 ## Addendum (2026-10-18): one fleet broker per region
 
-openspec `harmony-regional-llm-routing`. With requesters in more than one region,
+openspec `yakgrid-regional-llm-routing`. With requesters in more than one region,
 a single fleet broker means every router in Nanjing fetches `/fleet` across the
 ocean and goes blind whenever that path is throttled. The same code now runs one
 fleet broker **per region** (`livestack-fleetd`; `na` on node-a:8801,
 `cn` on node-e:8801), each observe-only and each seeing every node it can
-reach; a router names its region's broker with `HARMONY_LLM_FLEET_URL` and ranks
+reach; a router names its region's broker with `YAKGRID_LLM_FLEET_URL` and ranks
 from its own vantage (`region:<LIVESTACK_NODE_REGION>`). A host broker is still
 the only residency authority; a fleet broker's view is advice that the serving
 node validates (`409 route_stale`). Cross-region visibility between the fleet

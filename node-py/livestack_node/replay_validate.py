@@ -34,8 +34,8 @@ from .demand_log import read_demand
 _STATS = re.compile(r"Running: (?P<run>\d+) reqs, Waiting: (?P<wait>\d+) reqs"
                     r"(?:, Deferred: (?P<deferred>\d+) reqs)?, GPU KV cache usage: (?P<kv>[\d.]+)%")
 _BLOCK = re.compile(r"Setting attention block size to (?P<tokens>\d+) tokens")
-_READY = re.compile(r"\[harmony-llm\] vLLM ready: (?P<unit>\S+)")
-_STOP = re.compile(r"\[harmony-llm\] stopping vLLM: (?P<unit>\S+)")
+_READY = re.compile(r"\[yakgrid-llm\] vLLM ready: (?P<unit>\S+)")
+_STOP = re.compile(r"\[yakgrid-llm\] stopping vLLM: (?P<unit>\S+)")
 
 
 def parse_journal(lines: Iterable[str], unit: str) -> Tuple[List[dict], List[Tuple[float, float]]]:
@@ -62,7 +62,7 @@ def parse_journal(lines: Iterable[str], unit: str) -> Tuple[List[dict], List[Tup
             continue
         m = _READY.search(rest)
         if m and m["unit"] == unit:
-            # A `systemctl restart` kills harmony-llm before it can log
+            # A `systemctl restart` kills yakgrid-llm before it can log
             # "stopping vLLM", so a second ready with no stop between them
             # ends the previous lifetime here, rather than overwriting it.
             if start is not None:
@@ -221,8 +221,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--hours", type=float, default=24.0)
     ap.add_argument("--unit", default="llm_general")
-    ap.add_argument("--service", default="harmony-llm")
-    host = os.environ.get("HARMONY_LLM_HOST_ID", "node-a-gpu1")
+    ap.add_argument("--service", default="yakgrid-llm")
+    host = os.environ.get("YAKGRID_LLM_HOST_ID", "node-a-gpu1")
     cache = os.path.join(os.path.expanduser("~"), ".cache", "livestack")
     ap.add_argument("--demand-log", default=os.path.join(cache, "demand", f"{host}.jsonl"))
     ap.add_argument("--costs", default=os.path.join(cache, "unit-costs.jsonl"))

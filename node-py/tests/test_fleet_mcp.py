@@ -162,12 +162,12 @@ def test_mcp_handshake_tools_resources_prompts(client):
     note = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
     assert note.status_code == 202
     names = [t["name"] for t in _rpc(client, "tools/list")["result"]["tools"]]
-    assert names == ["harmony_runbook", "harmony_vocabulary", "harmony_plan_unit", "harmony_match_need"]
-    out = _rpc(client, "tools/call", {"name": "harmony_runbook", "arguments": {}})["result"]
+    assert names == ["yakgrid_runbook", "yakgrid_vocabulary", "yakgrid_plan_unit", "yakgrid_match_need"]
+    out = _rpc(client, "tools/call", {"name": "yakgrid_runbook", "arguments": {}})["result"]
     assert "Pick the route" in out["content"][0]["text"]
-    out = _rpc(client, "tools/call", {"name": "harmony_match_need", "arguments": {"need": "params_b~1"}})
+    out = _rpc(client, "tools/call", {"name": "yakgrid_match_need", "arguments": {"need": "params_b~1"}})
     assert out["result"]["isError"]
-    res = _rpc(client, "resources/read", {"uri": "harmony://runbooks/add-model"})
+    res = _rpc(client, "resources/read", {"uri": "yakgrid://runbooks/add-model"})
     assert "Prove it" in res["result"]["contents"][0]["text"]
     p = _rpc(client, "prompts/get", {"name": "add-model", "arguments": {"what": "SeedVR2"}})
     assert "SeedVR2" in p["result"]["messages"][0]["content"]["text"]
@@ -206,7 +206,7 @@ def test_plan_for_resource_shaped_gpu_via_both_surfaces(client, monkeypatch, sha
     monkeypatch.setitem(VIEW["hosts"], "tower", {"nodes": [gpu]})
     proposal = {"kind": "other", "host": "tower", "device_id": "tower/gpu0",
                 "attributes": {"class": "llm"}, "footprint": {"vram_gb": 21.5}}
-    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": proposal})
+    rpc = _rpc(client, "tools/call", {"name": "yakgrid_plan_unit", "arguments": proposal})
     http = client.post("/fleet/units/plan", json=proposal)
     assert http.status_code == 200
     assert json.loads(rpc["result"]["content"][0]["text"]) == http.json()
@@ -261,7 +261,7 @@ def test_plan_eviction_requires_measured_room(client, monkeypatch, case):
     monkeypatch.setitem(VIEW["hosts"], "tower", {"nodes": nodes})
     body = {"kind": "trial", "host": "tower", "device_id": card, "attributes": {"class": "llm"},
             "footprint": {"vram_gb": 21.5}, "priority": 110, "exclusive_device": case.startswith("exclusive")}
-    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": body})
+    rpc = _rpc(client, "tools/call", {"name": "yakgrid_plan_unit", "arguments": body})
     report = client.post("/fleet/units/plan", json=body).json()
     assert json.loads(rpc["result"]["content"][0]["text"]) == report
     row, = report["fit"]
@@ -306,7 +306,7 @@ def test_declared_room_matches_host_plan(client, monkeypatch, size, free, verdic
     before = json.dumps(VIEW, sort_keys=True)
     body = {"kind": proposal.kind, "host": "tower", "device_id": device.id,
             "attributes": {"class": "llm"}, "footprint": proposal.footprint}
-    rpc = _rpc(client, "tools/call", {"name": "harmony_plan_unit", "arguments": body})
+    rpc = _rpc(client, "tools/call", {"name": "yakgrid_plan_unit", "arguments": body})
     report = client.post("/fleet/units/plan", json=body).json()
     assert json.loads(rpc["result"]["content"][0]["text"]) == report
     row, = report["fit"]
@@ -320,7 +320,7 @@ def test_declared_room_matches_host_plan(client, monkeypatch, size, free, verdic
 
 
 def test_plan_schema_exposes_unit_priority(client):
-    tool, = (t for t in _rpc(client, "tools/list")["result"]["tools"] if t["name"] == "harmony_plan_unit")
+    tool, = (t for t in _rpc(client, "tools/list")["result"]["tools"] if t["name"] == "yakgrid_plan_unit")
     assert tool["inputSchema"]["properties"]["priority"]["type"] == "integer"
     bad = {"kind": "new", "host": "leaky", "attributes": {"class": "llm"},
            "priority": False, "footprint": {"vram_gb": 8}}

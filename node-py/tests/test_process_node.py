@@ -292,7 +292,7 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.headers['retry-after'], '30')
             # Positive control: with no lease the same node is ready and healthy.
             self.assertEqual((await c.get('/health')).status_code, 200)
-            lease = {'device_id':self.cfg['device_id'],'state':'exclusive','owner':'harmony-image'}
+            lease = {'device_id':self.cfg['device_id'],'state':'exclusive','owner':'yakgrid-image'}
             class R:
                 def raise_for_status(self): pass
                 def json(self): return {'device_leases':[lease]}
@@ -305,10 +305,10 @@ class ProcessNodeTest(unittest.IsolatedAsyncioTestCase):
             self.node._busy = (-10.0, None)
             cap = await self.node.capability()
             self.assertFalse(cap['ready'])
-            self.assertIn('harmony-image', cap['detail'])
-            self.assertIn('harmony-image', cap['device_busy'])
+            self.assertIn('yakgrid-image', cap['detail'])
+            self.assertIn('yakgrid-image', cap['device_busy'])
             # never /fleet: /fleet probes every node's capability, which asked /fleet again
-            self.assertTrue(asked and all(u.endswith('/harmony/device-leases') for u in asked))
+            self.assertTrue(asked and all(u.endswith('/yakgrid/device-leases') for u in asked))
             health = await c.get('/health')
             self.assertEqual(health.status_code, 503)
             self.assertEqual(health.json()['status'], 'device_busy')
@@ -541,7 +541,7 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
         """2026-12-15: polyasr returned from its handler after `final` without a close
         frame. The facade read that as ConnectionClosedError and refused a session it
         had just served: an error frame, close 1013, and the router logging the
-        dictation as 503 "Harmony inference unavailable: ConnectionClosedError"."""
+        dictation as 503 "YakGrid inference unavailable: ConnectionClosedError"."""
         script=Path(self.cfg['argv'][1])
         script.write_text("""
 import json,sys
@@ -705,9 +705,9 @@ uvicorn.run(app,host='127.0.0.1',port=int(sys.argv[1]),log_level='error')
                     except WebSocketDisconnect as exc:got['close']=(exc.code,exc.reason)
         await asyncio.to_thread(request)
         self.assertEqual(got['frame']['type'],'error')
-        self.assertTrue(got['frame']['error'].startswith('Harmony did not grant this device (request '))
+        self.assertTrue(got['frame']['error'].startswith('YakGrid did not grant this device (request '))
         self.assertEqual(got['close'][0],1013)
-        self.assertTrue(got['close'][1].startswith('Harmony did not grant this device (request '))
+        self.assertTrue(got['close'][1].startswith('YakGrid did not grant this device (request '))
         self.assertEqual(self.node.active,0)
 
     async def test_disconnect_before_audio_releases_the_grant(self):
@@ -827,7 +827,7 @@ class UnitsProbeTest(unittest.TestCase):
         self.assertEqual(self.probe(cfg)[0], cfg)
 
     def test_a_probe_that_prints_rows_gives_the_declared_units_their_attributes(self):
-        """polytts `engines.py --declare` / polyasr `harmony_units.py`: the provider says what
+        """polytts `engines.py --declare` / polyasr `yakgrid_units.py`: the provider says what
         its units are, so the fleet catalog sees speech units (2026-12-03: it saw none)."""
         out, logs = self.probe(self.cfg(
             "import json;print(json.dumps([{'kind':'voxcpm','attributes':{'class':'speech','task':'tts'}}]))",

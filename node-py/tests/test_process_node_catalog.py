@@ -78,19 +78,19 @@ def test_a_hosts_files_are_regenerated_from_the_catalog_and_checked_against_the_
                  "attributes": {"class": "llm"}}]
     cat.observe([("qwen_image", unit, "a", "http://a:8210/livestack", launch_recipe(cfg)),
                  ("inkling_mini", Unit("inkling_mini", {"vram_bytes": 1}, attributes={"class": "llm"}), "a",
-                  "http://a:8188/livestack", {"kind": "harmony-llm", "units": llm_rows})])
+                  "http://a:8188/livestack", {"kind": "yakgrid-llm", "units": llm_rows})])
     files = host_files(cat.view(), "a")
     assert set(files) == {"node-8210.json", "llm-units.json"} and files["llm-units.json"] == llm_rows
     d = tmp_path / "configs"
     d.mkdir()
-    (d / "harmony-image.json").write_text(json.dumps(cfg))
+    (d / "yakgrid-image.json").write_text(json.dumps(cfg))
     (tmp_path / "llm-units.json").write_text(json.dumps(llm_rows))
     assert compare(files, current_files(str(d), str(tmp_path / "llm-units.json"))) == []
     cfg["idle_seconds"] = 5                                        # a hand edit is caught
-    (d / "harmony-image.json").write_text(json.dumps(cfg))
+    (d / "yakgrid-image.json").write_text(json.dumps(cfg))
     assert compare(files, current_files(str(d), str(tmp_path / "llm-units.json"))) == [
         "node-8210.json: differs in ['idle_seconds']"]
-    (d / "harmony-image.json").write_text(json.dumps(secret))     # WORKER_TOKEN in env
+    (d / "yakgrid-image.json").write_text(json.dumps(secret))     # WORKER_TOKEN in env
     assert "env" in compare(files, current_files(str(d), str(tmp_path / "llm-units.json")))[0]
 
 

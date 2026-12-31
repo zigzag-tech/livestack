@@ -239,7 +239,7 @@ def readiness(view):
 @pytest.mark.parametrize('gap', ['capability_pending', 'capability_failed', 'capability_unavailable'])
 def test_lease_evidence_gap_is_not_cold_admission(facades, monkeypatch, gap):
     from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'yakgrid-llm'))
     from fleet_route import choose
 
     peer = facades.peers[0]
@@ -304,7 +304,7 @@ def unloaded_language():
 def test_cold_route_survives_an_unrelated_descriptor_stall(facades, monkeypatch):
     import time
     from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'yakgrid-llm'))
     from fleet_route import choose
 
     peer, slow = facades.peers[:2]
@@ -348,7 +348,7 @@ def test_cold_route_survives_an_unrelated_descriptor_stall(facades, monkeypatch)
 @pytest.mark.parametrize('result', ['warm', 'held', 'failed'])
 def test_cold_renewal_still_expires_and_respects_the_next_observation(facades, monkeypatch, result):
     from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'yakgrid-llm'))
     from fleet_route import choose
 
     peer = facades.peers[0]
@@ -567,7 +567,7 @@ def test_live_descriptor_is_not_queued_behind_a_full_window_of_missing_peers(fac
 
 def test_four_embedding_nodes_renew_while_the_proof_is_still_valid(facades, monkeypatch):
     from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'yakgrid-llm'))
     from fleet_embed import embed_nodes, pick_all
 
     peers = facades.peers[:4]
@@ -610,7 +610,7 @@ def test_live_renewal_during_a_full_window_of_silent_descriptors(facades, monkey
     """Real facade replies must be visible while other HTTP calls are still blocked."""
     import time
     from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'harmony-llm'))
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'examples' / 'yakgrid-llm'))
     from fleet_embed import embed_nodes, pick_all
 
     peers = facades.peers[:9]

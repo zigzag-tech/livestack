@@ -1,1 +1,1 @@
-"""Harmony-managed instrumental music generation."""
+"""YakGrid-managed instrumental music generation."""

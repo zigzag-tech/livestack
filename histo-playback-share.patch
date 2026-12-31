@@ -12,11 +12,11 @@ diff -urN a/scripts/reconstruction/lib/flight-playback.mts b/scripts/reconstruct
 +}
 +
  // Use the same clock audit on hosts whose software WebGL cannot sustain real time.
- export async function harmonyPlayback(url:string,duration:number,wait=180){
+ export async function yakgridPlayback(url:string,duration:number,wait=180){
    const host=new URL(url);
 @@ -14,9 +20,14 @@
-   const runner=process.env.HARMONY_NODE_PY??homedir()+'/livestack/node-py';
-   const broker=process.env.HARMONY_GPU_BROKER;
+   const runner=process.env.YAKGRID_NODE_PY??homedir()+'/livestack/node-py';
+   const broker=process.env.YAKGRID_GPU_BROKER;
    const script=readFileSync(new URL('./flight-playback.py',import.meta.url),'utf8');
 -  const {stdout:output}=await promisify(execFile)('python3',['-m','livestack_node.gpu_run','--owner','histo-player-qa',
 +  // The browser needs 3 GiB, so it shares a card. A card qualifies by opening this script's browser and drawing on it.
@@ -30,7 +30,7 @@ diff -urN a/scripts/reconstruction/lib/flight-playback.mts b/scripts/reconstruct
 +    '--disk-gib','1',...browser,'--max-seconds',String(Math.ceil(300+duration*1.5)),
      '--wait-seconds',String(wait),'--','python3','-u','-c',script,url],
      {cwd:runner,encoding:'utf8',maxBuffer:16<<20}).catch((e:{code?:number;stderr?:string})=>{
-       // 75: Harmony had no card to give. The film was never played, which says nothing about it.
+       // 75: YakGrid had no card to give. The film was never played, which says nothing about it.
 @@ -29,5 +40,11 @@
    const audit=playbackAudit(result.rows,duration);
    audit.issues.push(...mediaInterruptions(result.events,duration));
@@ -265,9 +265,9 @@ diff -urN a/tests/unit/reconstruction/flightPlayback.test.ts b/tests/unit/recons
 +import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 +import {tmpdir} from 'node:os';
 +import {join} from 'node:path';
-+import {harmonyPlayback} from '../../../scripts/reconstruction/lib/flight-playback.mts';
++import {yakgridPlayback} from '../../../scripts/reconstruction/lib/flight-playback.mts';
 +
-+/** A stand-in for Harmony's runner: beside a model the film stops once, on a card of its own it plays through. */
++/** A stand-in for YakGrid's runner: beside a model the film stops once, on a card of its own it plays through. */
 +const fake=(busy:string[])=>`import json,sys
 +shared='--share' in sys.argv
 +open(sys.argv[0]+'.argv','w').write(json.dumps(sys.argv))
@@ -278,16 +278,16 @@ diff -urN a/tests/unit/reconstruction/flightPlayback.test.ts b/tests/unit/recons
 +if shared: print(json.dumps({'state':'shared-ended','device_id':'h/0','beside_busy':${JSON.stringify(busy)}}),file=sys.stderr)
 +`;
 +async function played(busy:string[]){
-+  const home=mkdtempSync(join(tmpdir(),'playback-')),file=join(home,'livestack_node/gpu_run.py'),old=process.env.HARMONY_NODE_PY;
++  const home=mkdtempSync(join(tmpdir(),'playback-')),file=join(home,'livestack_node/gpu_run.py'),old=process.env.YAKGRID_NODE_PY;
 +  mkdirSync(join(home,'livestack_node'));
 +  writeFileSync(file,fake(busy));
-+  process.env.HARMONY_NODE_PY=home;
++  process.env.YAKGRID_NODE_PY=home;
 +  try{
-+    const result=await harmonyPlayback('http://100.64.0.8:4000/?quality=full',10);
++    const result=await yakgridPlayback('http://100.64.0.8:4000/?quality=full',10);
 +    return {issues:result.issues,calls:readFileSync(file+'.calls','utf8').trim().split('\n'),
 +      argv:JSON.parse(readFileSync(file+'.argv','utf8')) as string[]};
 +  }finally{
-+    if(old===undefined)delete process.env.HARMONY_NODE_PY;else process.env.HARMONY_NODE_PY=old;
++    if(old===undefined)delete process.env.YAKGRID_NODE_PY;else process.env.YAKGRID_NODE_PY=old;
 +    rmSync(home,{recursive:true,force:true});
 +  }
 +}

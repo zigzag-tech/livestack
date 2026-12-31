@@ -135,7 +135,7 @@ unwired) so "prefer-local" is measured, not asserted.
 > **not wired** — production builds `SchedulerPolicy()` with default weights
 > (`hostd.py`). The mechanism that actually ships is the policy artifact of
 > `livestack.fleet.choose_target` (`openspec/changes/scheduler-policy-routine/`,
-> HARMONY.md "Scheduler policy"): weights are a versioned artifact tuned from recorded
+> YAKGRID.md "Scheduler policy"): weights are a versioned artifact tuned from recorded
 > decisions and outcomes by the jingway improver, each promotion approved by a person.
 > Time-of-day/pressure would enter as context features of a family v2, not via this
 > resolver.
@@ -212,6 +212,6 @@ still open: speed-aging, spot-reclaim handling, per-project budgets.
 
 Sorbonne (`sorbonne-agent/docs/PLAN.md` §5.5/§10): the "prefer-local, burst-on-pressure
 placement policy" gap *is* this scheduler. unchain routes each portable job through
-`schedule()`; heavy GPU steps (`transcribe`/`tts`) still lease via Harmony within the
+`schedule()`; heavy GPU steps (`transcribe`/`tts`) still lease via YakGrid within the
 chosen target. Also serves any Livestack fleet consumer (meeting-digest batch,
 interactive chipgen).

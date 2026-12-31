@@ -281,7 +281,7 @@ def _room(view: dict, node: dict, kind: str,
     must never remove a candidate.
     """
     free = (node.get("device_mem") or {}).get("free")
-    # A process node publishes {"vram_bytes": n}; harmony-llm publishes the byte count
+    # A process node publishes {"vram_bytes": n}; yakgrid-llm publishes the byte count
     # itself (2026-12-04: a dict-only read raised on every LLM route through a router).
     if isinstance(free, dict):
         free = free.get("vram_bytes")

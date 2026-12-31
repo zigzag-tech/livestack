@@ -253,7 +253,7 @@ def test_output_is_drained_but_storage_is_bounded(workload_test_root, executor):
 
 def test_attempt_has_private_writable_tmp_with_no_new_privileges(workload_test_root, executor):
     attempt = uuid.uuid4().hex
-    marker = 'harmony-test-'+uuid.uuid4().hex
+    marker = 'yakgrid-test-'+uuid.uuid4().hex
     host_markers = [Path('/tmp/.X11-unix')/marker, Path('/var/tmp')/marker]
     program = f"""from pathlib import Path
 import re, time
@@ -294,7 +294,7 @@ def test_compilation_attempt_keeps_host_verifier_identity_and_limits(workload_te
     out = workload_test_root/'compilation-identity'
     out.mkdir()
     report_path = out/'identity.json'
-    marker = 'harmony-compilation-'+uuid.uuid4().hex
+    marker = 'yakgrid-compilation-'+uuid.uuid4().hex
     host_markers = [Path('/tmp/.X11-unix')/marker, Path('/var/tmp')/marker]
     program = f"""import json, os, re, time
 from pathlib import Path

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create (or repair) node-py/.venv — the interpreter the Harmony broker units
+# Create (or repair) node-py/.venv — the interpreter the YakGrid broker units
 # run (`livestack-buildd`, `.venv/bin/python -m livestack_node.hostd`).
 #
 #   node-py/scripts/setup-venv.sh            # broker deps (fastapi + uvicorn)

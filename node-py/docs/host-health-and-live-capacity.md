@@ -74,7 +74,7 @@ seat on a host therefore sees the first one's claim. Nothing is written.
 - An error is an error (an HTTP failure). The route never answers "unlimited".
 
 This was built because of node-g on 2026-11-19. It offered 7 idle `benchday.e2e.full.v1` seats
-while `harmony-llm` held about 57 of 60 GB at peak, and it took none of an 8-shard run. Its
+while `yakgrid-llm` held about 57 of 60 GB at peak, and it took none of an 8-shard run. Its
 `admissible` is 0. Shape-mix replay was added after 2026-12-28: two narrow-selector
 (`native_performance`) jobs made `_template()` pick that label set, so `admissible` fell to 2 on 15
 ready seats while 7 `zz-whitby` seats sat idle (`capability_absent`) and 43 branch gates queued.
@@ -103,9 +103,9 @@ The HTTP routes are `POST /v1/workloads/hosts/<host>/health/hold|release` and
   host's workers, so assignment, `handler_capacity` and the roster (`ineligible_reasons`) all see
   the hold.
 
-## Harmony model placement (hostd + process-node facades)
+## YakGrid model placement (hostd + process-node facades)
 
-`/etc/harmony/host-health.json` (override with `LIVESTACK_HOST_HEALTH_FILE`):
+`/etc/yakgrid/host-health.json` (override with `LIVESTACK_HOST_HEALTH_FILE`):
 
 ```json
 {"state": "held", "owner": "memory-test", "reason": "bit-60 flips; verdict open"}

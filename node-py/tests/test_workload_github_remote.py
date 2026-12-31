@@ -25,7 +25,7 @@ def remote_store(tmp_path):
 def report():
     capacity={'cpu':4,'memory_bytes':8*1024**3,'disk_bytes':24*1024**3}
     return dict(capacity=capacity, available=capacity,
-                labels={'harmony.execution.provider':'github-actions'},
+                labels={'yakgrid.execution.provider':'github-actions'},
                 handlers=['release.v1'], ready=True)
 
 
@@ -34,9 +34,9 @@ def test_operator_handler_mapping_routes_only_the_configured_handler(tmp_path):
     remote = store.submit('publisher', spec('ios-1'))
     local = store.submit('publisher', spec('local-1', handler='local.v1'))
     assert remote['spec']['execution_provider'] == 'github-actions'
-    assert remote['spec']['selector']['harmony.execution.provider'] == 'github-actions'
+    assert remote['spec']['selector']['yakgrid.execution.provider'] == 'github-actions'
     assert local['spec'].get('execution_provider') is None
-    assert 'harmony.execution.provider' not in local['spec']['selector']
+    assert 'yakgrid.execution.provider' not in local['spec']['selector']
     assert remote['remote_execution']['state'] == 'queued'
     with pytest.raises(WorkloadError, match='unsupported workload schema or fields'):
         store.submit('publisher', dict(spec('caller-choice'), execution_provider='github-actions'))
@@ -96,7 +96,7 @@ def test_cancel_holds_provider_capacity_through_run_and_worker_cleanup(tmp_path)
     assert store.get('publisher', job['id'])['remote_execution']['state'] == 'terminal'
 
 
-def test_remote_run_without_harmony_completion_fails_closed(tmp_path):
+def test_remote_run_without_yakgrid_completion_fails_closed(tmp_path):
     store, _ = remote_store(tmp_path)
     job = store.submit('publisher', spec('lost-worker'))
     dispatch = store.reserve_remote_dispatch('github-actions', 1)
@@ -104,7 +104,7 @@ def test_remote_run_without_harmony_completion_fails_closed(tmp_path):
     store.remote_bind_run('github-actions', job['id'], dispatch['correlation'], '9999', 1)
     failed = store.remote_run_status('github-actions', job['id'], '9999', 'completed', 'success')
     assert failed['state'] == 'failed'
-    assert 'without a Harmony completion' in failed['reason']
+    assert 'without a YakGrid completion' in failed['reason']
     assert failed['remote_execution']['state'] == 'terminal'
 
 
@@ -123,14 +123,14 @@ def provider_config(tmp_path):
     return dict(handlers=['release.v1'], host='github-actions-macos',
         resources={'cpu':4,'memory_bytes':9*1024**3,'disk_bytes':12*1024**3}, slots=1,
         labels={'os':'macos','signing':'apple'},
-        workflow_path='.github/workflows/release-ios-harmony.yml',
-        workflow_ref='settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/tags/benchday-ios-remote-v1',
+        workflow_path='.github/workflows/release-ios-yakgrid.yml',
+        workflow_ref='settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/tags/benchday-ios-remote-v1',
         workflow_id=77,
         identity={'repository':'settinghead/benchday','repository_id':'1234',
-            'workflow_ref':'settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/tags/benchday-ios-remote-v1',
+            'workflow_ref':'settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/tags/benchday-ios-remote-v1',
             'workflow_id':77,'workflow_sha':['a'*40],'event_name':'workflow_dispatch',
-            'job_name':'Build and upload iOS','audience':'harmony',
-            'correlation_prefix':'Harmony iOS release ','actor_ids':[42]},
+            'job_name':'Build and upload iOS','audience':'yakgrid',
+            'correlation_prefix':'YakGrid iOS release ','actor_ids':[42]},
         app={'app_id':12,'installation_id':34,'private_key_file':str(tmp_path/'unused.pem')},
         max_seconds=21600,compilation_classes=['apple','flutter','rust','native'])
 
@@ -175,8 +175,8 @@ def test_dispatch_checks_the_pinned_tag_sha_before_passing_authority_identity(tm
     method,path,body,accepted = calls[1]
     assert method == 'POST' and accepted == (204,)
     assert path.endswith('/actions/workflows/77/dispatches')
-    assert body == {'ref':'benchday-ios-remote-v1','inputs':{'harmony_job_id':'1'*32,'harmony_correlation':'2'*32,
-        'harmony_input_digest':'a'*64,'harmony_release_key':'ios-42'}}
+    assert body == {'ref':'benchday-ios-remote-v1','inputs':{'yakgrid_job_id':'1'*32,'yakgrid_correlation':'2'*32,
+        'yakgrid_input_digest':'a'*64,'yakgrid_release_key':'ios-42'}}
 
 
 def test_dispatch_refuses_a_moved_or_annotated_workflow_tag(tmp_path):
@@ -201,7 +201,7 @@ def test_remote_report_is_clamped_to_operator_capacity(tmp_path):
         available={'cpu':16,'memory_bytes':64*1024**3,'disk_bytes':1024**4}))
     assert overreported['available'] == provider.config['resources']
     assert constrained['labels'] == {'os':'macos','signing':'apple',
-                                     'harmony.execution.provider':'github-actions'}
+                                     'yakgrid.execution.provider':'github-actions'}
     assert constrained['handlers'] == ['release.v1']
 
 

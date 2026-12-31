@@ -16,8 +16,8 @@ class WarmBusyError(RuntimeError):
 def gate(device_id, *, exclusive=False, wait_seconds=0):
     if not isinstance(device_id, str) or not device_id:
         raise ValueError('canonical device id required')
-    directory = Path(os.environ.get('HARMONY_WARM_FENCE_DIR',
-        f'/run/user/{os.geteuid()}/harmony-warm-fences'))
+    directory = Path(os.environ.get('YAKGRID_WARM_FENCE_DIR',
+        f'/run/user/{os.geteuid()}/yakgrid-warm-fences'))
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.geteuid():
         raise ValueError('owned private warm fence directory required')

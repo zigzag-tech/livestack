@@ -546,7 +546,7 @@ def main() -> None:
     a = p.parse_args()
     if a.action not in ("list", "recheck") and not a.part:
         p.error("name a part, as `list` prints it")
-    url, body = a.broker.rstrip("/") + "/harmony/faults", None
+    url, body = a.broker.rstrip("/") + "/yakgrid/faults", None
     if a.action == "work":
         import urllib.parse
         url += "/work?part=" + urllib.parse.quote(a.part, safe="")

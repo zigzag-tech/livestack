@@ -1,4 +1,4 @@
-"""The composition loop end to end, on the facts harmony-llm serves.
+"""The composition loop end to end, on the facts yakgrid-llm serves.
 
 The facts are what `/composition/facts` returns, built from the verbatim
 2026-09-27 vLLM startup logs. The scenario is that day's: `llm_general` runs
@@ -47,14 +47,14 @@ def facts(rows=(BF16,), trace=None, kv=("auto", "fp8")):
     return {"host_id": "node-a", "device_id": "node-a/gpu1",
             "capacity_bytes": int(23.56 * (1 << 30)), "kv_dtypes": list(kv),
             "units": [{"name": "llm_general", "model": BASE,
-                       "adapters": {"chips": 16}, "adapter_paths": {"chips": "/var/lib/harmony/adapters/chips"},
+                       "adapters": {"chips": 16}, "adapter_paths": {"chips": "/var/lib/yakgrid/adapters/chips"},
                        "lora_base": "Qwen/Qwen3.8-27B",
                        "kv_dtype": "auto", "max_model_len": 24576, "max_num_seqs": 32, "gpu_fraction": 0.96,
                        "extra_args": "--max-num-seqs 32 --reasoning-parser qwen3", "residency": "UNPINNED",
                        "resident": True, "composition_hash": BF16["composition_hash"], "measured": BF16}],
             "adapter_catalogue": [
-                {"name": "chips", "path": "/var/lib/harmony/adapters/chips", "rank": 16, "lora_base": "Qwen/Qwen3.8-27B"},
-                {"name": "jemm", "path": "/var/lib/harmony/adapters/jemm", "rank": 16, "lora_base": "Qwen/Qwen3.8-27B"},
+                {"name": "chips", "path": "/var/lib/yakgrid/adapters/chips", "rank": 16, "lora_base": "Qwen/Qwen3.8-27B"},
+                {"name": "jemm", "path": "/var/lib/yakgrid/adapters/jemm", "rank": 16, "lora_base": "Qwen/Qwen3.8-27B"},
                 {"name": "other-base", "path": "/x", "rank": 8, "lora_base": "Qwen/Qwen3-8B"}],
             "measured_rows": list(rows), "trace": _trace() if trace is None else trace, "now": T0}
 
@@ -70,8 +70,8 @@ def test_proposes_the_hand_applied_composition_and_records_it(tmp_path):
     diff = out["units_diff"]
     assert diff["unit"] == "llm_general"
     fields = {c["field"]: c for c in diff["changes"]}
-    assert fields["adapters"]["to"] == {"chips": "/var/lib/harmony/adapters/chips",
-                                        "jemm": "/var/lib/harmony/adapters/jemm"}
+    assert fields["adapters"]["to"] == {"chips": "/var/lib/yakgrid/adapters/chips",
+                                        "jemm": "/var/lib/yakgrid/adapters/jemm"}
     assert fields["extra_args"]["to"].endswith("--kv-cache-dtype fp8")
     rows = led.read()
     assert len(rows) == 1 and validate(rows[0]) == []

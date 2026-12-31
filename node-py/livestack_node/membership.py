@@ -9,7 +9,7 @@ The problem it exists for: `HostBroker` took a static peer list, so a node that
 existed was invisible until an operator edited `LIVESTACK_PEERS`, and a node
 that had gone was polled forever with one log line per cycle and no record of
 how long it had been absent. On node-b that produced 92,089 identical
-"peer unreachable" lines and 9.2 MB of log while Harmony arbitrated a single
+"peer unreachable" lines and 9.2 MB of log while YakGrid arbitrated a single
 peer and reported nothing wrong. See `_plans/peer-membership.md`.
 
 The north star is that starting a model server is the only action required, so

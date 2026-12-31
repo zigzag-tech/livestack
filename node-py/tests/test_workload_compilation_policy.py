@@ -350,7 +350,7 @@ def _roster(clients):
 @pytest.mark.parametrize('days,expected', [(2, 'expiring'), (10, 'ok'), (-1, 'expired')])
 def test_roster_reminds_of_the_policy_review(authority, days, expected):
     # Positive controls (2 days ahead, 1 day overdue) and the negative (10 days): the warning is the
-    # authority's, so every roster consumer (harmony-roster, fleet-drift, the hub recorder) sees the same thing.
+    # authority's, so every roster consumer (yakgrid-roster, fleet-drift, the hub recorder) sees the same thing.
     clients, submit, register, value, write, _ = authority
     value['expires'] = time.time() + days*86400
     write()

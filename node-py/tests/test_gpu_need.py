@@ -165,11 +165,11 @@ def test_the_plan_endpoint_asks_each_host_and_names_the_ones_it_cannot_see(monke
         return {"host": "b", **facts()}
     monkeypatch.setattr(hostd, "_post_json", post)
     client = TestClient(hostd.build_app(b))
-    doc = client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"vram_gib": 20, "os": "linux"}}).json()
+    doc = client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"vram_gib": 20, "os": "linux"}}).json()
     assert doc["chosen"]["device"] == "b/0" and doc["chosen"]["broker"] == "http://b:8799"
     assert doc["unreachable"][0]["host"] == "c"
     assert next(r for r in doc["ranked"] if r["host"] == "c")["why_not"] == "host does not report its os"
-    assert client.post("/harmony/gpu/plan", json={"owner": "me", "need": {"device_id": "b/0"}}).status_code == 400
+    assert client.post("/yakgrid/gpu/plan", json={"owner": "me", "need": {"device_id": "b/0"}}).status_code == 400
 
 
 def test_ram_can_return_before_the_gpu_wait_deadline():
@@ -252,7 +252,7 @@ def test_a_missing_or_old_broker_is_passed_over_and_a_refusal_is_final(broker):
 
 
 def test_a_machine_without_a_broker_asks_the_fleet_list(tmp_path, monkeypatch):
-    monkeypatch.delenv("HARMONY_GPU_BROKER", raising=False)
+    monkeypatch.delenv("YAKGRID_GPU_BROKER", raising=False)
     monkeypatch.setenv("LIVESTACK_FLEET_BROKERS_FILE", str(tmp_path / "fleet"))
     assert gpu_run.default_brokers() == ["http://127.0.0.1:8799"]
     (tmp_path / "fleet").write_text("# fleet\na=http://a:8799\nb=http://b:8799\n")

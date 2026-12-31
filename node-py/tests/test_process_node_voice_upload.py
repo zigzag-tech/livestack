@@ -36,7 +36,7 @@ def test_voice_upload_uses_explicit_engine_after_binary_audio():
 
 def test_voice_upload_ignores_text_and_preserves_routing_priority():
     assert choose() == 'voxcpm'
-    assert choose('qwen', headers={'X-Harmony-Unit': 'voxcpm'}) == 'voxcpm'
+    assert choose('qwen', headers={'X-YakGrid-Unit': 'voxcpm'}) == 'voxcpm'
 
 
 def test_voice_upload_rejects_unsupported_engine_before_warming():

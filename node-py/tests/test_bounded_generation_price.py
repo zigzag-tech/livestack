@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from test_harmony_router_own_sends import (
+from test_yakgrid_router_own_sends import (
     _row, _view, _SlowNode, _Rows, OwnSends, fleet_route, router,  # noqa: F401
 )
 from test_unit_queue import srv, upstream, _Sleepy, Queues  # noqa: F401
@@ -16,7 +16,7 @@ from livestack_node.fleet_rank import finish_estimate
 from livestack_node.placement_default import default_v1, problem_from_fleet
 
 BODY = {"model": "require:class=llm", "messages": [{"role": "user", "content": "next"}],
-        "harmony_max_wait_s": 10, "max_tokens": 200, "temperature": 0}
+        "yakgrid_max_wait_s": 10, "max_tokens": 200, "temperature": 0}
 
 
 def test_only_warm_routed_completed_short_calls_contribute(srv, upstream, monkeypatch):  # noqa: F811
@@ -27,7 +27,7 @@ def test_only_warm_routed_completed_short_calls_contribute(srv, upstream, monkey
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {name}))
     srv.SPEED.observe(name, 12, 15)
     body = {**BODY, "model": "local"}
-    warm = {"x-harmony-routed": "entry;expect=warm;v=1"}
+    warm = {"x-yakgrid-routed": "entry;expect=warm;v=1"}
 
     def timing():
         return srv._fleet_inventory()["units"][name]["llm"].get("bounded_generation_s")
@@ -41,13 +41,13 @@ def test_only_warm_routed_completed_short_calls_contribute(srv, upstream, monkey
             send()
         assert timing() is None
         send(headers={})
-        send(headers={"x-harmony-routed": "entry;expect=cold;v=1"})
+        send(headers={"x-yakgrid-routed": "entry;expect=cold;v=1"})
         send({**body, "messages": [{"role": "user", "content": "x" * 8193}]})
         send({**body, "max_tokens": 201})
         send({**body, "stream": True})
         held = srv._QUEUES.acquire(name, 1)
         try:
-            send({**body, "harmony_max_wait_s": 0}, status=429)
+            send({**body, "yakgrid_max_wait_s": 0}, status=429)
         finally:
             held.release()
         with monkeypatch.context() as replies:
@@ -118,7 +118,7 @@ def test_bounded_request_reaches_the_priced_peer_and_preserves_budget(router, mo
             def post(changes, path="/v1/chat/completions"):
                 result = client.post(path, json={**BODY, **changes})
                 assert result.status_code == 200, result.text
-                return result.json()["fleet"] if path == "/harmony/route" else log.rows[-1]["fleet_route"]
+                return result.json()["fleet"] if path == "/yakgrid/route" else log.rows[-1]["fleet_route"]
 
             rec = post({})
             assert (a.got, b.got) == (0, 1)
@@ -129,8 +129,8 @@ def test_bounded_request_reaches_the_priced_peer_and_preserves_budget(router, mo
             assert winner["estimated_wait_s"] == 1.0
             assert winner["estimated_service_s"] == 1.375
             assert winner["finish_s"] == 2.4
-            assert post({}, "/harmony/route")["chosen"] == b.base
-            assert post({"harmony_max_wait_s": 0})["chosen"] == a.base
+            assert post({}, "/yakgrid/route")["chosen"] == b.base
+            assert post({"yakgrid_max_wait_s": 0})["chosen"] == a.base
             for change in ({"stream": True}, {"max_tokens": 201},
                            {"messages": [{"role": "user", "content": "x" * 8193}]}):
                 ordinary = post(change)

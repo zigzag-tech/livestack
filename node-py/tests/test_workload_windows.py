@@ -191,18 +191,18 @@ def test_second_journal_on_the_same_slot_is_refused(tmp_path):
 
 @pytest.fixture
 def fleet(tmp_path):
-    store = WorkloadStore(tmp_path/'authority/jobs.db', handlers={'native.v1', 'harmony.probe.v1'})
+    store = WorkloadStore(tmp_path/'authority/jobs.db', handlers={'native.v1', 'yakgrid.probe.v1'})
     worker_id = 'windows-integration-'+uuid.uuid4().hex[:8]
     server = WorkloadServer(('127.0.0.1', 0), store, [
-        Principal('owner', 'a'*32, 'caller', ('native.v1', 'harmony.probe.v1')),
+        Principal('owner', 'a'*32, 'caller', ('native.v1', 'yakgrid.probe.v1')),
         Principal('worker', 'w'*32, 'worker', worker=worker_id, host='test-host')])
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     script = tmp_path/'installed-handler.py'
     script.write_text('''import json,os
 from pathlib import Path
-request=json.loads(Path(os.environ['HARMONY_REQUEST']).read_text())
-Path(os.environ['HARMONY_OUTPUT'],'artifact').write_text(Path('input').read_text()+'|'+os.environ['TEMP'])
+request=json.loads(Path(os.environ['YAKGRID_REQUEST']).read_text())
+Path(os.environ['YAKGRID_OUTPUT'],'artifact').write_text(Path('input').read_text()+'|'+os.environ['TEMP'])
 print('finished')
 raise SystemExit(request.get('exit',0))
 ''')
@@ -213,7 +213,7 @@ raise SystemExit(request.get('exit',0))
         capacity={'cpu': 1, 'memory_bytes': 512*1024**2, 'disk_bytes': 64*1024**2},
         memory_reserve_bytes=0, disk_reserve_bytes=0, environment=ENV,
         handlers={'native.v1': dict(argv=[sys.executable, str(script)], outputs=['artifact']),
-                  'harmony.probe.v1': dict(argv=[sys.executable, str(probe)], outputs=['probe.json'])})
+                  'yakgrid.probe.v1': dict(argv=[sys.executable, str(probe)], outputs=['probe.json'])})
     caller = WorkloadClient(url, 'a'*32)
     source = tmp_path/'source'
     source.mkdir()
@@ -261,7 +261,7 @@ def test_probe_reports_the_job_object_limits(fleet, tmp_path):
     config, caller, digest = fleet
     worker = WorkloadWorker(config)
     try:
-        job = caller.submit(dict(version=1, key='probe', handler='harmony.probe.v1', input_digest=digest,
+        job = caller.submit(dict(version=1, key='probe', handler='yakgrid.probe.v1', input_digest=digest,
                                  need={'cpu': .5, 'memory_bytes': 256*1024**2, 'disk_bytes': 1024**2},
                                  payload={}))
         # A busy host (this one also runs a WSL e2e worker) may offer too

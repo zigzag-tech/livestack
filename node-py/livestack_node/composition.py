@@ -14,7 +14,7 @@ only file this module ever opens is the cost-weights artifact, via
 `load_weights(path)`.
 
 Three separations carry the design (openspec change
-`harmony-placement-foundation`, design §5, §7, §8):
+`yakgrid-placement-foundation`, design §5, §7, §8):
 
 * **Feasibility is code.** `feasible()` never reads a cost weight; no tunable
   number may turn an engine that cannot start into one that "can".
@@ -61,7 +61,7 @@ class Adapter:
 @dataclass(frozen=True)
 class Composition:
     """One device's vLLM launch, reduced to the facts that decide its memory and
-    its queueing. `max_loras` is derived, as harmony-llm already does."""
+    its queueing. `max_loras` is derived, as yakgrid-llm already does."""
     device: str
     base: str
     adapters: FrozenSet[str] = frozenset()
@@ -74,12 +74,12 @@ class Composition:
         return len(self.adapters)
 
     def slot_rank(self, catalogue: Mapping[str, Adapter]) -> int:
-        """harmony-llm launches with `--max-lora-rank` = the largest adapter
+        """yakgrid-llm launches with `--max-lora-rank` = the largest adapter
         rank, so every slot is sized for it."""
         return max((catalogue[a].rank for a in self.adapters if a in catalogue), default=0)
 
     def key(self, catalogue: Mapping[str, Adapter], engine_version: str) -> CompositionKey:
-        """The key harmony-llm hashes at launch. An adapter missing from the
+        """The key yakgrid-llm hashes at launch. An adapter missing from the
         catalogue hashes at rank 0 so an infeasible proposal still has an id to
         be recorded under; `feasible` rejects it by name."""
         return CompositionKey(

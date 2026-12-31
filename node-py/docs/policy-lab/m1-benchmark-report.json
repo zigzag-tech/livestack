@@ -11,7 +11,7 @@
   "scenario_count": 32,
   "mechanics_status": "passed",
   "policies": [
-    "current-harmony-b0c2b78f",
+    "current-yakgrid-b0c2b78f",
     "nearest-ready",
     "warm-first",
     "least-predicted-queue",

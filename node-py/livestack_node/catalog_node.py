@@ -10,7 +10,7 @@ This writes a process-node config for this host from it: the unit row as the cat
 it, the launch recipe of a node on this host if there is one, otherwise of any node whose
 recipe names paths that exist here. A recipe whose interpreter or working directory is not
 on this host is refused with the paths it needs: install the engine (and fetch the weights,
-`POST /harmony/units/<id>/fetch`) first. Nothing is started; the config is for a service.
+`POST /yakgrid/units/<id>/fetch`) first. Nothing is started; the config is for a service.
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def config_for(row: Mapping, host_id: str, launch: Mapping, kind: str, *, node_h
 
 def host_files(rows, host_id: str) -> Dict[str, object]:
     """Every unit file of ``host_id`` regenerated from the catalog: one process-node config
-    per node (named for its port), and ``llm-units.json`` from a harmony-llm node's rows."""
+    per node (named for its port), and ``llm-units.json`` from a yakgrid-llm node's rows."""
     # One node per port: a node reached under two addresses (its mesh URL and a localhost
     # seed) is listed twice, and the alias can carry an older recipe; the most recently
     # seen entry is the node as it runs now.
@@ -80,8 +80,8 @@ def host_files(rows, host_id: str) -> Dict[str, object]:
                     by_port[port] = (rank, str(v.get("node")), launch)
     out: Dict[str, object] = {}
     for port, (_, url, launch) in sorted(by_port.items()):
-        if launch.get("kind") == "harmony-llm":
-            # One harmony-llm node per card: a node on any port but harmony-llm's default
+        if launch.get("kind") == "yakgrid-llm":
+            # One yakgrid-llm node per card: a node on any port but yakgrid-llm's default
             # (8188) gets its own file (xc-tower-ubuntu 2026-12-04, flash_next offered on GPU0 too).
             name = "llm-units.json" if port == 8188 else f"llm-units-{port}.json"
             out[name] = launch.get("units") or []
@@ -143,7 +143,7 @@ def compare(generated: Mapping[str, object], current: Mapping[str, object]) -> l
 
 def current_files(config_dir: str, llm_units: Optional[str] = None) -> Dict[str, object]:
     """The unit files in place, named as `host_files` names them (process-node configs by
-    port, harmony-llm's unit file as llm-units.json)."""
+    port, yakgrid-llm's unit file as llm-units.json)."""
     out: Dict[str, object] = {}
     for name in sorted(os.listdir(config_dir)):
         if not name.endswith(".json"):
@@ -173,9 +173,9 @@ def main(argv=None) -> int:
                     help="every unit file of --host-id, regenerated from the catalog")
     ap.add_argument("--check", metavar="CONFIG_DIR",
                     help="with --host-files: compare with the process-node configs in place")
-    ap.add_argument("--llm-units", default="/etc/harmony/llm-units.json")
+    ap.add_argument("--llm-units", default="/etc/yakgrid/llm-units.json")
     a = ap.parse_args(argv)
-    with urllib.request.urlopen(a.broker.rstrip("/") + "/harmony/units?scope=fleet", timeout=60) as r:
+    with urllib.request.urlopen(a.broker.rstrip("/") + "/yakgrid/units?scope=fleet", timeout=60) as r:
         rows = json.loads(r.read())["units"]
     if a.host_files:
         try:

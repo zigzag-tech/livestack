@@ -127,7 +127,7 @@ class PaddleOcrRuntime:
         parent, child = multiprocessing.get_context("spawn").Pipe()
         process = multiprocessing.get_context("spawn").Process(
             target=_worker, args=(child, self.detection_dir, self.recognition_dir),
-            name="harmony-paddleocr-v6", daemon=True)
+            name="yakgrid-paddleocr-v6", daemon=True)
         process.start(); child.close(); self._process, self._connection = process, parent
         if not self._connection.poll(120):
             self._abort(); raise PerceptionContractError("unavailable", "PP-OCR cold load timed out", 503, retryable=True)

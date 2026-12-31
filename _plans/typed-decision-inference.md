@@ -1,4 +1,4 @@
-# Typed-decision inference through Harmony
+# Typed-decision inference through YakGrid
 
 **Additive extraction extension, 2026-10-13 (implementation in progress).**
 `openspec/changes/pane-ask-typed-extraction` extends the generic wire contract
@@ -16,7 +16,7 @@ and question recall **0.0 on both backends**). Evidence:
 `node-py/docs/decisions/h09/README.md`. Laya was retired on 2026-09-21.
 
 **What serves it instead (2026-09-21).** Benchday's consuming side now routes
-to the typed-decision classifier Harmony already serves on one resident 27B —
+to the typed-decision classifier YakGrid already serves on one resident 27B —
 a SINGLE runtime, so the CUDA/MLX pair this plan was built around no longer
 exists as a requirement anywhere. On 691 held-out judge-adjudicated episodes
 over 99 distinct panes it scores blocking recall **0.9466**, clustered 95% CI
@@ -36,7 +36,7 @@ Two consequences for anyone reading this plan as Livestack's record:
   claim. Benchday's delta specs were reworded on 2026-09-21 to require that
   each backend qualify on its own evidence rather than to mandate a pair.
 
-Benchday side: `openspec/changes/route-pane-decisions-through-harmony`
+Benchday side: `openspec/changes/route-pane-decisions-through-yakgrid`
 (`q01-clustered-evidence.md`, `jev-supersedes-laya.md`). Neither repository
 archives the other, and Benchday's change is NOT archived — it still has
 unenabled rollout work.
@@ -47,13 +47,13 @@ the other.** The frozen contract revision is
 `typed-decision-contract-v1.0.0` (`schema_version: benchday.decision.v1`).
 
 Linked Benchday change:
-`openspec/changes/route-pane-decisions-through-harmony` (same revision file).
+`openspec/changes/route-pane-decisions-through-yakgrid` (same revision file).
 The placement-ledger schema at `livestack_node/decision.schema.json` is **not**
 this API.
 
 ## Why
 
-Harmony today can grant GPU residency for chat/embed/speech. It cannot:
+YakGrid today can grant GPU residency for chat/embed/speech. It cannot:
 
 1. Serve a versioned typed-decision profile (`choice` / `noul`) on equivalent
    CUDA and MLX Laya implementations.
@@ -108,7 +108,7 @@ broker.
 ## Non-goals
 
 - OpenSpec init in this repository.
-- Claiming Benchday OpenSpec archives Harmony scheduler truth.
+- Claiming Benchday OpenSpec archives YakGrid scheduler truth.
 - Cloud fallback, CPU fallback on a CUDA/MLX qualified worker, or substituting
   chat/embed units for a decision profile.
 - Enabling serve because plumbing imported.

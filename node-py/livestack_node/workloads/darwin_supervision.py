@@ -25,7 +25,7 @@ from . import darwin_proc
 from .control_plane import retry_timed_out_read
 from .model import WorkloadError, encode
 
-LABEL_PREFIX = 'io.livestack.harmony-work.'
+LABEL_PREFIX = 'io.livestack.yakgrid-work.'
 STOP_GRACE_SECONDS = 5
 
 

@@ -2,7 +2,7 @@
 
 One rule, specified by openspec `object-transfer-liveness` and pinned by the test vectors in
 tests/fixtures/transfer_liveness_vectors.json. The ZZOPS Node client (zzops
-packages/harmony) implements the SAME rule in JavaScript and runs a copy of the same vectors,
+packages/yakgrid) implements the SAME rule in JavaScript and runs a copy of the same vectors,
 because a Node process cannot import this module; change the vectors first, then both sides.
 
 The rule:

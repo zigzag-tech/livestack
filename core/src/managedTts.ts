@@ -1,4 +1,4 @@
-/** Actual managed Harmony TTS job controls. A transport timeout is unknown, never cancellation. */
+/** Actual managed YakGrid TTS job controls. A transport timeout is unknown, never cancellation. */
 export type IndexTts25Controls = {
   /** Acoustic length-regulator multiplier; >1 is slower. Not exact seconds. */
   durationFactor: number;
@@ -30,7 +30,7 @@ export type ManagedTtsStatus = {
   requestSha256: string;
   receipt: Record<string, unknown>;
 };
-export function createManagedHarmonyTtsClient(input: {
+export function createManagedYakGridTtsClient(input: {
   baseUrl: string; readToken: () => Promise<string>; controlTimeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 }) {

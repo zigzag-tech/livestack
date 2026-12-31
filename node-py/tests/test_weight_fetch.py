@@ -101,21 +101,21 @@ def test_the_endpoints_are_off_by_default_and_fetch_by_hand_when_on(tmp_path, mo
                         else {"host": "src", "units": b.catalog.view()})
     monkeypatch.setattr(weights.urllib.request, "urlopen", opener_for(src))
     c = TestClient(hostd.build_app(b))
-    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
+    uid = c.get("/yakgrid/units").json()["units"][0]["unit_id"]
     monkeypatch.setattr(hostd, "WEIGHT_FETCH", "off")
-    assert c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).status_code == 403
+    assert c.post(f"/yakgrid/units/{uid}/fetch", json={"from": "src"}).status_code == 403
     monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
     monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 0.0)
-    started = c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()
+    started = c.post(f"/yakgrid/units/{uid}/fetch", json={"from": "src"}).json()
     assert started["started"] and started["total"] == 1002
     for _ in range(100):
-        state = c.get(f"/harmony/units/{uid}/fetch").json()
+        state = c.get(f"/yakgrid/units/{uid}/fetch").json()
         if state["state"] != "running":
             break
         time.sleep(0.02)
     assert state["state"] == "done" and state["installed"] == 2, state
     monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 1e18)
-    refused = c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()
+    refused = c.post(f"/yakgrid/units/{uid}/fetch", json={"from": "src"}).json()
     assert not refused["started"] and "minimum" in refused["refusal"]
 
 
@@ -148,11 +148,11 @@ def test_a_fetch_without_room_evicts_earlier_fetched_weights_not_in_use(tmp_path
     monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
     monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 20 * 10**9)
     c = TestClient(hostd.build_app(b))
-    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
-    started = c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()
+    uid = c.get("/yakgrid/units").json()["units"][0]["unit_id"]
+    started = c.post(f"/yakgrid/units/{uid}/fetch", json={"from": "src"}).json()
     assert started["started"] and started["evicted"] == [f"path:{stale}"] and not stale.exists()
     for _ in range(100):
-        if c.get(f"/harmony/units/{uid}/fetch").json()["state"] != "running":
+        if c.get(f"/yakgrid/units/{uid}/fetch").json()["state"] != "running":
             break
         time.sleep(0.02)
     assert "hf:org/m@" + "a" * 40 in weights.FetchLedger().entries          # recorded for later
@@ -252,10 +252,10 @@ def test_a_relative_weights_path_lands_under_the_local_node_of_the_same_kind(tmp
     monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
     monkeypatch.setattr(hostd, "WEIGHT_FETCH_MIN_FREE", 0.0)
     c = TestClient(hostd.build_app(b))
-    uid = next(u["unit_id"] for u in c.get("/harmony/units").json()["units"] if "qwen" in u["names"])
-    assert c.post(f"/harmony/units/{uid}/fetch", json={"from": "src"}).json()["started"]
+    uid = next(u["unit_id"] for u in c.get("/yakgrid/units").json()["units"] if "qwen" in u["names"])
+    assert c.post(f"/yakgrid/units/{uid}/fetch", json={"from": "src"}).json()["started"]
     for _ in range(100):
-        if c.get(f"/harmony/units/{uid}/fetch").json()["state"] != "running":
+        if c.get(f"/yakgrid/units/{uid}/fetch").json()["state"] != "running":
             break
         time.sleep(0.02)
     assert (dst / "models" / "ckpt" / "model.safetensors").read_bytes() == b"q" * 2048
@@ -281,7 +281,7 @@ def test_a_broker_drain_waits_for_a_weight_file_it_is_still_sending(tmp_path, mo
         yield b"x" * 1024
         release.wait(10)
         yield b"y" * 1024
-    app.add_api_route("/harmony/weights/file-slow", lambda: StreamingResponse(chunks()))
+    app.add_api_route("/yakgrid/weights/file-slow", lambda: StreamingResponse(chunks()))
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
@@ -290,7 +290,7 @@ def test_a_broker_drain_waits_for_a_weight_file_it_is_still_sending(tmp_path, mo
         time.sleep(0.01)
     base = f"http://127.0.0.1:{sock.getsockname()[1]}"
     got = {}
-    t = threading.Thread(target=lambda: got.update(n=len(urllib.request.urlopen(base + "/harmony/weights/file-slow").read())))
+    t = threading.Thread(target=lambda: got.update(n=len(urllib.request.urlopen(base + "/yakgrid/weights/file-slow").read())))
     t.start()
     import json as _json
     def get(path, method="GET", body=None):
@@ -298,20 +298,20 @@ def test_a_broker_drain_waits_for_a_weight_file_it_is_still_sending(tmp_path, mo
                                      headers={"content-type": "application/json"})
         return _json.loads(urllib.request.urlopen(req, timeout=10).read())
     for _ in range(200):
-        if get("/harmony/admissions")["transfers"] == 1:
+        if get("/yakgrid/admissions")["transfers"] == 1:
             break
         time.sleep(0.01)
-    d = get("/harmony/drain", "POST", b'{"scope": "broker"}')
+    d = get("/yakgrid/drain", "POST", b'{"scope": "broker"}')
     time.sleep(0.2)
-    assert get(f"/harmony/drain/{d['drain_id']}")["state"] == "fencing"
+    assert get(f"/yakgrid/drain/{d['drain_id']}")["state"] == "fencing"
     release.set()
     t.join(5)
     assert got["n"] == 2048
     for _ in range(200):
-        if get(f"/harmony/drain/{d['drain_id']}")["state"] == "drained":
+        if get(f"/yakgrid/drain/{d['drain_id']}")["state"] == "drained":
             break
         time.sleep(0.02)
-    assert get(f"/harmony/drain/{d['drain_id']}")["state"] == "drained"
+    assert get(f"/yakgrid/drain/{d['drain_id']}")["state"] == "drained"
     server.should_exit = True
 
 
@@ -329,7 +329,7 @@ def test_a_cut_transfer_resumes_from_its_prefix_and_a_mirror_serves_first(tmp_pa
     def flaky(req, timeout=60):
         url = getattr(req, "full_url", req)
         rng = getattr(req, "headers", {}).get("Range")
-        asked.append((url.split("/harmony")[0], rng))
+        asked.append((url.split("/yakgrid")[0], rng))
         if url.startswith("http://mirror"):
             raise weights.urllib.error.HTTPError(url, 404, "no", None, None)
         if rng:
@@ -364,14 +364,14 @@ def test_a_mirror_finds_the_directory_from_its_nodes_live_reports(tmp_path, monk
                                      _snap={"launch": {"kind": "polytts", "cwd": str(mine)}, "units": []})]
     monkeypatch.setattr(hostd, "WEIGHT_FETCH", "on")
     c = TestClient(hostd.build_app(b))
-    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
-    r = c.get(f"/harmony/weights/path-file?unit_id={uid}&path=w.bin")
+    uid = c.get("/yakgrid/units").json()["units"][0]["unit_id"]
+    r = c.get(f"/yakgrid/weights/path-file?unit_id={uid}&path=w.bin")
     assert r.status_code == 200 and r.content == b"w" * 100
 
 
 def test_served_weights_are_marked_kept_for_disk_cleaners(tmp_path):
     """xc-tower 2026-12-02: a served unit's pinned snapshot (gated LocateAnything-3B) was reaped
-    as an idle cache. Harmony marks what it serves with diskreap's keep marker."""
+    as an idle cache. YakGrid marks what it serves with diskreap's keep marker."""
     from livestack_node.weights import KEEP_MARKER, mark_kept, repo_dir
     hub = tmp_path / "hub"
     repo = repo_dir("nvidia/LocateAnything-3B", hub)
@@ -379,8 +379,8 @@ def test_served_weights_are_marked_kept_for_disk_cleaners(tmp_path):
     root = tmp_path / "models" / "qwen"
     root.mkdir(parents=True)
     missing = tmp_path / "absent"
-    assert mark_kept([repo, root, missing], "Harmony: served") == [str(repo), str(root)]
-    assert (repo / KEEP_MARKER).read_text().startswith("Harmony") and (root / KEEP_MARKER).exists()
+    assert mark_kept([repo, root, missing], "YakGrid: served") == [str(repo), str(root)]
+    assert (repo / KEEP_MARKER).read_text().startswith("YakGrid") and (root / KEEP_MARKER).exists()
     assert mark_kept([repo], "again") == []                      # idempotent
     assert not missing.exists()
 
@@ -428,10 +428,10 @@ def test_a_served_units_missing_weights_are_fetched_again_from_a_peer_that_has_t
     app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=True)
     started = app.state.heal_missing()
     assert started and started[0][:2] == ("org/m", "http://src:8799") and started[0][2] is True
-    uid = next(u["unit_id"] for u in c.get("/harmony/units").json()["units"]
+    uid = next(u["unit_id"] for u in c.get("/yakgrid/units").json()["units"]
                if u["identity"]["attributes"]["model"] == "org/m")
     for _ in range(100):
-        state = c.get(f"/harmony/units/{uid}/fetch").json()
+        state = c.get(f"/yakgrid/units/{uid}/fetch").json()
         if state["state"] != "running":
             break
         time.sleep(0.02)
@@ -442,5 +442,5 @@ def test_a_served_units_missing_weights_are_fetched_again_from_a_peer_that_has_t
 def test_when_no_peer_has_them_a_peer_is_asked_to_stage_them_with_its_own_credential(tmp_path, monkeypatch):
     app, c, asked = _healing_broker(tmp_path, monkeypatch, src_has=False)
     assert app.state.heal_missing() == [("org/m", "http://src:8799", "staging")]
-    assert asked == [("http://src:8799/harmony/weights/stage", {"model": "org/m", "revision": REV})]
+    assert asked == [("http://src:8799/yakgrid/weights/stage", {"model": "org/m", "revision": REV})]
     assert app.state.heal_missing() == []              # asked once; fetched when it appears

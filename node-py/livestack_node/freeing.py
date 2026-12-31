@@ -21,7 +21,7 @@ def free_cuda() -> None:
         then empty_cache()           -> reserved 0.0 MB, all 3.4 GB returned
 
     9.6 MB of workspace pinned 3.4 GB, `/model/reclaim` reported `freed=0.0GB`
-    265 times, and the leak Harmony correctly detected had no working lever.
+    265 times, and the leak YakGrid correctly detected had no working lever.
 
     Synchronize FIRST: the workspaces are freed back to the allocator, so any
     kernel still using one must have finished. This runs on the GPU executor

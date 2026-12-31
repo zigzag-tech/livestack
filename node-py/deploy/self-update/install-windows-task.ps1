@@ -5,13 +5,13 @@
 #
 # Run in an elevated Windows PowerShell 5.1 console:
 #   powershell -ExecutionPolicy Bypass -File install-windows-task.ps1 `
-#     -Config C:\harmony\config\xc-win-1-native.json
+#     -Config C:\yakgrid\config\xc-win-1-native.json
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)][string]$Config,
   [string]$TaskName = 'LivestackWorkerSelfUpdate',
   [string]$Python = 'C:\Program Files\Python312\python.exe',
-  [string]$InstallDir = 'C:\harmony\self-update',
+  [string]$InstallDir = 'C:\yakgrid\self-update',
   [int]$IntervalMinutes = 15,
   [switch]$RunNow
 )

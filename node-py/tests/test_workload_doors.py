@@ -19,8 +19,8 @@ def door(name, url, **extra):
 
 def test_the_object_form_is_one_door_named_relay_and_none_is_no_door():
     assert parse_object_relay(None) == []
-    [one] = parse_object_relay({'url': 'https://door.example/harmony-relay/', 'key': 'k'*32})
-    assert (one.name, one.url, one.parallel) == ('relay', 'https://door.example/harmony-relay', 4)
+    [one] = parse_object_relay({'url': 'https://door.example/yakgrid-relay/', 'key': 'k'*32})
+    assert (one.name, one.url, one.parallel) == ('relay', 'https://door.example/yakgrid-relay', 4)
 
 
 def test_the_list_form_keeps_order_and_names_unnamed_doors():

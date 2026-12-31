@@ -8,7 +8,7 @@ working side by side during and after migration (a peer is an opaque URL string 
 both rosters today — that is what makes this incremental).
 
 **Repos:** `/home/ubuntu/meshlink` (connectivity kernel), `/home/ubuntu/livestack`
-(Harmony fleet). Benchday is *not* modified; it only re-pins `packages/MESHLINK.lock`
+(YakGrid fleet). Benchday is *not* modified; it only re-pins `packages/MESHLINK.lock`
 when taking new meshlink versions.
 
 **Hard constraints (carried from the 2026-09-21 "one implementation" ruling in
@@ -183,7 +183,7 @@ the verify window, new attachments use the new key.
    its HTTP peer identity; mixed roster observed for a week.
 3. **Production mesh:** flip hosts one at a time; HTTP scheme stays as permanent
    fallback for mesh-joined LAN/VPC peers (zero deprecation pressure).
-4. **Docs:** HARMONY.md gains a "Connectivity backbone" section; meshlink README
+4. **Docs:** YAKGRID.md gains a "Connectivity backbone" section; meshlink README
    gains the Python-consumer row; benchday untouched except the lock re-pin.
 
 ---

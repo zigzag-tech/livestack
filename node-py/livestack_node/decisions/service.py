@@ -1,6 +1,6 @@
 """Authenticated POST /v1/decisions.
 
-This is a small module on purpose. Do not grow examples/harmony-llm/server.py.
+This is a small module on purpose. Do not grow examples/yakgrid-llm/server.py.
 """
 from __future__ import annotations
 
@@ -58,13 +58,13 @@ class DecisionService:
             owner, realm, _principal = authenticate_decision(
                 self.principals,
                 authorization=headers.get("authorization"),
-                realm=headers.get("x-harmony-realm"),
-                owner_header=headers.get("x-harmony-owner"),
+                realm=headers.get("x-yakgrid-realm"),
+                owner_header=headers.get("x-yakgrid-owner"),
                 body=payload,
             )
             del realm
             req = validate_request(dict(payload), now_ms=self.now_ms())
-            backend_constraint = headers.get("x-harmony-backend") or None
+            backend_constraint = headers.get("x-yakgrid-backend") or None
             grant = self.admission.admit(
                 profile_id=req["profile_id"],
                 owner=owner,
@@ -103,8 +103,8 @@ class DecisionService:
             authenticate_decision(
                 self.principals,
                 authorization=headers.get("authorization"),
-                realm=headers.get("x-harmony-realm"),
-                owner_header=headers.get("x-harmony-owner"),
+                realm=headers.get("x-yakgrid-realm"),
+                owner_header=headers.get("x-yakgrid-owner"),
                 body=payload,
             )
         except ContractError as e:
@@ -128,21 +128,21 @@ def build_app(service: DecisionService):
     def _headers(authorization, realm, owner, backend=None):
         return {
             "authorization": authorization,
-            "x-harmony-realm": realm,
-            "x-harmony-owner": owner,
-            "x-harmony-backend": backend,
+            "x-yakgrid-realm": realm,
+            "x-yakgrid-owner": owner,
+            "x-yakgrid-backend": backend,
         }
 
     @app.post("/v1/decisions")
     async def decisions(
         payload: dict = Body(...),
         authorization: str | None = Header(default=None),
-        x_harmony_realm: str | None = Header(default=None),
-        x_harmony_owner: str | None = Header(default=None),
-        x_harmony_backend: str | None = Header(default=None),
+        x_yakgrid_realm: str | None = Header(default=None),
+        x_yakgrid_owner: str | None = Header(default=None),
+        x_yakgrid_backend: str | None = Header(default=None),
     ):
         status, body = service.handle(payload, _headers(
-            authorization, x_harmony_realm, x_harmony_owner, x_harmony_backend,
+            authorization, x_yakgrid_realm, x_yakgrid_owner, x_yakgrid_backend,
         ))
         return JSONResponse(body, status_code=status)
 
@@ -158,11 +158,11 @@ def build_app(service: DecisionService):
     async def direct_worker(
         payload: dict = Body(...),
         authorization: str | None = Header(default=None),
-        x_harmony_realm: str | None = Header(default=None),
-        x_harmony_owner: str | None = Header(default=None),
+        x_yakgrid_realm: str | None = Header(default=None),
+        x_yakgrid_owner: str | None = Header(default=None),
     ):
         status, body = service.direct_worker(payload, _headers(
-            authorization, x_harmony_realm, x_harmony_owner,
+            authorization, x_yakgrid_realm, x_yakgrid_owner,
         ))
         return JSONResponse(body, status_code=status)
 

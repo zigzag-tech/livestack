@@ -39,7 +39,7 @@ def test_self_traffic_is_served_but_never_a_cost():
 
 
 def test_swap_term_is_zero_while_every_adapter_has_a_slot():
-    # harmony-llm launches max_loras = len(adapters), so alternating demand
+    # yakgrid-llm launches max_loras = len(adapters), so alternating demand
     # cannot force a swap today; the mechanics are covered in the replay tests.
     alt = tuple({**r, "adapter": JEMM if i % 2 else CHIPS} for i, r in enumerate(trace()))
     c = cm.cost(calibration_state(trace=alt), {DEV: comp([CHIPS, JEMM], kv="fp8")}, W)

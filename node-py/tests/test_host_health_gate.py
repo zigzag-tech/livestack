@@ -1,4 +1,4 @@
-"""The host's durable health gate in Harmony model placement (host_health.py).
+"""The host's durable health gate in YakGrid model placement (host_health.py).
 
 node-h, 2026-11-17: speech nodes on a host whose RAM verdict was open were advertised `ready` in
 the NA fleet view and took a live dictation session. hostd had no restart-free hold for local

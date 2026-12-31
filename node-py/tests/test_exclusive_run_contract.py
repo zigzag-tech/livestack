@@ -61,7 +61,7 @@ def status(url):
 
 def launch(url, tmp_path, child, exit_code_file=None):
     env = {**os.environ, "PYTHONPATH": str(NODE_PY),
-           "HARMONY_WARM_FENCE_DIR": str(tmp_path / "fences")}
+           "YAKGRID_WARM_FENCE_DIR": str(tmp_path / "fences")}
     return subprocess.Popen(
         [sys.executable, "-m", "livestack_node.fenced_exclusive_run", "--device-id", DEVICE,
          "--owner", "histo-reader", "--min-free-gib", "22", "--max-seconds", "60",
@@ -72,7 +72,7 @@ def launch(url, tmp_path, child, exit_code_file=None):
 def test_the_launcher_journal_status_and_release_contract(broker_url, tmp_path):
     marker = tmp_path / "running"
     go = tmp_path / "go"
-    child = (f"import os,time,pathlib;pathlib.Path({str(marker)!r}).write_text(os.environ['HARMONY_DEVICE_LEASE_ID'])\n"
+    child = (f"import os,time,pathlib;pathlib.Path({str(marker)!r}).write_text(os.environ['YAKGRID_DEVICE_LEASE_ID'])\n"
              f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(.05)\nraise SystemExit(7)")
     proc = launch(broker_url, tmp_path, child)
     deadline = time.monotonic() + 30

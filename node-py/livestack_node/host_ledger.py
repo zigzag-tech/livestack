@@ -1,4 +1,4 @@
-"""One host-RAM ledger per machine, read and written by every Harmony planner on it.
+"""One host-RAM ledger per machine, read and written by every YakGrid planner on it.
 
 Two planners place work on one machine's RAM: the host broker (`hostbroker`,
 model servers — a Strata unit declares `ram_gb` 45) and workload placement
@@ -49,7 +49,7 @@ _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 def default_dir() -> Path:
     """`LIVESTACK_HOST_LEDGER_DIR`, else `~/.local/state/livestack/host-ledger`.
 
-    Every writer on a host must agree on it: the broker and harmony-llm run as
+    Every writer on a host must agree on it: the broker and yakgrid-llm run as
     system services with `User=ubuntu` and the workers as that user's services,
     so the user's state directory is the one place all of them share."""
     env = os.environ.get("LIVESTACK_HOST_LEDGER_DIR", "").strip()

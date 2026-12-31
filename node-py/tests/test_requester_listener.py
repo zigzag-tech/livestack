@@ -37,7 +37,7 @@ if __name__ == "__main__":
 def _archive(pause=False):
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as tar:
-        for name in ("livestack_node", "examples/harmony-llm"):
+        for name in ("livestack_node", "examples/yakgrid-llm"):
             for path in sorted((ROOT / "node-py" / name).rglob("*")):
                 if not path.is_file() or path.is_symlink() or "__pycache__" in path.parts:
                     continue
@@ -82,13 +82,13 @@ def managed(tmp_path, monkeypatch):
     thread = threading.Thread(target=backend.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("HARMONY_ROUTER_VIEW_REFRESH_S", "0")
+    monkeypatch.setenv("YAKGRID_ROUTER_VIEW_REFRESH_S", "0")
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         monkeypatch.setattr(guard, "PORT", free.getsockname()[1])
-    base = tmp_path / ".local/share/harmony-router"
+    base = tmp_path / ".local/share/yakgrid-router"
     src = base / "src"
-    env = tmp_path / ".config/harmony-router/env"
+    env = tmp_path / ".config/yakgrid-router/env"
     unit = tmp_path / ".config/systemd/user" / guard.SERVICE
     exe = base / "venv/bin/python"
     for path in (exe.parent.parent, unit, env):
@@ -100,7 +100,7 @@ def managed(tmp_path, monkeypatch):
     env.write_text(guard.settings("test", fleet, "", OLD))
     address = f"http://127.0.0.1:{guard.PORT}"
     child_env = dict(HOME=str(tmp_path), PATH=os.defpath, PYTHONPATH=str(src / "node-py"),
-                     HARMONY_ROUTER_VIEW_REFRESH_S="0")
+                     YAKGRID_ROUTER_VIEW_REFRESH_S="0")
     child_env.update(line.split("=", 1) for line in env.read_text().splitlines())
     child = subprocess.Popen([str(exe), "-B", "router.py"], cwd=src / guard.ROUTER, env=child_env)
     monkeypatch.setattr(guard, "active_pid", lambda: child.pid if child.poll() is None else -1)
@@ -200,7 +200,7 @@ def test_no_exchange_ignores_signal_and_an_ordinary_stop_releases_the_port(manag
 
 def test_signal_failure_retains_one_pair_and_never_issues_restart(managed, tmp_path, monkeypatch):
     child, _, address, args, _ = managed
-    base = tmp_path / ".local/share/harmony-router"
+    base = tmp_path / ".local/share/yakgrid-router"
     original_run = subprocess.run
     signals = []
 

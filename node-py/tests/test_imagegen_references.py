@@ -35,26 +35,26 @@ def test_references_beside_a_depth_guide_are_kept_and_become_a_need():
     out = validate_request(body)
     assert out["reference_images"] == body["reference_images"]
     assert out["control_image"] == body["control_image"]
-    assert out["harmony_requires"][NEED] == 2 and out["harmony_requires"]["depth_guide"] is True
+    assert out["yakgrid_requires"][NEED] == 2 and out["yakgrid_requires"]["depth_guide"] is True
     # The worker validates again what the gateway validated.
     assert validate_request(out) == out
 
 
 def test_references_do_not_need_a_depth_guide():
     out = validate_request({"prompt": "the same mug, on a beach", "reference_images": [_picture()]})
-    assert out["harmony_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1}
 
 
 def test_a_request_without_references_gains_nothing():
     for body in (_guided_request(), _inpaint_request(), {"prompt": "a mug"}):
         out = validate_request(body)
-        assert "reference_images" not in out and NEED not in out["harmony_requires"]
+        assert "reference_images" not in out and NEED not in out["yakgrid_requires"]
 
 
 def test_a_caller_may_ask_for_a_larger_unit_but_not_a_smaller_one():
     def need(stated):
         return validate_request({"prompt": "x", "reference_images": [_picture()] * 2,
-                                 "harmony_requires": {NEED: stated}})["harmony_requires"][NEED]
+                                 "yakgrid_requires": {NEED: stated}})["yakgrid_requires"][NEED]
     assert need(4) == 4 and need(1) == 2
     for bad in (True, "2", 1.5, -1):
         with pytest.raises(ValueError, match="max_reference_images"):
@@ -106,7 +106,7 @@ def test_tasks_that_cannot_use_references_refuse_them_by_name():
 
 
 def test_only_a_unit_sized_for_that_many_references_satisfies_the_need():
-    need = validate_request({"prompt": "x", "reference_images": [_picture()] * 2})["harmony_requires"]
+    need = validate_request({"prompt": "x", "reference_images": [_picture()] * 2})["yakgrid_requires"]
     unit = {"class": "imagegen", "task": ["text_to_image", "inpaint"]}
     assert satisfies({**unit, "max_reference_images": 2}, need)
     assert not satisfies({**unit, "max_reference_images": 1}, need)
@@ -118,11 +118,11 @@ def test_only_a_unit_sized_for_that_many_references_satisfies_the_need():
 def _reference_call(calls, evidence):
     body = _guided_body()
     body["reference_images"] = [_picture(), _picture((0, 200, 0))]
-    need = {**body["harmony_requires"], NEED: 2}
+    need = {**body["yakgrid_requires"], NEED: 2}
     result = _guided_result(body)
     if evidence is not None:
-        result["harmony"]["reference_images"] = evidence(body)
-    inner = _guided_call({**body, "harmony_requires": need}, calls, result=result)
+        result["yakgrid"]["reference_images"] = evidence(body)
+    inner = _guided_call({**body, "yakgrid_requires": need}, calls, result=result)
 
     def call(base, method, path, *args, **kwargs):
         answer = inner(base, method, path, *args, **kwargs)
@@ -243,7 +243,7 @@ def test_a_worker_uses_every_reference_or_refuses_by_name(tmp_path, monkeypatch,
     if message:
         assert message in response.json()["detail"] and runtime.requests == []
     elif sent:
-        assert response.json()["harmony"]["reference_images"]["image_sha256"] == [
+        assert response.json()["yakgrid"]["reference_images"]["image_sha256"] == [
             r["sha256"] for r in body["reference_images"]]
     else:
-        assert "reference_images" not in response.json()["harmony"]
+        assert "reference_images" not in response.json()["yakgrid"]

@@ -1,4 +1,4 @@
-"""What a drain does once its scope is idle (openspec harmony-drain-restart, task 2.3/2.4).
+"""What a drain does once its scope is idle (openspec yakgrid-drain-restart, task 2.3/2.4).
 
 A drain with an ``action`` is carried out by the host broker itself: the requester asks for
 "restart this node at idle" and gets ``done`` or ``failed`` back, without touching systemd.
@@ -90,7 +90,7 @@ def probe(node_url: str, timeout: float = 5.0) -> Optional[dict]:
         with urllib.request.urlopen(base + "/capability", timeout=timeout) as r:
             cap = json.loads(r.read())
         # `ready: false` with "no unit resident" is a node that is up and idle (a facade's
-        # `ready` means warm), not one that failed: a cold-started harmony-llm never warms on
+        # `ready` means warm), not one that failed: a cold-started yakgrid-llm never warms on
         # its own, and xc-tower-ubuntu's switch-release was rolled back for it (2026-12-04).
         idle = cap.get("detail") == "no unit resident"
         return cap if cap.get("ready", True) or idle or cap.get("device_busy") else None

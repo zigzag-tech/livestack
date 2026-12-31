@@ -6,9 +6,9 @@ already carries the hold-token backport (backport-process-node-holds.py):
 - the residence report says `residence_authority: owner`, so a host broker carrying 2087f9aa stops
   remembering a unit this facade stopped as resident at once, instead of granting without a warm for 90 s;
 - `begin()` warms under a grant that reaches it while the unit is not resident, instead of answering
-  503 "Harmony grant did not warm this provider".
+  503 "YakGrid grant did not warm this provider".
 
-Used on node-a 2026-11-06 for the harmony-image facade (release 5619d4e8d1e093c4), whose qwen
+Used on node-a 2026-11-06 for the yakgrid-image facade (release 5619d4e8d1e093c4), whose qwen
 requests were refused that way after hostd evicted qwen for drama3 (node-py/docs/host-broker-release-deploy.md)."""
 import sys
 p=sys.argv[1];s=open(p).read()
@@ -63,13 +63,13 @@ rep("""        async with self.lock:
             raise
 """)
 rep("""            if not self._alive() or unit not in self.resident:
-                raise HTTPException(503,'Harmony grant did not warm this provider')
+                raise HTTPException(503,'YakGrid grant did not warm this provider')
 ""","""            if not self._alive() or unit not in self.resident:
                 # The broker granted without a warm because it still believed the unit
                 # resident (livestack 2087f9aa). The grant stands: load it under it.
                 try: await self._warm_locked(unit)
                 except Exception:
-                    raise HTTPException(503,'Harmony grant did not warm this provider') from None
+                    raise HTTPException(503,'YakGrid grant did not warm this provider') from None
 """)
 rep("""        result = dict(host_id=self.config['host_id'],node_id=self.config['node_id'],
 ""","""        result = dict(host_id=self.config['host_id'],node_id=self.config['node_id'],

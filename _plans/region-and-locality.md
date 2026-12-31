@@ -121,5 +121,5 @@ as a filter on candidates *before* warm/cold, finish-time pricing and preference
 ordering; `/fleet/rank` passes it in, and a filtered row names the clause
 ("filtered: by region policy: region na, wanted cn"). `/fleet/admit` already
 filtered the view before scheduling. A request's allowed regions are the
-principal's allowance narrowed by `harmony_regions` (never widened). See
-HARMONY.md, "Regional routing".
+principal's allowance narrowed by `yakgrid_regions` (never widened). See
+YAKGRID.md, "Regional routing".

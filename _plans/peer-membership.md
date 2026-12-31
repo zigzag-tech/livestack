@@ -1,4 +1,4 @@
-# Peer Membership — Harmony learns who is on the host, and who has gone
+# Peer Membership — YakGrid learns who is on the host, and who has gone
 
 **Status:** implemented (MVP, §6); this doc is the design record. Layer below
 `resource-planner.md` (placement) and
@@ -7,7 +7,7 @@ exists*.
 
 **North star: starting a model server is the only action required.** No
 `LIVESTACK_PEERS` to edit, no broker restart, no operator step. A node that runs
-is a node Harmony arbitrates; a node that stops being there stops being counted.
+is a node YakGrid arbitrates; a node that stops being there stops being counted.
 Every decision below is measured against that sentence.
 
 ---
@@ -19,7 +19,7 @@ Before this change, `HostBroker` took a **static** peer list. `hostd` read
 (polyasr 8766, polytts 8100, chipgen 8844). Two failures fell straight out of
 that:
 
-**A node that existed was invisible.** Start a fourth model server and Harmony
+**A node that existed was invisible.** Start a fourth model server and YakGrid
 never learned of it. Its VRAM was real and its units unplannable — the planner
 saw the memory disappear from `measured_free` with nothing to attribute it to,
 which is precisely the condition that made it shed innocent units.
@@ -36,7 +36,7 @@ Measured on node-b, 2026-08-08, while polytts was down:
 9.2 MB of hostd log, one line every 5 s, for weeks
 ```
 
-Harmony was arbitrating a single peer and reporting nothing wrong. The port in
+YakGrid was arbitrating a single peer and reporting nothing wrong. The port in
 that host's `LIVESTACK_PEERS` was also stale relative to the doc default (8765
 vs 8766) — a fact nobody could have noticed, because a misconfigured peer and a
 dead one produce identical output.

@@ -13,7 +13,7 @@ from livestack_node.hostbroker import HostBroker
 def test_identity_snapshot_is_bounded_fenced_and_uses_explicit_relation():
     publisher = IdentitySnapshotPublisher("livestack", "fleet-a")
     relation = {
-        "resource_namespace": "harmony:node",
+        "resource_namespace": "yakgrid:node",
         "resource_id": "node-a",
         "host_id": "host-a",
         "observed_at_ms": 1_800_000_000_000,
@@ -29,7 +29,7 @@ def test_identity_snapshot_is_bounded_fenced_and_uses_explicit_relation():
     assert fact["v"] == 1
     assert fact["subject"] == {
         "kind": "edge",
-        "from": "harmony:node:node-a",
+        "from": "yakgrid:node:node-a",
         "edge_type": "hosted_on",
         "to": "benchday:host:host-a",
     }
@@ -45,7 +45,7 @@ def test_identity_facts_refuse_invalid_ids_and_unbounded_ttl():
         hosted_on_fact(
             authority_kind="livestack",
             authority_id="fleet-a",
-            resource_namespace="harmony:node",
+            resource_namespace="yakgrid:node",
             resource_id="",
             host_id="host-a",
             generation="g",
@@ -56,7 +56,7 @@ def test_identity_facts_refuse_invalid_ids_and_unbounded_ttl():
         hosted_on_fact(
             authority_kind="livestack",
             authority_id="fleet-a",
-            resource_namespace="harmony:node",
+            resource_namespace="yakgrid:node",
             resource_id="node-a",
             host_id="host-a",
             generation="g",
@@ -71,7 +71,7 @@ def test_identity_facts_reject_invalid_unicode_ids():
         hosted_on_fact(
             authority_kind="livestack",
             authority_id="fleet-a",
-            resource_namespace="harmony:node",
+            resource_namespace="yakgrid:node",
             resource_id=chr(0xD800),
             host_id="host-a",
             generation="g",

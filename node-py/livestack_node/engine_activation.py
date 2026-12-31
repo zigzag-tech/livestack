@@ -72,8 +72,8 @@ def git(root, *args):
 
 
 def plan(args):
-    if not re.fullmatch(r'harmony-llm(?:-[a-zA-Z0-9_-]+)?\.service', args.service):
-        raise ValueError('only an explicit harmony-llm facade service may restart')
+    if not re.fullmatch(r'yakgrid-llm(?:-[a-zA-Z0-9_-]+)?\.service', args.service):
+        raise ValueError('only an explicit yakgrid-llm facade service may restart')
     if not re.fullmatch('[0-9a-f]{40}', args.source_rev):
         raise ValueError('source revision must be a full git SHA')
     source = Path(args.source_root).resolve(strict=True)
@@ -217,8 +217,8 @@ class DeviceLease:
 
 
 def restart(service):
-    if not re.fullmatch(r'harmony-llm(?:-[a-zA-Z0-9_-]+)?\.service', service):
-        raise ValueError('only an explicit harmony-llm facade service may restart')
+    if not re.fullmatch(r'yakgrid-llm(?:-[a-zA-Z0-9_-]+)?\.service', service):
+        raise ValueError('only an explicit yakgrid-llm facade service may restart')
     subprocess.run(['systemctl', 'restart', service], check=True, timeout=60,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(['systemctl', 'is-active', '--quiet', service], check=True, timeout=10)
@@ -311,7 +311,7 @@ def main():
     parser.add_argument('--token-file')
     parser.add_argument('--device-id')
     parser.add_argument('--owner')
-    parser.add_argument('--service', default='harmony-llm.service')
+    parser.add_argument('--service', default='yakgrid-llm.service')
     parser.add_argument('--wait-seconds', type=int, default=120)
     parser.add_argument('--min-free-bytes', type=int, default=1)
     args = parser.parse_args()

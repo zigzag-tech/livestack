@@ -1,6 +1,6 @@
 # Worker workspace cleanup never blocks claiming
 
-Incident 2026-09-29: `node-b-harmony` sat wedged for hours logging only
+Incident 2026-09-29: `node-b-yakgrid` sat wedged for hours logging only
 `worker waiting after PermissionError`. `WorkloadWorker.reconcile()` called
 `shutil.rmtree` on a leftover attempt workspace holding a read-only file in a
 read-only directory (e2e handlers unpack read-only source trees). The exception

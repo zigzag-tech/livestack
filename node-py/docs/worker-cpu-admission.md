@@ -1,7 +1,7 @@
 # Worker CPU admission (`cpu_admission`)
 
 A worker reports `available.cpu`; placement admits a job only if its `admit.cpu`
-fits in `min(capacity, available)` minus Harmony's own reservations.
+fits in `min(capacity, available)` minus YakGrid's own reservations.
 
 Default (`loadavg`, unchanged): `available.cpu = max(0, min(capacity.cpu, cpu_count - loadavg1))`.
 On a shared host with more runnable tasks than cores this is **0**, so the host
@@ -17,8 +17,8 @@ construction, no environment variables):
 ```
 
 - Not stalled: `available.cpu = capacity.cpu - reserve_cpu`. Placement's
-  reservations already account for what Harmony admitted; `reserve_cpu` is the
-  floor held back for work Harmony does not place (agents' own runs).
+  reservations already account for what YakGrid admitted; `reserve_cpu` is the
+  floor held back for work YakGrid does not place (agents' own runs).
 - Stalled (`/proc/pressure/cpu` `full avg60` > `stall_full_avg60_percent`): `0`.
 - File unreadable or no `full` line: `0` (never "no pressure"); logged once per
   state change (`cpu pressure ok|stalled|unreadable (psi)`).
@@ -37,7 +37,7 @@ construction, no environment variables):
    worker report has `available.cpu` equal to capacity under load.
 6. Roll back by deleting the block and restarting.
 
-Caveat: admission now relies on Harmony's reservations, so non-Harmony load
+Caveat: admission now relies on YakGrid's reservations, so non-YakGrid load
 (agent emulators, test runs) is no longer a refusal; cap it separately (a systemd
 slice for agent runs) or raise `reserve_cpu`.
 

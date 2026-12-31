@@ -27,8 +27,8 @@ The delegation prefix is the whole reason this is not just "a shared secret".
 Without it, one compromised caller is every account.
 
 One prefix does mean every account, and it is written `"*"` (:data:`RELAY_ANY`)
-so that it can only ever be chosen deliberately. The engines need it: harmony-llm
-admits under the owner its caller asserted in `X-Harmony-Owner`, and its callers
+so that it can only ever be chosen deliberately. The engines need it: yakgrid-llm
+admits under the owner its caller asserted in `X-YakGrid-Owner`, and its callers
 are every application on the fleet, so no prefix bounds the set. An empty or
 absent prefix is still REFUSED, because a typo must not mint that principal.
 
@@ -81,7 +81,7 @@ class Principal:
     #: Extra rights beyond admitting work (see :data:`CAPABILITIES`).
     capabilities: FrozenSet[str] = frozenset()
     #: Regions this principal's work may run in, or None for unrestricted. A
-    #: request may NARROW it (`harmony_regions`) and never widen it.
+    #: request may NARROW it (`yakgrid_regions`) and never widen it.
     regions: Optional[FrozenSet[str]] = None
 
     @property
@@ -172,9 +172,9 @@ def load_principals(raw: str,
                 f"field empty or absent")
             continue
         if prefix == RELAY_ANY:
-            # The engines are the reason this exists: harmony-llm, polytts and
+            # The engines are the reason this exists: yakgrid-llm, polytts and
             # polyasr admit under the owner their CALLER asserted (the
-            # `X-Harmony-Owner` header), and their callers are every
+            # `X-YakGrid-Owner` header), and their callers are every
             # application on the fleet. No prefix can cover that set, so the
             # honest spelling is a wildcard. It is loud on purpose: a `*`
             # principal is as strong as every application token at once, which
@@ -216,7 +216,7 @@ def load_principals(raw: str,
 def effective_regions(principal: Optional[Principal], asked) -> "tuple[Optional[list], str]":
     """(regions this request may run in, where that came from).
 
-    `asked` is the request's `harmony_regions` (a list, or a comma string). The
+    `asked` is the request's `yakgrid_regions` (a list, or a comma string). The
     principal's allowance is a ceiling: a request may narrow it and never widen
     it -- asking for a region outside it is a 403 naming the region and the
     allowance. No allowance and nothing asked is unrestricted (None)."""

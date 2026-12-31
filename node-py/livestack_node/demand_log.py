@@ -4,7 +4,7 @@ Composition (which base, adapters, KV dtype and context a card should hold) can
 only be scored against demand it can see. Before this log the only history was
 vLLM's 10-second `Running/Waiting` journal lines: enough to see that requests
 queued at 91-100% KV usage, not which adapter or caller they were or how long
-their prompts ran. See openspec change `harmony-placement-foundation`, spec
+their prompts ran. See openspec change `yakgrid-placement-foundation`, spec
 `inference-demand-log`.
 
 Rules this module enforces, not merely documents:
@@ -287,7 +287,7 @@ class DemandLog:
             self.reason = "disabled: no age window"
             self._ledger = None
             self._q = None
-            log(f"[demand-log] {self.reason} (set HARMONY_DEMAND_LOG_AGE_DAYS)")
+            log(f"[demand-log] {self.reason} (set YAKGRID_DEMAND_LOG_AGE_DAYS)")
             return
         self.enabled = True
         self.reason = ""
@@ -331,16 +331,16 @@ class DemandLog:
 
 
 def demand_log_from_env(name: str, log: Callable[[str], None] = lambda *_: None) -> DemandLog:
-    """`HARMONY_DEMAND_LOG_AGE_DAYS` is required (the design's value is 21:
+    """`YAKGRID_DEMAND_LOG_AGE_DAYS` is required (the design's value is 21:
     three weekly cycles for same-hour-last-week comparison). Unset disables."""
-    age = os.environ.get("HARMONY_DEMAND_LOG_AGE_DAYS", "").strip()
-    root = os.environ.get("HARMONY_DEMAND_LOG_DIR") or os.path.join(
+    age = os.environ.get("YAKGRID_DEMAND_LOG_AGE_DAYS", "").strip()
+    root = os.environ.get("YAKGRID_DEMAND_LOG_DIR") or os.path.join(
         os.path.expanduser("~"), ".cache", "livestack", "demand")
     return DemandLog(
         os.path.join(root, f"{name}.jsonl"),
         max_age_s=float(age) * 86400 if age else None,
-        max_bytes=int(float(os.environ.get("HARMONY_DEMAND_LOG_MAX_MB", "64")) * 1024 * 1024),
-        max_files=int(os.environ.get("HARMONY_DEMAND_LOG_FILES", "8")),
+        max_bytes=int(float(os.environ.get("YAKGRID_DEMAND_LOG_MAX_MB", "64")) * 1024 * 1024),
+        max_files=int(os.environ.get("YAKGRID_DEMAND_LOG_FILES", "8")),
         log=log,
     )
 

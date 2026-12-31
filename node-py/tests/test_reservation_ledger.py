@@ -107,7 +107,7 @@ def test_a_split_load_reserves_each_cards_grant_in_the_ledger():
 
 
 def test_a_load_whose_cards_do_not_show_its_grant_is_not_started_and_the_grant_is_deferred():
-    # A tenant Harmony did not place took 9 GB of gpu0 between the snapshot and the load.
+    # A tenant YakGrid did not place took 9 GB of gpu0 between the snapshot and the load.
     broker, node = _split_broker({"gpu0": 25.0 * GB, "gpu1": 25.0 * GB})
     real = broker.snapshot
 

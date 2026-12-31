@@ -29,7 +29,7 @@ the changed blocks over ssh. The worker still verifies the digest, and any failu
 
 ## Gzip archives
 
-Add `"--harmony-gzip"` to the mirror's `argv` for SSH transfers of archives
+Add `"--yakgrid-gzip"` to the mirror's `argv` for SSH transfers of archives
 made with `workloads.archive.capture(compression="gzip")`. A small edit can
 change most of a compressed stream. With this option rsync compares the
 uncompressed tar bytes. The worker reproduces the gzip stream with level 3,
@@ -51,7 +51,7 @@ Use `--reference FILE` when the last capture alone is a poor comparison
 for the next one. For example, a build archive might store paths at its
 root while the test runner nests the same files under a subdirectory.
 Use a private regular file containing the comparison bytes of one or
-more verified captures. For `--harmony-gzip`, concatenate the raw tar
+more verified captures. For `--yakgrid-gzip`, concatenate the raw tar
 streams after decompression. Never extract their members. Limit access
 and retention as for the original inputs.
 

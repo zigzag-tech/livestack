@@ -1,19 +1,19 @@
-"""This host's durable health gate, as Harmony model placement reads it.
+"""This host's durable health gate, as YakGrid model placement reads it.
 
 A file, not a flag in memory: on node-h (2026-11-14..) the RAM is under diagnosis, the owner
 swaps DIMMs and reboots, and every boot changes the RAM hostd measures. A gate that a hostd
 restart, a reboot or a capacity change could clear would load models into memory that silently
-flips bits. The file is the operator's (or memory-test agent's) statement; nothing in Harmony
+flips bits. The file is the operator's (or memory-test agent's) statement; nothing in YakGrid
 writes it, and measured capacity never reads as health.
 
-    /etc/harmony/host-health.json   (override: LIVESTACK_HOST_HEALTH_FILE)
+    /etc/yakgrid/host-health.json   (override: LIVESTACK_HOST_HEALTH_FILE)
     {"state": "held", "owner": "memory-test", "reason": "bit-60 flips; verdict open"}
 
 - Absent: eligible (every host that never needed one).
 - `"state": "eligible"`: eligible (a released hold keeps its record).
 - `"state": "eligible-with-caveats"`: eligible, the caveat kept as the reason (an owner who
   accepted a known risk for their own work: zz-leaky 2026-11-19, residual RAM risk accepted,
-  Harmony admission to be enabled; the gate read it as malformed and held the host's only
+  YakGrid admission to be enabled; the gate read it as malformed and held the host's only
   card out of the broker's world for two weeks).
 - Anything else, unreadable or malformed: HELD. A gate that fails open is not a gate.
 
@@ -27,7 +27,7 @@ import os
 from typing import Optional
 
 ENV = "LIVESTACK_HOST_HEALTH_FILE"
-DEFAULT_PATH = "/etc/harmony/host-health.json"
+DEFAULT_PATH = "/etc/yakgrid/host-health.json"
 MAX_BYTES = 4096
 
 

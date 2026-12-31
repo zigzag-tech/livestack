@@ -126,11 +126,11 @@ def test_the_http_route_grants_renews_releases_and_checks_its_input(broker):
     from livestack_node.hostd import build_app
     client = TestClient(build_app(broker))
     body = {"device_id": "h/0", "owner": "qa", "vram_bytes": 3 * GB}
-    lease = client.post("/harmony/gpu/share", json=body).json()["lease_id"]
+    lease = client.post("/yakgrid/gpu/share", json=body).json()["lease_id"]
     assert client.post(f"/lease/{lease}/heartbeat", json={"ttl_seconds": 120, "shared": body}).json()["ok"] is True
     assert client.post(f"/lease/{lease}/release", json={}).json() == {"ok": True}
     for bad in ({**body, "vram_bytes": True}, {**body, "owner": ""}, {**body, "device_id": "h/9"}, {**body, "ttl_seconds": 0}):
-        assert client.post("/harmony/gpu/share", json=bad).status_code == 400
+        assert client.post("/yakgrid/gpu/share", json=bad).status_code == 400
 
 
 def shared_order(*cards, **need):
@@ -167,7 +167,7 @@ def test_the_started_command_shares_only_where_the_plan_said_so():
 @pytest.fixture
 def runner(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setenv("HARMONY_WARM_FENCE_DIR", str(tmp_path / "fence"))
+    monkeypatch.setenv("YAKGRID_WARM_FENCE_DIR", str(tmp_path / "fence"))
     monkeypatch.setattr(exclusive_run, "share", lambda b, d, o, n: (
         {"granted": True, "device_id": d, "lease_id": "shared-lease-1", "busy": []}, b))
     monkeypatch.setattr(exclusive_run, "_post", lambda url, body: calls.append((url, body)) or {"ok": True, "busy": ["llm"]})

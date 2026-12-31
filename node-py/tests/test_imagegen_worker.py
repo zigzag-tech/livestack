@@ -141,7 +141,7 @@ def _guided_body(config, prompt="A grounded landscape", scale=0.8, seed=1863):
             "sha256": hashlib.sha256(data).hexdigest(),
         },
         "controlnet_conditioning_scale": scale,
-        "harmony_requires": {
+        "yakgrid_requires": {
             "class": "imagegen", "task": "text_to_image", "depth_guide": True,
             "model": config["model"], "revision": config["revision"],
             "controlnet_model": depth["model"],
@@ -562,10 +562,10 @@ def test_worker_returns_actual_dimensions_and_runtime_evidence(tmp_path, monkeyp
         "/v1/images/generations", json=body,
         headers={"Authorization": "Bearer secret"})
     assert response.status_code == 200, response.text
-    harmony = response.json()["harmony"]
-    assert (harmony["width"], harmony["height"]) == (512, 256)
-    assert harmony["depth_guide"] == _runtime_metrics(config, body)["depth_guide"]
-    assert harmony["generation_settings"] == _generation_settings(config)
+    yakgrid = response.json()["yakgrid"]
+    assert (yakgrid["width"], yakgrid["height"]) == (512, 256)
+    assert yakgrid["depth_guide"] == _runtime_metrics(config, body)["depth_guide"]
+    assert yakgrid["generation_settings"] == _generation_settings(config)
     decoded = base64.b64decode(response.json()["data"][0]["b64_json"])
     with Image.open(io.BytesIO(decoded)) as image:
         assert image.size == (512, 256)
@@ -585,9 +585,9 @@ def test_worker_unguided_result_reports_null_depth_on_depth_runtime(tmp_path, mo
         json={"prompt": "ordinary text", "width": 256, "height": 256},
         headers={"Authorization": "Bearer secret"})
     assert response.status_code == 200, response.text
-    harmony = response.json()["harmony"]
-    assert harmony["depth_guide"] is None
-    assert harmony["generation_settings"] == _generation_settings(config)
+    yakgrid = response.json()["yakgrid"]
+    assert yakgrid["depth_guide"] is None
+    assert yakgrid["generation_settings"] == _generation_settings(config)
 
 
 def _recolor_guide(body, color):
@@ -639,14 +639,14 @@ def test_two_concurrent_guided_requests_are_serial_with_independent_receipts(
     assert coordinator.active == set()
 
     for body, response in zip(bodies, responses):
-        harmony = response.json()["harmony"]
-        assert harmony["prompt"] == body["prompt"]
-        assert harmony["seed"] == body["seed"]
-        assert harmony["requirements"] == body["harmony_requires"]
-        assert harmony["depth_guide"]["image_sha256"] == body["control_image"]["sha256"]
-        assert (harmony["depth_guide"]["conditioning_scale"]
+        yakgrid = response.json()["yakgrid"]
+        assert yakgrid["prompt"] == body["prompt"]
+        assert yakgrid["seed"] == body["seed"]
+        assert yakgrid["requirements"] == body["yakgrid_requires"]
+        assert yakgrid["depth_guide"]["image_sha256"] == body["control_image"]["sha256"]
+        assert (yakgrid["depth_guide"]["conditioning_scale"]
                 == body["controlnet_conditioning_scale"])
-        assert harmony["generation_settings"] == _generation_settings(config)
+        assert yakgrid["generation_settings"] == _generation_settings(config)
 
 
 def test_guided_inference_failure_is_not_retried_or_substituted(tmp_path, monkeypatch):
@@ -781,10 +781,10 @@ def test_exclusive_device_forwards_gateway_leases_to_local_admission(tmp_path, m
     lease_ids = ["device-lease-test-0", "device-lease-test-1"]
     response = TestClient(worker.create_app(config)).post(
         "/v1/images/generations", json=_guided_body(config),
-        headers={"Authorization": "Bearer secret", "X-Harmony-Device-Lease": json.dumps(lease_ids)})
+        headers={"Authorization": "Bearer secret", "X-YakGrid-Device-Lease": json.dumps(lease_ids)})
     assert response.status_code == 200, response.text
     assert admissions == [lease_ids]
-    assert response.json()["harmony"]["device_leases"] == [
+    assert response.json()["yakgrid"]["device_leases"] == [
         {"lease_id": lease_id, "device_id": device_id}
         for lease_id, device_id in zip(lease_ids, config["device_ids"])]
     assert coordinator.acquired == coordinator.released

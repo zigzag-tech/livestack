@@ -15,10 +15,10 @@ series took the card first. Here the broker keeps the request and acts on it:
 
 A request is no drain state. It has its own file and its own endpoint, and opens an ordinary drain
 when its moment comes. The facades read `drains.json` and refuse service on a state they do not
-know, and a broker from before this would take ``{"when": "idle"}`` on `/harmony/drain` for a
+know, and a broker from before this would take ``{"when": "idle"}`` on `/yakgrid/drain` for a
 drain that begins at once.
 
-    python -m livestack_node.restarts ask --why "new release" [--service harmony-image]
+    python -m livestack_node.restarts ask --why "new release" [--service yakgrid-image]
     python -m livestack_node.restarts list | cancel ID | wanted
 """
 from __future__ import annotations
@@ -69,7 +69,7 @@ class Book:
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError) as e:
-            print(f"[harmony] {self.path} cannot be read, its restart requests are lost: {e}", flush=True)
+            print(f"[yakgrid] {self.path} cannot be read, its restart requests are lost: {e}", flush=True)
 
     def save(self) -> None:
         with self.lock:
@@ -173,7 +173,7 @@ class Keeper:
         r.update(state="holding", drain_id=d["drain_id"], held_since=now, held_until=now + r["hold_s"])
         self.quiet_since = None
         self.book.save()
-        print(f"[harmony] {r['id']}: the work it waited for has ended; no new work until the restart", flush=True)
+        print(f"[yakgrid] {r['id']}: the work it waited for has ended; no new work until the restart", flush=True)
         self.broker.set_hold(self.answer(r))
         self.tell()
 
@@ -182,7 +182,7 @@ class Keeper:
         most = max(0.0, r["held_until"] - now) + takes
         return {"granted": False, "draining": True, "held": True, "retry_after_s": 5, "drain_id": r["drain_id"],
                 "restart_id": r["id"], "about_s": round(takes), "at_most_s": round(most),
-                "reason": f"{self.broker.host_id}'s Harmony broker restarts now that the work it waited for has ended "
+                "reason": f"{self.broker.host_id}'s YakGrid broker restarts now that the work it waited for has ended "
                           f"({r['why']}; asked by {r['by']}). About {takes:.0f} s, {most:.0f} s at most, and a place in "
                           f"line is kept: ask again"}
 
@@ -210,7 +210,7 @@ class Keeper:
 
     def _finish(self, r: dict, state: str, said: str) -> None:
         self.book.end(r, state, said)
-        print(f"[harmony] {r['id']} {state}: {said}", flush=True)
+        print(f"[yakgrid] {r['id']} {state}: {said}", flush=True)
         self.notify("drain-ended", {**r, "drain_id": r["id"], "reason": r["why"]}, r["asked_by"])
 
     def _waiting(self, r: dict) -> None:
@@ -319,7 +319,7 @@ class Keeper:
                      waits_for=None, drain_id=None, held_since=None)
             self.book.save()
             self.broker.set_hold(None)
-        print(f"[harmony] {r['id']}: {r['tried'][-1]}; again in {pause:.0f} s", flush=True)
+        print(f"[yakgrid] {r['id']}: {r['tried'][-1]}; again in {pause:.0f} s", flush=True)
         self.tell()
 
     def _restart(self, r: dict) -> None:
@@ -407,7 +407,7 @@ class Keeper:
             waits = [{"id": "service:0", "what": service, "owner": None, "since": None}]
         r, stood = self.book.ask("node" if target else "broker", target, service, by, why, expires_s, hold_s, waits, kinds)
         if not stood:
-            print(f"[harmony] {r['id']} asked by {by} ({why}): {service} once its work is done", flush=True)
+            print(f"[yakgrid] {r['id']} asked by {by} ({why}): {service} once its work is done", flush=True)
         return {**self.view_one(r), "already": stood}
 
     def cancel(self, rid: str, by: str, take_over: bool = False) -> dict:
@@ -470,7 +470,7 @@ def says(r: dict, now: float) -> str:
 def load_guard():
     """`safe_restart.py` as a module: one guard, whoever restarts."""
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "harmony-llm", "safe_restart.py")
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "yakgrid-llm", "safe_restart.py")
     spec = importlib.util.spec_from_file_location("livestack_safe_restart", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -493,9 +493,9 @@ def main(argv=None) -> int:
     p.add_argument("--hold-minutes", type=float, default=HOLD_S / 60, help="how long new work may be held back for what began meanwhile")
     p.add_argument("--take-over", action="store_true", help="cancel what somebody else asked for")
     p.add_argument("--all", action="store_true", help="list the ended ones too")
-    p.add_argument("--broker", default=os.environ.get("HARMONY_BROKER_URL") or "http://127.0.0.1:8799")
+    p.add_argument("--broker", default=os.environ.get("YAKGRID_BROKER_URL") or "http://127.0.0.1:8799")
     a = p.parse_args(argv)
-    url, body, method = a.broker.rstrip("/") + "/harmony/restarts", None, "GET"
+    url, body, method = a.broker.rstrip("/") + "/yakgrid/restarts", None, "GET"
     if a.action == "ask":
         if not a.by or not a.why:
             p.error("ask needs --by and --why")

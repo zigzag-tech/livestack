@@ -5,7 +5,7 @@ import socket
 import sys
 import threading
 
-from test_harmony_router_ws import _frame_times, fleet_route, router, router_servers, world  # noqa: F401
+from test_yakgrid_router_ws import _frame_times, fleet_route, router, router_servers, world  # noqa: F401
 
 
 def test_refresh_error_cannot_split_engine_placement(world, router, monkeypatch):  # noqa: F811

@@ -1,4 +1,4 @@
-"""Standalone driver for benchday's isolated lane: the producers against a REAL daemon, no Harmony needed.
+"""Standalone driver for benchday's isolated lane: the producers against a REAL daemon, no YakGrid needed.
 
 Copy this directory (`livestack_node/streams/`) into the container under any package name, e.g.
 
@@ -11,10 +11,10 @@ It needs only python3 (3.9+) and the standard library. It registers/serves the c
 was given, drives them with scripted sources, and prints one JSON object per line on stdout:
 `{"event": "up"|"log"|"done", ...}`. Exit status 0 when it ran its time, 2 on a usage error.
 
-    --units-glob     enables harmony.host/1 (digest of the matching files; edit a file to see it change)
-    --fleet-json     enables harmony.fleet/2 from a /fleet document (with --status-json for /status)
-    --units-json     enables harmony.request/1: a JSON list of {name, host, attributes, resident, footprint}
-    --workload       enables harmony.workload/1 over `ScriptedBackend`: the intent's `kind` picks the
+    --units-glob     enables yakgrid.host/1 (digest of the matching files; edit a file to see it change)
+    --fleet-json     enables yakgrid.fleet/2 from a /fleet document (with --status-json for /status)
+    --units-json     enables yakgrid.request/1: a JSON list of {name, host, attributes, resident, footprint}
+    --workload       enables yakgrid.workload/1 over `ScriptedBackend`: the intent's `kind` picks the
                      outcome: `ok` runs to done; `fail-product` ends failed/workload; `fail-infra` ends
                      failed/infra (lease expired); `refuse-429` is refused by the job authority;
                      anything else stays admitted.
@@ -105,12 +105,12 @@ async def run(args: argparse.Namespace) -> None:
     workload = None
     if args.workload:
         workload = WorkloadAuthority(IntentLedger(os.path.join(args.dir, "intents.sqlite")), ScriptedBackend(),
-                                     runtime.intent_publisher("harmony.workload/1"), f"harmony-workload:{args.host}", log=log)
+                                     runtime.intent_publisher("yakgrid.workload/1"), f"yakgrid-workload:{args.host}", log=log)
     request = None
     if units is not None:
         request = RequestAuthority(request_ledger(os.path.join(args.dir, "requests.sqlite")), args.host,
                                    lambda scope, host: [u for u in units if scope == "fleet" or u.get("host") in (None, host)],
-                                   runtime.intent_publisher("harmony.request/1"), f"harmony-request:{args.host}", log=log)
+                                   runtime.intent_publisher("yakgrid.request/1"), f"yakgrid-request:{args.host}", log=log)
     runtime.attach(host_facts=facts, fleet_reader=(lambda: (fleet, status)) if fleet is not None else None,
                    workload=workload, request=request)
     runtime.start()

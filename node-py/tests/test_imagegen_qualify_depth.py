@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 
-SCRIPT = Path(__file__).parents[1] / "examples" / "harmony-image" / "qualify-depth.py"
+SCRIPT = Path(__file__).parents[1] / "examples" / "yakgrid-image" / "qualify-depth.py"
 SPEC = importlib.util.spec_from_file_location("imagegen_qualify_depth", SCRIPT)
 qualify = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(qualify)
@@ -31,7 +31,7 @@ def _request(tmp_path):
     request = {
         "prompt": "x", "width": 16, "height": 16, "seed": 1,
         "controlnet_conditioning_scale": 1.0,
-        "harmony_requires": {
+        "yakgrid_requires": {
             "class": "imagegen", "task": "text_to_image", "depth_guide": True,
             "model": "m", "revision": "1" * 40, "quantization": "int8",
             "controlnet_model": "c", "controlnet_revision": "2" * 40,
@@ -42,9 +42,9 @@ def _request(tmp_path):
 
 
 def _response(request, png=None):
-    requires = request["harmony_requires"]
+    requires = request["yakgrid_requires"]
     lease = "device-lease-1"
-    return {"data": [{"b64_json": base64.b64encode(png or _png()).decode()}], "harmony": {
+    return {"data": [{"b64_json": base64.b64encode(png or _png()).decode()}], "yakgrid": {
         "model": "m", "revision": "1" * 40, "quantization": "int8",
         "depth_guide": {
             "image_sha256": request["control_image"]["sha256"], "conditioning_scale": 1.0,
@@ -92,11 +92,11 @@ def test_verified_response_writes_png_and_receipt(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mutate", [
-    lambda r: r["harmony"].pop("device_leases"),
-    lambda r: r["harmony"]["device_grants"][0].update(state="draining"),
-    lambda r: r["harmony"]["depth_guide"].update(image_sha256="0" * 64),
-    lambda r: r["harmony"].update(revision="9" * 40),
-    lambda r: r["harmony"]["local_grant"].update(degraded="peer down"),
+    lambda r: r["yakgrid"].pop("device_leases"),
+    lambda r: r["yakgrid"]["device_grants"][0].update(state="draining"),
+    lambda r: r["yakgrid"]["depth_guide"].update(image_sha256="0" * 64),
+    lambda r: r["yakgrid"].update(revision="9" * 40),
+    lambda r: r["yakgrid"]["local_grant"].update(degraded="peer down"),
     lambda r: r["data"][0].update(b64_json=base64.b64encode(_png(blank=True)).decode()),
     lambda r: r["data"][0].update(b64_json=base64.b64encode(_png(size=(32, 16))).decode()),
 ])

@@ -87,9 +87,9 @@ outcome to the RouteSet; do not copy the scorer.
 A worker's `object_relay` setting is the list of public doors, in order; moving a door is a config change,
 never a code change. Either form is valid (`livestack_node/workloads/doors.py` validates it):
 
-    "object_relay": {"url": "https://door.example/harmony-relay", "key": "...", "parallel": 4}      // one door, named `relay`
-    "object_relay": [{"name": "ashburn", "url": "https://a.example/harmony-relay", "key": "...", "parallel": 4},
-                     {"name": "nanjing", "url": "https://b.example:3389/harmony-relay", "key": "..."}]  // 1..8 doors
+    "object_relay": {"url": "https://door.example/yakgrid-relay", "key": "...", "parallel": 4}      // one door, named `relay`
+    "object_relay": [{"name": "ashburn", "url": "https://a.example/yakgrid-relay", "key": "...", "parallel": 4},
+                     {"name": "nanjing", "url": "https://b.example:3389/yakgrid-relay", "key": "..."}]  // 1..8 doors
 
 Each door is its own `edge_relay` route (own key, own status check, own budget); a dead door is skipped by name
 and the transfer resumes on the next door, then the authority. Names and URLs must be distinct; unknown fields
@@ -101,9 +101,9 @@ reported as `single_route`. A worker picks the change up on its next restart.
 A worker or submitter can reach the authority through the host's `meshlinkd` instead of a mesh-VPN
 address (openspec/changes/workloads-over-meshlink). The authority URL names a meshlink service:
 
-    "authority": "meshlink://harmony-workloads",          // the roster names the one host exposing it
-    "authority": "meshlink://harmony-workloads@node-a",   // pinned to host node-a
-    "object_authority": "meshlink://harmony-objects",     // optional: object bulk on its own service
+    "authority": "meshlink://yakgrid-workloads",          // the roster names the one host exposing it
+    "authority": "meshlink://yakgrid-workloads@node-a",   // pinned to host node-a
+    "object_authority": "meshlink://yakgrid-objects",     // optional: object bulk on its own service
 
 `livestack_node/meshlink_dial.py` opens one stream per HTTP connection with `{"op":"connect"}` on
 `meshlinkd`'s owner-only socket (`$MESHLINK_HOME/meshlinkd.sock`, default `~/.config/meshlink`;
@@ -122,19 +122,19 @@ Bulk isolation is a service choice on the authority host: expose the authority t
 without `--isolate`, objects with it, so object bulk has its own attachment and cannot starve the
 heartbeat (meshlink `meshlink-reach` spec, "Bulk traffic cannot starve liveness"):
 
-    meshlinkd expose harmony-workloads <authority-listen-addr> --access hosts
-    meshlinkd expose harmony-objects   <authority-listen-addr> --access hosts --isolate
+    meshlinkd expose yakgrid-workloads <authority-listen-addr> --access hosts
+    meshlinkd expose yakgrid-objects   <authority-listen-addr> --access hosts --isolate
 
 The worker must run as the user that owns `meshlinkd` (the socket is 0600). On Windows the API is a
 named pipe that answers only `meshlinkd`'s own account, and the worker service runs as its own account
-(`harmony-worker`), so a Windows worker uses the loopback forward below instead; so do WSL workers on
+(`yakgrid-worker`), so a Windows worker uses the loopback forward below instead; so do WSL workers on
 the same host, which reach Windows loopback under `networkingMode=mirrored`.
 
 Submitters whose callers do not all speak `meshlink://` (Node `fetch` callers, Python from an older
 checkout) reach the same service through a persistent `meshlinkd` loopback forward instead, and keep
 a plain `http://` authority:
 
-    meshlinkd forward add harmony-workloads <authority-host>/harmony-workloads --port 18810
+    meshlinkd forward add yakgrid-workloads <authority-host>/yakgrid-workloads --port 18810
     "authority": "http://127.0.0.1:18810"
 
 `meshlinkd run` picks up `forwards.json` changes without a restart. Path choice stays meshlink's; only

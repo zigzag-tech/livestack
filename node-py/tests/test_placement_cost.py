@@ -83,7 +83,7 @@ def test_an_unpriced_default_choice_or_a_small_gain_changes_nothing():
 def test_shadow_is_logged_and_never_acted_on(monkeypatch):
     rows = []
     monkeypatch.setattr(placement, "_LOG", types.SimpleNamespace(record=lambda **f: rows.append(f)))
-    monkeypatch.setenv("HARMONY_PLACEMENT_SHADOW", json.dumps({"speech-x": placement_cost.NAME}))
+    monkeypatch.setenv("YAKGRID_PLACEMENT_SHADOW", json.dumps({"speech-x": placement_cost.NAME}))
     p = problem({"a": [node(NEAR, "a/0", cold_start=30.0)], "b": [node(FAR, "b/0", cold_start=1.0)]}, {"a": 10, "b": 120})
     d = placement.run(p)
     assert d["ranker"] == "default-v1" and d["chosen"] == NEAR

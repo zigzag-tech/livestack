@@ -12,8 +12,8 @@ def _rows(path):
 
 
 def test_unset_age_window_disables_and_says_why(tmp_path, monkeypatch):
-    monkeypatch.delenv("HARMONY_DEMAND_LOG_AGE_DAYS", raising=False)
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.delenv("YAKGRID_DEMAND_LOG_AGE_DAYS", raising=False)
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
     log = demand_log_from_env("llm")
     assert not log.enabled
     assert log.status()["reason"] == "disabled: no age window"

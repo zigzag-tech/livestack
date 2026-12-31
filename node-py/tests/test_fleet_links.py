@@ -48,6 +48,6 @@ def test_an_old_build_and_a_dead_host_are_named_gaps(tmp_path, monkeypatch):
     app = hostd.build_app(b)
     from fastapi.testclient import TestClient
     c = TestClient(app)
-    for path in ("/harmony/capacity?scope=fleet", "/harmony/units?scope=fleet"):
+    for path in ("/yakgrid/capacity?scope=fleet", "/yakgrid/units?scope=fleet"):
         gaps = {g["host"]: g["gap"] for g in c.get(path).json()["unreachable"]}
         assert gaps == {"zz-tower0": "old-build", "zz-gone": "unreachable"}, path

@@ -1,5 +1,5 @@
 """The unit catalog: every unit the fleet serves, once, by what it IS (fleet placement,
-increment 1; openspec harmony-fleet-units-measured-footprints-drain, capability
+increment 1; openspec yakgrid-fleet-units-measured-footprints-drain, capability
 fleet-unit-placement).
 
 READ-ONLY. Nothing here places, starts or loads anything. The catalog is built from what
@@ -11,10 +11,10 @@ A unit's id is the sha256 of its canonical identity: its attributes minus per-no
 and derived capabilities, plus its engine and engine revision. The same model served under
 two names on two hosts is one catalog row; a different quantization or revision is another.
 
-Each host broker keeps the catalog of its own host (`GET /harmony/units`), persisted so a
+Each host broker keeps the catalog of its own host (`GET /yakgrid/units`), persisted so a
 unit stays listed while its node is down (with when it was last seen); `?scope=fleet`
 merges every linked host broker's catalog (`LIVESTACK_LINK_PEERS`). Units can also be
-DECLARED (`POST /harmony/units`, `UnitCatalog.declare`), on a host broker or the fleet
+DECLARED (`POST /yakgrid/units`, `UnitCatalog.declare`), on a host broker or the fleet
 broker, before any node serves them; `python -m livestack_node.unit_catalog --import`
 declares the units of existing process-node config files.
 """
@@ -94,7 +94,7 @@ class UnitCatalog:
                     row["footprint_by_cards"] = {**row.get("footprint_by_cards", {}), **by}
                 row["max_devices"] = int(getattr(unit, "max_devices", 1) or 1)
                 prev = row["served_by"].get(f"{host_id}|{node}") or {}
-                # A node that reports no recipe keeps the one declared for it (harmony-llm's
+                # A node that reports no recipe keeps the one declared for it (yakgrid-llm's
                 # unit file, imported with --import-llm-units).
                 kept = {} if launch else {k: prev[k] for k in ("launch", "declared") if k in prev}
                 # A declared recipe outlives the node's own reports: it is what the unit file
@@ -247,9 +247,9 @@ def declaration_from_config(cfg: Mapping) -> list:
 
 
 def declarations_from_llm_units(rows: list, host: str, node: str) -> list:
-    """Declarations for a harmony-llm unit file: every unit, served by ``node`` on ``host``,
+    """Declarations for a yakgrid-llm unit file: every unit, served by ``node`` on ``host``,
     with the whole file as that node's launch recipe (so the file can be regenerated)."""
-    launch = {"kind": "harmony-llm", "units": rows}
+    launch = {"kind": "yakgrid-llm", "units": rows}
     return [{"names": [r["name"]], "attributes": dict(r.get("attributes") or {}),
              "engine": r.get("engine") or "vllm", "engine_rev": r.get("engine_rev") or "",
              "footprint": {"vram_bytes": float(r.get("footprint_gb") or 0) * (1 << 30),
@@ -267,7 +267,7 @@ def main(argv=None) -> int:
     ap.add_argument("--import", dest="files", nargs="+", default=[])
     ap.add_argument("--import-llm-units", default=None)
     ap.add_argument("--host", default=None)
-    ap.add_argument("--node", default=None, help="the harmony-llm node's URL (…/livestack)")
+    ap.add_argument("--node", default=None, help="the yakgrid-llm node's URL (…/livestack)")
     ap.add_argument("--node-host", default=None,
                     help="with --import and --host: the address other hosts reach these nodes at; "
                          "each config is then declared as served by http://<node-host>:<port>/livestack "
@@ -291,7 +291,7 @@ def main(argv=None) -> int:
         decls += [(a.import_llm_units, d) for d in declarations_from_llm_units(
             json.loads(Path(a.import_llm_units).read_text()), a.host, a.node)]
     for f, decl in decls:
-        req = urllib.request.Request(a.broker.rstrip("/") + "/harmony/units",
+        req = urllib.request.Request(a.broker.rstrip("/") + "/yakgrid/units",
                                      data=json.dumps(decl).encode(),
                                      headers={"content-type": "application/json"}, method="POST")
         row = json.loads(urllib.request.urlopen(req, timeout=30).read())

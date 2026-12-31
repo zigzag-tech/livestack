@@ -1,4 +1,4 @@
-"""Harmony-owned GitHub Actions dispatch and short-lived remote worker grants."""
+"""YakGrid-owned GitHub Actions dispatch and short-lived remote worker grants."""
 from __future__ import annotations
 
 import base64
@@ -172,7 +172,7 @@ class GitHubActionsProvider:
         self.config = dict(config)
         self.config['resources'] = resources(config['resources'])
         self.config['labels'] = labels(config['labels'])
-        if 'harmony.execution.provider' in self.config['labels']:
+        if 'yakgrid.execution.provider' in self.config['labels']:
             raise ValueError('GitHub provider labels cannot override the provider identity')
         self.token_key = token_key
         if len(token_key) < 32:
@@ -210,8 +210,8 @@ class GitHubActionsProvider:
         if (not isinstance(target, dict) or target.get('type') != 'commit' or
                 target.get('sha') not in allowed_shas):
             raise WorkloadError('github_workflow_revision_drift', 409)
-        inputs = {'harmony_job_id':item['job_id'], 'harmony_correlation':item['correlation'],
-                  'harmony_input_digest':spec['input_digest'], 'harmony_release_key':spec['key']}
+        inputs = {'yakgrid_job_id':item['job_id'], 'yakgrid_correlation':item['correlation'],
+                  'yakgrid_input_digest':spec['input_digest'], 'yakgrid_release_key':spec['key']}
         path = f"/repos/{repo}/actions/workflows/{self.config['workflow_id']}/dispatches"
         self._api('POST', path, body={'ref':self.dispatch_ref, 'inputs':inputs}, accepted=(204,))
 
@@ -312,13 +312,13 @@ class GitHubActionsProvider:
         available = {key:min(value, observed.get(key, 0)) for key,value in capacity.items()}
         # The provider is a fixed, single-slot hosted runner pool. macOS load
         # average includes runner and guest background work and may exceed the
-        # VM's assigned vCPU count, reporting zero even when no Harmony job is
+        # VM's assigned vCPU count, reporting zero even when no YakGrid job is
         # running. Its configured runner envelope is authoritative for CPU;
         # memory and disk remain clamped to measured availability.
         available['cpu'] = capacity['cpu']
         return dict(capacity=capacity,
                     available=available,
-                    labels={**self.config['labels'], 'harmony.execution.provider':self.id},
+                    labels={**self.config['labels'], 'yakgrid.execution.provider':self.id},
                     handlers=list(self.handlers),
                     ready=bool(report.get('ready')))
 

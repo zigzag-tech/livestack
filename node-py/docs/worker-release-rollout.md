@@ -95,9 +95,9 @@ rollback (point the unit back, restart).
   after draining as above; it carries publishes. Verify the stage is idle first.
 - node-c-wsl (lacks transfer8g and 6aa65db5): same as node-f on the WSL unit; add
   `transfer_max_bytes` to its worker.json first. The native Windows worker follows `windows-worker.md`
-  (stage under `C:\harmony\releases\livestack-<sha8>`, never in place).
+  (stage under `C:\yakgrid\releases\livestack-<sha8>`, never in place).
 - node-a-stager: same as node-f for its unit; add `transfer_max_bytes` if it moves images.
-- Mac Lima guest (node-b-harmony): inside the guest as node-f (Linux systemd); the macOS
+- Mac Lima guest (node-b-yakgrid): inside the guest as node-f (Linux systemd); the macOS
   host-pressure worker is separate and unchanged.
 - Checkout-based hosts (node-d and others running from `~/livestack`): `git -C ~/livestack pull
   --ff-only origin main` then restart the worker unit. The checkout IS the release, so drain first and
@@ -105,7 +105,7 @@ rollback (point the unit back, restart).
 
 ## macOS Apple worker (node-b-apple, launchd, Xcode Python 3.9)
 
-Runs `/usr/bin/python3` (3.9) as launchd job `io.livestack.harmony-worker.node-b-apple`
+Runs `/usr/bin/python3` (3.9) as launchd job `io.livestack.yakgrid-worker.node-b-apple`
 (`~/Library/LaunchAgents/<label>.plist`, PYTHONPATH is the only release pointer). Code must stay 3.9
 compatible (`tests/test_py39_traceback_form.py` guards one known trap). Release dir name is
 `livestack-<sha8>+py39<depshash>`: the plain release plus a `node-py/_deps` copy of the py39 pydantic
@@ -133,9 +133,9 @@ or the Mac not advertising that handler.
 
 ## Root compilation verifier SDK: check it in the same step as a roll
 
-The root `harmony-compilation-*` verifier runs its own copy of the launch contract, installed at
+The root `yakgrid-compilation-*` verifier runs its own copy of the launch contract, installed at
 `/opt/livestack-compilation/verifier-sdk-<hash8>/livestack_node` and selected by the per-unit drop-in
-`/etc/systemd/system/harmony-compilation-<slot>.service.d/zz-sdk-<hash8>.conf` (`PYTHONPATH=`). A
+`/etc/systemd/system/yakgrid-compilation-<slot>.service.d/zz-sdk-<hash8>.conf` (`PYTHONPATH=`). A
 worker release roll does not touch it. After staging the new release and before restarting a worker run,
 on the worker host:
 
@@ -156,4 +156,4 @@ Diagnosing a launch refusal: the guard's `compilation_launch_refused ... reason=
 detail. `compilation_registry_untrusted: <path>: directory <d> has uid N mode M` or `file has uid ...` names
 the failed ownership/mode check (a uid of 65534 means the caller sees root-owned files through a user
 namespace); `compilation_verification_unavailable: <ExceptionType>: <text>` names the failed hop (a socket
-`TimeoutError` is the verifier's authority hop, see the benchday `harmony-worker-enrolment.md`).
+`TimeoutError` is the verifier's authority hop, see the benchday `yakgrid-worker-enrolment.md`).

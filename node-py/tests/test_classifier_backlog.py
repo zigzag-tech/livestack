@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from test_harmony_router_own_sends import (
+from test_yakgrid_router_own_sends import (
     T, OwnSends, _Clock, _Rows, _SlowNode, _classifier_evidence, _queue, _row, _view,
     fleet_route, router,
 )
@@ -44,7 +44,7 @@ def test_two_unanswered_requests_affect_the_next_placement_only_while_open(route
     monkeypatch.setattr(router, "OWN", OwnSends(clock))
     body = {"model": "require:class=llm", "state": {"message": "A task."},
             "questions": {"a": {"type": "choice", "criteria": {"a": "Inspect", "b": "Test"}}},
-            "harmony_max_wait_s": 30, "harmony_urgency": "interactive"}
+            "yakgrid_max_wait_s": 30, "yakgrid_urgency": "interactive"}
     try:
         with TestClient(router.app) as client, ThreadPoolExecutor(3) as pool:
             pending = []

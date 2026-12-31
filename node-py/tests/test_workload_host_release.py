@@ -105,7 +105,7 @@ def test_switch_refuses_while_the_host_is_fenced_or_its_fence_is_unknown(scratch
     Thread(target=server.serve_forever, daemon=True).start()
     s = scratch
     try:
-        url = f'http://127.0.0.1:{server.server_port}/harmony/device-leases'
+        url = f'http://127.0.0.1:{server.server_port}/yakgrid/device-leases'
         rc, r = op('switch', dict(worker=s['worker'], release='rel-b', content_hash=s['hash_b'], releases_dir=s['releases'],
                                   fence_url=url))
         assert (rc, r['failure'], r['fence']['leases'][0]['owner']) == (1, 'host_fenced', 'histo-reader')

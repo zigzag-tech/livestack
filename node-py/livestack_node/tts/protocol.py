@@ -1,4 +1,4 @@
-"""Closed native speech identity/control contracts shared by PolyTTS and Harmony."""
+"""Closed native speech identity/control contracts shared by PolyTTS and YakGrid."""
 import re
 
 def validate_base_request(body, *, unconditioned=False):

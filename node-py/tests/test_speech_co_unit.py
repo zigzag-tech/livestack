@@ -29,7 +29,7 @@ from websockets.exceptions import ConnectionClosed
 from livestack_node.process_node import ProcessNode, create_app, probe_units
 
 ROOT = Path(__file__).resolve().parents[1]
-HERE = ROOT / "examples" / "harmony-llm"
+HERE = ROOT / "examples" / "yakgrid-llm"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
@@ -50,7 +50,7 @@ def _load_router(name):
 
 @pytest.fixture
 def router(monkeypatch):
-    module = _load_router("harmony_router_co_unit")
+    module = _load_router("yakgrid_router_co_unit")
     monkeypatch.setattr(module, "DICTATION_KIND", "polyasr_first_speaker")
     monkeypatch.setattr(module, "VIEW_REFRESH_S", 0)
     monkeypatch.setattr(module, "_PRINCIPALS", None)
@@ -117,7 +117,7 @@ def build_worker_app(state):
         await w.accept()
         query = str(w.url.query)
         events.append({"ev": "ws_open", "query": query,
-                       "header": w.headers.get("x-harmony-unit")})
+                       "header": w.headers.get("x-yakgrid-unit")})
         first = await w.receive()
         if first["type"] == "websocket.disconnect":
             return
@@ -161,7 +161,7 @@ def build_worker_app(state):
                     await asyncio.sleep(0.05)
             return StreamingResponse(gen(), media_type="application/octet-stream")
         return JSONResponse({"path": path,
-                             "header_unit": req.headers.get("x-harmony-unit"),
+                             "header_unit": req.headers.get("x-yakgrid-unit"),
                              "query_unit": req.query_params.get("unit"),
                              "size": len(body)})
 
@@ -248,7 +248,7 @@ def test_facade_http_unit_selection_and_response_lifecycle_holds(facade_env):
         try:
             async with httpx.AsyncClient(base_url=base, timeout=5) as c:
                 r = await c.post("/v1/audio/transcriptions", content=b"audio",
-                                 headers={"X-Harmony-Unit": "asr_first_speaker"})
+                                 headers={"X-YakGrid-Unit": "asr_first_speaker"})
                 assert r.status_code == 200, r.text
                 assert state["asks"][-1] == "asr_first_speaker"
                 assert r.json()["header_unit"] == "asr_first_speaker"
@@ -262,11 +262,11 @@ def test_facade_http_unit_selection_and_response_lifecycle_holds(facade_env):
                 assert r.json()["query_unit"] == "asr_first_speaker"
 
                 r = await c.post("/v1/align?unit=bogus", content=b"audio",
-                                 headers={"X-Harmony-Unit": "asr_first_speaker"})
+                                 headers={"X-YakGrid-Unit": "asr_first_speaker"})
                 assert r.status_code == 200 and state["asks"][-1] == "align"
 
                 before = list(state["asks"])
-                for kwargs in ({"params": {"unit": "bogus"}}, {"headers": {"X-Harmony-Unit": "bogus"}}):
+                for kwargs in ({"params": {"unit": "bogus"}}, {"headers": {"X-YakGrid-Unit": "bogus"}}):
                     r = await c.post("/v1/audio/transcriptions", content=b"audio", **kwargs)
                     assert r.status_code == 400 and r.json() == {"error": "unknown_unit", "unit": "bogus"}
                 assert state["asks"] == before
@@ -309,7 +309,7 @@ def test_facade_ws_unit_precedence_resume_and_unknown_units(facade_env):
             events = state["events"]
             # 1. JSON start.unit wins over header and query.
             async with ws_connect(ws_base + "/ws/transcribe?unit=asr",
-                                  additional_headers={"X-Harmony-Unit": "align"}) as ws:
+                                  additional_headers={"X-YakGrid-Unit": "align"}) as ws:
                 await ws.send(json.dumps({"type": "start", "protocol": 1,
                                           "sessionId": "s-json", "unit": "asr_first_speaker"}))
                 ack = json.loads(await asyncio.wait_for(ws.recv(), 3))
@@ -326,7 +326,7 @@ def test_facade_ws_unit_precedence_resume_and_unknown_units(facade_env):
 
             # 2. Header-only and query-only variants.
             async with ws_connect(ws_base + "/ws/transcribe",
-                                  additional_headers={"X-Harmony-Unit": "asr_first_speaker"}) as ws:
+                                  additional_headers={"X-YakGrid-Unit": "asr_first_speaker"}) as ws:
                 await ws.send(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-hdr"}))
                 assert json.loads(await asyncio.wait_for(ws.recv(), 3))["type"] == "started"
                 await ws.send(b"\x00" * 8)
@@ -571,7 +571,7 @@ def test_non_start_first_frame_unit_and_pending_cleanup_without_task_warnings(fa
             # Unknown header/query unit on a non-start first frame -> 1008 before admission.
             begin_count = len(state["asks"])
             async with ws_connect(ws_base + "/ws/transcribe",
-                                  additional_headers={"X-Harmony-Unit": "bogus"}) as ws:
+                                  additional_headers={"X-YakGrid-Unit": "bogus"}) as ws:
                 await ws.send(b"\x00" * 8)
                 got_err = None
                 with pytest.raises(ConnectionClosed) as caught:
@@ -595,7 +595,7 @@ def test_non_start_first_frame_unit_and_pending_cleanup_without_task_warnings(fa
 
             # Valid header unit on non-start first frame -> admits that unit.
             ws = await ws_connect(ws_base + "/ws/transcribe",
-                                  additional_headers={"X-Harmony-Unit": "asr_first_speaker"})
+                                  additional_headers={"X-YakGrid-Unit": "asr_first_speaker"})
             await ws.send(b"\x00" * 8)
             deadline = time.monotonic() + 3
             while (not state["asks"] or state["asks"][-1] != "asr_first_speaker") and time.monotonic() < deadline:
@@ -836,13 +836,13 @@ def test_router_first_speaker_co_unit_and_dedicated_selection(router, clean_cool
                         if m["type"] == "partial":
                             break
                 assert co.starts == 1
-                assert co.headers[-1].get("x-harmony-unit") == "asr_first_speaker"
+                assert co.headers[-1].get("x-yakgrid-unit") == "asr_first_speaker"
                 assert parse_qs(co.paths[-1].split("?", 1)[1]).get("unit") == ["asr_first_speaker"]
                 sent_start = next(json.loads(m) for m in co.got if isinstance(m, str)
                                   and json.loads(m).get("type") == "start")
                 assert sent_start["unit"] == "asr_first_speaker" and sent_start["sessionId"] == "s-co"
 
-                # HTTP batch pins x-harmony-unit header.
+                # HTTP batch pins x-yakgrid-unit header.
                 http_got = []
 
                 async def fake_send_routed(**kw):
@@ -854,7 +854,7 @@ def test_router_first_speaker_co_unit_and_dedicated_selection(router, clean_cool
                 async with httpx.AsyncClient(timeout=5) as c:
                     r = await c.post(rbase + "/v1/audio/transcriptions", files={"file": ("a.wav", b"x")})
                 assert r.status_code == 200, r.text
-                assert http_got[0][0].get("x-harmony-unit") == "asr_first_speaker"
+                assert http_got[0][0].get("x-yakgrid-unit") == "asr_first_speaker"
                 assert http_got[0][1].get("unit") == "asr_first_speaker"
 
                 # Ordinary DICTATION_KIND never selects an FS-only dedicated node.
@@ -1007,7 +1007,7 @@ def test_deploy_router_script_system_scope_port_and_optional_quiet(tmp_path):
     base = tmp_path / "deploy"
     base.mkdir()
     env_file = base / "env"
-    env_file.write_text("HARMONY_ROUTER_PORT=18189\n")
+    env_file.write_text("YAKGRID_ROUTER_PORT=18189\n")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     log = tmp_path / "calls.log"
@@ -1026,6 +1026,6 @@ def test_deploy_router_script_system_scope_port_and_optional_quiet(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     text = log.read_text()
     assert "systemctl --user" not in text
-    assert f"systemctl daemon-reload" in text and f"systemctl restart harmony-speech-router.service" in text
+    assert f"systemctl daemon-reload" in text and f"systemctl restart yakgrid-speech-router.service" in text
     assert "http://127.0.0.1:18189/health" in text
     assert "restarting without quiet wait" in proc.stdout

@@ -195,8 +195,8 @@ class Limits:
 
 
 ORIGIN_PATTERN = re.compile(r"^(agent|human|system):.{1,100}$")
-AVOID_LABEL_WORKER = "harmony.avoid.worker"
-AVOID_LABEL_SIGNATURE = "harmony.avoid.signature"
+AVOID_LABEL_WORKER = "yakgrid.avoid.worker"
+AVOID_LABEL_SIGNATURE = "yakgrid.avoid.signature"
 
 
 def failure_signature(record) -> str | None:

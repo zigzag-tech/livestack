@@ -1,5 +1,5 @@
 """host_release.device_fences: the rollout's read of a host's exclusive device fences, against a real HTTP server
-standing in for the host broker's `GET /harmony/device-leases` (hostd.py). Unknown is never "no fence"."""
+standing in for the host broker's `GET /yakgrid/device-leases` (hostd.py). Unknown is never "no fence"."""
 import json
 import socket
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -28,14 +28,14 @@ def broker():
 
     server = HTTPServer(('127.0.0.1', 0), Handler)
     Thread(target=server.serve_forever, daemon=True).start()
-    yield answer, f'http://127.0.0.1:{server.server_port}/harmony/device-leases'
+    yield answer, f'http://127.0.0.1:{server.server_port}/yakgrid/device-leases'
     server.shutdown(); server.server_close()
 
 
 def refused_url():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
-        return f'http://127.0.0.1:{s.getsockname()[1]}/harmony/device-leases'
+        return f'http://127.0.0.1:{s.getsockname()[1]}/yakgrid/device-leases'
 
 
 def test_an_active_lease_is_a_fence_and_a_released_one_is_not(broker):

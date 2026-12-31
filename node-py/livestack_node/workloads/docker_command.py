@@ -34,7 +34,7 @@ def run(config_path):
         path = Path(name)
         if path.is_symlink():
             path.unlink()
-    runtime = Path('/run/harmony')
+    runtime = Path('/run/yakgrid')
     runtime.mkdir(mode=0o700)
     (runtime/'data').mkdir()
     daemon_config = runtime/'daemon.json'
@@ -42,15 +42,15 @@ def run(config_path):
         'log-driver': 'local', 'log-opts': {'max-size': '4m', 'max-file': '2'}}))
     client_config = Path(config['output']).parent/'docker-client'
     client_config.mkdir(mode=0o700)
-    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), DOCKER_CONFIG=str(client_config), DOCKER_HOST='unix:///run/harmony/docker.sock',
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), DOCKER_CONFIG=str(client_config), DOCKER_HOST='unix:///run/yakgrid/docker.sock',
                _DOCKERD_ROOTLESS_CHILD='1')
     env['PATH'] = '/usr/local/sbin:/usr/sbin:/sbin:' + env.get('PATH', '/usr/local/bin:/usr/bin:/bin')
     # Do not let an inherited CLI context override the job's private socket.
     for key in ('DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'BUILDX_CONFIG', 'BUILDX_BUILDER', 'BUILDKIT_HOST'):
         env.pop(key, None)
     command = ['/usr/bin/dockerd', '--config-file='+str(daemon_config), '--rootless',
-        '--data-root=/run/harmony/data', '--exec-root=/run/harmony/exec',
-        '--pidfile=/run/harmony/docker.pid', '--host='+env['DOCKER_HOST'],
+        '--data-root=/run/yakgrid/data', '--exec-root=/run/yakgrid/exec',
+        '--pidfile=/run/yakgrid/docker.pid', '--host='+env['DOCKER_HOST'],
         '--exec-opt=native.cgroupdriver=cgroupfs', '--cgroup-parent='+parent,
         '--storage-driver=overlay2', '--shutdown-timeout=3']
     if config.get('native_client'):
@@ -85,7 +85,7 @@ def run(config_path):
             # this PID is the host PID the native frontend authenticates.
             ready = Path(config['output'])/'docker-native-ready.json'
             temporary = ready.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'pid': daemon.pid, 'socket': '/run/harmony/docker.sock'}))
+            temporary.write_text(json.dumps({'pid': daemon.pid, 'socket': '/run/yakgrid/docker.sock'}))
             temporary.chmod(0o600)
             os.replace(temporary, ready)
             code = daemon.wait()
@@ -112,7 +112,7 @@ def wait_ready(daemon, env):
         try:
             ready = subprocess.run(['/usr/bin/docker', 'info', '--format', '{{.DockerRootDir}}'],
                 env=env, capture_output=True, text=True, timeout=3)
-            if ready.returncode == 0 and ready.stdout.strip() == '/run/harmony/data':
+            if ready.returncode == 0 and ready.stdout.strip() == '/run/yakgrid/data':
                 return
         except subprocess.TimeoutExpired:
             pass

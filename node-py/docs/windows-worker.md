@@ -9,10 +9,10 @@ WSL worker `node-c-wsl`. Design and requirements:
 
 ```text
 Service Control Manager
-  -> LivestackWorkloadWorker (service, account .\harmony-worker, no admin rights)
+  -> LivestackWorkloadWorker (service, account .\yakgrid-worker, no admin rights)
      "C:\Program Files\Python312\python.exe" -m livestack_node.workloads.windows_service --config ...
      PYTHONPATH = immutable release (service registry value `Environment`)
-     -> per attempt: Job Object  Global\livestack-harmony-work-<sha256(worker)[:16]>-<attempt>
+     -> per attempt: Job Object  Global\livestack-yakgrid-work-<sha256(worker)[:16]>-<attempt>
         -> bounded_exec.py (created suspended, assigned, resumed) -> handler -> every descendant
 ```
 
@@ -22,9 +22,9 @@ Service Control Manager
   its own nested job; the worker copes with it, but installed handlers and the
   service should name the base interpreter.
 - Attempt limits are the job's: commit limit = `need.memory_bytes`, active
-  processes = `max_tasks`, hard CPU rate = `need.cpu`. `harmony.probe.v1`
+  processes = `max_tasks`, hard CPU rate = `need.cpu`. `yakgrid.probe.v1`
   reports them from the kernel (`isolation: windows-job-object`).
-- Inspect a live attempt: the job name is in the handler's `HARMONY_JOB_OBJECT`;
+- Inspect a live attempt: the job name is in the handler's `YAKGRID_JOB_OBJECT`;
   its run log is `<workspace>\<attempt>\output\command.log`.
 
 ## Install (idempotent)
@@ -34,12 +34,12 @@ As Administrator on the host:
 1. Prerequisites: CPython 3.12+ machine-wide; Git; whatever the handlers need
    (Node, Rust/MSVC). `LongPathsEnabled` is set by the installer.
 2. Stage an immutable release: `git archive <sha> node-py/livestack_node` into
-   `C:\harmony\releases\livestack-<sha8>\node-py`; ACL it Administrators/SYSTEM
+   `C:\yakgrid\releases\livestack-<sha8>\node-py`; ACL it Administrators/SYSTEM
    full, Users read. Never edit a release in place; stage a new one.
 3. Write the worker config (below) somewhere only Administrators can read.
 4. Mint the authority principal (`role: worker`, the worker id, `host` = the
    PHYSICAL host name — the same `host` as a WSL worker on that machine), reload
-   the authority (Benchday `docs/harmony-worker-enrolment.md`).
+   the authority (Benchday `docs/yakgrid-worker-enrolment.md`).
 5. `node-py\deploy\windows\install-worker.ps1 -WorkerId <id> -Release <...\node-py>
    -Config <config.json> -WorkspaceGB 100`. It creates the account (random
    password, rotated on every run, known only to the SCM), grants it "Log on as
@@ -48,7 +48,7 @@ As Administrator on the host:
    that re-attaches it, the locked-down state/config directories, and the
    service with restart-on-failure actions. It does not start the service.
 6. `sc.exe start LivestackWorkloadWorker`; read
-   `C:\harmony\state\<id>\worker.log`; confirm the worker in the authority's
+   `C:\yakgrid\state\<id>\worker.log`; confirm the worker in the authority's
    roster (`workers` table: `ready`, `report.handlers`).
 
 Config shape (Windows specifics only; the rest is as on Linux):
@@ -58,18 +58,18 @@ Config shape (Windows specifics only; the rest is as on Linux):
   "environment": {"SystemRoot": "C:\\Windows", "WINDIR": "C:\\Windows",
                   "COMSPEC": "C:\\Windows\\system32\\cmd.exe", "PATHEXT": ".COM;.EXE;.BAT;.CMD;.PY",
                   "PATH": "C:\\Program Files\\Python312;C:\\Windows\\system32;C:\\Windows"},
-  "handlers": {"harmony.probe.v1": {"argv": ["C:\\Program Files\\Python312\\python.exe",
-               "C:\\harmony\\releases\\livestack-<sha8>\\node-py\\livestack_node\\workloads\\probe.py"],
+  "handlers": {"yakgrid.probe.v1": {"argv": ["C:\\Program Files\\Python312\\python.exe",
+               "C:\\yakgrid\\releases\\livestack-<sha8>\\node-py\\livestack_node\\workloads\\probe.py"],
                "max_seconds": 60, "outputs": ["probe.json"]}},
   "labels": {"os": "windows", "rust_target": "x86_64-pc-windows-msvc"},
-  "state_dir": "C:\\harmony\\state\\<id>",
-  "workspace": "C:\\harmony\\work\\<id>",
+  "state_dir": "C:\\yakgrid\\state\\<id>",
+  "workspace": "C:\\yakgrid\\work\\<id>",
   "workspace_bytes": 108447924224,
   "backing_filesystems": ["C:\\"]
 }
 ```
 
-The handler environment is exactly `environment` plus the Harmony variables:
+The handler environment is exactly `environment` plus the YakGrid variables:
 Windows programs need `SystemRoot` (sockets and crypto fail without it) and
 `PATHEXT`. The worker sets `TEMP`/`TMP` to the attempt's tmp directory.
 
@@ -81,7 +81,7 @@ service (`LivestackCompilationVerifier`) on `\\.\pipe\livestack-compilation-<wor
 
 1. Stage the verifier input (version, worker, host = the PHYSICAL host, authority
    as a numeric URL, the worker's token, journal =
-   `C:\harmony\state\<worker>\active.json`) somewhere only Administrators read.
+   `C:\yakgrid\state\<worker>\active.json`) somewhere only Administrators read.
 2. `node-py\deploy\windows\install-verifier.ps1 -Release <...\node-py> -Config <staged.json>`.
    It writes `C:\ProgramData\livestack\<worker>-verifier.json` (SYSTEM and
    Administrators only), merges the slot into `compilation-launch.json`, and
@@ -112,7 +112,7 @@ Also on Windows: never `os.open` a directory to fsync it (raises `PermissionErro
 `workloads.fsutil.fsync_dir`, a no-op on `nt`), and keep `<state_dir>\handler-releases` inheriting the
 `state` directory ACL (service account `Modify`). A `handler-releases` ACL with only `SYSTEM`/`Administrators`
 ACEs causes `HandlerPackageStore` startup refusal `handler_registry_directory_not_writable_by_service_account`;
-repair with `icacls "C:\harmony\state\<worker>\handler-releases" /reset /t /c` or re-run `install-worker.ps1`
+repair with `icacls "C:\yakgrid\state\<worker>\handler-releases" /reset /t /c` or re-run `install-worker.ps1`
 (which now sets and resets `handler-releases` ACLs explicitly).
 
 ## Memory on a host that also runs WSL

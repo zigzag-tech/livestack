@@ -21,14 +21,14 @@ METRICS = {
     "asr.first_partial_ms": "min",
     "asr.finalization_ms": "min",
     "asr.failure_rate": "min",
-    # LLM units (harmony-engine-units). Params and served context are what the
+    # LLM units (yakgrid-engine-units). Params and served context are what the
     # launch line says; decode speed and first token are MEASURED and published
-    # from harmony-llm's fitted cost rows with their sample counts. A metric
+    # from yakgrid-llm's fitted cost rows with their sample counts. A metric
     # nobody measured is "no observation" and orders nothing — silence is not a
     # zero and not an opinion.
     "llm.params_b": "max",
     # Declared, like params_b: the Artificial Analysis Intelligence Index
-    # (harmony-llm README, `aa_index`).
+    # (yakgrid-llm README, `aa_index`).
     "llm.aa_index": "max",
     "llm.context_len": "max",
     "llm.decode_tok_s": "max",
@@ -56,7 +56,7 @@ def parse_preferences(raw: str | None) -> list[dict]:
 
 def parse_preference_list(value: Any) -> list[dict]:
     """The body spelling: the same clauses, already decoded (a request's
-    `harmony_prefer` carries them as an array). Same bounds, same rules."""
+    `yakgrid_prefer` carries them as an array). Same bounds, same rules."""
     if value is None:
         return []
     if not isinstance(value, list) or len(value) > MAX_PREFERENCES:

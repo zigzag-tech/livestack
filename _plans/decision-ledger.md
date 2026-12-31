@@ -359,7 +359,7 @@ information; no field was removed from any other record type:
   `request.owner` for an account name found an id instead. Grant/Defer
   records now write `request={"request_id": ...}`; Grant adds `owner` (the
   account the grant was charged to) and `owner_asserted` (true when a
-  fronting engine vouched the owner via `X-Harmony-Owner`). Verified before
+  fronting engine vouched the owner via `X-YakGrid-Owner`). Verified before
   the rename: no reader of `request.owner` on Grant records exists in this
   repository (grep over py/ts/js/md, excluding `_plans/` and `node_modules`).
 * **Load and Evict records carry `request={"caused_by": ...}`** — the owner

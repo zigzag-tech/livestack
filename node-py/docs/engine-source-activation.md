@@ -18,7 +18,7 @@ revision. Start with a read-only plan:
 
 ```sh
 python tools/activate-engine-source.py \
-  --units-file /etc/harmony/llm-units.json --unit flash_next \
+  --units-file /etc/yakgrid/llm-units.json --unit flash_next \
   --expected-source-rev '<current declared revision>' \
   --expected-units-sha256 '<current file SHA-256>' \
   --source-root /path/to/clean/reviewed/Strata \
@@ -34,7 +34,7 @@ To apply that plan, add:
   --broker-url http://127.0.0.1:8799 \
   --token-file /private/existing-broker-credential \
   --device-id '<the facade device ID>' --owner '<authorized operator owner>' \
-  --service harmony-llm.service --wait-seconds 120
+  --service yakgrid-llm.service --wait-seconds 120
 ```
 
 The operator needs write access to the declaration, candidate checkout and

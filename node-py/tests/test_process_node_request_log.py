@@ -1,5 +1,5 @@
 """What a process node records about each request, for the learned-demand policy
-(openspec `harmony-learns-who-is-waiting`), and that a health probe is not demand."""
+(openspec `yakgrid-learns-who-is-waiting`), and that a health probe is not demand."""
 import asyncio
 import json
 import time
@@ -74,8 +74,8 @@ async def test_a_refusal_is_recorded_with_the_planners_words(tmp_path, monkeypat
     async def post(*a, **k): return Resp()
     monkeypatch.setattr(n.http, "post", post)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(n)), base_url="http://t") as c:
-        assert (await c.post("/v1/x", json={}, headers={"x-harmony-purpose": "probe"})).status_code == 503
-        assert (await c.post("/v1/x", json={}, headers={"x-harmony-purpose": "typo"})).status_code == 503
+        assert (await c.post("/v1/x", json={}, headers={"x-yakgrid-purpose": "probe"})).status_code == 503
+        assert (await c.post("/v1/x", json={}, headers={"x-yakgrid-purpose": "typo"})).status_code == 503
     a, b = rows(n)
     assert a["outcome"] == b["outcome"] == "refused" and "flux is kept 422s" in a["why"]
     assert [a["purpose"], b["purpose"]] == ["probe", "real"], "an unknown word hides nobody"
@@ -103,7 +103,7 @@ async def test_a_worker_only_a_probe_started_is_released_at_the_floor(tmp_path):
 
 
 def test_no_age_window_writes_nothing(tmp_path, monkeypatch):
-    monkeypatch.delenv("HARMONY_DEMAND_LOG_AGE_DAYS", raising=False)
+    monkeypatch.delenv("YAKGRID_DEMAND_LOG_AGE_DAYS", raising=False)
     n = node(tmp_path, demand_log_age_days=None)
     n.demand.record(ts=1)
     assert n.demand.status() == {"enabled": False, "written": 0, "failed": 0}

@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Harmony — fleet resource map</title>
+<title>YakGrid — fleet resource map</title>
 <style>
   :root{
     --bg:#0a0d11; --panel:#11151b; --panel2:#161b22; --line:#222a34; --line2:#2c3541;
@@ -144,7 +144,7 @@
 </style>
 
 <header>
-  <h1>HARMONY <span>— fleet resource map</span></h1>
+  <h1>YAKGRID <span>— fleet resource map</span></h1>
   <div class="stats" id="stats"></div>
 </header>
 
@@ -294,7 +294,7 @@ function drawBar(dev){
   add("free","free", free, null, "free");
   if (!segs.length && !other && !free) bar.appendChild(el("div","seg free"));
   wrap.appendChild(bar);
-  // Where the DRIVER says the used memory ends. The blocks are what Harmony
+  // Where the DRIVER says the used memory ends. The blocks are what YakGrid
   // has PLACED — declared footprints, which is what the planner reserves — and
   // the two are routinely not the same number: a footprint is a static estimate
   // and a lazy backend has not touched half of it yet. Showing the measured
@@ -419,7 +419,7 @@ function drawRam(m){
   if (used != null) {
     const ours = Math.min(rss, used);
     const mine = el("i","rproc"); mine.style.width = 100*ours/total + "%";
-    mine.title = "Harmony nodes on this machine: " + fmt(ours);
+    mine.title = "YakGrid nodes on this machine: " + fmt(ours);
     const rest = el("i","rfill"); rest.style.width = 100*(used-ours)/total + "%";
     rest.title = "everything else on this machine: " + fmt(used - ours);
     bar.appendChild(mine); bar.appendChild(rest);

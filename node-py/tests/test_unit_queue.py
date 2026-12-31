@@ -20,7 +20,7 @@ import pytest
 
 from unit_queue import DEFAULT_MAX_WAITING, Queues, QueueFull, QueueReceipt, UnitQueue
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 # -- the queue itself --------------------------------------------------------
@@ -204,7 +204,7 @@ def test_engine_queue_receives_the_remaining_wait_and_reports_both_stages(srv, m
     from fastapi import HTTPException
     monkeypatch.setattr(srv, "_QUEUES", Queues())
     held = srv._QUEUES.acquire("llm_serial", 1, service_s=12)
-    body = {"harmony_max_wait_s": 15, "harmony_urgency": "background"}
+    body = {"yakgrid_max_wait_s": 15, "yakgrid_urgency": "background"}
     context = {"broker_wait_ms": 9000, "t0_mono": time.monotonic() - 9}
     try:
         with pytest.raises(HTTPException) as refused:
@@ -388,8 +388,8 @@ def test_node_route_prices_the_wait_for_the_callers_urgency(srv, monkeypatch):
     try:
         with TestClient(srv.app) as client:
             for urgency in ["background", "interactive", "normal"]:
-                response = client.post("/harmony/route", json={
-                    "model": "local", "harmony_max_wait_s": 10, "harmony_urgency": urgency})
+                response = client.post("/yakgrid/route", json={
+                    "model": "local", "yakgrid_max_wait_s": 10, "yakgrid_urgency": urgency})
                 assert response.status_code == 200, response.text
                 offer = next(r["queue_offer"] for r in response.json()["local"] if r["unit"] == "llm_serial")
                 assert offer["within_wait_budget"] is (urgency != "background")
@@ -441,7 +441,7 @@ class _Sleepy(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
-        assert "x-harmony-slot-receipt" not in self.headers
+        assert "x-yakgrid-slot-receipt" not in self.headers
         _Sleepy.seen.append(body)
         if _Sleepy.first_gate is not None and len(_Sleepy.seen) == 1:
             assert _Sleepy.first_gate.wait(6), "the test did not release request one"
@@ -471,18 +471,18 @@ def srv(tmp_path_factory):
          "attributes": {"class": "llm", "params_b": 1}},
     ]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_DEMAND_LOG_AGE_DAYS": "21",
-        "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_DEMAND_LOG_AGE_DAYS": "21",
+        "YAKGRID_DEMAND_LOG_DIR": str(root / "demand"),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
     })
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_queue", HERE)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_queue", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_queue"] = module
+    sys.modules["yakgrid_llm_server_queue"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -535,12 +535,12 @@ def test_bounded_admission_matches_the_worker_offer_under_load(srv, upstream, mo
     held = [srv._QUEUES.acquire(name, 5, service_s=30) for _ in range(3)]
     body = {"model": "local", "messages": [{"role": "user", "content": "check this result"}],
             "max_tokens": 200, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
-            "harmony_max_wait_s": 0, "harmony_urgency": "background"}
+            "yakgrid_max_wait_s": 0, "yakgrid_urgency": "background"}
     try:
         with TestClient(srv.app) as client:
             for changes, expected in [({"max_tokens": 257}, 429), ({"stream": True}, 429), ({}, 200)]:
                 ask = {**body, **changes}
-                dry = client.post("/harmony/route", json=ask)
+                dry = client.post("/yakgrid/route", json=ask)
                 assert dry.status_code == 200, dry.text
                 offer = dry.json()["local"][0]["queue_offer"]
                 assert offer["within_wait_budget"] == (expected == 200)
@@ -570,7 +570,7 @@ def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatc
 
     with TestClient(srv.app) as client:
         def offer(request):
-            result = client.post("/harmony/route", json=request)
+            result = client.post("/yakgrid/route", json=request)
             assert result.status_code == 200, result.text
             return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
 
@@ -598,7 +598,7 @@ def test_short_charge_tracks_completed_local_responses(srv, upstream, monkeypatc
         assert row["queue_ms"] is not None
         held = srv._QUEUES.acquire(name, 1, service_s=1)
         try:
-            refused = client.post("/v1/chat/completions", json=dict(body, harmony_max_wait_s=0))
+            refused = client.post("/v1/chat/completions", json=dict(body, yakgrid_max_wait_s=0))
             assert refused.status_code == 429
             assert len(_Sleepy.seen) == 13
             assert offer(body)["service_price"]["samples"] == 13
@@ -616,11 +616,11 @@ def test_classifier_charge_matches_local_offer_and_excludes_ordinary_chat(srv, u
     srv.SPEED.observe(name, 1000, 0)
     monkeypatch.setattr(_Sleepy, "delay", 0.015)
     body = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 1}
-    headers = {"x-harmony-origin": "classifier"}
+    headers = {"x-yakgrid-origin": "classifier"}
 
     with TestClient(srv.app) as client:
         def offer(origin):
-            result = client.post("/harmony/route", json=body, headers=origin)
+            result = client.post("/yakgrid/route", json=body, headers=origin)
             assert result.status_code == 200, result.text
             return next(u["queue_offer"] for u in result.json()["local"] if u["unit"] == name)
 
@@ -656,7 +656,7 @@ def test_short_background_checks_can_wait_for_observed_capacity(srv, upstream, m
     monkeypatch.setattr(srv, "_service_estimate", lambda unit, body: 80 if body["max_tokens"] == 4096 else 3)
     monkeypatch.setattr(_Sleepy, "delay", 0.24)
     job = {"model": "local", "messages": [{"role": "user", "content": "x"}], "max_tokens": 4096}
-    short = {**job, "max_tokens": 200, "harmony_urgency": "background", "harmony_max_wait_s": 2}
+    short = {**job, "max_tokens": 200, "yakgrid_urgency": "background", "yakgrid_max_wait_s": 2}
 
     with TestClient(srv.app) as client:
         def send(body):
@@ -814,8 +814,8 @@ def test_warm_routed_request_queues_on_resident_batch_slot(srv, upstream, monkey
     results = []
     def call():
         results.append(TestClient(srv.app).post("/v1/chat/completions",
-            headers={"x-harmony-routed": "router;expect=warm;v=1"},
-            json={"model": "local", "harmony_max_wait_s": 1,
+            headers={"x-yakgrid-routed": "router;expect=warm;v=1"},
+            json={"model": "local", "yakgrid_max_wait_s": 1,
                   "messages": [{"role": "user", "content": "x"}]}))
     thread = threading.Thread(target=call)
     thread.start()
@@ -830,7 +830,7 @@ def test_warm_routed_request_queues_on_resident_batch_slot(srv, upstream, monkey
         thread.join(5)
     assert results[0].status_code == 200
     assert len(_Sleepy.seen) == 1
-    assert "harmony_max_wait_s" not in _Sleepy.seen[0]
+    assert "yakgrid_max_wait_s" not in _Sleepy.seen[0]
     assert srv._QUEUES.status("llm_serial", 1)["in_flight"] == 0
     assert "queue" in srv._fleet_inventory()["units"]["llm_serial"]
 
@@ -878,12 +878,12 @@ def test_a_full_resident_unit_asks_the_fleet_and_an_idle_copy_wins(srv, upstream
     body = {"model": "require:class=llm", "max_tokens": 1,
             "messages": [{"role": "user", "content": "x"}]}
 
-    free = TestClient(srv.app).post("/harmony/route", json=body).json()
+    free = TestClient(srv.app).post("/yakgrid/route", json=body).json()
     assert free["fleet"]["decision"] == "not routed"
 
     held = srv._QUEUES.acquire("llm_serial", 1, service_s=60.0)
     try:
-        full = TestClient(srv.app).post("/harmony/route", json=body).json()
+        full = TestClient(srv.app).post("/yakgrid/route", json=body).json()
     finally:
         held.release()
     assert full["fleet"]["trigger"] == "saturated"
@@ -918,7 +918,7 @@ def test_the_node_ranks_itself_on_its_live_state_not_the_snapshot(srv, upstream,
         deadline = time.monotonic() + 2
         while not srv._QUEUES.status("llm_serial", 1)["waiting"] and time.monotonic() < deadline:
             time.sleep(0.001)
-        out = TestClient(srv.app).post("/harmony/route", json=body).json()
+        out = TestClient(srv.app).post("/yakgrid/route", json=body).json()
     finally:
         held.release()
         t.join(5)
@@ -940,18 +940,18 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
     monkeypatch.setattr(srv._QUEUES, "acquire_async", spy)
     client = TestClient(srv.app)
     ask = {"model": "local", "messages": [{"role": "user", "content": "x"}]}
-    assert client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "background"}).status_code == 200
+    assert client.post("/v1/chat/completions", json={**ask, "yakgrid_urgency": "background"}).status_code == 200
     assert client.post("/v1/chat/completions", json=ask).status_code == 200
     assert seen == ["background", "normal"]
-    assert all("harmony_urgency" not in b for b in _Sleepy.seen)
-    bad = client.post("/v1/chat/completions", json={**ask, "harmony_urgency": "asap"})
+    assert all("yakgrid_urgency" not in b for b in _Sleepy.seen)
+    bad = client.post("/v1/chat/completions", json={**ask, "yakgrid_urgency": "asap"})
     assert bad.status_code == 400 and "interactive" in bad.text
 
     sent, hosts = [], []
 
     async def classify(payload, invoke_chat, heads):
-        assert "harmony_urgency" not in payload
-        assert "harmony_max_wait_s" not in payload
+        assert "yakgrid_urgency" not in payload
+        assert "yakgrid_max_wait_s" not in payload
         if payload.get("two"):
             await invoke_chat({"model": "local"})
         return await invoke_chat({"model": "local"})
@@ -960,31 +960,31 @@ def test_urgency_reaches_the_queue_from_both_endpoints_and_never_the_engine(srv,
         async def post(self, url, json, headers):
             sent.append(json)
             return type("R", (), {"status_code": 200, "json": lambda self: {},
-                                  "headers": {"x-arbiter-queue-wait-ms": "40", **({"x-harmony-served-by": hosts.pop(0)} if hosts else {})}})()
+                                  "headers": {"x-arbiter-queue-wait-ms": "40", **({"x-yakgrid-served-by": hosts.pop(0)} if hosts else {})}})()
 
     async def shared():
         return Client()
     monkeypatch.setattr(srv, "simple_jev_classify", classify)
     monkeypatch.setattr(srv, "_shared_client", shared)
-    r = client.post("/v1/classifier", json={"harmony_urgency": "interactive"})
+    r = client.post("/v1/classifier", json={"yakgrid_urgency": "interactive"})
     assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "40"
-    assert sent == [{"model": "local", "harmony_urgency": "interactive"}]
-    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 2.5})
+    assert sent == [{"model": "local", "yakgrid_urgency": "interactive"}]
+    r = client.post("/v1/classifier", json={"yakgrid_max_wait_s": 2.5})
     assert r.status_code == 200
-    assert sent[-1] == {"model": "local", "harmony_max_wait_s": 2.5}
+    assert sent[-1] == {"model": "local", "yakgrid_max_wait_s": 2.5}
     for invalid in (True, -1, "10", 3601, None):
-        r = client.post("/v1/classifier", json={"harmony_max_wait_s": invalid})
-        assert r.status_code == 400 and "harmony_max_wait_s" in r.text
+        r = client.post("/v1/classifier", json={"yakgrid_max_wait_s": invalid})
+        assert r.status_code == 400 and "yakgrid_max_wait_s" in r.text
     assert len(sent) == 2
-    r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
+    r = client.post("/v1/classifier", json={"yakgrid_max_wait_s": 1, "yakgrid_urgency": "background", "two": True})
     assert r.status_code == 200 and r.headers["x-arbiter-queue-wait-ms"] == "80"
-    assert [row["harmony_max_wait_s"] for row in sent[-2:]] == [1.0, 0.96]
-    assert "x-harmony-served-by" not in r.headers
+    assert [row["yakgrid_max_wait_s"] for row in sent[-2:]] == [1.0, 0.96]
+    assert "x-yakgrid-served-by" not in r.headers
     for given, told in ((["b", "a"], "a, b"), (["a", "a"], "a"), (["a"], None)):   # one unknown: no claim
         hosts[:] = given
-        r = client.post("/v1/classifier", json={"harmony_max_wait_s": 1, "harmony_urgency": "background", "two": True})
-        assert r.headers.get("x-harmony-served-by") == told
-    assert all(row["harmony_urgency"] == "background" for row in sent[-2:])
+        r = client.post("/v1/classifier", json={"yakgrid_max_wait_s": 1, "yakgrid_urgency": "background", "two": True})
+        assert r.headers.get("x-yakgrid-served-by") == told
+    assert all(row["yakgrid_urgency"] == "background" for row in sent[-2:])
 
 
 @pytest.mark.parametrize("resident_questions,contract,has_id", [
@@ -1018,10 +1018,10 @@ def test_routed_classifier_binds_each_real_chat_to_the_initial_placement(
     question = {"type": "choice", "instructions": "Choose", "criteria": {"a": "inspect", "b": "measure"}}
     with TestClient(srv.app) as client:
         result = client.post("/v1/classifier", headers={
-            **({"x-request-id": reqid} if has_id else {}), "x-harmony-routed": "entry;expect=" + contract}, json={
+            **({"x-request-id": reqid} if has_id else {}), "x-yakgrid-routed": "entry;expect=" + contract}, json={
             "model": "local", "state": {"message": "Check the timing."},
             "questions": {"first": question, "second": question},
-            "harmony_urgency": "interactive", "harmony_max_wait_s": 1,
+            "yakgrid_urgency": "interactive", "yakgrid_max_wait_s": 1,
         })
     assert len(_Sleepy.seen) == resident_questions
     if contract.endswith("9876"):
@@ -1073,7 +1073,7 @@ def test_only_routed_single_questions_with_usable_answers_price_placement(srv, u
     monkeypatch.setattr(srv, "_QUEUES", Queues())
     monkeypatch.setattr(_Sleepy, "delay", 0.012)
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {"llm_serial"}))
-    headers = {"x-request-id": "caller-reused", "x-harmony-routed": "entry;expect=warm;v=1"}
+    headers = {"x-request-id": "caller-reused", "x-yakgrid-routed": "entry;expect=warm;v=1"}
     q = {"type": "choice", "instructions": "Choose", "criteria": {"a": "inspect", "b": "measure"}}
     one = {"model": "local", "state": {"message": "Check timing."}, "questions": {"a": q}}
     with TestClient(srv.app) as client:
@@ -1093,7 +1093,7 @@ def test_only_routed_single_questions_with_usable_answers_price_placement(srv, u
         assert 0.012 <= evidence["value"] <= 5 and 0 < evidence["ttl_s"] <= 900
         assert len(_Sleepy.seen) == 16
     srv.DEMAND.flush()
-    assert "x-harmony-slot-receipt" not in Path(srv.DEMAND.path).read_text()
+    assert "x-yakgrid-slot-receipt" not in Path(srv.DEMAND.path).read_text()
 
 
 def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monkeypatch):
@@ -1116,7 +1116,7 @@ def test_classifier_respects_zero_queue_wait_on_a_busy_unit(srv, upstream, monke
     watchdog.start()
     try:
         response = TestClient(srv.app).post("/v1/classifier", json={
-            "model": "local", "harmony_urgency": "background", "harmony_max_wait_s": 0,
+            "model": "local", "yakgrid_urgency": "background", "yakgrid_max_wait_s": 0,
             "state": {"turn": "Build completed"},
             "questions": {"chips": {"type": "choice", "instructions": "Choose a next action",
                                      "criteria": {"a": "inspect build", "b": "inspect logs"}}},
@@ -1186,7 +1186,7 @@ def _with_fast(srv, ready=True, free=None):
         "self": {"nodes": [_fleet_node(srv.SELF_BASE, True)]}, "fast": {"nodes": [fast]}}}
 
 
-LONG = {"model": "require:class=llm", "max_tokens": 2500, "harmony_urgency": "background",
+LONG = {"model": "require:class=llm", "max_tokens": 2500, "yakgrid_urgency": "background",
         "messages": [{"role": "user", "content": "x"}]}
 
 
@@ -1196,7 +1196,7 @@ def test_a_collapsed_unit_with_a_free_slot_sends_a_long_answer_to_the_fast_node(
     from fastapi.testclient import TestClient
     _collapsed_self(srv, monkeypatch)
     monkeypatch.setattr(srv, "_fleet_view", lambda url, *a, **k: _with_fast(srv))
-    ask = lambda b: TestClient(srv.app).post("/harmony/route", json=b).json()["fleet"]
+    ask = lambda b: TestClient(srv.app).post("/yakgrid/route", json=b).json()["fleet"]
     assert (ask(LONG)["trigger"], ask(LONG)["chosen"]) == ("slow", FAST)
     assert ask({**LONG, "max_tokens": 4})["decision"] == "not routed"
     _collapsed_self(srv, monkeypatch, rate=50.0)
@@ -1225,11 +1225,11 @@ def test_background_work_waits_for_a_fast_node_that_is_coming_back(srv, upstream
         looks.append(1)
         return _with_fast(srv, ready=len(looks) > 3, free=1e9 if len(looks) <= 3 else None)
     monkeypatch.setattr(srv, "_fleet_view", view)
-    r = TestClient(srv.app).post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 20})
+    r = TestClient(srv.app).post("/v1/chat/completions", json={**LONG, "yakgrid_max_wait_s": 20})
     assert r.status_code == 200
     assert [t for t, _ in sent] == [FAST] and not _Sleepy.seen
     # The time spent waiting came out of the caller's allowance.
-    assert 19 < sent[0][1]["harmony_max_wait_s"] < 20
+    assert 19 < sent[0][1]["yakgrid_max_wait_s"] < 20
 
 
 def test_the_wait_for_a_fast_node_is_bounded_and_only_for_background_work(srv, upstream, monkeypatch):
@@ -1242,10 +1242,10 @@ def test_the_wait_for_a_fast_node_is_bounded_and_only_for_background_work(srv, u
         return _with_fast(srv, ready=False, free=1e9)
     monkeypatch.setattr(srv, "_fleet_view", view)
     client = TestClient(srv.app)
-    assert client.post("/v1/chat/completions", json={**LONG, "harmony_urgency": "normal"}).status_code == 200
+    assert client.post("/v1/chat/completions", json={**LONG, "yakgrid_urgency": "normal"}).status_code == 200
     assert len(looks) == 1 and len(_Sleepy.seen) == 1          # someone may be waiting: served at once
     t0 = time.monotonic()
-    assert client.post("/v1/chat/completions", json={**LONG, "harmony_max_wait_s": 1}).status_code == 200
+    assert client.post("/v1/chat/completions", json={**LONG, "yakgrid_max_wait_s": 1}).status_code == 200
     assert 0.3 < time.monotonic() - t0 < 3                      # half the allowance, then what there is
     assert len(_Sleepy.seen) == 2 and not sent
 

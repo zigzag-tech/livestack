@@ -11,7 +11,7 @@ HF_HOME / HF_HUB_CACHE. Two parts, both opt-in through the worker config key `st
              "scratch_max_age_seconds": 86400,     # `flux2-offload-*` style scratch dirs older than this
              "scratch_cap_bytes": 21474836480}}    # newest-kept cap over all scratch dirs of this workspace
 
-Guard (loud, never silent; docs/livestack-harmony.md "Single model store"): a `models--*`,
+Guard (loud, never silent; docs/livestack-yakgrid.md "Single model store"): a `models--*`,
 `datasets--*` or `spaces--*` directory inside the workspace that also exists in the host store
 (`duplicate_of_host_store`) or exceeds `max_repo_bytes` (`over_bound`) is logged at ERROR as
 `single_store_violation` and recorded in `<state_dir>/single-store-violations.json`. It is NOT

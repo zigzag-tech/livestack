@@ -69,5 +69,5 @@ def test_an_unproved_card_is_proved_before_the_job_starts(program, monkeypatch, 
     gpu_run.remote_script(choice, "u", owner="qa", vram_gib=3, workdir="~/", max_seconds=60, marker="STARTED",
                           command=["echo", "job"], proof={"capability": "webgl", "of": [str(program)], "command": proof})
     done = subprocess.run(["/bin/sh", "-c", joined[-1][-1]], capture_output=True, text=True,
-                          env={**os.environ, "HARMONY_DEVICE_ID": "a/0", "PYTHONPATH": os.getcwd()})
+                          env={**os.environ, "YAKGRID_DEVICE_ID": "a/0", "PYTHONPATH": os.getcwd()})
     assert done.returncode == status and ("STARTED" in done.stderr, done.stdout == "job\n") == (ran, ran)

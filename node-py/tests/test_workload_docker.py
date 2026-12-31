@@ -63,7 +63,7 @@ Path(output,'proof.json').write_text(json.dumps({'pid':pid,'group':group}))
 if outcome=='success':
     build=Path(output).parent/'build-proof'
     build.mkdir()
-    marker='harmony-build-'+__import__('uuid').uuid4().hex
+    marker='yakgrid-build-'+__import__('uuid').uuid4().hex
     (build/'Dockerfile').write_text('FROM '+image+'\\nRUN echo '+marker+'; sleep 6; echo build-finished\\n')
     process=subprocess.Popen(['docker','build','--progress=plain',str(build)])
     deadline=time.monotonic()+60

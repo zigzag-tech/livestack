@@ -19,7 +19,7 @@ class StoreFullError(ContractError):
 class ArtifactStore:
     """A small reference implementation of retention and protection rules."""
 
-    MARKER = ".harmony-policy-lab-store"
+    MARKER = ".yakgrid-policy-lab-store"
 
     def __init__(
         self, root: Path, *, max_bytes: int, retention_window_us: int | None

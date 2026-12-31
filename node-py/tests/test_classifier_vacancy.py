@@ -33,13 +33,13 @@ def test_one_classifier_can_wait_for_a_single_observed_opening(srv, upstream, mo
     monkeypatch.setattr(srv, "_max_concurrent", lambda unit: 3)
     monkeypatch.setattr(srv, "_service_estimate", lambda unit, body: 80 if body["max_tokens"] == 4096 else 2)
     monkeypatch.setattr(_Sleepy, "delay", .4)
-    body = {"model": "local", "harmony_urgency": urgency, "harmony_max_wait_s": 30,
+    body = {"model": "local", "yakgrid_urgency": urgency, "yakgrid_max_wait_s": 30,
             "state": {"turn": "The build is ready to inspect."},
             "questions": {"next": {"type": "choice", "instructions": "Choose a check",
                                    "criteria": {"a": "inspect build", "b": "inspect report"}}}}
     text = {"model": "local", "messages": [{"role": "user", "content": "check"}],
-            "harmony_urgency": urgency, "harmony_max_wait_s": 30}
-    routed = {"x-harmony-routed": "entry;expect=warm;v=1"}
+            "yakgrid_urgency": urgency, "yakgrid_max_wait_s": 30}
+    routed = {"x-yakgrid-routed": "entry;expect=warm;v=1"}
     with TestClient(srv.app) as client:
         for _ in range(20):
             assert client.post("/v1/chat/completions", json={**text, "max_tokens": 4096}).status_code == 200
@@ -60,19 +60,19 @@ def test_one_classifier_can_wait_for_a_single_observed_opening(srv, upstream, mo
         watcher = threading.Thread(target=release_when_waiting)
         try:
             assert client.post("/v1/chat/completions", json={**text, "max_tokens": 1}).status_code == 429
-            assert client.post("/v1/classifier", json={**body, "harmony_max_wait_s": 0}).status_code == 429
+            assert client.post("/v1/classifier", json={**body, "yakgrid_max_wait_s": 0}).status_code == 429
             # An origin label, a made-up receipt or a batch of questions
             # cannot qualify. Start each control with fresh capacity evidence.
             multi = {"next": body["questions"]["next"], "also": body["questions"]["next"]}
             for path, query, headers in [
                 ("/v1/chat/completions", {**text, "max_tokens": 1},
-                 {**routed, "x-harmony-origin": "classifier", "x-harmony-slot-receipt": "0" * 32}),
+                 {**routed, "x-yakgrid-origin": "classifier", "x-yakgrid-slot-receipt": "0" * 32}),
                 ("/v1/classifier", {**body, "questions": multi}, routed),
                 ("/v1/classifier", body, {}),
             ]:
                 held[-1].release()
                 held[-1] = queues.acquire(name, 3, service_s=80)
-                denied = client.post(path, headers=headers, json={**query, "harmony_max_wait_s": 1.5})
+                denied = client.post(path, headers=headers, json={**query, "yakgrid_max_wait_s": 1.5})
                 assert denied.status_code == 429
                 # Demand below distinguishes immediate refusal from queue
                 # expiry without using a wall-clock timing assertion.

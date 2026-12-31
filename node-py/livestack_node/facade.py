@@ -130,7 +130,7 @@ def resolve_device_candidates(host_id: str, explicit: Optional[str] = None) -> l
     decision the planner never sees is one it cannot revise when a card fills
     or frees. It is also what forces one service PROCESS per model per card.
 
-    A node that can see several cards advertises them all and lets Harmony
+    A node that can see several cards advertises them all and lets YakGrid
     choose which one each unit lands on; alternating demand for two units then
     settles them one per card and keeps both warm, with no configuration saying
     so. A node that IS pinned — explicitly, or by LIVESTACK_DEVICE_ID — reports
@@ -177,7 +177,7 @@ def _load_report(coordinator, status, device_meter, in_flight_fn=None):
     served one request ten minutes ago look permanently busy.
 
     `in_flight_source` says WHICH, and it is the load-bearing field. A node that
-    does not take a lease per request — polyasr streams, harmony-llm proxies —
+    does not take a lease per request — polyasr streams, yakgrid-llm proxies —
     reports 0 leases while saturated, and a consumer cannot tell that from an
     idle node without being told where the number came from. `"server"` means
     the engine counted its own work; `"leases"` means we inferred it, and the
@@ -572,7 +572,7 @@ def build_router(manager, coordinator, capability: Capability,
         how a polytts node sat on 14.7 GB while polyasr beside it failed every
         request with `CUDA out of memory. Tried to allocate 2.00 MiB`.
 
-        Detection alone could not fix that: Harmony's only lever is evicting
+        Detection alone could not fix that: YakGrid's only lever is evicting
         units, and the memory belonged to no unit. This is the missing lever —
         the owning process is the only thing that can give the pool back.
 
@@ -635,7 +635,7 @@ def build_router(manager, coordinator, capability: Capability,
             # `footprint_source` names where the NUMBER in `footprint` came from.
             # The engine's own measurement rides beside it as `measured`, for
             # composition and for inspection, until admission can use it (see
-            # harmony-llm `_record_measurement`).
+            # yakgrid-llm `_record_measurement`).
             measured = getattr(unit, "measured_cost", None)
             entry["footprint_source"] = source
             if measured:
@@ -661,7 +661,7 @@ def build_router(manager, coordinator, capability: Capability,
             attrs = getattr(manager.units.get(kind), "attributes", None)
             if attrs:
                 entry["attributes"] = dict(attrs)
-            # Unit economics the operator declared (the harmony-llm unit
+            # Unit economics the operator declared (the yakgrid-llm unit
             # file): emitted ONLY when set, so an undeclared unit's residence
             # report is byte-for-byte what a node that predates the fields
             # produces — and the broker keeps its defaults for it.
@@ -690,7 +690,7 @@ def build_router(manager, coordinator, capability: Capability,
                "device_candidates": device_candidates,
                "units": units}
         # Live measured device memory (capacity + real free), when a meter is wired.
-        # Lets the Harmony planner reconcile against reality, not just footprints.
+        # Lets the YakGrid planner reconcile against reality, not just footprints.
         if device_meter is not None:
             try:
                 mem = device_meter()

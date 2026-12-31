@@ -28,7 +28,7 @@ def authenticate_decision(
         raise ContractError("invalid_input", "account_id is not an identity field", 400)
     realm_id = (realm or "").strip()
     if not realm_id:
-        raise ContractError("forbidden", "X-Harmony-Realm is required; missing scope is not mesh", 403)
+        raise ContractError("forbidden", "X-YakGrid-Realm is required; missing scope is not mesh", 403)
     try:
         owner, principal = authenticate(principals, authorization, owner_header)
     except AuthError as e:
@@ -37,9 +37,9 @@ def authenticate_decision(
     # A fixed principal's header owner must equal its identity. authenticate()
     # already enforces that. A delegating principal must name the owner.
     if principal.delegates and not (owner_header or "").strip():
-        raise ContractError("invalid_input", "delegating principal must send X-Harmony-Owner", 400)
+        raise ContractError("invalid_input", "delegating principal must send X-YakGrid-Owner", 400)
     if not principal.delegates and owner_header and owner_header.strip() != principal.owner:
-        raise ContractError("forbidden", "fixed principal scope must equal X-Harmony-Owner", 403)
+        raise ContractError("forbidden", "fixed principal scope must equal X-YakGrid-Owner", 403)
     return owner, realm_id, principal
 
 
