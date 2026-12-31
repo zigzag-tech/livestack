@@ -161,8 +161,8 @@ cannot change a pinned dependency's bytes. Docker's registry mirror is host daem
 
 Every caller of a door holds its one `edge_key`, so replacing it in one step cuts them all off. Instead:
 
-1. In the relay's config set `edge_key` to the new key and `previous_edge_key` to the old one, and restart the relay while no
-   transfer is open. Both keys work.
+1. In the relay's config set `edge_key` to the new key and `previous_edge_key` to the old one (or a list of up to 4), and restart the relay while no
+   transfer is open. All of them work.
 2. Move the callers (worker `object_relay.key` and `edge_key`, CI secrets), each restarted while idle.
 3. The relay logs `edge previous key still used by <address> token <sha256 prefix of the caller's own token>`, at most once an hour
    per caller. When a full day of normal work logs none, remove `previous_edge_key` and restart the relay.

@@ -334,8 +334,9 @@ class EdgeForwarder(BoundedRequests, ThreadingHTTPServer):
                  grant_limits=None, early_reject_seconds=1.5, stager=None, previous_edge_key=None):
         if len(admin_token) < 32 or len(edge_key) < 32 or admin_token == edge_key:
             raise ValueError('admin token and edge key must be distinct and strong')
-        if previous_edge_key is not None and (len(previous_edge_key) < 32 or previous_edge_key in (edge_key, admin_token)):
-            raise ValueError('previous edge key must be strong and distinct from the edge key and admin token')
+        previous = [previous_edge_key] if isinstance(previous_edge_key, str) else list(previous_edge_key or [])
+        if len(previous) > 4 or any(not isinstance(k, str) or len(k) < 32 or k in (edge_key, admin_token) for k in previous):
+            raise ValueError('previous edge keys must be at most 4, strong, and distinct from the edge key and admin token')
         parsed = urlparse(upstream)
         if parsed.scheme != 'http' or not parsed.hostname or not parsed.port:
             raise ValueError('upstream must be http://host:port')
@@ -345,7 +346,7 @@ class EdgeForwarder(BoundedRequests, ThreadingHTTPServer):
             self.max_connections = max_connections
         self.configure_connections()
         self.upstream, self.budget, self.admin_token, self.edge_key, self.timeout = (parsed.hostname, parsed.port), budget, admin_token, edge_key, timeout
-        self.previous_edge_key, self._previous_key_logged = previous_edge_key, {}
+        self.previous_edge_keys, self._previous_key_logged = previous, {}
         self._reported_exhausted = False
         self.grant_limits, self.early_reject_seconds = grant_limits or GrantLimits(), early_reject_seconds
         self._crossed = set()
@@ -353,11 +354,11 @@ class EdgeForwarder(BoundedRequests, ThreadingHTTPServer):
         super().__init__(address, Handler)
 
     def accepts_edge_key(self, presented, caller):
-        """The current key, or during a key change the previous one. Each caller still on the previous key is logged at
+        """The current key, or during a key change a previous one. Each caller still on the previous key is logged at
         most once an hour, so the log says who is left before `previous_edge_key` is removed."""
         if hmac.compare_digest(presented.encode(), self.edge_key.encode()):
             return True
-        if self.previous_edge_key is None or not hmac.compare_digest(presented.encode(), self.previous_edge_key.encode()):
+        if not any(hmac.compare_digest(presented.encode(), key.encode()) for key in self.previous_edge_keys):
             return False
         now = time.monotonic()
         if now - self._previous_key_logged.get(caller, -3600) >= 3600:

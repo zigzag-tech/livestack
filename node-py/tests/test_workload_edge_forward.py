@@ -171,8 +171,8 @@ def test_a_request_without_the_edge_key_is_refused_before_any_bytes_move(fleet):
 
 
 def test_a_key_change_accepts_both_keys_and_names_who_still_uses_the_previous_one(fleet, caplog):
-    previous = 'p'*32
-    server, _t, url = fleet.make(previous_edge_key=previous)
+    previous, older = 'p'*32, 'o'*32
+    server, _t, url = fleet.make(previous_edge_key=[previous, older])
 
     def status(key):
         request = urllib.request.Request(f'{url}/v1/workloads/objects/{"f"*64}', headers={
@@ -183,12 +183,12 @@ def test_a_key_change_accepts_both_keys_and_names_who_still_uses_the_previous_on
 
     assert status(KEY) == 404  # through the relay; the authority has no such object
     assert 'previous key' not in caplog.text
-    assert [status(previous), status(previous)] == [404, 404]
+    assert [status(previous), status(previous), status(older)] == [404, 404, 404]
     assert status('x'*32) == 401
     named = [r.getMessage() for r in caplog.records if 'previous key' in r.getMessage()]
     assert named == [f"edge previous key still used by 127.0.0.1 token {hashlib.sha256(b'a'*32).hexdigest()[:8]}"]
     assert previous not in caplog.text and 'a'*32 not in caplog.text
-    for bad in (KEY, ADMIN, 'short'):
+    for bad in (KEY, ADMIN, 'short', [previous, KEY], [7], [c*32 for c in 'bcdef']):
         with pytest.raises(ValueError):
             EdgeForwarder(('127.0.0.1', 0), 'http://127.0.0.1:9', server.budget, ADMIN, KEY, previous_edge_key=bad)
 
