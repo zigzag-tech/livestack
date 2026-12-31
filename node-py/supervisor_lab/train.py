@@ -54,31 +54,34 @@ def main():
     p.add_argument("--model", default="LiquidAI/LFM2.5-350M"); p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--bs", type=int, default=8); p.add_argument("--lr", type=float); p.add_argument("--n", type=int, default=6)
     p.add_argument("--procs", type=int, default=8); p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--slice", type=int, default=4)
     a = p.parse_args(); r = random.Random(a.seed); torch.manual_seed(a.seed)
     data = rows(a.data)
     assert min(x["seed"] for x in data) >= 10_000, "test worlds in the training data"
     tok, m = load(a.model); m.train()
     lr = a.lr or (5e-5 if a.stage == "sft" else 1e-5)
-    opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=.01)
+    opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=.01, foreach=False)
     pool = Pool(a.procs) if a.stage == "rl" else None
     for step in range(a.steps):
         for g in opt.param_groups:
             g["lr"] = lr * min(1, (step + 1) / 50) * (1 - step / a.steps)
         xs = r.sample(data, min(a.bs, len(data)))
         if a.stage == "sft":
-            ids, att, lab = batch(tok, [(x["text"], target(x, r)) for x in xs], m.device)
-            loss = -logp(m, ids, att, lab).mean(); say = ""
+            pairs = [(x["text"], target(x, r)) for x in xs]
+            w = torch.ones(len(pairs)); say = ""
         else:
             m.eval(); lines = write(tok, m, [x["text"] for x in xs], True, a.n); m.train()
             R = torch.tensor(pool.map(reward, [(x["state"], lines[i * a.n + k], a.seed * 10_000 + step) for i, x in enumerate(xs)
                                                for k in range(a.n)])).view(-1, a.n)
-            adv = (R - R.mean(1, keepdim=True)).view(-1).to(m.device)
-            ids, att, lab = batch(tok, [(x["text"], lines[i * a.n + k]) for i, x in enumerate(xs)
-                                        for k in range(a.n)], m.device)
-            loss = -(adv * logp(m, ids, att, lab)).mean(); say = f" reward {R.mean():.3f}"
-        loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad()
+            w = (R - R.mean(1, keepdim=True)).view(-1); say = f" reward {R.mean():.3f}"
+            pairs = [(x["text"], lines[i * a.n + k]) for i, x in enumerate(xs) for k in range(a.n)]
+        total = 0.0
+        for i in range(0, len(pairs), a.slice):     # gradients add up: same step, less memory
+            loss = -(w[i:i + a.slice].to(m.device) * logp(m, *batch(tok, pairs[i:i + a.slice], m.device))).sum() / len(pairs)
+            loss.backward(); total += loss.item()
+        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad()
         if step % 20 == 0:
-            print(f"step {step} loss {loss.item():.4f}{say}", flush=True)
+            print(f"step {step} loss {total:.4f}{say}", flush=True)
         if a.stage == "rl" and step % 300 == 299:
             m.save_pretrained(f"{a.out}-{step + 1}"); tok.save_pretrained(f"{a.out}-{step + 1}")
     m.save_pretrained(a.out); tok.save_pretrained(a.out)
