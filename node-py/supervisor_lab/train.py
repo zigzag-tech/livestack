@@ -32,10 +32,14 @@ def target(x, r, temp=20.0):
     return x["best"] if x["best"] == "none" else r.choices(ls, w)[0]
 
 
+def unpack(state):
+    return pickle.loads(gzip.decompress(base64.b64decode(state)))
+
+
 def reward(a):
     state, line, seed = a
     try:
-        sim = pickle.loads(gzip.decompress(base64.b64decode(state)))
+        sim = unpack(state)
         if line == "none":
             return 0.0
         if commands.apply(sim.fork(), line):
@@ -66,7 +70,7 @@ def main():
             loss = -logp(m, ids, att, lab).mean(); say = ""
         else:
             m.eval(); lines = write(tok, m, [x["text"] for x in xs], True, a.n); m.train()
-            R = torch.tensor(pool.map(reward, [(x["state"], lines[i * a.n + k], step) for i, x in enumerate(xs)
+            R = torch.tensor(pool.map(reward, [(x["state"], lines[i * a.n + k], a.seed * 10_000 + step) for i, x in enumerate(xs)
                                                for k in range(a.n)])).view(-1, a.n)
             adv = (R - R.mean(1, keepdim=True)).view(-1).to(m.device)
             ids, att, lab = batch(tok, [(x["text"], lines[i * a.n + k]) for i, x in enumerate(xs)
@@ -75,6 +79,8 @@ def main():
         loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad()
         if step % 20 == 0:
             print(f"step {step} loss {loss.item():.4f}{say}", flush=True)
+        if a.stage == "rl" and step % 300 == 299:
+            m.save_pretrained(f"{a.out}-{step + 1}"); tok.save_pretrained(f"{a.out}-{step + 1}")
     m.save_pretrained(a.out); tok.save_pretrained(a.out)
 
 

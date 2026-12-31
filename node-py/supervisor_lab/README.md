@@ -14,6 +14,7 @@ mechanical rules carry on alone. Nothing here contacts or changes a live host.
 | `headroom.py` | What the teacher saves at each interval (resumes if interrupted) |
 | `dataset.py`, `train.py`, `model.py` | Examples; stage `sft` copies the teacher, stage `rl` reinforces better lines |
 | `evaluate.py` | A trained model in unseen worlds |
+| `probe.py` | Single decisions scored in many futures: the steadier test between training steps |
 | `on_card.sh` | Runs a GPU step on part of a card, through the host's YakGrid broker |
 
 Worlds 0-9,999 are only for testing; training starts at 100,000, and the scripts enforce it.
