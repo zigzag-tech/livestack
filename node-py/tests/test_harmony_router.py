@@ -386,10 +386,10 @@ class _SpeechNode:
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def row(self, region="na", in_flight=0, align_model=None):
-        return {"inventory": {"align_model": align_model} if align_model else {},
-                "peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
+        return {"peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
                 "kinds": ["polyasr"], "region": region, "detail": "Harmony process-managed provider",
                 "load": {"in_flight": in_flight},
+                "inventory": {"align_model": align_model} if align_model else {},
                 "units": [{"kind": "asr", "resident": True}, {"kind": "align", "resident": False}]}
 
     def close(self):
