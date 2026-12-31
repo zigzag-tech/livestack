@@ -428,6 +428,10 @@ class WorkloadWorker:
         if cache is None or not isinstance(completion, dict):
             return
         try:
+            if not cache.served and not cache.records:
+                # Offered and never asked for is not an empty cache: it hid a renamed variable for a day (2026-12-31).
+                cache.records = [dict(outcome='skipped', reason='not-requested')]
+                logging.warning('dependency_cache: the handler opted in but never asked for its trees')
             if completion.get('outcome') != 'succeeded':
                 # Only a finished, successful attempt may write the shared store: a failed or stopped one
                 # may hold a half-built tree, and its commit file is not evidence of anything.

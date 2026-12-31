@@ -524,6 +524,15 @@ def test_only_a_succeeded_attempt_writes_the_store(tmp_path):
     assert {r['outcome'] for r in completion['result']['dependency_cache']['saved']} == {'saved'}
 
 
+def test_a_handler_that_opted_in_but_never_asked_is_named(tmp_path, caplog):
+    from livestack_node.workloads.worker import WorkloadWorker as Worker
+    cfg = config(tmp_path)
+    completion = dict(outcome='succeeded', result={})
+    Worker._record_dependency_cache(worker_stub(cfg), completion, attempt(cfg), tmp_path, tmp_path/'o')
+    assert completion['result']['dependency_cache']['restored'] == [dict(outcome='skipped', reason='not-requested')]
+    assert 'never asked' in caplog.text
+
+
 def test_the_store_is_hidden_from_native_attempts_only(tmp_path):
     from livestack_node.workloads.worker import WorkloadWorker as Worker
     cfg = config(tmp_path)
