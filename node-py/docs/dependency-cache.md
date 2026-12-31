@@ -94,7 +94,7 @@ exclusive store; busy = named miss).
 Attempt result `dependency_cache`: `{outcome: enabled, restored: [{path, outcome, reason?, key, bytes, seconds}],
 saved: [...]}`. Restore outcomes: `reused`, `miss` (`no-entry`, `busy`, `verify-failed: ...`, `copy-failed`),
 `refresh`, `skipped` (`no-manifest`, `invalid-manifest: ...`, `no-key`, `destination-exists`, `parent-outside-source`,
-`unsupported-pattern`). Save outcomes: `saved`, `not-saved` (reason).
+`unsupported-pattern`, `not-requested`: the handler opted in and never asked, so check that both sides use the same variable name). Save outcomes: `saved`, `not-saved` (reason).
 
 ## Operations / rollback
 
