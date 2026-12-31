@@ -101,6 +101,19 @@ def _descriptor(peer):
     return value
 
 
+def _renewable(cap):
+    if cap.get("ready") is True:
+        return True
+    # A language facade with no engine yet can be a real cold choice. Renew
+    # its evidence, never its permission to serve. Do not generalize this to
+    # other not-ready replies (including a foreign listener or failed probe).
+    units = cap.get("units")
+    return (cap.get("kind") == "llm" and cap.get("ready") is False
+            and cap.get("detail") == "no unit resident" and cap.get("resident") == []
+            and not cap.get("device_busy") and isinstance(units, list) and bool(units)
+            and all(isinstance(unit, str) and unit for unit in units))
+
+
 def _due(broker, key, now):
     last = broker._capability_at.get(key)
     return last is None or now - last >= broker.capability_ttl_s
@@ -151,7 +164,7 @@ def _read_capabilities(broker, peers, registrations, started, demand):
         key = item[0]
         observed = broker._capability_at.get(key)
         if (observed is not None and ttl > 0 and measured(key)
-                and broker._capabilities.get(key, {}).get("ready") is True):
+                and _renewable(broker._capabilities.get(key, {}))):
             heappush(deadlines, (observed + ttl - lead, order[key], item, repeat, observed))
 
     for key, peer in peers.items():
