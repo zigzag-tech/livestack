@@ -64,8 +64,8 @@ Missing, `enabled:false` or invalid = disabled (invalid is logged by name). Linu
 macOS (launchd attempts): there is no mount namespace, so the store is NOT hidden from the attempt (`_store_isolation`
 returns nothing and the worker logs `dependency_cache on macOS: the store is not hidden from attempts` at start). A handler or
 build script of any attempt on that worker can write the store as the same uid; the content digest still refuses torn or
-damaged entries, and `audit_every` is the only check against a coherent forgery, so set it (5) on a macOS worker. Copies use
-BSD `cp -a` (no reflink; a store on another volume than the workspace is a full copy).
+damaged entries, and `audit_every` is the only check against a coherent forgery, so set it (5) on a macOS worker. Archives
+are made and unpacked with the system `tar`.
 
 ## Key, safety, bound
 
@@ -75,10 +75,13 @@ A tree whose parent directory is an alias symlink (Benchday's `packages/mesh_rel
 parent's real location, provided that stays inside the source (npm installed it there); otherwise `parent-outside-source`.
 Restores of the trees of one attempt run concurrently (8 threads): two trees (hub 640 MB, jingway-framework) carry
 most bytes and the rest are under a second, so wall time is the slowest copy, not the sum.
-Restore is a copy (`cp -a --reflink=auto`) then a re-scan compared with the entry's recorded file count and apparent (`st_size`) bytes (allocation differs between a tree and its copy and is only used for the bound),
-then a content digest (`tree_digest`: kind, path, executable bit, size, sha256 of every file, link targets; no mtimes) recomputed on the copy and compared with the one in `meta.json`.
-Any mismatch, or an entry with no digest (stored before digests), drops the entry and the attempt installs cold (`verify-failed: size-mismatch|digest-mismatch|no-digest`).
-Store computes the digest on the source tree and again on the stored copy and refuses a copy that differs. Store refuses absolute/escaping symlinks, special files,
+Each tree is stored as one `data.tar`. Restore checks the archive's sha256 against `archive_digest` in `meta.json`, unpacks it, and compares
+the file count and apparent (`st_size`) bytes. Store digests the source tree (`tree_digest`: kind, path, executable bit, size, sha256 of
+every file, link targets; no mtimes), unpacks the new archive once and refuses it when that tree differs, so the archive's hash stands for it.
+One file is read in one pass: on ext4, copying the same three trees (2.9 GB, 170,000 files) file by file took 30 s in a job, no faster than
+`npm ci` (zz-whitby, 2026-12-31). An entry an older release stored as a `data/` tree is a miss (`no-entry`) and is replaced.
+Any mismatch, or an entry with no digest, drops the entry and the attempt installs cold (`verify-failed: size-mismatch|digest-mismatch|no-digest`).
+Store refuses absolute/escaping symlinks, special files,
 unreadable subtrees, trees over `max_component_bytes` or `max_bytes/2`, and a key that changed during the attempt.
 `refresh_every` N: every Nth attempt (sha256 of attempt id mod N) skips restore, installs cold and replaces the
 entry. `audit_every` N (default 0 = never; different hash salt): every Nth attempt restores as usual but is told `audit: true`, see the handler contract.
