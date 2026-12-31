@@ -1383,6 +1383,12 @@ class WorkloadWorker:
             env['HARMONY_FLEET_URL'] = self.config['fleet_url']
         if self.config.get('fleet_token'):
             env['HARMONY_FLEET_TOKEN'] = self.config['fleet_token']
+        # The Harmony -> YakGrid rename reaches handlers, host configs and workers at different
+        # times. Until every installed handler reads YAKGRID_*, offer each variable under both names.
+        for key, value in list(env.items()):
+            for prefix, other in (('HARMONY_', 'YAKGRID_'), ('YAKGRID_', 'HARMONY_')):
+                if key.startswith(prefix):
+                    env.setdefault(other + key[len(prefix):], value)
         return env
 
     def _executor_identity_options(self, assignment):
