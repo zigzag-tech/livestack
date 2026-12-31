@@ -14,8 +14,9 @@ from test_yakgrid_reader_disconnect import _listener, _until
 from unit_queue import Queues
 
 
+@pytest.mark.parametrize("scope", ["node", "broker"])
 @pytest.mark.parametrize("routed", [True, False])
-def test_drain_fences_new_resident_calls_preserving_old_tickets(routed, srv, node, tmp_path, monkeypatch):
+def test_drain_fences_new_resident_calls_preserving_old_tickets(scope, routed, srv, node, tmp_path, monkeypatch):
     monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
     ledger = drains.DrainStore()
     target = srv.SELF_BASE + "/livestack"
@@ -43,7 +44,10 @@ def test_drain_fences_new_resident_calls_preserving_old_tickets(routed, srv, nod
             existing = asyncio.create_task(call("queued"))
             try:
                 await _until(lambda: queues.status(name, 1)["waiting"] == 1, "first request never queued")
-                drain = ledger.start("node", target + "/", [name], "safe restart", 90, None)
+                if scope == "node":
+                    drain = ledger.start("node", target + "/", [name], "safe restart", 90, None)
+                else:           # the broker's restart stops this facade too (restarts.py)
+                    drain = ledger.start("broker", None, [], "safe restart", 90, None, ports=[srv.NODE_PORT])
                 refused = await call("fenced", 0)
                 assert refused.status_code == 429
                 detail = refused.json()["detail"]

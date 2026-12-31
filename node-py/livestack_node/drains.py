@@ -30,6 +30,7 @@ import threading
 import time
 import uuid
 from typing import Callable, Dict, Iterable, List, Optional
+from urllib.parse import urlsplit
 
 OPEN = ("fencing", "drained", "acting", "verifying")
 ACTING = ("acting", "verifying")
@@ -86,7 +87,9 @@ def serving_fence(node: str, kind: str) -> Optional[dict]:
     """Read the local host ledger just before entering a resident queue.
 
     A broker-only restart fences model loads. Already resident service can
-    continue. A node restart covers its queues even if its catalog has changed.
+    continue, unless its own service stops with the broker (`ports` of a standing
+    request, restarts.py): new callers would keep it from ever being idle.
+    A node restart covers its queues even if its catalog has changed.
     """
     path = default_path()
     try:
@@ -104,7 +107,8 @@ def serving_fence(node: str, kind: str) -> Optional[dict]:
         if r["state"] not in ACTING and now >= r["deadline"]:
             continue
         if ((r["scope"] == "node" and r["target"].rstrip("/") == node.rstrip("/"))
-                or (r["scope"] == "unit" and r["target"] == kind)):
+                or (r["scope"] == "unit" and r["target"] == kind)
+                or (r["scope"] == "broker" and r.get("ports") and urlsplit(node).port in r["ports"])):
             return {"error": "draining", "drain_id": r["drain_id"], "retry_after_s": 5,
                     "reason": str(r.get("reason") or "a restart")[:256]}
     return None

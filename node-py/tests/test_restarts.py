@@ -470,6 +470,27 @@ def test_the_file_older_facades_read_never_holds_a_state_they_refuse(host, tmp_p
     assert serving_fence("http://n0", "unit0") is None         # a broker's restart leaves a resident model serving
 
 
+def test_linked_services_take_no_new_callers_in_the_hold_and_do_again_when_it_is_lifted(host, monkeypatch):
+    from livestack_node.drains import serving_fence
+    monkeypatch.setattr(restarts, "PAUSE_S", 60.0)
+    host.guard.deps = {"llm.service": (7, "http://127.0.0.1:8188"), "voice.service": (8, "sidecar://127.0.0.1:9")}
+    llm, other = "http://100.64.0.9:8188/livestack", "http://100.64.0.9:8204/livestack"
+    job = host.lease("job")
+    r = host.ask(hold_s=1.5)
+    assert serving_fence(llm, "qwen") is None               # nobody is sent away while the job runs
+    host.guard.busy = ["llm.service: 2 in flight"]          # begun meanwhile
+    host.release(job)
+    host.until(r["id"], "holding")
+    end = time.time() + 1
+    while serving_fence(llm, "qwen") is None:
+        assert time.time() < end
+        time.sleep(.01)
+    assert serving_fence(llm, "qwen")["retry_after_s"] == 5
+    assert serving_fence(other, "klein") is None            # stays up through the restart
+    host.until(r["id"], "waiting")                          # they never ended: the hold is lifted
+    assert serving_fence(llm, "qwen") is None and not host.orders
+
+
 def test_it_is_on_the_fleet_page_in_faults_and_with_the_other_brokers(host):
     host.lease("job")
     r = host.ask()

@@ -16,6 +16,10 @@ The host broker SHALL keep a request to restart itself, or a service registered 
 - **WHEN** it does not end within the hold
 - **THEN** the hold is lifted, work goes on, and a later round waits for the jobs that run then
 
+#### Scenario: Callers keep coming to a service that stops with the broker
+- **WHEN** the hold is on and new requests arrive for a model that service has loaded
+- **THEN** it answers them 429 with a retry time, finishes the ones it has, and is open again after the restart or when the hold is lifted
+
 #### Scenario: The job never ends
 - **WHEN** the request passes its expiry
 - **THEN** it ends as `expired`, names what still ran, and nothing was restarted

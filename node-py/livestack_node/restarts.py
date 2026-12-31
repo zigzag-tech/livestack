@@ -9,7 +9,7 @@ series took the card first. Here the broker keeps the request and acts on it:
 * ``holding``: that work has ended, and no new work starts. The step that finds it ended and the
   step that lets the next job in are one step (`Keeper.gate`, under `HostBroker.entry`), so the
   next job cannot slip in between. Work that began meanwhile is left to finish, for `hold_s` at
-  most. If it does not, the hold is lifted and a new round begins after a pause.
+  most. The services that stop with the broker take no new callers either (`_close_linked`). If it does not, the hold is lifted and a new round begins after a pause.
 * ``restarting``, then ``verifying`` in the process that starts next.
 * ended: ``done``, ``failed``, ``expired``, ``cancelled``.
 
@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 OPEN = ("waiting", "holding", "restarting", "verifying")
 KEEP = 20
@@ -283,7 +284,7 @@ class Keeper:
         if d["state"] == "fencing":
             why += self.busy_now()
         if not why:
-            why = self._guarded()
+            why = self._guarded(r)
         self._note(r, "; ".join(why) or None)
         if not why:
             return self._restart(r)
@@ -292,11 +293,20 @@ class Keeper:
         else:
             self.broker.set_hold(self.answer(r))
 
-    def _guarded(self) -> List[str]:
+    def _close_linked(self, r: dict, deps: dict) -> None:
+        """No new callers for the services that stop with the broker, resident model or not. On
+        zz-dragon (2026-12-31) they kept coming, and the restart had to hit a gap between two.
+        By port: a facade knows itself by its mesh address, the guard finds it on loopback."""
+        ports = sorted({p for _, url in deps.values() if url.startswith("http") and (p := urlsplit(url).port)})
+        if ports != ((self.drains.records.get(r["drain_id"]) or {}).get("ports") or []):
+            self.drains.update(r["drain_id"], ports=ports)
+
+    def _guarded(self, r: dict) -> List[str]:
         """What still speaks against the restart, by the guard `safe_restart.py` uses: the linked
         services are known, theirs, and idle for a while. What cannot be read speaks against it."""
         try:
             deps = self.guard._dependencies(self.url, self.service)
+            self._close_linked(r, deps)
             busy = self.guard._dependent_activity(deps, self.url)
         except Exception as e:
             self.quiet_since = None
