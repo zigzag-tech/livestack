@@ -257,3 +257,21 @@ def test_attempt_env_takes_region_sources_and_the_config_overrides_them(tmp_path
     assert env['PIP_INDEX_URL'] == 'https://example.invalid/simple/'
     ca = worker_config(tmp_path/'ca', 'http://127.0.0.1:1', labels={'os': 'linux', 'region': 'ca'})
     assert 'npm_config_registry' not in WorkloadWorker(ca)._attempt_env(assignment, root, output, objects, 'attempt1')
+
+
+def test_attempt_env_offers_each_variable_under_the_old_and_the_new_product_name(tmp_path):
+    """Handlers, host configs and workers are renamed Harmony -> YakGrid at different times."""
+    config = worker_config(tmp_path, 'http://127.0.0.1:1')
+    config['environment'] = {'PATH': '/usr/bin:/bin', 'YAKGRID_TEST_NATIVE_HOST_ADDRESS': '192.0.2.9',
+                             'HARMONY_NPM': '/old/npm', 'YAKGRID_NPM': '/new/npm'}
+    root, output, objects = (tmp_path/p for p in ('root', 'output', 'objects'))
+    for path in (root, output, objects):
+        path.mkdir()
+    assignment = {'owner': 'o', 'attempt_id': 'a'*32, 'spec': {'input_digest': 'd'*64, 'payload': {}}}
+    env = WorkloadWorker(config)._attempt_env(assignment, root, output, objects, 'attempt1')
+    # A renamed handler on this worker, and a handler not yet renamed on a renamed host config.
+    assert env['YAKGRID_ATTEMPT'] == env['HARMONY_ATTEMPT'] == 'attempt1'
+    assert env['YAKGRID_OUTPUT'] == str(output)
+    assert env['HARMONY_TEST_NATIVE_HOST_ADDRESS'] == '192.0.2.9'
+    # A host that sets both keeps both.
+    assert (env['HARMONY_NPM'], env['YAKGRID_NPM']) == ('/old/npm', '/new/npm')
