@@ -922,7 +922,9 @@ class ProcessNode:
 
     def _alive(self):
         if self.process is not None and self.process.returncode is not None:
-            self.resident.clear()
+            lost, self.resident = self.resident, set()
+            if lost:
+                self.note_residency('unload', lost, 'worker_exited')
             self.last_child_report = {}
             return False
         return self.process is not None

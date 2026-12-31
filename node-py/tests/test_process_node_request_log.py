@@ -231,3 +231,14 @@ async def test_a_request_carries_its_id_and_entry_region_and_nothing_malformed(t
     assert (a["request_id"], a["client_region"]) == ("r-1", "cn")
     assert (b["request_id"], b["client_region"]) == (None, None)
     assert [a["admit_id"], b["admit_id"]] == asked and len(set(asked)) == 2, "joins the broker's record"
+
+
+@pytest.mark.anyio
+async def test_a_worker_that_dies_is_recorded_once_when_the_node_notices(tmp_path):
+    n = node(tmp_path)
+    del n._alive                                       # the real one
+    n.process, n.resident = Child(), {"asr"}
+    n.process.returncode = -9
+    assert not n._alive() and not n._alive() and n.resident == set()
+    [r] = decisions(n)
+    assert (r["action"], r["units"], r["reason"]) == ("unload", ["asr"], "worker_exited")

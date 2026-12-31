@@ -559,7 +559,7 @@ residency decision (`note_residency`): `load` (`load_s`, `displaced`), `load_fai
 (`idle`, `evicted`, `moved`, `worker_dropped`, `worker_exited`, `reclaimed`, `shutdown`, ...), and
 every five minutes `keep` or `absent`. Each carries the state it was decided on (residents, idle time,
 window, active requests, leases, free memory and that reading's age), `policy`, `probability`, and
-`alternatives` where the node itself chose. A worker that dies is recorded when the node next starts one.
+`alternatives` where the node itself chose. A worker that dies is recorded when the node notices.
 Why: a residency policy can only be replayed or trained on decisions that were kept, "do nothing"
 included.
 
