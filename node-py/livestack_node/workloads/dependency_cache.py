@@ -33,6 +33,7 @@ from .docker_cache import namespace
 SCHEMA = 1
 MANIFEST = '.livestack/dependency-cache.json'
 COMMIT_FILE = 'dependency-cache-commit.json'
+ARCHIVE = 'data.tar'
 ENV_HANDSHAKE = 'HARMONY_DEPENDENCY_CACHE_HANDSHAKE'
 REQUEST_FILE = 'request.json'
 RESPONSE_FILE = 'response.json'
@@ -287,10 +288,9 @@ def tree_digest(root):
     """sha256 over every entry of a tree: kind, relative path, executable bit, size and content hash
     (link target for a symlink). Modification times are not part of it. Never follows links.
 
-    This is what makes a restored copy provably the stored one: the entry's `meta.json` records it at
-    store time and restore recomputes it on the copy it is about to hand to the handler. A same-size
-    byte flip, a swapped file or a removed file all change it (the cheaper file-count/size scan cannot
-    see them). Returns None when the tree holds anything but directories, regular files and symlinks.
+    Store compares it between the source and the unpacked archive, and the entry's `meta.json` records it
+    next to the archive's own sha256, which restore checks. A same-size byte flip, a swapped file or a
+    removed file all change it (the cheaper file-count/size scan cannot see them). Returns None when the tree holds anything but directories, regular files and symlinks.
     """
     base = Path(root)
     rows = []
@@ -330,18 +330,24 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
-def _copy_argv(source, destination, system=sys.platform):
-    """`cp -a` keeps links as links and modes and times; GNU cp also reflinks where the filesystem can.
-    macOS (BSD) cp has `-a` but no `--reflink`."""
-    reflink = [] if system == 'darwin' else ['--reflink=auto']
-    return ['cp', '-a', *reflink, '--', str(source), str(destination)]
-
-
-def _copy(source, destination):
-    """Copy a tree (links kept as links, modes and times kept); reflink where the filesystem has it."""
-    Path(destination).parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(_copy_argv(source, destination),
+def _archive(source, archive):
+    """Write a tree into one tar file (links kept as links, modes and times kept)."""
+    subprocess.run(['tar', '-C', str(source), '-cf', str(archive), '.'], env={**os.environ, 'COPYFILE_DISABLE': '1'},
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+
+
+def _unarchive(archive, destination):
+    Path(destination).mkdir(parents=True)
+    subprocess.run(['tar', '-C', str(destination), '-xpf', str(archive)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+
+
+def _file_digest(path):
+    content = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b''):
+            content.update(block)
+    return content.hexdigest()
 
 
 def _remove(path):
@@ -468,7 +474,7 @@ class Attempt:
                 continue
             entry = self.root/'entries'/key
             meta = _read_json(entry/'meta.json')
-            if meta is None or not (entry/'data').is_dir():
+            if meta is None or not (entry/ARCHIVE).is_file():     # none, or stored as a tree by an older release
                 record.update(outcome='miss', reason='no-entry')
                 self.entries[index] = (path, key_paths, key, 'miss')
                 continue
@@ -491,17 +497,19 @@ class Attempt:
         if lock is None:
             return dict(outcome='miss', reason='busy'), 'miss-busy'
         try:
-            _copy(entry/'data', destination)
-            files, size, apparent, error = scan(destination)
-            if not error and (files != meta.get('files') or apparent != meta.get('apparent')):
-                error = 'size-mismatch'
-            if not error:
-                # Content, not just shape: the copy the handler will use must hash to what was stored.
-                recorded = meta.get('digest')
-                if not isinstance(recorded, str) or not re.fullmatch('[a-f0-9]{64}', recorded):
-                    error = 'no-digest'      # stored before digests existed: never trusted
-                elif tree_digest(destination) != recorded:
-                    error = 'digest-mismatch'
+            # Content first: the archive must be the one whose unpacked tree was digested when it was
+            # stored. Hashing one file is ten times cheaper than hashing 170,000 unpacked ones.
+            error = None
+            if any(not isinstance(meta.get(name), str) or not re.fullmatch('[a-f0-9]{64}', meta[name])
+                   for name in ('digest', 'archive_digest')):
+                error = 'no-digest'
+            elif _file_digest(entry/ARCHIVE) != meta['archive_digest']:
+                error = 'digest-mismatch'
+            else:
+                _unarchive(entry/ARCHIVE, destination)
+                files, _, apparent, error = scan(destination)
+                if not error and (files != meta.get('files') or apparent != meta.get('apparent')):
+                    error = 'size-mismatch'
             if error:
                 _remove(destination)
                 _remove(entry)    # a damaged entry is dropped, never served
@@ -620,7 +628,7 @@ class Attempt:
                 record.update(outcome='not-saved', reason='busy')
                 continue
             try:
-                digest = self._store(tree, path, key, files, size, apparent)
+                digest, size = self._store(tree, path, key, files, apparent)
                 record.update(outcome='saved', bytes=size, seconds=round(time.monotonic() - started, 2), digest=digest)
                 self._evict(keep=key)
             except Exception as error:
@@ -629,7 +637,7 @@ class Attempt:
                 lock.close()
         return saved
 
-    def _store(self, tree, path, key, files, size, apparent):
+    def _store(self, tree, path, key, files, apparent):
         entries = self.root/'entries'
         entries.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = entries/('tmp-%s-%d' % (self.attempt[:12], os.getpid()))
@@ -639,19 +647,23 @@ class Attempt:
             digest = tree_digest(tree)
             if digest is None:
                 raise RuntimeError('tree cannot be digested')
-            _copy(tree, temporary/'data')
-            copied = scan(temporary/'data')
-            if (copied[0], copied[2], copied[3]) != (files, apparent, None) or tree_digest(temporary/'data') != digest:
+            _archive(tree, temporary/ARCHIVE)
+            archive_digest, size = _file_digest(temporary/ARCHIVE), (temporary/ARCHIVE).stat().st_size
+            # Unpack it once here, so that a restore only has to prove it reads this same archive.
+            _unarchive(temporary/ARCHIVE, temporary/'check')
+            copied = scan(temporary/'check')
+            if (copied[0], copied[2], copied[3]) != (files, apparent, None) or tree_digest(temporary/'check') != digest:
                 raise RuntimeError('copy differs from source')
+            _remove(temporary/'check')
             _write_json(temporary/'meta.json', dict(schema=SCHEMA, path=path, files=files, bytes=size, apparent=apparent,
-                                                    digest=digest, created=time.time(), tool=self.tool))
+                                                    digest=digest, archive_digest=archive_digest, created=time.time(), tool=self.tool))
             final = entries/key
             if final.exists():
                 old = entries/('tmp-old-%s-%d' % (key[:12], os.getpid()))
                 os.rename(final, old)
                 _remove(old)
             os.rename(temporary, final)
-            return digest
+            return digest, size
         except BaseException:
             _remove(temporary)
             raise
