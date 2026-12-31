@@ -492,6 +492,26 @@ def test_oversized_result_artifact_ends_the_attempt_naming_size_and_limit(fleet,
         worker.close()
 
 
+def test_a_running_handler_sees_the_dependency_cache_request_under_both_product_names(fleet, tmp_path):
+    """Set after the other variables, it missed the both-names copy and every npm install ran cold (2026-12-31)."""
+    _, config, caller, digest = fleet
+    config['dependency_cache'] = dict(enabled=True, path=str(tmp_path/'dependency-cache'))
+    config['handlers']['native.v1'] = dict(outputs=['artifact'], dependency_cache=True, argv=[sys.executable, '-c',
+        "import os; from pathlib import Path; names=[p+'_DEPENDENCY_CACHE_HANDSHAKE' for p in ('HARMONY','YAKGRID')];"
+        "out=os.environ.get('YAKGRID_OUTPUT'); a,b=(os.environ.get(n) for n in names);"
+        "Path(out,'artifact').write_text(str(bool(a) and a==b and Path(a).is_dir()))"])
+    job = submit(caller, digest)
+    worker = WorkloadWorker(config)
+    try:
+        assert worker.step()
+        result = caller.get(job['id'])
+        assert result['state'] == 'succeeded', result
+        artifact = next(a for a in result['result']['result']['artifacts'] if a['name'] == 'artifact')
+        assert InputTransfer(caller).get(artifact['digest'], tmp_path/'names').read_text() == 'True'
+    finally:
+        worker.close()
+
+
 def test_worker_fetches_only_declared_supplemental_inputs(fleet, tmp_path, monkeypatch):
     monkeypatch.setattr('livestack_node.workloads.worker.os.getloadavg', lambda: (0, 0, 0))
     _, config, caller, digest = fleet

@@ -145,6 +145,15 @@ def _ledger_memory_claim(assignment, need):
     return int(claim) if claim is not None else int(need['memory_bytes'])
 
 
+def offer_both_names(env):
+    """Give every HARMONY_*/YAKGRID_* variable its other name too; a value already set is kept."""
+    for key, value in list(env.items()):
+        for prefix, other in (('HARMONY_', 'YAKGRID_'), ('YAKGRID_', 'HARMONY_')):
+            if key.startswith(prefix):
+                env.setdefault(other + key[len(prefix):], value)
+    return env
+
+
 class WorkloadWorker:
     # Match the authority's object bound without widening input/downloads.
     MAX_HANDLER_OUTPUT_BYTES = 8 * 1024**3
@@ -1385,11 +1394,7 @@ class WorkloadWorker:
             env['HARMONY_FLEET_TOKEN'] = self.config['fleet_token']
         # The Harmony -> YakGrid rename reaches handlers, host configs and workers at different
         # times. Until every installed handler reads YAKGRID_*, offer each variable under both names.
-        for key, value in list(env.items()):
-            for prefix, other in (('HARMONY_', 'YAKGRID_'), ('YAKGRID_', 'HARMONY_')):
-                if key.startswith(prefix):
-                    env.setdefault(other + key[len(prefix):], value)
-        return env
+        return offer_both_names(env)
 
     def _executor_identity_options(self, assignment):
         # Called only after _attempt_env has validated any compilation grant.
@@ -1502,6 +1507,7 @@ class WorkloadWorker:
                 handshake = output/'dependency-cache'
                 handshake.mkdir()
                 env[dependency_cache.ENV_HANDSHAKE] = str(handshake)
+                offer_both_names(env)  # set after _attempt_env, so it missed the copy made there
             if lease.lost.is_set():
                 raise WorkloadError('execution lease lost during preparation', 409)
             # An updated configuration during recovery cannot establish that
