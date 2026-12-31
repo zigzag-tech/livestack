@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gc
 import json
 import os
 import re
@@ -359,6 +360,13 @@ def with_recent(view: "dict | None", url: str, max_age_s: float = REMEMBER_S,
     return {**view, "hosts": hosts}
 
 
+# Each fetch still leaves a few reference cycles, and the collector of Python 3.14.0-3.14.4
+# falls behind on them: replaying real fleet views, a router grew from 68 to 146 MB over
+# 25,000 fetches and was still rising; collecting every 20 fetches held it at 61 MB
+# (zz-overlord, 2026-12-31).
+COLLECT_EVERY_S = 60.0
+
+
 def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FETCH_TIMEOUT_S, *, on_first_view=None):
     """Keep the cached view for `url` fresh from a background thread, so a request
     never waits on the fleet broker. A router far from its broker (node-e ->
@@ -378,6 +386,7 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
 
     def loop():
         notify = on_first_view
+        collect_at = time.monotonic() + COLLECT_EVERY_S
         while not stop.is_set():
             began = time.monotonic()
             try:
@@ -401,6 +410,9 @@ def start_refresher(url: str, every_s: float = 5.0, timeout_s: float = FLEET_FET
                 if notify is not None:
                     notify()
                     notify = None
+            if time.monotonic() >= collect_at:
+                gc.collect()
+                collect_at = time.monotonic() + COLLECT_EVERY_S
             stop.wait(max(0.0, every_s - (time.monotonic() - began)))
 
         client.close()

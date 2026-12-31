@@ -2,12 +2,14 @@
 
 It routes every request, is never a routing target, holds no fleet credential,
 and forwards bytes untouched."""
+import gc
 import importlib.util
 import json
 import os
 import sys
 import threading
 import time
+import weakref
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
@@ -595,6 +597,31 @@ def test_the_refresher_builds_one_client_for_all_its_fetches(monkeypatch):
     finally:
         stop.set()
         srv.shutdown()
+
+
+def test_the_refresher_collects_garbage_on_its_own_schedule(monkeypatch):
+    """Python 3.14.0-3.14.4 falls behind on the cycles each fetch leaves; a failed fetch counts too."""
+    class Node:
+        pass
+
+    monkeypatch.setattr(fleet_route, "COLLECT_EVERY_S", 0.05)
+    gc.disable()                                 # only the refresher may free the cycle
+    stop = None
+    try:
+        node = Node()
+        node.me = node
+        gone = weakref.ref(node)
+        del node
+        assert gone() is not None
+        stop = fleet_route.start_refresher("http://127.0.0.1:9", every_s=0.01, timeout_s=1)
+        deadline = time.time() + 5
+        while gone() is not None and time.time() < deadline:
+            time.sleep(0.01)
+        assert gone() is None
+    finally:
+        gc.enable()
+        if stop is not None:
+            stop.set()
 
 
 # --- A.6: nothing about the fleet reaches a client ------------------------------
