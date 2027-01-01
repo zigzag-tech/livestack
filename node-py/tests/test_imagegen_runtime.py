@@ -61,7 +61,7 @@ def _guided_request():
             "sha256": hashlib.sha256(data).hexdigest(),
         },
         "controlnet_conditioning_scale": 0.8,
-        "harmony_requires": {
+        "yakgrid_requires": {
             "class": "imagegen", "task": "text_to_image", "depth_guide": True,
             "model": "Qwen/Qwen-Image-2512", "revision": "6" * 40,
             "controlnet_model": "test/Qwen-ControlNet",

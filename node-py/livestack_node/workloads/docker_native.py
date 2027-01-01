@@ -60,7 +60,7 @@ def run(config_path):
         record = json.loads(raw)
         if (not isinstance(record, dict) or set(record) != {'pid', 'socket'} or
                 type(record['pid']) is not int or record['pid'] <= 1 or
-                record['socket'] != '/run/harmony/docker.sock'):
+                record['socket'] != '/run/yakgrid/docker.sock'):
             raise RuntimeError('private Docker readiness identity invalid')
         pid = record['pid']
         owned = (pid, identity(pid))
@@ -75,7 +75,7 @@ def run(config_path):
         # root before any installed handler can ask it to build.
         probe = subprocess.run(['/usr/bin/docker', 'info', '--format', '{{.DockerRootDir}}'],
             env=env, capture_output=True, text=True, timeout=5, check=True)
-        if probe.stdout.strip() != '/run/harmony/data':
+        if probe.stdout.strip() != '/run/yakgrid/data':
             raise RuntimeError('private Docker native endpoint identity mismatch')
         _no_new_privileges()
         code = subprocess.call(config['argv'], cwd=config['cwd'], env=env)

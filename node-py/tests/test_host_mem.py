@@ -1,6 +1,6 @@
 """host_mem — the meter that answers 'what else is on this machine'.
 
-Harmony arbitrates VRAM, so every meter until now reported a device. A node
+YakGrid arbitrates VRAM, so every meter until now reported a device. A node
 occupies host RAM too, and a node with no GPU at all (a build host) occupies
 nothing else — a fleet view drawn from device meters shows those machines empty.
 """

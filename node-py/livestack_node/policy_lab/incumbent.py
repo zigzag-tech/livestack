@@ -1,4 +1,4 @@
-"""Pinned adapter for the existing pure Harmony fleet scheduler."""
+"""Pinned adapter for the existing pure YakGrid fleet scheduler."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ class IncumbentDecision:
     unmapped_semantics: tuple[str, ...]
 
 
-class CurrentHarmonyAdapter:
+class CurrentYakGridAdapter:
     source_sha256 = "b5b1b9b1b3c7d9e6e6b76928d6c0a44f2064297d6ceaa3dfcf38f744772c972f"
     unmapped_semantics = (
         "deep_queue_wait",

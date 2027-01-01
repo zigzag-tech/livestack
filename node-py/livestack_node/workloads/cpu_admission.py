@@ -34,7 +34,7 @@ class CpuAdmission:
     # exceeds this percentage; otherwise the whole capacity less reserve_cpu is offered
     # and placement's reservations decide fit.
     stall_full_avg60_percent: float = 5
-    # CPUs held back for work Harmony does not place (agents' own runs).
+    # CPUs held back for work YakGrid does not place (agents' own runs).
     reserve_cpu: float = 0
     # Test seam and non-standard mounts; the kernel's file by default.
     psi_path: str = '/proc/pressure/cpu'

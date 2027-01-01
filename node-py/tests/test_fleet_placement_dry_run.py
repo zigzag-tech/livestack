@@ -63,11 +63,11 @@ def test_the_endpoint_ranks_a_catalog_unit_and_places_nothing(monkeypatch):
     b.capacity_advert = lambda: {"host": "a", "engines": ["vllm"], "cards": [card("a/0", 20)],
                                  "hosts": {}}
     c = TestClient(hostd.build_app(b))
-    uid = c.get("/harmony/units").json()["units"][0]["unit_id"]
-    doc = c.get(f"/harmony/placement?unit_id={uid}").json()
+    uid = c.get("/yakgrid/units").json()["units"][0]["unit_id"]
+    doc = c.get(f"/yakgrid/placement?unit_id={uid}").json()
     assert doc["dry_run"] is True and doc["ranked"][0]["fits"] and doc["ranked"][0]["host"] == "a"
     assert b.passes == 0                                   # no plan, no warm
-    assert c.get("/harmony/placement?unit_id=nope").status_code == 404
+    assert c.get("/yakgrid/placement?unit_id=nope").status_code == 404
 
 
 def test_a_host_where_the_unit_is_resident_costs_nothing():

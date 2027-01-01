@@ -1,4 +1,4 @@
-"""`offload.strategy=granted`: the transformer goes on the cards Harmony granted and
+"""`offload.strategy=granted`: the transformer goes on the cards YakGrid granted and
 nowhere else, sized from the grant, and the text encoder runs on the GPU."""
 import json
 

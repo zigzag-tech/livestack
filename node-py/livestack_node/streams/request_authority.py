@@ -1,17 +1,17 @@
-"""`harmony.request/1`: a declarative residency request, answered as an intent (host or fleet scope).
+"""`yakgrid.request/1`: a declarative residency request, answered as an intent (host or fleet scope).
 
-The body carries the existing request language unchanged (docs/livestack-harmony.md, the
-`harmony_requires` grammar): `require` and `prefer` map an attribute to one of four value shapes
+The body carries the existing request language unchanged (docs/livestack-yakgrid.md, the
+`yakgrid_requires` grammar): `require` and `prefer` map an attribute to one of four value shapes
 
     scalar      "llm", 27, true            equality
     any-of      ["qwen", "llama"]          a value in the list
     interval    "[20,30)"  "[20,]"  "(,30]" bounds, open or closed
     negation    {"not": "x"} {"not": [..]} !=
 
-A key may also carry the planner's own comparison suffix (`params_b>=`), exactly as `harmony_requires`
+A key may also carry the planner's own comparison suffix (`params_b>=`), exactly as `yakgrid_requires`
 does, and `adapter=<name>` means the unit serving that LoRA. Nothing here adds attributes: derived
 attributes (`thinking`, `vision`, `tools`, `context_len`) are whatever the units already declare, and a
-caller never supplies what Harmony can read from the request.
+caller never supplies what YakGrid can read from the request.
 
 Two refusals, never confused (design D3):
 
@@ -51,7 +51,7 @@ from .common import (MAX_BODY_BYTES, REFUSAL_FORBIDDEN_FIELD, REFUSAL_INEXPRESSI
 from .workload_authority import IntentLedger, LedgerFull
 
 REANNOUNCE_PACE_S = 0.025  # <= 40 frames/s: the ingress budget is 50/s per connection
-CONTRACT = "harmony.request/1"
+CONTRACT = "yakgrid.request/1"
 LADDER = ("submitted", "evaluated", "placed", "done")
 TERMINAL = ("done", "refused", "cancelled", "expired")
 MAX_LIVE = 256
@@ -224,7 +224,7 @@ Publish = Callable[[dict], Awaitable[Any]]  # sends an `intent_partial` frame (s
 
 
 class RequestAuthority:
-    """Handles `write` frames for harmony.request/1."""
+    """Handles `write` frames for yakgrid.request/1."""
 
     def __init__(self, ledger: IntentLedger, host: str, scope_units: Callable[[str, Optional[str]], Sequence[dict]],
                  publish: Publish, source: str, candidates: Candidates = reference_candidates,

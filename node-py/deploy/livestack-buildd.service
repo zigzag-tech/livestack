@@ -1,4 +1,4 @@
-# The build broker (HARMONY.md, "Build hosts"). Installed on node-e as
+# The build broker (YAKGRID.md, "Build hosts"). Installed on node-e as
 # /etc/systemd/system/livestack-buildd.service; this file is its source.
 #   sudo cp node-py/deploy/livestack-buildd.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl restart livestack-buildd
@@ -9,7 +9,7 @@
 # ExecStartPre names the fix; the start limit (5 failures in 5 min, longer than
 # 5 x RestartSec) lands the unit in `failed`, visible in `systemctl --failed`.
 [Unit]
-Description=Livestack build-broker (Harmony build-host arbitration)
+Description=Livestack build-broker (YakGrid build-host arbitration)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300

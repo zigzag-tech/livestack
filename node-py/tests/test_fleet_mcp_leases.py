@@ -91,7 +91,7 @@ def owner():
 
 def call(mid, proposal):
     return {"jsonrpc": "2.0", "id": mid, "method": "tools/call",
-            "params": {"name": "harmony_plan_unit", "arguments": proposal}}
+            "params": {"name": "yakgrid_plan_unit", "arguments": proposal}}
 
 
 def test_regional_plans_share_a_targeted_authority_read_within_one_batch(owner):
@@ -112,11 +112,11 @@ def test_regional_plans_share_a_targeted_authority_read_within_one_batch(owner):
         assert not one["ok"] and one["fit"][0]["verdict"] == "blocked_by_lease"
         assert both["ok"] and both["fit"][1]["verdict"] == "fits_now"
         assert "private-" not in json.dumps(results)
-        assert replies["requests"] == ["/harmony/device-leases"]
+        assert replies["requests"] == ["/yakgrid/device-leases"]
         assert plan() == one
         replies["data"] = {"device_leases": []}
         assert plan()["fit"][0]["verdict"] == "fits_now"
-        assert replies["requests"] == ["/harmony/device-leases"] * 3
+        assert replies["requests"] == ["/yakgrid/device-leases"] * 3
         for data in ({}, {"device_leases": [{}]}, {"device_leases": [lease("bad")]},
                      {"device_leases": [lease(), lease()]}, {"device_leases": [], "padding": "x" * (129 * 1024)}):
             replies["data"] = data

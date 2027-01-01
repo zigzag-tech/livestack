@@ -3,7 +3,7 @@
 
     python scripts/fit_jemm_calibration.py <pane-status-dev.jsonl> [--vllm URL] [--out PATH]
 
-JEMM's card temperature was fitted on the bf16 base; Harmony serves an int4 one,
+JEMM's card temperature was fitted on the bf16 base; YakGrid serves an int4 one,
 which shifts the logits. This asks the live `jemm` adapter every held-out row in
 two candidate orders through the module's own compile path (so the fit matches
 production rendering), then picks the temperature minimising the binary NLL of

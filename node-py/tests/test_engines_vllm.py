@@ -1,7 +1,7 @@
 """The vLLM adapter drives `vllm serve` EXACTLY as server.py used to.
 
 The fixture below is the pre-refactor argv for node-a's real
-`llm_general` spec (copied from /etc/harmony/llm-units.json, adapters and all):
+`llm_general` spec (copied from /etc/yakgrid/llm-units.json, adapters and all):
 the engines seam may move the code, and may not change one byte of what gets
 launched. Budget translation is pinned too — that arithmetic decides how much
 of the card an engine claims.
@@ -15,7 +15,7 @@ import pytest
 from engines import engine_for
 from engines.vllm import DEFAULT_MAX_NUM_SEQS, SERVER_DIR, VllmEngine
 
-ADAPTER_DIR = "/var/lib/harmony/adapters"
+ADAPTER_DIR = "/var/lib/yakgrid/adapters"
 
 
 @pytest.fixture(autouse=True)
@@ -26,7 +26,7 @@ def _hermetic_host(monkeypatch):
     monkeypatch.setattr("engines.vllm.device_free_bytes", lambda: 0.0)
     monkeypatch.setattr("sys.executable", "/nonexistent/bin/python")
 
-# /etc/harmony/llm-units.json on node-a, verbatim (the unit name and
+# /etc/yakgrid/llm-units.json on node-a, verbatim (the unit name and
 # model are part of the launch line, so they belong in the fixture).
 LLM_GENERAL = {
     "name": "llm_general",

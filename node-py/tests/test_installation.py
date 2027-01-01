@@ -56,11 +56,11 @@ def test_a_materialized_config_is_the_same_producer_as_its_template_on_any_card(
     """The process node writes, per start, the template with the card it assigned, for a
     worker that only reads pinned configs (drama3's installed polytts)."""
     from livestack_node.installation import configuration_sha256
-    t = card_agnostic({**PINNED, "sourceIdentity": {"commit": "ee73", "harmonyCommit": "old",
+    t = card_agnostic({**PINNED, "sourceIdentity": {"commit": "ee73", "yakgridCommit": "old",
                                                      "runtimeAssetArchiveSha256": "a"}})
     on0 = {**t, "cudaVisibleDevice": GPU0, "deviceId": "x/4bac2869", "assignedFrom": t["installationDigest"]}
     on1 = {**t, "cudaVisibleDevice": GPU1, "deviceId": "x/a46c4c2e", "assignedFrom": t["installationDigest"]}
-    upgraded = {**on1, "sourceIdentity": {**t["sourceIdentity"], "harmonyCommit": "new",
+    upgraded = {**on1, "sourceIdentity": {**t["sourceIdentity"], "yakgridCommit": "new",
                                           "runtimeAssetArchiveSha256": "b"}}
     assert configuration_sha256(t) == configuration_sha256(on0) == configuration_sha256(on1) \
         == configuration_sha256(upgraded)

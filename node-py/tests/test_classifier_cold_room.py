@@ -5,8 +5,8 @@ import time
 import pytest
 
 from livestack_node import placement, placement_default
-from test_harmony_router import _Node, _Rows, fleet_route, router  # noqa: F401
-from test_harmony_router_own_sends import OwnSends, _classifier_evidence, _row, _view
+from test_yakgrid_router import _Node, _Rows, fleet_route, router  # noqa: F401
+from test_yakgrid_router_own_sends import OwnSends, _classifier_evidence, _row, _view
 
 GIB = 1 << 30
 
@@ -50,7 +50,7 @@ def test_one_question_reaches_the_uncontested_worker_and_replays(router, monkeyp
         monkeypatch.setattr(router, "OWN", OwnSends())
         body = {"model": "require:class=llm", "state": {"message": "A task."},
                 "questions": {"action": {"type": "choice", "criteria": {"a": "Inspect", "b": "Test"}}},
-                "harmony_max_wait_s": 30, "harmony_urgency": "interactive"}
+                "yakgrid_max_wait_s": 30, "yakgrid_urgency": "interactive"}
         with TestClient(router.app) as client:
             result = client.post("/v1/classifier", json=body)
         assert result.status_code == 200, result.text

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publish this Mac's memory pressure for a Harmony worker running in a VM on it.
+# Publish this Mac's memory pressure for a YakGrid worker running in a VM on it.
 #
 # A worker in a Lima/VZ guest reads the guest's /proc/meminfo, which looks healthy
 # while the macOS host swaps. Writes {"ts", "available_memory_bytes"} atomically to
@@ -19,10 +19,10 @@ set -euo pipefail
 
 OUT="${OUT:-$HOME/.local/state/host-pressure.json}"
 SWAP_PAGES_PER_SEC="${SWAP_PAGES_PER_SEC:-500}"
-LABEL=io.zigzag.harmony-host-pressure
+LABEL=io.zigzag.yakgrid-host-pressure
 
 if [[ "${1:-}" == "--install" ]]; then
-  bin="$HOME/.local/libexec/harmony-host-pressure"
+  bin="$HOME/.local/libexec/yakgrid-host-pressure"
   mkdir -p "$(dirname "$bin")" "$(dirname "$OUT")" "$HOME/Library/LaunchAgents"
   cp "$0" "$bin" && chmod +x "$bin"
   cat >"$HOME/Library/LaunchAgents/$LABEL.plist" <<EOF
@@ -33,7 +33,7 @@ if [[ "${1:-}" == "--install" ]]; then
   <key>ProgramArguments</key><array><string>$bin</string></array>
   <key>StartInterval</key><integer>15</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardErrorPath</key><string>$HOME/.local/state/harmony-host-pressure.log</string>
+  <key>StandardErrorPath</key><string>$HOME/.local/state/yakgrid-host-pressure.log</string>
 </dict></plist>
 EOF
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true

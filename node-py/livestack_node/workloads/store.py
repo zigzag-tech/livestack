@@ -411,7 +411,7 @@ class WorkloadStore:
                 raise WorkloadError('github_run_status_mismatch', 409)
             db.execute("UPDATE github_remote_jobs SET run_status=?,updated=? WHERE job=?", (status, now, job_id))
             if status == 'completed' and row['job_state'] not in TERMINAL:
-                reason = 'GitHub Actions run ended without a Harmony completion'
+                reason = 'GitHub Actions run ended without a YakGrid completion'
                 if conclusion:
                     reason += ' ('+str(conclusion)[:64]+')'
                 raw = self._terminal_result(db, job_id, reason)
@@ -787,7 +787,7 @@ class WorkloadStore:
         provider = self.execution_providers.get(spec['handler'])
         if provider is not None:
             selector = dict(spec['selector'])
-            reserved = 'harmony.execution.provider'
+            reserved = 'yakgrid.execution.provider'
             if reserved in selector and selector[reserved] != provider:
                 raise WorkloadError('execution provider is operator configured', 403)
             selector[reserved] = provider

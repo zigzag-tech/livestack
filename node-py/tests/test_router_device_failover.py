@@ -13,18 +13,18 @@ uvicorn = pytest.importorskip("uvicorn")
 from websockets.asyncio.server import serve  # noqa: E402
 from websockets.asyncio.client import connect  # noqa: E402
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
 from livestack_node import placement  # noqa: E402
-from harmony_router_servers import router_servers, run_client  # noqa: E402, F401
+from yakgrid_router_servers import router_servers, run_client  # noqa: E402, F401
 
 
 @pytest.fixture(scope="module")
 def router():
-    spec = importlib.util.spec_from_file_location("harmony_router_device_failover", HERE / "router.py")
+    spec = importlib.util.spec_from_file_location("yakgrid_router_device_failover", HERE / "router.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_router_device_failover"] = module
+    sys.modules["yakgrid_router_device_failover"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -41,7 +41,7 @@ class _Node:
                     if self.mode == "device_busy":
                         await ws.send(json.dumps({
                             "type": "error",
-                            "error": "Harmony did not grant this device: still waiting behind earlier requests",
+                            "error": "YakGrid did not grant this device: still waiting behind earlier requests",
                         }))
                         await ws.close(code=1013, reason="busy")
                         return
@@ -167,5 +167,5 @@ def test_same_device_targets_reads_device_id():
         {"peer": "http://h:2/livestack", "device_id": "d1"},
         {"peer": "http://h:3/livestack", "device_id": "d2"},
     ]}}}
-    router_mod = sys.modules["harmony_router_device_failover"]
+    router_mod = sys.modules["yakgrid_router_device_failover"]
     assert router_mod._same_device_targets(view, "http://h:1") == {"http://h:1", "http://h:2"}

@@ -1,1 +1,1 @@
-"""Requirement-routed image generation using Harmony-managed workers."""
+"""Requirement-routed image generation using YakGrid-managed workers."""

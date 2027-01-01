@@ -46,7 +46,7 @@ STILL_ACTIVE = 259
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # Bounds: one attempt's process list.
 MAX_JOB_PIDS = 4096
-JOB_PREFIX = 'Global\\livestack-harmony-work-'
+JOB_PREFIX = 'Global\\livestack-yakgrid-work-'
 
 
 class _IoCounters(ctypes.Structure):

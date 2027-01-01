@@ -111,7 +111,7 @@ def test_the_request_id_field_is_named_request_id_not_owner(tmp_path):
 
 def test_a_grant_records_what_its_caller_could_still_wait(tmp_path):
     """Without it the ledger cannot say whether a refusal cost anyone anything
-    (openspec `harmony-learns-who-is-waiting`). No stated wait is no field, not 0."""
+    (openspec `yakgrid-learns-who-is-waiting`). No stated wait is no field, not 0."""
     import json
     broker, led, now, *_ = _broker(tmp_path)
     _reload_sequence(broker, now)

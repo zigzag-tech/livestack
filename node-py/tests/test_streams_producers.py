@@ -1,4 +1,4 @@
-"""The Harmony stream producers against a fake ingress that speaks the real frames.
+"""The YakGrid stream producers against a fake ingress that speaks the real frames.
 
 Plain `python3 -m unittest` also runs these (stdlib only, no pytest fixtures); the planner parity test is
 the one that needs the livestack_node package importable and says so loudly if it is not.
@@ -182,7 +182,7 @@ class WorkloadTests(Base):
         runtime = StreamsRuntime(self.path(f"w{epoch}.sock"), self.logs.append, "h1", tick_s=tick)
         backend = backend or ScriptedBackend()
         ledger = IntentLedger(ledger_path or self.path("intents.sqlite"))
-        authority = WorkloadAuthority(ledger, backend, runtime.intent_publisher(WORKLOAD), "harmony-workload:h1", log=self.logs.append)
+        authority = WorkloadAuthority(ledger, backend, runtime.intent_publisher(WORKLOAD), "yakgrid-workload:h1", log=self.logs.append)
         runtime.attach(workload=authority)
         initial_logs = len(self.logs)
         runtime.start()
@@ -320,7 +320,7 @@ class RequestTests(Base):
         async def publish(partial):
             self.published.append(partial["body"])
         authority = RequestAuthority(request_ledger(self.path("req.sqlite")), "h1", lambda scope, host: self.units,
-                                     publish, "harmony-host:h1", log=self.logs.append, **kw)
+                                     publish, "yakgrid-host:h1", log=self.logs.append, **kw)
         authority.epoch = 1
         return authority
 

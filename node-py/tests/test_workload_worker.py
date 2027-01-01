@@ -71,7 +71,7 @@ def fleet(tmp_path, monkeypatch):
     script = tmp_path/'installed-handler.py'
     script.write_text('''import json,os,subprocess,sys,time
 from pathlib import Path
-request=json.loads(Path(os.environ['HARMONY_REQUEST']).read_text())
+request=json.loads(Path(os.environ['YAKGRID_REQUEST']).read_text())
 if request.get('cache_before_sleep'):
     cache=Path('build','cache.txt')
     cache.parent.mkdir(parents=True,exist_ok=True)
@@ -104,7 +104,7 @@ if request.get('assert_mode') is not None:
     if Path(request.get('mode_file','input')).stat().st_mode & 0o777 != request['assert_mode']:
         raise SystemExit(72)
 if request.get('object'):
-    value+='|'+Path(os.environ['HARMONY_INPUT_OBJECTS'],request['object']).read_text()
+    value+='|'+Path(os.environ['YAKGRID_INPUT_OBJECTS'],request['object']).read_text()
 if request.get('cache'):
     cache=Path('build','cache.txt')
     previous=cache.read_text() if cache.exists() else 'fresh'
@@ -112,8 +112,8 @@ if request.get('cache'):
     cache.write_text(previous+'|'+value)
     value+='|cache='+previous
 if request.get('inspect_cache'):
-    value+='|env-cache='+os.environ.get('HARMONY_ENV_CACHE_COMPONENTS','missing')
-timing_path=os.environ.get('HARMONY_PHASE_TIMINGS')
+    value+='|env-cache='+os.environ.get('YAKGRID_ENV_CACHE_COMPONENTS','missing')
+timing_path=os.environ.get('YAKGRID_PHASE_TIMINGS')
 if timing_path:
     timing_version=request.get('timing_version',2)
     if timing_version==0:
@@ -127,7 +127,7 @@ if timing_path:
             'test':{'seconds':0.25}}}
     if timing_version!=0:
         Path(timing_path).write_text(json.dumps(timing))
-Path(os.environ['HARMONY_OUTPUT'],'artifact').write_text(value)
+Path(os.environ['YAKGRID_OUTPUT'],'artifact').write_text(value)
 print('finished')
 raise SystemExit(request.get('exit',0))
 ''')
@@ -200,13 +200,13 @@ def test_worker_executes_pinned_input_and_returns_owned_artifact(fleet, tmp_path
 def _handler_package(tmp_path, version, output, delay=0, exit_code=0, infrastructure_exit_codes=(),
                      infrastructure_outputs=()):
     source = ("import os, time\nfrom pathlib import Path\n"
-              "out=Path(os.environ['HARMONY_OUTPUT'])\n"
+              "out=Path(os.environ['YAKGRID_OUTPUT'])\n"
               "(out/'worker.pid.tmp').write_text(str(os.getpid()))\n"
               "(out/'worker.pid.tmp').replace(out/'worker.pid')\n"
               f"time.sleep({delay!r})\n"
               f"(out/{output!r}).write_text({version!r})\n"
               f"raise SystemExit({exit_code})\n").encode()
-    manifest = dict(format='harmony-handler-package.v1', handler_id='native.v1', release_version=version,
+    manifest = dict(format='yakgrid-handler-package.v1', handler_id='native.v1', release_version=version,
         execution_contract=1, payload_schema='benchday.handler.request.v1',
         result_schema='benchday.handler.result.v1', platform='linux',
         architecture={'x86_64':'x86_64','amd64':'x86_64','aarch64':'aarch64','arm64':'arm64'}[platform.machine().lower()],
@@ -811,7 +811,7 @@ try:
         children.append(subprocess.Popen(['sleep','10']))
 except BlockingIOError:
     code=7
-    Path(os.environ['HARMONY_OUTPUT'],'artifact').write_text('task budget reached')
+    Path(os.environ['YAKGRID_OUTPUT'],'artifact').write_text('task budget reached')
 finally:
     for child in children: child.terminate()
     for child in children: child.wait()
@@ -1415,7 +1415,7 @@ def test_rootless_worker_delivers_pinned_artifact(fleet, tmp_path, backend, exit
     store, config, caller, digest = fleet
     config['handlers']['native.v1'].update(backend=backend, infrastructure_outputs=['artifact'])
     if backend == 'rootless-docker-native':
-        address = os.environ.get('HARMONY_TEST_NATIVE_HOST_ADDRESS')
+        address = os.environ.get('YAKGRID_TEST_NATIVE_HOST_ADDRESS')
         if address is None:
             pytest.skip('requires an explicit operator-declared native test host address')
         config['docker_native_host_address'] = address
@@ -1473,8 +1473,8 @@ def test_infrastructure_verdict_ships_undeclared_run_logs(fleet, tmp_path):
     script = Path(config['handlers']['native.v1']['argv'][1])
     script.write_text('''import os
 from pathlib import Path
-Path(os.environ['HARMONY_OUTPUT'],'run.log').write_text('the tail says why')
-Path(os.environ['HARMONY_OUTPUT'],'notes.txt').write_text('not evidence')
+Path(os.environ['YAKGRID_OUTPUT'],'run.log').write_text('the tail says why')
+Path(os.environ['YAKGRID_OUTPUT'],'notes.txt').write_text('not evidence')
 raise SystemExit(75)
 ''')
     config['handlers']['native.v1'].update(infrastructure_exit_codes=[75])
@@ -2107,21 +2107,21 @@ def test_oom_kill_without_a_receipt_fails_as_a_resource_limit_and_is_not_retried
 
 def test_worker_object_relay_accepts_the_object_form_and_a_list_of_doors(fleet):
     _, config, _caller, _digest = fleet
-    config['object_relay'] = {'url': 'https://door-a.example/harmony-relay', 'key': 'k'*32}
+    config['object_relay'] = {'url': 'https://door-a.example/yakgrid-relay', 'key': 'k'*32}
     worker = WorkloadWorker(config)
     try:
         assert worker.transfer.health()['doors'] == ['relay']
     finally:
         worker.close()
-    config['object_relay'] = [{'name': 'ashburn', 'url': 'https://door-a.example/harmony-relay', 'key': 'a'*32},
-                              {'name': 'nanjing', 'url': 'https://door-b.example:3389/harmony-relay', 'key': 'b'*32}]
+    config['object_relay'] = [{'name': 'ashburn', 'url': 'https://door-a.example/yakgrid-relay', 'key': 'a'*32},
+                              {'name': 'nanjing', 'url': 'https://door-b.example:3389/yakgrid-relay', 'key': 'b'*32}]
     worker = WorkloadWorker(config)
     try:
         assert worker.transfer.health() == dict(cross_region=True, doors=['ashburn', 'nanjing'], single_route=False)
         assert worker.output_transfers['native.v1'] is worker.transfer
     finally:
         worker.close()
-    config['object_relay'] = [{'url': 'https://door-a.example/harmony-relay'}]
+    config['object_relay'] = [{'url': 'https://door-a.example/yakgrid-relay'}]
     with pytest.raises(WorkloadError, match='object_relay'):
         WorkloadWorker(config)
 

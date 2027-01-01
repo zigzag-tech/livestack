@@ -97,7 +97,7 @@ export class Context {
   upload(url, path) { return this.backend.upload(this, url, path); }
 }
 
-export function supervised(contract, { mode = process.env.HARMONY_SUPERVISED_MODE || 'report', ...rest } = {}) {
+export function supervised(contract, { mode = process.env.YAKGRID_SUPERVISED_MODE || 'report', ...rest } = {}) {
   return (handler) => {
     const run = async (...args) => {
       const ctx = new Context(contract, { mode, ...rest });

@@ -1,4 +1,4 @@
-"""Hold host RAM and cores in the machine's Harmony ledger while one program runs.
+"""Hold host RAM and cores in the machine's YakGrid ledger while one program runs.
 
 `host_run` starts this on the chosen host inside a transient user unit whose cgroup already
 caps memory and CPU. It admits against what the host shows NOW, under a lock so two runs

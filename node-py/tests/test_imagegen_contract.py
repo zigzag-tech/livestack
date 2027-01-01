@@ -41,7 +41,7 @@ def _guided_request():
         "seed": 1863,
         "control_image": _control_image(),
         "controlnet_conditioning_scale": 0.8,
-        "harmony_requires": {
+        "yakgrid_requires": {
             "class": "imagegen",
             "task": "text_to_image",
             "depth_guide": True,
@@ -64,8 +64,8 @@ def units():
 
 @pytest.mark.parametrize("constraint,expected", [({"params_b>=": 20}, "qwen_image_2512"), ({"params_b<=": 6}, "z_image_turbo")])
 def test_same_prompt_routes_by_requirements(constraint, expected):
-    body = validate_request({"prompt": "A red bicycle in the rain", "harmony_requires": constraint})
-    candidates = candidate_kinds(WorldState(units=units(), devices=()), Request(id="pair", kind="", requires=body["harmony_requires"]))
+    body = validate_request({"prompt": "A red bicycle in the rain", "yakgrid_requires": constraint})
+    candidates = candidate_kinds(WorldState(units=units(), devices=()), Request(id="pair", kind="", requires=body["yakgrid_requires"]))
     assert candidates == [expected]
 
 
@@ -77,7 +77,7 @@ def test_misleading_or_degraded_grant_cannot_silently_substitute_model():
         resolve_worker(view, {"granted": True, "degraded": "broker down"}, {})
 
 
-@pytest.mark.parametrize("body", [{"prompt": ""}, {"prompt": "x", "width": 4096}, {"prompt": "x", "seed": -1}, {"prompt": "x", "harmony_requires": {"class": "llm"}}])
+@pytest.mark.parametrize("body", [{"prompt": ""}, {"prompt": "x", "width": 4096}, {"prompt": "x", "seed": -1}, {"prompt": "x", "yakgrid_requires": {"class": "llm"}}])
 def test_invalid_requests_fail_before_inference(body):
     with pytest.raises(ValueError):
         validate_request(body)
@@ -90,7 +90,7 @@ def test_qwen_native_wide_dimensions_are_accepted():
 
 def test_unguided_legacy_request_does_not_require_revision_or_depth_fields():
     request = validate_request({"prompt": "ordinary text to image"})
-    assert request["harmony_requires"] == {
+    assert request["yakgrid_requires"] == {
         "class": "imagegen", "task": "text_to_image",
     }
     assert "control_image" not in request
@@ -108,7 +108,7 @@ def test_valid_depth_request_preserves_json_for_forwarding(scale):
     # JSON `1` (a JavaScript client's 1.0) must reach diffusers as a float: its SDXL ControlNet
     # pipeline raises TypeError on an int scale (node-a 2026-11-01 12:43:19).
     assert type(request["controlnet_conditioning_scale"]) is float
-    assert request["harmony_requires"] == body["harmony_requires"]
+    assert request["yakgrid_requires"] == body["yakgrid_requires"]
     assert (request["width"], request["height"], request["seed"]) == (768, 432, 1863)
     json.dumps(request, allow_nan=False)
 
@@ -127,7 +127,7 @@ def test_depth_scale_is_non_boolean_finite_and_bounded(scale):
 @pytest.mark.parametrize("value", [1, 0, False, None, "true"])
 def test_depth_requirement_is_literal_json_true(value):
     body = _guided_request()
-    body["harmony_requires"]["depth_guide"] = value
+    body["yakgrid_requires"]["depth_guide"] = value
     with pytest.raises(ValueError, match="literal JSON true"):
         validate_request(body)
 
@@ -137,14 +137,14 @@ def test_depth_requirement_is_literal_json_true(value):
 ])
 def test_guided_task_and_class_are_exact(key, value):
     body = _guided_request()
-    body["harmony_requires"][key] = value
+    body["yakgrid_requires"][key] = value
     with pytest.raises(ValueError):
         validate_request(body)
 
 
 def test_unguided_wrong_task_is_also_refused():
     with pytest.raises(ValueError, match="task=text_to_image"):
-        validate_request({"prompt": "x", "harmony_requires": {"task": "image_to_image"}})
+        validate_request({"prompt": "x", "yakgrid_requires": {"task": "image_to_image"}})
 
 
 @pytest.mark.parametrize("remove", [
@@ -153,7 +153,7 @@ def test_unguided_wrong_task_is_also_refused():
 def test_image_scale_and_requirement_are_all_required(remove):
     body = _guided_request()
     if remove == "depth_guide":
-        del body["harmony_requires"][remove]
+        del body["yakgrid_requires"][remove]
     else:
         del body[remove]
     with pytest.raises(ValueError, match="paired"):
@@ -164,7 +164,7 @@ def test_image_scale_and_requirement_are_all_required(remove):
 def test_no_single_depth_field_can_activate_guidance(present):
     body = {"prompt": "x"}
     if present == "depth_guide":
-        body["harmony_requires"] = {"depth_guide": True}
+        body["yakgrid_requires"] = {"depth_guide": True}
     elif present == "control_image":
         body[present] = _control_image()
     else:
@@ -179,7 +179,7 @@ def test_no_single_depth_field_can_activate_guidance(present):
 ])
 def test_guided_requirements_name_every_exact_identity(key):
     body = _guided_request()
-    del body["harmony_requires"][key]
+    del body["yakgrid_requires"][key]
     with pytest.raises(ValueError, match="exact identity"):
         validate_request(body)
 
@@ -194,7 +194,7 @@ def test_guided_requirements_name_every_exact_identity(key):
 ])
 def test_guided_identity_fields_are_well_formed(key, value):
     body = _guided_request()
-    body["harmony_requires"][key] = value
+    body["yakgrid_requires"][key] = value
     with pytest.raises(ValueError):
         validate_request(body)
 
@@ -257,7 +257,7 @@ def test_control_image_dimensions_must_equal_requested_output_dimensions():
 
 
 def test_guided_requirements_match_the_complete_advertised_identity():
-    requirements = validate_request(_guided_request())["harmony_requires"]
+    requirements = validate_request(_guided_request())["yakgrid_requires"]
     attributes = dict(requirements)
     assert satisfies(attributes, requirements)
     for key in (
@@ -290,9 +290,9 @@ def test_an_image_and_a_mask_make_an_inpaint_request():
     """Inpainting is derived from what is sent, not declared: an init image and a mask make task=inpaint, which only a
     unit declaring `inpaint` serves."""
     out = validate_request(_inpaint_request())
-    assert out["harmony_requires"] == {"class": "imagegen", "task": "inpaint", "inpaint": True}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "inpaint", "inpaint": True}
     plain = validate_request({"prompt": "a scene"})
-    assert plain["harmony_requires"] == {"class": "imagegen", "task": "text_to_image"}
+    assert plain["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image"}
 
 
 @pytest.mark.parametrize("drop", ["init_image", "mask_image"])
@@ -304,9 +304,9 @@ def test_an_inpaint_image_and_mask_must_be_paired(drop):
 
 def test_stating_inpaint_without_an_image_and_mask_is_refused():
     with pytest.raises(ValueError, match="task=text_to_image"):
-        validate_request({"prompt": "a scene", "harmony_requires": {"task": "inpaint"}})
+        validate_request({"prompt": "a scene", "yakgrid_requires": {"task": "inpaint"}})
     with pytest.raises(ValueError, match="derived"):
-        validate_request({"prompt": "a scene", "harmony_requires": {"inpaint": True}})
+        validate_request({"prompt": "a scene", "yakgrid_requires": {"inpaint": True}})
 
 
 def test_inpaint_images_are_checked_like_a_control_image_and_named_in_errors():
@@ -319,6 +319,6 @@ def test_inpaint_images_are_checked_like_a_control_image_and_named_in_errors():
 
 
 def test_an_inpaint_request_cannot_also_be_depth_guided():
-    body = _inpaint_request(); body["harmony_requires"] = {"depth_guide": True}
+    body = _inpaint_request(); body["yakgrid_requires"] = {"depth_guide": True}
     with pytest.raises(ValueError, match="cannot also be depth-guided"):
         validate_request(body)

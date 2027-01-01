@@ -174,7 +174,7 @@ def paint(runtime, monkeypatch):
     monkeypatch.setattr(torch, "bfloat16", torch.float32)
 
     def run(references=None, guide=_gradient((64, 96)), seed=7):
-        request = {"prompt": "x", "width": 64, "height": 96, "seed": seed, "harmony_requires": {}}
+        request = {"prompt": "x", "width": 64, "height": 96, "seed": seed, "yakgrid_requires": {}}
         if guide is not None:
             request.update(control_image=_png(guide), controlnet_conditioning_scale=0.8)
         if references is not None:

@@ -108,7 +108,7 @@ def test_a_unit_already_resident_when_the_broker_starts_keeps_the_old_floor():
 
 
 def test_one_unit_reported_under_two_peer_keys_is_one_load():
-    # xc-tower-ubuntu 05:47:24: harmony-llm is reachable as its URL and as mesh://;
+    # xc-tower-ubuntu 05:47:24: yakgrid-llm is reachable as its URL and as mesh://;
     # stamped per key, its fresh load read as "present at first look" under the
     # second key and was evicted 2 s in. Stamped per unit and card, it is fresh.
     from livestack_node.hostbroker import HostBroker

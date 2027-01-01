@@ -1,7 +1,7 @@
 """Simple Jev v1 classification over an OpenAI-compatible warm chat model.
 
 The prompt contract follows featherless-ai/simple-jev's Apache-2.0 v1 prompt
-specification.  Harmony owns routing and residency; this module only compiles
+specification.  YakGrid owns routing and residency; this module only compiles
 text questions and interprets the permitted next-token logits.
 """
 from __future__ import annotations

@@ -277,7 +277,7 @@ def test_handler_without_progress_json_shows_log_activity_and_no_text(executing,
     caller, config, digest = executing
     script = tmp_path/'noisy.py'
     script.write_text('''import os, time
-log = os.path.join(os.environ['HARMONY_OUTPUT'], 'noisy.log')
+log = os.path.join(os.environ['YAKGRID_OUTPUT'], 'noisy.log')
 for n in range(30):
     with open(log, 'a') as out:
         out.write('SECRET-LOOKING TEXT %d\\n' % n)
@@ -307,7 +307,7 @@ for n in range(30):
 
 def test_python_helper_writes_v1_atomically_and_keeps_the_latest_within_a_second(tmp_path, monkeypatch):
     from livestack_node.workloads import lease_helper
-    monkeypatch.setenv('HARMONY_OUTPUT', str(tmp_path))
+    monkeypatch.setenv('YAKGRID_OUTPUT', str(tmp_path))
     monkeypatch.setattr(lease_helper, '_progress_state', {'last': 0.0, 'pending': None, 'timer': None})
     path = tmp_path/'progress.json'
     lease_helper.report_progress('run', done=1, total=3, unit='steps', message='first')
@@ -332,7 +332,7 @@ def test_node_helper_matches_the_python_contract(tmp_path):
     script = tmp_path/'handler.mjs'
     script.write_text(f'''import {{ reportProgress }} from {str(helper)!r};
 import {{ readFileSync }} from 'node:fs';
-const read = () => JSON.parse(readFileSync(process.env.HARMONY_OUTPUT + '/progress.json', 'utf8'));
+const read = () => JSON.parse(readFileSync(process.env.YAKGRID_OUTPUT + '/progress.json', 'utf8'));
 reportProgress('run', {{ done: 1, total: 3, unit: 'steps', message: 'first' }});
 console.log(JSON.stringify(read()));
 reportProgress('run', {{ done: 2, total: 3 }});
@@ -344,7 +344,7 @@ for (const bad of [{{ done: 9, total: 3 }}, {{ message: 'a\\nb' }}, {{ message: 
 // exits with a held-back write: the exit hook must flush the latest
 ''')
     run = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30,
-                         env={'HARMONY_OUTPUT': str(tmp_path), 'PATH': '/usr/bin:/bin:' + str(Path(node).parent)})
+                         env={'YAKGRID_OUTPUT': str(tmp_path), 'PATH': '/usr/bin:/bin:' + str(Path(node).parent)})
     assert run.returncode == 0, run.stderr
     lines = run.stdout.strip().splitlines()
     assert json.loads(lines[0]) == {'phase': 'run', 'done': 1, 'total': 3, 'unit': 'steps', 'message': 'first'}
@@ -478,7 +478,7 @@ def test_a_handler_without_any_limit_gets_no_verdict(policy_api):
 
 def test_manifest_contract_is_validated_and_strict_mode_refuses_a_release_without_one(policy_api):
     from livestack_node.workloads.handler_release import validate_manifest
-    fixture = json.loads((Path(__file__).parent/'fixtures/harmony-handler-release-v1/manifest.json').read_text())
+    fixture = json.loads((Path(__file__).parent/'fixtures/yakgrid-handler-release-v1/manifest.json').read_text())
     for bad in ({'max_silence_seconds': 5}, {}, {'max_silence_seconds': 60, 'x': 1},
                 {'max_silence_seconds': 60, 'max_per_period': {'count': 0, 'seconds': 5}}):
         with pytest.raises(WorkloadError, match='progress_contract'):

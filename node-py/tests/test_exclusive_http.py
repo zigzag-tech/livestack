@@ -299,7 +299,7 @@ def test_http_exclusive_wait_s_queues_behind_another_lease(tmp_path, monkeypatch
 # after the TTS request — took the device: its exclusive acquisition began the
 # moment the lease ended and drained the TTS unit 1-3 s after the TTS grant
 # warmed it, before the caller could use it. For 1.5 h every TTS call ended
-# 503 "Harmony grant did not warm this provider". ---
+# 503 "YakGrid grant did not warm this provider". ---
 
 def _plain_peer(kind):
     return _Peer(f"http://{kind}", kind, resident=False)

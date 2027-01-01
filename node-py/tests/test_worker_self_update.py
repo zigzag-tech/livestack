@@ -714,7 +714,7 @@ class DarwinSim:
 
 
 def test_macos_launchd_plist_update_bootout_bootstrap_and_health_rollback(tmp_path, real_bundles, signer):
-    label = 'io.livestack.harmony-worker.test'
+    label = 'io.livestack.yakgrid-worker.test'
     plist_path = tmp_path / 'Library' / 'LaunchAgents' / (label + '.plist')
     plist_path.parent.mkdir(parents=True)
     original_plist = dict(Label=label, ProgramArguments=['/usr/bin/python3', '-m', 'livestack_node.workloads.worker_service'],
@@ -947,7 +947,7 @@ def _setup_win_world(tmp_path, real_bundles, signer, verifier_installed=True, ex
     config_file = tmp_path / 'win-config' / 'xc-win-1-native.json'
     config_file.parent.mkdir(parents=True)
     probe_argv = ['python.exe', a_np + '/livestack_node/workloads/probe.py']
-    original_cfg = dict(handlers={'harmony.probe.v1': {'argv': probe_argv, 'max_seconds': 60}},
+    original_cfg = dict(handlers={'yakgrid.probe.v1': {'argv': probe_argv, 'max_seconds': 60}},
                         labels={'release': real_bundles['A']['name'], 'os': 'windows'},
                         state_dir=str(tmp_path / 'win-state'), token=TOKEN_SECRET)
     config_file.write_text(json.dumps(original_cfg, indent=2))
@@ -1006,7 +1006,7 @@ def test_windows_scm_switch_updates_registry_probe_argv_and_rolls_back(tmp_path,
     v_env = reg.by_service['LivestackCompilationVerifier']['Environment'][0]
     assert 'PYTHONPATH=' + b_np in v_env and 'PYTHONDONTWRITEBYTECODE=1' in v_env
     new_cfg = json.loads(config_file.read_text())
-    assert new_cfg['handlers']['harmony.probe.v1']['argv'][1] == b_np + '/livestack_node/workloads/probe.py'
+    assert new_cfg['handlers']['yakgrid.probe.v1']['argv'][1] == b_np + '/livestack_node/workloads/probe.py'
     assert new_cfg['labels']['release'] == real_bundles['B']['name']
     assert w['verifier_cfg_file'].read_bytes() == w['verifier_cfg_bytes'], 'verifier config JSON modified'
 
@@ -1116,7 +1116,7 @@ def test_windows_verifier_absent_or_disabled_is_not_touched(tmp_path, real_bundl
 
 
 def test_windows_default_releases_dir_staging_parent_and_config_validation(tmp_path, real_bundles, signer):
-    # releases_dir omitted: default derived from current PYTHONPATH parent (C:\harmony\releases equivalent).
+    # releases_dir omitted: default derived from current PYTHONPATH parent (C:\yakgrid\releases equivalent).
     w = _setup_win_world(tmp_path, real_bundles, signer, extra_su={'releases_dir': None})
     del w['cfg']['self_update']['releases_dir']
     w['backend']._active_verifier = None
@@ -1152,14 +1152,14 @@ def test_windows_default_releases_dir_staging_parent_and_config_validation(tmp_p
 
 
 def test_windows_config_bytes_backslash_paths_and_replace_node_py():
-    old_np = r'C:\harmony\releases\livestack-11111111\node-py'
-    new_np = r'C:\harmony\releases\livestack-22222222\node-py'
-    body = dict(handlers={'harmony.probe.v1': {'argv': ['python.exe', old_np + r'\livestack_node\workloads\probe.py']}},
+    old_np = r'C:\yakgrid\releases\livestack-11111111\node-py'
+    new_np = r'C:\yakgrid\releases\livestack-22222222\node-py'
+    body = dict(handlers={'yakgrid.probe.v1': {'argv': ['python.exe', old_np + r'\livestack_node\workloads\probe.py']}},
                 labels={'release': 'livestack-11111111', 'os': 'windows'})
     out = osp.WindowsScmBackend._update_config_bytes(json.dumps(body).encode(), old_np, new_np,
                                                      'livestack-22222222')
     parsed = json.loads(out)
-    assert parsed['handlers']['harmony.probe.v1']['argv'][1] == new_np + r'\livestack_node\workloads\probe.py'
+    assert parsed['handlers']['yakgrid.probe.v1']['argv'][1] == new_np + r'\livestack_node\workloads\probe.py'
     assert parsed['labels']['release'] == 'livestack-22222222' and parsed['labels']['os'] == 'windows'
 
     assert osp.replace_node_py('/a/node-py:/deps', '/b/node-py', ':') == '/b/node-py:/deps'

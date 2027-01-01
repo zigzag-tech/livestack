@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "harmony-llm"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "yakgrid-llm"))
 from engines import model_dialect  # noqa: E402
 
 INKLING = {"name": "inkling_mini", "engine": "llamacpp",
@@ -44,17 +44,17 @@ def test_the_server_keeps_a_units_thinking_off(tmp_path):
     units.write_text(json.dumps([{"name": "inkling_mini", "model": "m/inkling", "port": 8192, "default": True,
                                   "footprint_gb": 22, "engine": "llamacpp",
                                   "thinking_off": INKLING["thinking_off"], "attributes": {"class": "llm"}}]))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units), "HARMONY_DEMAND_LOG_DIR": str(tmp_path / "demand"),
-                       "HARMONY_UNIT_COSTS_FILE": str(tmp_path / "unit-costs.jsonl")})
-    here = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_thinking", here)
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units), "YAKGRID_DEMAND_LOG_DIR": str(tmp_path / "demand"),
+                       "YAKGRID_UNIT_COSTS_FILE": str(tmp_path / "unit-costs.jsonl")})
+    here = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_thinking", here)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_thinking"] = module
+    sys.modules["yakgrid_llm_server_thinking"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:  # same guard as the other server-import tests
         import pytest
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     assert module.SPECS["inkling_mini"]["thinking_off"] == INKLING["thinking_off"]
 
 

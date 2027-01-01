@@ -1,7 +1,7 @@
 {
   "contract": "object-transfer-liveness",
   "contract_version": 1,
-  "canonical": "livestack node-py/tests/fixtures/transfer_liveness_vectors.json; the ZZOPS copy is packages/harmony/transfer-liveness-vectors.json. Change this file first, then both implementations (livestack_node/workloads/liveness.py, zzops packages/harmony/transfer-liveness.mjs).",
+  "canonical": "livestack node-py/tests/fixtures/transfer_liveness_vectors.json; the ZZOPS copy is packages/yakgrid/transfer-liveness-vectors.json. Change this file first, then both implementations (livestack_node/workloads/liveness.py, zzops packages/yakgrid/transfer-liveness.mjs).",
   "constants": {
     "stall_seconds": 20, "ceiling_minimum": 60, "floor_rate": 65536, "slow_rate": 262144,
     "max_block": 4194304, "min_block": 262144, "quantum": 65536, "ewma_alpha": 0.5

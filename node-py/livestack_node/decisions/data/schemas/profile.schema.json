@@ -35,6 +35,6 @@
       "type": "array",
       "items": { "type": "string" }
     },
-    "harmony_requires": { "type": "object" }
+    "yakgrid_requires": { "type": "object" }
   }
 }

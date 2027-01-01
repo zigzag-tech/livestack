@@ -367,13 +367,13 @@ def _policy_warnings(policy, entries):
         when = f"is due for review in {hours:.1f}h" if hours > 0 else f"was due for review {-hours:.1f}h ago"
         return [dict(kind='compilation_policy_expiring', worker=None, host=None, expires=policy['expires'],
                      expires_in_s=policy['expires_in_s'],
-                     detail=f"{where} {when}; builds go on. Check its hosts, then Renew it (livestack HARMONY.md, "
+                     detail=f"{where} {when}; builds go on. Check its hosts, then Renew it (livestack YAKGRID.md, "
                             "\"Compilation policy\")")]
     return [dict(kind='compilation_policy_unusable', worker=None, host=None, state=policy['state'],
                  refused_workers=refused,
                  detail=f"{where}: {policy['state']}; every compilation decision and every worker/report on a "
                         f"compilation host is refused ({len(refused)} worker(s) refused: {', '.join(refused[:8]) or 'none yet'}"
-                        f"{' ...' if len(refused) > 8 else ''}). Repair it (livestack HARMONY.md, \"Compilation policy\")")]
+                        f"{' ...' if len(refused) > 8 else ''}). Repair it (livestack YAKGRID.md, \"Compilation policy\")")]
 
 
 def build(store, principals):

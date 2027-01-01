@@ -30,7 +30,7 @@ from livestack_node.installation import configuration_sha256
 
 
 def expected_device(config):
-    """The Harmony device id this worker runs on: the installed `deviceId`, or, for a
+    """The YakGrid device id this worker runs on: the installed `deviceId`, or, for a
     card-agnostic installation (livestack_node.installation), the id of the card it was
     assigned, as resolve_device_id derives it (machine + sha256 of the card's UUID)."""
     if config.get("deviceId"):
@@ -85,10 +85,10 @@ def read_owned_speech_take(config, current, reference):
                    and item["source"] == source]
         if len(matches) != 1 or not isinstance(source, dict):
             raise ValueError("Exact retained history producer input refused")
-        # Only Harmony's ownership/control revision and its containing runtime archive can differ. Native model,
+        # Only YakGrid's ownership/control revision and its containing runtime archive can differ. Native model,
         # library, PolyTTS implementation and session profile remain identical.
-        original_native = {key: value for key, value in source.items() if key not in {"harmonyCommit", "runtimeAssetArchiveSha256"}}
-        current_native = {key: value for key, value in config["sourceIdentity"].items() if key not in {"harmonyCommit", "runtimeAssetArchiveSha256"}}
+        original_native = {key: value for key, value in source.items() if key not in {"yakgridCommit", "runtimeAssetArchiveSha256"}}
+        current_native = {key: value for key, value in config["sourceIdentity"].items() if key not in {"yakgridCommit", "runtimeAssetArchiveSha256"}}
         if original_native != current_native:
             raise ValueError("Retained history native producer identity differs")
         source_matches = True
@@ -212,7 +212,7 @@ def install_managed_tts_jobs(app, config, *, manager, coordinator, gpu, busy, va
                         if event.wait(30):
                             raise InterruptedError("Cancelled while awaiting actual capacity")
                     if grant.get("degraded") or grant.get("device_id") != expected_device(config) or grant.get("kind") != unit_kind:
-                        raise RuntimeError("Concrete exact local Harmony admission refused")
+                        raise RuntimeError("Concrete exact local YakGrid admission refused")
                     admitted = True
                     if event.is_set():
                         raise InterruptedError("Cancelled after admission, before speech generation")

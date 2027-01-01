@@ -40,8 +40,8 @@ def test_remote_adapter_preserves_identity_and_request(monkeypatch):
     assert got == response
     assert seen["body"] == {"requestId": "r"}
     assert seen["headers"]["Authorization"] == "Bearer secret"
-    assert seen["headers"]["X-harmony-owner"] == "histo"
-    assert seen["headers"]["X-harmony-realm"] == "research"
+    assert seen["headers"]["X-yakgrid-owner"] == "histo"
+    assert seen["headers"]["X-yakgrid-realm"] == "research"
 
 
 def test_remote_typed_error_is_preserved(monkeypatch):
@@ -86,4 +86,4 @@ def test_the_routed_node_gets_the_callers_deadline_as_its_wait(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", open_)
     RemotePerceptionAdapter(url="http://n/v1/perception", token="t").infer(
         {"requestId": "r", "limits": {"deadlineMs": 600000}}, grant={"owner": "histo", "realm": "r"})
-    assert seen["headers"]["X-harmony-wait-s"] == "600"
+    assert seen["headers"]["X-yakgrid-wait-s"] == "600"

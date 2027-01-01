@@ -22,7 +22,7 @@ def ledger(monkeypatch):
     class Authority(BaseHTTPRequestHandler):
         def do_GET(self):
             cases["calls"].append(self.path)
-            if self.path != "/harmony/device-leases":
+            if self.path != "/yakgrid/device-leases":
                 self.send_error(404)
                 return
             cases["gate"].wait(2)
@@ -93,7 +93,7 @@ def test_exclusive_card_never_wins_even_as_only_cold_option(ledger, state):
     assert cap["ready"] is False
     assert cap["load"]["in_flight"] == 0
     assert "private_" not in json.dumps(cap)
-    assert ledger["calls"] == ["/harmony/device-leases"]
+    assert ledger["calls"] == ["/yakgrid/device-leases"]
 
 
 def test_release_clears_the_hold_and_another_card_does_not_block(ledger):
@@ -141,7 +141,7 @@ def test_overlapping_slow_observers_share_one_deadline(ledger):
     start = time.monotonic()
     caps = asyncio.run(many())
     assert time.monotonic() - start < 1.5
-    assert ledger["calls"] == ["/harmony/device-leases"]
+    assert ledger["calls"] == ["/yakgrid/device-leases"]
     assert all(c.get("device_busy") == "lease_state_unavailable" for c in caps)
 
 
@@ -177,4 +177,4 @@ def test_unavailable_authority_is_not_replaced_by_a_fleet_request(ledger):
     cap = asyncio.run(read(app))
     assert not targets(cap)
     assert cap["device_busy"] == "lease_state_unavailable"
-    assert ledger["calls"] == ["/harmony/device-leases"]
+    assert ledger["calls"] == ["/yakgrid/device-leases"]

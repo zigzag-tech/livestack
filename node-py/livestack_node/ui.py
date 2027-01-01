@@ -1,6 +1,6 @@
 """The page a person opens — one HTML file, served by whichever broker is asked.
 
-Harmony's state was readable only as JSON: `/fleet` is complete and nobody can
+YakGrid's state was readable only as JSON: `/fleet` is complete and nobody can
 hold five hosts, nine nodes, six cards and their resident sets in their head
 from it. The map that answers "what is on which GPU right now" had to be drawn
 by hand every time somebody wanted it.
@@ -33,7 +33,7 @@ def page() -> str:
     try:
         stamp = _PAGE.stat().st_mtime_ns
     except OSError:
-        return _CACHE.get("html") or "<h1>Harmony</h1><p>ui.html is missing.</p>"
+        return _CACHE.get("html") or "<h1>YakGrid</h1><p>ui.html is missing.</p>"
     if _CACHE.get("stamp") != stamp:
         _CACHE.update(stamp=stamp, html=_PAGE.read_text(encoding="utf-8"))
     return _CACHE["html"]

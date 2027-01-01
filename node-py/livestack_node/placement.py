@@ -36,10 +36,10 @@ The rules this module enforces, not merely documents:
   `embed`, a workload-to-worker placement...). Nothing here knows speech.
 
 Config (env, JSON; none is code):
-  HARMONY_PLACEMENT_RANKERS  {"polyasr": "my-ranker@1", "*": "default-v1"}
-  HARMONY_PLACEMENT_SHADOW   {"polyasr": "candidate@2"}
-  HARMONY_PLACEMENT_BUDGET_S ranker time budget (default 0.25)
-  HARMONY_DEMAND_LOG_AGE_DAYS / _DIR / _MAX_MB / _FILES   the log's bounds
+  YAKGRID_PLACEMENT_RANKERS  {"polyasr": "my-ranker@1", "*": "default-v1"}
+  YAKGRID_PLACEMENT_SHADOW   {"polyasr": "candidate@2"}
+  YAKGRID_PLACEMENT_BUDGET_S ranker time budget (default 0.25)
+  YAKGRID_DEMAND_LOG_AGE_DAYS / _DIR / _MAX_MB / _FILES   the log's bounds
 """
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ def _config(var: str) -> dict:
         return {}
 
 
-def select(kind: str, var: str = "HARMONY_PLACEMENT_RANKERS") -> Optional[str]:
+def select(kind: str, var: str = "YAKGRID_PLACEMENT_RANKERS") -> Optional[str]:
     cfg = _config(var)
     return cfg.get(kind) or cfg.get("*")
 
@@ -218,7 +218,7 @@ def run(problem: dict, *, budget_s: Optional[float] = None) -> dict:
     answers whenever the selected ranker cannot."""
     kind = problem.get("kind", "")
     budget = budget_s if budget_s is not None else float(
-        os.environ.get("HARMONY_PLACEMENT_BUDGET_S", DEFAULT_BUDGET_S))
+        os.environ.get("YAKGRID_PLACEMENT_BUDGET_S", DEFAULT_BUDGET_S))
     wanted = select(kind) or DEFAULT_RANKER
     default = _REGISTRY[DEFAULT_RANKER]
     fallback = None
@@ -241,7 +241,7 @@ def run(problem: dict, *, budget_s: Optional[float] = None) -> dict:
     ranking = [{"id": r["id"], "score": r.get("score"), "explain": r.get("explain") or {}}
                for r in out["ranking"]]
     shadow = None
-    sname = select(kind, "HARMONY_PLACEMENT_SHADOW")
+    sname = select(kind, "YAKGRID_PLACEMENT_SHADOW")
     if sname and sname != ranker_name:
         sentry = _REGISTRY.get(sname)
         if sentry is None:

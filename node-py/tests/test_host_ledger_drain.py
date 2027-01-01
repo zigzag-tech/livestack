@@ -91,11 +91,11 @@ def _cgroup(path, anon):
 
 def _view(tmp_path, ledger, current):
     root = tmp_path / "cgroup"
-    _cgroup(root / "system.slice/harmony-llm.service", current)
+    _cgroup(root / "system.slice/yakgrid-llm.service", current)
     peaks = tmp_path / "peaks.json"
     # It once reached 38 GiB: the learned peak the old rule charged while cold.
-    peaks.write_text('{"system.slice/harmony-llm.service": %d}' % (38 * GB))
-    return HostView(services=["system.slice/harmony-llm.service"], peaks_path=peaks,
+    peaks.write_text('{"system.slice/yakgrid-llm.service": %d}' % (38 * GB))
+    return HostView(services=["system.slice/yakgrid-llm.service"], peaks_path=peaks,
                     attempts_dir=root / "none", reserve_bytes=8 * GB,
                     proc=_proc(tmp_path / "proc", 57), cgroup_root=root, ledger=ledger)
 
@@ -113,9 +113,9 @@ def test_a_cold_planned_server_holds_nothing_and_a_waiting_load_drains(tmp_path)
     # Not yet planned: the learned 38 GiB peak is charged (today's rule) —
     # 57 - 8 - 38 leaves 11 GiB for attempts.
     assert _free_for_attempts(view.sample()) // GB == 11
-    led.put("service", "system.slice/harmony-llm.service", ttl_s=120, units=["flash_next"])
+    led.put("service", "system.slice/yakgrid-llm.service", ttl_s=120, units=["flash_next"])
     cold = view.sample()
-    assert cold["services"]["system.slice/harmony-llm.service"]["resident"] is True
+    assert cold["services"]["system.slice/yakgrid-llm.service"]["resident"] is True
     assert _free_for_attempts(cold) // GB == 49        # the whole host, less the reserve
     led.put("load", "flash_next", ttl_s=30, ram_bytes=45 * GB, state="waiting")
     waiting = view.sample()
@@ -123,7 +123,7 @@ def test_a_cold_planned_server_holds_nothing_and_a_waiting_load_drains(tmp_path)
     # longer fits — new attempts drain while running ones finish.
     assert _free_for_attempts(waiting) // GB == 4
     # And it is said in the fields the deployed authority already accepts.
-    assert authority_accepts(waiting)["services"]["system.slice/harmony-llm.service"] == {
+    assert authority_accepts(waiting)["services"]["system.slice/yakgrid-llm.service"] == {
         "current_bytes": GB // 4, "peak_bytes": 45 * GB, "resident": False}
 
 
@@ -137,7 +137,7 @@ def test_a_node_with_ram_units_declares_its_cgroup_planned(tmp_path, monkeypatch
         footprint = 21 * GB
 
     monkeypatch.setenv("LIVESTACK_HOST_LEDGER_DIR", str(tmp_path / "ledger"))
-    monkeypatch.setattr(serve, "_own_cgroup", lambda: "system.slice/harmony-llm.service")
+    monkeypatch.setattr(serve, "_own_cgroup", lambda: "system.slice/yakgrid-llm.service")
     serve._publish_planned_service({"flash_next": _U(), "llm_general": _V()}, interval_s=3600)
     import time
     for _ in range(50):
@@ -145,14 +145,14 @@ def test_a_node_with_ram_units_declares_its_cgroup_planned(tmp_path, monkeypatch
             break
         time.sleep(0.02)
     assert HostLedger(tmp_path / "ledger").planned_services() == {
-        "system.slice/harmony-llm.service": ["flash_next"]}
+        "system.slice/yakgrid-llm.service": ["flash_next"]}
 
 
 def test_own_cgroup_reads_the_v2_line(tmp_path):
     from livestack_node.serve import _own_cgroup
     f = tmp_path / "cgroup"
-    f.write_text("0::/system.slice/harmony-llm.service\n")
-    assert _own_cgroup(str(f)) == "system.slice/harmony-llm.service"
+    f.write_text("0::/system.slice/yakgrid-llm.service\n")
+    assert _own_cgroup(str(f)) == "system.slice/yakgrid-llm.service"
     f.write_text("12:memory:/x\n")
     assert _own_cgroup(str(f)) is None
 

@@ -44,29 +44,29 @@ class Broker(_Broker):
 
 
 def uid(c):
-    return c.get("/harmony/units").json()["units"][0]["unit_id"]
+    return c.get("/yakgrid/units").json()["units"][0]["unit_id"]
 
 
 def test_an_intent_is_decided_by_the_hosts_own_planner():
     b = Broker("grant")
     c = TestClient(hostd.build_app(b))
-    r = c.post(f"/harmony/units/{uid(c)}/place", json={"owner": "test"}).json()
+    r = c.post(f"/yakgrid/units/{uid(c)}/place", json={"owner": "test"}).json()
     assert r["placed"] and r["loaded"] and r["devices"] == ["a/0"]
     assert b.asked[0].kind == "llm" and b.asked[0].owner == "placement:test"
     refused = TestClient(hostd.build_app(Broker("defer")))
-    r = refused.post(f"/harmony/units/{uid(refused)}/place", json={}).json()
+    r = refused.post(f"/yakgrid/units/{uid(refused)}/place", json={}).json()
     assert not r["placed"] and r["refusal"].startswith("residency floor")
-    assert not c.post("/harmony/units/nope/place", json={}).json()["placed"]
+    assert not c.post("/yakgrid/units/nope/place", json={}).json()["placed"]
 
 
 def test_fleet_placement_is_a_dry_run_unless_switched_on(monkeypatch):
     b = Broker("grant")
     c = TestClient(hostd.build_app(b))
     monkeypatch.setattr(hostd, "FLEET_PLACEMENT", "dry-run")
-    r = c.post("/harmony/placement/place", json={"unit_id": uid(c)}).json()
+    r = c.post("/yakgrid/placement/place", json={"unit_id": uid(c)}).json()
     assert r["dry_run"] and not r["placed"] and b.asked == []
     monkeypatch.setattr(hostd, "FLEET_PLACEMENT", "on")
-    r = c.post("/harmony/placement/place", json={"unit_id": uid(c)}).json()
+    r = c.post("/yakgrid/placement/place", json={"unit_id": uid(c)}).json()
     assert r["placed"] and r["host"] == "a" and len(b.asked) == 1
 
 
@@ -91,7 +91,7 @@ def test_a_refusal_moves_on_to_the_next_host(monkeypatch):
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0:
                         sent.append(url) or {"placed": True, "host": "b"})
     c = TestClient(hostd.build_app(b))
-    r = c.post("/harmony/placement/place", json={"unit_id": uid(c)}).json()
+    r = c.post("/yakgrid/placement/place", json={"unit_id": uid(c)}).json()
     assert r["placed"] and r["host"] == "b"
     assert [t["host"] for t in r["tried"]] == ["a", "b"] and sent[0].startswith("http://b:8799/")
 
@@ -122,10 +122,10 @@ def test_a_host_whose_weights_are_gone_is_asked_to_fetch_them_not_to_place(monke
     monkeypatch.setattr(hostd, "_post_json", lambda url, body, timeout=30.0:
                         sent.append((url, body)) or {"started": True})
     c = TestClient(hostd.build_app(b))
-    mine = c.get("/harmony/capacity").json()
+    mine = c.get("/yakgrid/capacity").json()
     assert mine["weights"] == [{"unit_id": uid_, "names": ["llm"], "weights": f"path:{weights_dir}",
                                 "present": True}]
-    r = c.post("/harmony/placement/place", json={"unit_id": uid_}).json()
+    r = c.post("/yakgrid/placement/place", json={"unit_id": uid_}).json()
     fetch = [t for t in r["tried"] if t.get("fetching_from")]
     assert fetch and fetch[0]["host"] == "b" and fetch[0]["fetching_from"] == "a"
-    assert sent == [(f"http://b:8799/harmony/units/{uid_}/fetch", {"from": "a"})]
+    assert sent == [(f"http://b:8799/yakgrid/units/{uid_}/fetch", {"from": "a"})]

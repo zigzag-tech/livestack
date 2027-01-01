@@ -32,9 +32,9 @@ def test_an_attempts_outstanding_claim_is_what_its_cgroup_has_not_touched(tmp_pa
 
 def test_planned_services_and_loads_read_back(tmp_path):
     led = HostLedger(tmp_path, clock=_Clock())
-    led.put("service", "system.slice/harmony-llm.service", ttl_s=120, units=["flash_next"])
+    led.put("service", "system.slice/yakgrid-llm.service", ttl_s=120, units=["flash_next"])
     led.put("load", "flash_next", ttl_s=30, ram_bytes=45 << 30, state="loading", reason="x")
-    assert led.planned_services() == {"system.slice/harmony-llm.service": ["flash_next"]}
+    assert led.planned_services() == {"system.slice/yakgrid-llm.service": ["flash_next"]}
     assert led.loads() == [{"unit": "flash_next", "ram_bytes": 45 << 30,
                             "state": "loading", "reason": "x"}]
     led.drop("load", "flash_next")

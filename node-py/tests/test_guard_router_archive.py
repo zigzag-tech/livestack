@@ -126,8 +126,8 @@ def test_guard_has_no_unguarded_implicit_target(tmp_path, args):
     config = tmp_path / "hosts"
     config.write_text('HOSTS=("requester|local|na|http://localhost|0" '
                       '"worker|local|na|http://localhost|1|archive")\n')
-    result = subprocess.run(["bash", str(ROOT / "scripts/harmony-router-rollout.sh"), *args],
-                            env={"HOME": str(tmp_path), "HARMONY_ROUTER_HOSTS_FILE": str(config),
+    result = subprocess.run(["bash", str(ROOT / "scripts/yakgrid-router-rollout.sh"), *args],
+                            env={"HOME": str(tmp_path), "YAKGRID_ROUTER_HOSTS_FILE": str(config),
                                  "PATH": os.environ["PATH"]}, timeout=5, capture_output=True)
     assert result.returncode == 2 and b"FAILED:" in result.stderr
     assert not (tmp_path / ".local").exists()
@@ -158,10 +158,10 @@ def test_managed_installation_preflight_and_noop(tmp_path, monkeypatch):
         monkeypatch.setattr(guard, "PORT", server.server_port)
         monkeypatch.setattr(guard, "active_pid", os.getpid)
         monkeypatch.setenv("PATH", str(tmp_path))  # cannot reach the real service manager
-        base = tmp_path / ".local/share/harmony-router"
+        base = tmp_path / ".local/share/yakgrid-router"
         src = base / "src"
         unit = tmp_path / ".config/systemd/user" / guard.SERVICE
-        env = tmp_path / ".config/harmony-router/env"
+        env = tmp_path / ".config/yakgrid-router/env"
         engine = base / "venv/bin/python"
         for path in (unit, env, engine):
             path.parent.mkdir(parents=True, exist_ok=True)

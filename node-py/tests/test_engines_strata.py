@@ -110,10 +110,10 @@ def test_the_launch_line_drives_the_repos_own_server(tmp_path):
 
 
 def test_an_explicit_config_wins(tmp_path):
-    spec = _spec(8191, tmp_path, strata_config="/etc/harmony/strata-prod.json")
+    spec = _spec(8191, tmp_path, strata_config="/etc/yakgrid/strata-prod.json")
     assert StrataEngine().argv(spec, None)[
         StrataEngine().argv(spec, None).index("--config") + 1] == \
-        "/etc/harmony/strata-prod.json"
+        "/etc/yakgrid/strata-prod.json"
 
 
 def test_extra_args_ride_verbatim(tmp_path):
@@ -186,7 +186,7 @@ def test_the_card_is_the_units_gpu_flag(tmp_path, monkeypatch):
 
 
 def test_the_units_max_concurrent_is_the_engines_batch_slots(tmp_path, monkeypatch):
-    # One knob: Harmony admits `max_concurrent`, so the engine gets that many
+    # One knob: YakGrid admits `max_concurrent`, so the engine gets that many
     # slots whatever setup wrote — even when free VRAM is unknowable.
     spec = _spec(8191, tmp_path, footprint_gb=18, attributes={"max_concurrent": 3})
     base = Path(spec["strata_root"]) / "strata-qwen-q2_0.json"
@@ -249,7 +249,7 @@ def test_concurrency_is_the_servers_own_limit_unless_declared(tmp_path):
 
 def test_lifecycle_flags_are_refused_not_silently_dropped(tmp_path):
     # --idle-unload / --lazy / --before-load hand the lifecycle back to the
-    # engine; Harmony owns residency (design §0). A deployment that asked for
+    # engine; YakGrid owns residency (design §0). A deployment that asked for
     # one must be TOLD it did not get it.
     for flag in ("--idle-unload", "--lazy", "--before-load"):
         spec = _spec(8191, tmp_path, extra_args=[flag, "30"])
@@ -356,7 +356,7 @@ def test_the_engine_source_pin_is_checked_at_startup(tmp_path):
 
 
 def test_the_engine_child_is_measured_not_just_the_serve_server(tmp_path, monkeypatch):
-    # The serve server is the pid harmony-llm started; the card and the RAM are
+    # The serve server is the pid yakgrid-llm started; the card and the RAM are
     # held by the engine it spawned. Measured on node-g 2026-10-18: reading
     # only the server's pid found no VRAM and the footprint went UNKNOWN.
     import subprocess

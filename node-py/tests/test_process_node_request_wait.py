@@ -1,7 +1,7 @@
-"""The process node honours a caller's `harmony_wait_s` and `X-Harmony-Device-Lease`.
+"""The process node honours a caller's `yakgrid_wait_s` and `X-YakGrid-Device-Lease`.
 
 Main's facade had dropped both while the FLUX depth facade's copy kept them, so FLUX could
-not run on a main release: a painting asked with harmony_wait_s 3600 was refused at once
+not run on a main release: a painting asked with yakgrid_wait_s 3600 was refused at once
 whenever the cards were briefly busy, and an image ingress holding device leases could not
 admit as their owner."""
 import json
@@ -22,7 +22,7 @@ def node(**extra):
 
 @pytest.mark.anyio
 async def test_the_callers_wait_and_leases_reach_the_broker(monkeypatch):
-    n = node(device_lease_owner="harmony-image")
+    n = node(device_lease_owner="yakgrid-image")
     sent = []
 
     class Resp:
@@ -35,24 +35,24 @@ async def test_the_callers_wait_and_leases_reach_the_broker(monkeypatch):
     monkeypatch.setattr(n.http, "post", post)
     app = create_app(n)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.post("/v1/images/generations", content=json.dumps({"prompt": "x", "harmony_wait_s": 1}),
+        r = await c.post("/v1/images/generations", content=json.dumps({"prompt": "x", "yakgrid_wait_s": 1}),
                          headers={"content-type": "application/json",
-                                  "x-harmony-device-lease": json.dumps(["lease-a", "lease-b"])})
+                                  "x-yakgrid-device-lease": json.dumps(["lease-a", "lease-b"])})
     assert r.status_code == 503
     payload, timeout = sent[0]
     assert payload["wait_s"] == 1
     assert payload["device_lease_ids"] == ["lease-a", "lease-b"]
-    assert payload["owner"] == "harmony-image"
+    assert payload["owner"] == "yakgrid-image"
     assert timeout >= 1
 
 
 @pytest.mark.anyio
 async def test_a_malformed_lease_header_is_a_400_and_no_owner_means_no_leases(monkeypatch):
-    app = create_app(node(device_lease_owner="harmony-image"))
+    app = create_app(node(device_lease_owner="yakgrid-image"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         r = await c.post("/v1/images/generations", content=b"{}",
                          headers={"content-type": "application/json",
-                                  "x-harmony-device-lease": "not-json"})
+                                  "x-yakgrid-device-lease": "not-json"})
     assert r.status_code == 400
     n = node()
     sent = []
@@ -67,13 +67,13 @@ async def test_a_malformed_lease_header_is_a_400_and_no_owner_means_no_leases(mo
     monkeypatch.setattr(n.http, "post", post)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(n)), base_url="http://t") as c:
         await c.post("/v1/images/generations", content=b"{}",
-                     headers={"content-type": "application/json", "x-harmony-device-lease": '["a"]'})
+                     headers={"content-type": "application/json", "x-yakgrid-device-lease": '["a"]'})
     assert "device_lease_ids" not in sent[0]
 
 
 @pytest.mark.anyio
 async def test_the_wait_header_counts_for_a_get_with_no_body(monkeypatch):
-    """xc-tower 2026-12-04: a drama3 capabilities GET sent with X-Harmony-Wait-S was refused
+    """xc-tower 2026-12-04: a drama3 capabilities GET sent with X-YakGrid-Wait-S was refused
     at once behind flash_next's serve grace; the header was not read, only a JSON body."""
     n = node()
     sent = []
@@ -88,7 +88,7 @@ async def test_the_wait_header_counts_for_a_get_with_no_body(monkeypatch):
     monkeypatch.setattr(n.http, "post", post)
     app = create_app(n)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.get("/v1/tts/capabilities", headers={"x-harmony-wait-s": "2"})
+        r = await c.get("/v1/tts/capabilities", headers={"x-yakgrid-wait-s": "2"})
     assert r.status_code == 503
     assert sent[0]["wait_s"] == 2
 
@@ -152,7 +152,7 @@ async def test_an_engine_no_unit_of_a_many_unit_node_serves_is_still_a_400():
 @pytest.mark.anyio
 async def test_a_job_status_poll_rides_the_running_worker_without_admission(monkeypatch):
     """The pre-main drama3 facade read managed jobs (status, artifacts, cancel) without asking
-    Harmony for room; main asked on every poll, which re-warms an evicted unit."""
+    YakGrid for room; main asked on every poll, which re-warms an evicted unit."""
     n = speech_node([{"kind": "drama3_unconditioned", "footprint": {"vram_bytes": 1}}])
     asked = []
 
@@ -206,10 +206,10 @@ async def test_any_read_rides_a_running_worker_and_a_bad_wait_header_is_a_400(mo
     monkeypatch.setattr(n.http, "send", send)
     app = create_app(n)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-        assert (await c.get("/v1/tts/capabilities", headers={"x-harmony-wait-s": "600"})).status_code == 200
+        assert (await c.get("/v1/tts/capabilities", headers={"x-yakgrid-wait-s": "600"})).status_code == 200
         r = await c.post("/v1/tts/jobs", content=b"{}", headers={"content-type": "application/json",
-                                                               "x-harmony-wait-s": "ten"})
-    assert r.status_code == 400 and "malformed X-Harmony-Wait-S" in r.text
+                                                               "x-yakgrid-wait-s": "ten"})
+    assert r.status_code == 400 and "malformed X-YakGrid-Wait-S" in r.text
 
 
 @pytest.mark.anyio

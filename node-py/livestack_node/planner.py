@@ -72,7 +72,7 @@ def _magnitude(r: Res) -> float:
 # every device on the machine, so a unit's `ram_bytes` must fit the HOST pool
 # and not one card's budget — two 45 GB units fit two 24 GB cards separately
 # and together swap the host. Routing is a fixed set: every dimension not named
-# here is device-scoped (harmony-engine-units design §3).
+# here is device-scoped (yakgrid-engine-units design §3).
 HOST_DIMS = frozenset({"ram_bytes"})
 # Decimal GB, matching host configuration. A declared load needs activation room.
 DEFAULT_DEVICE_RESERVE_BYTES = 2_000_000_000
@@ -130,7 +130,7 @@ class Unit:
     # Peak-activation VRAM kept FREE on the device while this unit is resident, so
     # its runtime activation never OOMs. `footprint` is resident weights; a unit's
     # *real* peak is weights + activation, and reserving only weights is the OOM
-    # (a long align chunk's transient activation) that motivated Harmony. Reserved
+    # (a long align chunk's transient activation) that motivated YakGrid. Reserved
     # for as long as the unit is resident — not merely at load — so a later backfill
     # can't steal the space the unit needs when it next runs. A node MEASURES this
     # live (allocator high-water minus declared weights) and reports it, so the
@@ -178,7 +178,7 @@ class Unit:
     # card) is charged the device's entire capacity, so it is admitted only when
     # every other tenant of that device can leave — and nothing co-places with
     # it afterwards. Evictability, not size, is then the admission question
-    # (harmony-engine-units spec, "A unit may claim a whole device").
+    # (yakgrid-engine-units spec, "A unit may claim a whole device").
     exclusive_device: bool = False
     # WHICH ENGINE serves this unit ("vllm", "strata", ...) and the revision it
     # was pinned to. Opaque to the planner — never an attribute a request can
@@ -197,7 +197,7 @@ class Unit:
     # Choosing cards here, and not in a config file, is the point: a config that
     # names cards (CUDA_VISIBLE_DEVICES, a gateway's device list) decides
     # placement outside the planner, so the second card was never charged and
-    # never evictable (HARMONY.md, the 2026-11 FLUX incidents).
+    # never evictable (YAKGRID.md, the 2026-11 FLUX incidents).
     max_devices: int = 1
     # The smallest share worth putting on one card (its largest unsplittable
     # block plus a CUDA context and workspace). A card with less is not used.
@@ -303,7 +303,7 @@ class Request:
     # aside for it only when the protection would outlast this (`_protected`).
     wait_budget_s: Optional[float] = None
     # True when `owner` was ASSERTED by a caller a fronting engine trusts (the
-    # engine's inbound `X-Harmony-Owner` header), False when the engine admits
+    # engine's inbound `X-YakGrid-Owner` header), False when the engine admits
     # under its own identity because the caller named nobody. Travels with the
     # Request so the Grant record can mark the fact; defaulted so every
     # existing constructor is unchanged.
@@ -422,9 +422,9 @@ class Grant:
     # Grant served. Filled from the Request; empty for actions built by hand.
     owner: str = ""
     # True when the owner arrived ASSERTED by a caller the engine trusts
-    # (the `X-Harmony-Owner` header), False when the engine charged the
+    # (the `X-YakGrid-Owner` header), False when the engine charged the
     # request to its own identity. The distinction is the difference between
-    # "attune spent capacity" and "harmony-llm spent capacity on attune's
+    # "attune spent capacity" and "yakgrid-llm spent capacity on attune's
     # behalf without being told who was asking".
     owner_asserted: bool = False
     # What the unit may actually USE on that device, after this cycle's
@@ -650,7 +650,7 @@ class _World:
     def _resident_headroom(self, device_id: str) -> Dict[str, float]:
         """Peak-activation VRAM kept FREE on the device for as long as each unit is
         resident, so a unit's runtime activation never OOMs (the align-chunk spike
-        that motivated Harmony). Summed across resident units — conservative for
+        that motivated YakGrid). Summed across resident units — conservative for
         units in separate processes that can peak concurrently; over-reserves (never
         under-reserves) when a single executor serializes them. Released on evict."""
         h: Dict[str, float] = {}

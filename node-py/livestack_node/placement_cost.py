@@ -1,6 +1,6 @@
 """placement_cost.py — `waiting-cost@1`: the candidate that costs people the least waiting.
 
-Openspec `harmony-learns-who-is-waiting`. One number per candidate, in seconds:
+Openspec `yakgrid-learns-who-is-waiting`. One number per candidate, in seconds:
 
     cost = urgency x (round trips + expected load) + harm
 
@@ -11,7 +11,7 @@ Openspec `harmony-learns-who-is-waiting`. One number per candidate, in seconds:
   unit's next caller pays. No forecast of that next caller exists here yet, so it is
   taken as certain.
 
-It is run in SHADOW (`HARMONY_PLACEMENT_SHADOW`): its answer is logged and never acted on.
+It is run in SHADOW (`YAKGRID_PLACEMENT_SHADOW`): its answer is logged and never acted on.
 A candidate whose price needs a figure nobody measured is UNPRICED: it keeps the default's
 order, behind the priced ones, and is named. If the default's first choice is itself
 unpriced there is nothing to compare, and the default stands. Otherwise another candidate

@@ -1,7 +1,7 @@
 """Keep the test session off real brokers.
 
 `announce.broker_urls()` falls back to the local host broker (127.0.0.1:8799)
-when LIVESTACK_BROKER_URL is unset, and importing the harmony-llm server starts
+when LIVESTACK_BROKER_URL is unset, and importing the yakgrid-llm server starts
 announcing. So running these tests on a production host registered the TEST
 unit list with that host's real broker, under the production facade's address
 (seen 2026-09-22 on node-a). Point the session at the discard port
@@ -22,11 +22,11 @@ os.environ.setdefault("LIVESTACK_HOST_LEDGER_DIR",
                       _tempfile.mkdtemp(prefix="livestack-test-host-ledger-"))
 # Same for measured load times: a fake engine's 2 s "load" in the real file
 # would become the host's published `llm.load_s`.
-os.environ.setdefault("HARMONY_UNIT_LOADS_FILE", os.path.join(
+os.environ.setdefault("YAKGRID_UNIT_LOADS_FILE", os.path.join(
     _tempfile.mkdtemp(prefix="livestack-test-unit-loads-"), "unit-loads.jsonl"))
 
 # And for the host health gate (host_health.py): on a held host (node-h, 2026-11-17) the real
-# /etc/harmony/host-health.json would hold every test broker's devices. A path that does not exist
+# /etc/yakgrid/host-health.json would hold every test broker's devices. A path that does not exist
 # is "eligible"; tests of the gate point it at their own file.
 os.environ.setdefault("LIVESTACK_HOST_HEALTH_FILE", os.path.join(
     _tempfile.mkdtemp(prefix="livestack-test-host-health-"), "host-health.json"))
@@ -42,12 +42,12 @@ os.environ.setdefault("LIVESTACK_HOST_HEALTH_FILE", os.path.join(
 os.environ.setdefault("LIVESTACK_LEDGER_DIR",
                       _tempfile.mkdtemp(prefix="livestack-test-ledger-"))
 
-# The harmony-llm ENGINE package lives beside the server it drives
-# (examples/harmony-llm/engines/). Engine-adapter tests import it directly, and
+# The yakgrid-llm ENGINE package lives beside the server it drives
+# (examples/yakgrid-llm/engines/). Engine-adapter tests import it directly, and
 # the server itself bootstraps the same path when it is exec'd by file location.
 _ENGINES_ROOT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "examples", "harmony-llm")
+    "examples", "yakgrid-llm")
 if _ENGINES_ROOT not in sys.path:
     sys.path.insert(0, _ENGINES_ROOT)
 

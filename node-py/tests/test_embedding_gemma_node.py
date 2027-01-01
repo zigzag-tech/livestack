@@ -2,7 +2,7 @@
 
 A test against a fake engine cannot fail on anything real, so the serving half
 needs llama-server and the GGUFs; it is skipped where they are absent. Point it
-at them with HARMONY_GEMMA_BIN / _MODEL / _MMPROJ (the same variables the node
+at them with YAKGRID_GEMMA_BIN / _MODEL / _MMPROJ (the same variables the node
 reads). The request-validation tests need no engine.
 """
 import asyncio
@@ -102,12 +102,12 @@ def test_truncation_renormalises():
 
 @pytest.fixture(scope="module")
 def node():
-    for var in ("HARMONY_GEMMA_BIN", "HARMONY_GEMMA_MODEL", "HARMONY_GEMMA_MMPROJ"):
+    for var in ("YAKGRID_GEMMA_BIN", "YAKGRID_GEMMA_MODEL", "YAKGRID_GEMMA_MMPROJ"):
         if not os.environ.get(var):
             pytest.skip(f"{var} not set: no real EmbeddingGemma engine on this host")
     os.environ.setdefault("LIVESTACK_REGISTER", "0")
     os.environ.setdefault("LIVESTACK_MACHINE_ID", "box")
-    os.environ.setdefault("HARMONY_GEMMA_UPSTREAM_PORT", "8251")
+    os.environ.setdefault("YAKGRID_GEMMA_UPSTREAM_PORT", "8251")
     app = serve_gemma.create_app(port=None)
     yield app
     app.state.embed_manager.unload_now()
@@ -172,12 +172,12 @@ def test_vulkan_device_id_is_under_the_machine_not_the_host_id(monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         for name in ("bin", "model", "mmproj"):
             open(os.path.join(d, name), "w").close()
-        monkeypatch.setenv("HARMONY_GEMMA_BIN", os.path.join(d, "bin"))
-        monkeypatch.setenv("HARMONY_GEMMA_MODEL", os.path.join(d, "model"))
-        monkeypatch.setenv("HARMONY_GEMMA_MMPROJ", os.path.join(d, "mmproj"))
-        monkeypatch.setenv("HARMONY_GEMMA_BACKEND", "vulkan")
-        monkeypatch.setenv("HARMONY_GEMMA_VK_DEVICE", "1")
-        monkeypatch.setenv("HARMONY_GEMMA_HOST_ID", "box-gemma")
+        monkeypatch.setenv("YAKGRID_GEMMA_BIN", os.path.join(d, "bin"))
+        monkeypatch.setenv("YAKGRID_GEMMA_MODEL", os.path.join(d, "model"))
+        monkeypatch.setenv("YAKGRID_GEMMA_MMPROJ", os.path.join(d, "mmproj"))
+        monkeypatch.setenv("YAKGRID_GEMMA_BACKEND", "vulkan")
+        monkeypatch.setenv("YAKGRID_GEMMA_VK_DEVICE", "1")
+        monkeypatch.setenv("YAKGRID_GEMMA_HOST_ID", "box-gemma")
         monkeypatch.setenv("LIVESTACK_REGISTER", "0")
         monkeypatch.setenv("LIVESTACK_MACHINE_ID", "box")
         monkeypatch.delenv("LIVESTACK_DEVICE_ID", raising=False)
@@ -203,9 +203,9 @@ def test_vulkan_worker_uses_assigned_physical_device(tmp_path, monkeypatch):
     for name in ("BIN", "MODEL", "MMPROJ"):
         path = tmp_path / name
         path.touch()
-        monkeypatch.setenv(f"HARMONY_GEMMA_{name}", str(path))
-    monkeypatch.setenv("HARMONY_GEMMA_BACKEND", "vulkan")
-    monkeypatch.setenv("HARMONY_GEMMA_VK_DEVICE", "1")
+        monkeypatch.setenv(f"YAKGRID_GEMMA_{name}", str(path))
+    monkeypatch.setenv("YAKGRID_GEMMA_BACKEND", "vulkan")
+    monkeypatch.setenv("YAKGRID_GEMMA_VK_DEVICE", "1")
     monkeypatch.setenv("LIVESTACK_DEVICE_ID", "worker/ad09a6ed")
     attached = {}
 
@@ -222,8 +222,8 @@ def test_metal_worker_uses_gpu_and_unified_device(tmp_path, monkeypatch):
     for name in ("BIN", "MODEL", "MMPROJ"):
         path = tmp_path / name
         path.touch()
-        monkeypatch.setenv(f"HARMONY_GEMMA_{name}", str(path))
-    monkeypatch.setenv("HARMONY_GEMMA_BACKEND", "metal")
+        monkeypatch.setenv(f"YAKGRID_GEMMA_{name}", str(path))
+    monkeypatch.setenv("YAKGRID_GEMMA_BACKEND", "metal")
     monkeypatch.setenv("LIVESTACK_DEVICE_ID", "mac/mlx0")
     attached = {}
 

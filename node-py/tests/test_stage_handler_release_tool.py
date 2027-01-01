@@ -21,7 +21,7 @@ ADMIN = 'o'*32
 
 def package(tmp_path, extra_files=0):
     source = b"print('hi')\n"
-    manifest = dict(format='harmony-handler-package.v1', handler_id='native.v1', release_version='1.0.0',
+    manifest = dict(format='yakgrid-handler-package.v1', handler_id='native.v1', release_version='1.0.0',
         execution_contract=1, payload_schema='x.request.v1', result_schema='x.result.v1', platform='linux',
         architecture={'x86_64': 'x86_64', 'amd64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'arm64'}[platform.machine().lower()],
         backend='native', runtime_id='python3', entrypoint='handler.py', arguments=[], outputs=['out.json'],

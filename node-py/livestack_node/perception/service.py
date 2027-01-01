@@ -1,4 +1,4 @@
-"""Authenticated Harmony perception endpoint with admitted backend dispatch."""
+"""Authenticated YakGrid perception endpoint with admitted backend dispatch."""
 from __future__ import annotations
 
 import asyncio
@@ -48,12 +48,12 @@ class PerceptionService:
                control: InferenceControl | None = None) -> tuple[int, dict]:
         request_id = str(payload.get("requestId") or "unknown")
         try:
-            realm = (headers.get("x-harmony-realm") or "").strip()
+            realm = (headers.get("x-yakgrid-realm") or "").strip()
             if not realm:
-                raise PerceptionContractError("invalid_input", "X-Harmony-Realm is required", 403)
+                raise PerceptionContractError("invalid_input", "X-YakGrid-Realm is required", 403)
             try:
                 owner, _principal = authenticate(
-                    self.principals, headers.get("authorization"), headers.get("x-harmony-owner")
+                    self.principals, headers.get("authorization"), headers.get("x-yakgrid-owner")
                 )
             except AuthError as exc:
                 cause = "unauthorized" if exc.status == 401 else "invalid_input"
@@ -80,7 +80,7 @@ class PerceptionService:
 
     def direct_worker(self, payload: Mapping[str, Any]) -> tuple[int, dict]:
         request_id = str(payload.get("requestId") or "unknown")
-        error = PerceptionContractError("invalid_input", "direct worker access bypasses Harmony admission", 403)
+        error = PerceptionContractError("invalid_input", "direct worker access bypasses YakGrid admission", 403)
         return error.status, error.envelope(request_id)
 
 
@@ -99,8 +99,8 @@ def build_app(service: PerceptionService):
         raw_request: Request,
         payload: dict = Body(...),
         authorization: str | None = Header(default=None),
-        x_harmony_realm: str | None = Header(default=None),
-        x_harmony_owner: str | None = Header(default=None),
+        x_yakgrid_realm: str | None = Header(default=None),
+        x_yakgrid_owner: str | None = Header(default=None),
     ):
         request_id = str(payload.get("requestId") or "unknown")
         control = InferenceControl.from_payload(payload)
@@ -108,8 +108,8 @@ def build_app(service: PerceptionService):
             active[request_id] = control
         headers = {
             "authorization": authorization,
-            "x-harmony-realm": x_harmony_realm,
-            "x-harmony-owner": x_harmony_owner,
+            "x-yakgrid-realm": x_yakgrid_realm,
+            "x-yakgrid-owner": x_yakgrid_owner,
         }
         task = asyncio.create_task(asyncio.to_thread(service.handle, payload, headers, control))
         detached = False
@@ -155,15 +155,15 @@ def build_app(service: PerceptionService):
     def cancel(
         request_id: str,
         authorization: str | None = Header(default=None),
-        x_harmony_realm: str | None = Header(default=None),
-        x_harmony_owner: str | None = Header(default=None),
+        x_yakgrid_realm: str | None = Header(default=None),
+        x_yakgrid_owner: str | None = Header(default=None),
     ):
         # Reuse normal service authentication without admitting or dispatching.
         try:
-            realm = (x_harmony_realm or "").strip()
+            realm = (x_yakgrid_realm or "").strip()
             if not realm:
-                raise PerceptionContractError("invalid_input", "X-Harmony-Realm is required", 403)
-            authenticate(service.principals, authorization, x_harmony_owner)
+                raise PerceptionContractError("invalid_input", "X-YakGrid-Realm is required", 403)
+            authenticate(service.principals, authorization, x_yakgrid_owner)
         except AuthError as exc:
             return JSONResponse({"cause": "unauthorized", "detail": exc.detail}, status_code=exc.status)
         except PerceptionContractError as exc:

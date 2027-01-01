@@ -1,4 +1,4 @@
-"""Durable IndexTTS2.5 speech jobs on one actually admitted Harmony device.
+"""Durable IndexTTS2.5 speech jobs on one actually admitted YakGrid device.
 
 Cancel is acknowledged immediately but terminal cancellation waits for the real
 GPU call and synchronization, including already running acoustic decoding. No
@@ -123,7 +123,7 @@ def create_app(config):
     unit = ManagedUnit(config["unit"], load, free, footprint=config["residencyBudgetBytes"],
         residency_policy=ResidencyPolicy.UNPINNED, min_resident=0, attributes=attrs,
         spread_group="tts", priority=30, reload_cost=60, min_residency_s=60)
-    app = FastAPI(title="Harmony IndexTTS2.5 speech jobs")
+    app = FastAPI(title="YakGrid IndexTTS2.5 speech jobs")
     app.state.owner_fd = owner_fd
     manager, coordinator = attach(app, host_id=config["hostId"], kind="tts", units={config["unit"]: unit},
         idle_seconds=120, coload=True, gpu_call=gpu, port=config["port"], in_flight=busy,
@@ -233,7 +233,7 @@ def create_app(config):
                         if event.wait(30):
                             raise InterruptedError("Cancelled while awaiting actual capacity")
                     if grant.get("degraded") or grant.get("device_id") != config["deviceId"] or grant.get("kind") != config["unit"]:
-                        raise RuntimeError("Concrete exact local Harmony admission refused")
+                        raise RuntimeError("Concrete exact local YakGrid admission refused")
                     admitted = True
                     if event.is_set():
                         raise InterruptedError("Cancelled after admission, before speech generation")
@@ -365,7 +365,7 @@ def create_app(config):
 
 def main():
     import uvicorn
-    config = json.loads(Path(os.environ["HARMONY_TTS_CONFIG"]).read_text())
+    config = json.loads(Path(os.environ["YAKGRID_TTS_CONFIG"]).read_text())
     if config["cudaVisibleDevice"] != "assigned":   # assigned: the process node set it
         os.environ["CUDA_VISIBLE_DEVICES"] = config["cudaVisibleDevice"]
     uvicorn.run(create_app(config), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config["port"], timeout_graceful_shutdown=None)

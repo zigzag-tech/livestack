@@ -81,7 +81,7 @@ class PolicySandbox:
             separators=(",", ":"),
             sort_keys=True,
         )
-        with tempfile.TemporaryDirectory(prefix="harmony-policy-") as directory:
+        with tempfile.TemporaryDirectory(prefix="yakgrid-policy-") as directory:
             try:
                 completed = subprocess.run(
                     [sys.executable, "-I", "-S", "-c", RUNNER],

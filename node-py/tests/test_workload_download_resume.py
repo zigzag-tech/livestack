@@ -31,7 +31,7 @@ def test_resume_through_real_authority_and_fault_proxy(tmp_path, fault):
             conn = http.client.HTTPConnection('127.0.0.1', authority.server_port, timeout=5)
             try:
                 headers = dict(self.headers)
-                headers.pop('X-Harmony-Block-Encoding', None)
+                headers.pop('X-YakGrid-Block-Encoding', None)
                 conn.request('GET', self.path, headers=headers)
                 response = conn.getresponse()
                 self.send_response(response.status)

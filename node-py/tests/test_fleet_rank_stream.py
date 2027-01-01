@@ -29,7 +29,7 @@ class FleetRankProjectionTests(unittest.TestCase):
 
     def test_native_body_identity_and_stable_content_sensitive_decision(self):
         first = self.body()
-        self.assertEqual(source.CONTRACT, "harmony.fleet.rank/1")
+        self.assertEqual(source.CONTRACT, "yakgrid.fleet.rank/1")
         self.assertEqual(first["region"], "na")
         self.assertRegex(first["decision_id"], r"^fr_[a-f0-9]{64}$")
         self.assertEqual(self.body(), first)
@@ -129,7 +129,7 @@ class FleetRankShadowAckTests(unittest.IsolatedAsyncioTestCase):
             await ingress.start()
             client = None
             try:
-                client = await IngressClient.open("livestack/harmony", path=path)
+                client = await IngressClient.open("livestack/yakgrid", path=path)
                 registration = await client.register(source.CONTRACT)
                 self.assertEqual(registration["mode"], "active")
                 self.assertEqual(registration["epoch"], ingress.realm_epoch)

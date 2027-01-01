@@ -1,1 +1,1 @@
-"""CPU sentence-embedding node for Harmony (see serve.py)."""
+"""CPU sentence-embedding node for YakGrid (see serve.py)."""

@@ -94,7 +94,7 @@ def admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "n
           request_id: Optional[str] = None, device_id: Optional[str] = None,
           queue_wait_s: Optional[float] = None,
           cancel: Optional[transport.Cancel] = None) -> dict:
-    """Ask Harmony to MAKE ROOM for `kind`, and say where it granted it.
+    """Ask YakGrid to MAKE ROOM for `kind`, and say where it granted it.
 
     `queue_wait_s`: how long the broker may hold the request, planning it again
     as the fleet changes, before a refusal is final (the host broker's `wait_s`).
@@ -111,7 +111,7 @@ def admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "n
         less than desired GPU memory utilization (0.62, 14.61 GiB)
 
     5 GB of ASR and 5 GB of TTS were sitting idle on that card and would have
-    been evicted the moment anyone asked. Nobody asked. Harmony can only
+    been evicted the moment anyone asked. Nobody asked. YakGrid can only
     arbitrate what goes through it, and a direct call to a node went around it.
 
     `/admit` plans AND dispatches: victims are evicted on their own nodes before
@@ -137,9 +137,9 @@ def admit(kind: str = "", *, requires: Optional[dict] = None, owner_id: str = "n
     against a broker with no principals configured (the whole fleet until the
     token rollout) that is exactly today's behaviour. `owner_asserted` marks
     that `owner_id` was vouched for by a fronting engine (its inbound
-    `X-Harmony-Owner` header), not chosen by the engine itself; the admission's
+    `X-YakGrid-Owner` header), not chosen by the engine itself; the admission's
     ledger record carries the fact so a retrospective can tell "attune spent
-    capacity" from "harmony-llm spent capacity without being told who was
+    capacity" from "yakgrid-llm spent capacity without being told who was
     asking".
     """
     res, _base = _admit(

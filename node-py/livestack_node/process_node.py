@@ -1,7 +1,7 @@
-"""CPU-only Harmony facade with a disposable, privately listening GPU worker.
+"""CPU-only YakGrid facade with a disposable, privately listening GPU worker.
 
 The public HTTP/WebSocket listener survives model eviction. A worker starts only
-from Harmony's warm operation; public inference first asks the broker to grant
+from YakGrid's warm operation; public inference first asks the broker to grant
 that warm. Evicting the last model terminates and reaps the worker's entire
 delegated cgroup, including engines which create their own process sessions.
 No accelerator library is imported by this process.
@@ -92,7 +92,7 @@ def lift_env_revisions(rows, env):
     """A unit naming a Hugging Face `model` and no `revision` takes the revision its worker is
     pinned to in the environment, so the catalog (and the self-healing fetch, which fetches by
     model@revision) knows it: xc-tower-ubuntu's LocateAnything-3B was pinned only as
-    LOCATEANYTHING_REVISION in its unit, and when its snapshot was reaped nothing in Harmony
+    LOCATEANYTHING_REVISION in its unit, and when its snapshot was reaped nothing in YakGrid
     knew which revision to fetch back (2026-12-04).
 
     A variable matches when its name ends in REVISION, its value is a 40-hex commit, and the
@@ -119,7 +119,7 @@ def lift_env_revisions(rows, env):
 
 def gpu_inventory(machine):
     """Every NVIDIA card on this host: `[{"id", "uuid", "capacity", "free"}]`, read with
-    nvidia-smi (no CUDA context in the facade). The id is Harmony's device id for that card,
+    nvidia-smi (no CUDA context in the facade). The id is YakGrid's device id for that card,
     `<machine>/<sha256(uuid)[:8]>` with the uuid as torch reports it (no `GPU-` prefix), so it
     is the same id a worker pinned to the card reports for itself (facade.resolve_device_id)."""
     out = subprocess.run(['nvidia-smi', '--query-gpu=uuid,memory.total,memory.free',
@@ -229,7 +229,7 @@ def probe_units(config):
                 for kind in present):
             raise ValueError('not a JSON list of unit kinds')
         # A probe may print rows, {kind, attributes}: what the provider declares its units
-        # ARE (polytts `engines.py --declare`, polyasr `harmony_units.py`). Their attributes
+        # ARE (polytts `engines.py --declare`, polyasr `yakgrid_units.py`). Their attributes
         # are merged into the declared rows, the config's own keys winning, so the fleet sees
         # them without a hand-copied attributes block on every host.
         rows_declared = [k for k in present if isinstance(k, dict)]
@@ -356,16 +356,16 @@ def worker_host_bytes(pid: int) -> int:
 # The id `begin` gives one request's asks to the broker (`admit` sends it), so every
 # refusal can name it. A context variable, not a parameter: `admit` is overridden as
 # `admit(unit)` by callers and tests.
-_ADMIT_ID = contextvars.ContextVar('harmony_admit_id', default=None)
+_ADMIT_ID = contextvars.ContextVar('yakgrid_admit_id', default=None)
 
 # How long a facade waits between asking again after a grant that did not warm.
 GRANT_RETRY_POLL_S = float(os.environ.get('LIVESTACK_GRANT_RETRY_POLL_S', '5'))
 
-# ---- measured footprints: the store (openspec harmony-fleet-units-measured-footprints-drain 1.1).
+# ---- measured footprints: the store (openspec yakgrid-fleet-units-measured-footprints-drain 1.1).
 # Kept in this file because a facade release is this one file.
 #
 # Measured footprints: what each unit held, per load, kept as samples (openspec
-# harmony-fleet-units-measured-footprints-drain, task 1.1).
+# yakgrid-fleet-units-measured-footprints-drain, task 1.1).
 #
 # One append-only JSONL file per node. A sample is one load's peak (or a worker's stated
 # need on a refused grant), keyed by unit and SHAPE, the number of cards it was placed on:
@@ -486,7 +486,7 @@ def launch_recipe(config):
 
 class RequestLog:
     """One JSON line per request this node was asked to serve: what the learned-demand policy
-    reads (openspec `harmony-learns-who-is-waiting`). Same record style and rules as
+    reads (openspec `yakgrid-learns-who-is-waiting`). Same record style and rules as
     `demand_log.DemandLog`, self-contained because the facade is installed as one file.
 
     Bound and enforcer, this writer: `max_bytes` per file, `FILES` files, and nothing older than
@@ -540,10 +540,10 @@ class RequestLog:
 
 
 def request_log(config):
-    """This node's request log, beside harmony-llm's. `demand_log_age_days` in its config, else
-    `HARMONY_DEMAND_LOG_AGE_DAYS`; neither set disables it."""
-    days = config.get('demand_log_age_days') or os.environ.get('HARMONY_DEMAND_LOG_AGE_DAYS')
-    root = (config.get('demand_log_dir') or os.environ.get('HARMONY_DEMAND_LOG_DIR')
+    """This node's request log, beside yakgrid-llm's. `demand_log_age_days` in its config, else
+    `YAKGRID_DEMAND_LOG_AGE_DAYS`; neither set disables it."""
+    days = config.get('demand_log_age_days') or os.environ.get('YAKGRID_DEMAND_LOG_AGE_DAYS')
+    root = (config.get('demand_log_dir') or os.environ.get('YAKGRID_DEMAND_LOG_DIR')
             or Path.home() / '.cache/livestack/demand')
     name = 'node-' + str(config.get('node_id') or config.get('port') or 'unnamed').replace(':', '-').replace('/', '-')
     return RequestLog(Path(root) / f'{name}.jsonl', float(days) * 86400 if days else None)
@@ -915,7 +915,7 @@ class ProcessNode:
                **self.card_env(self.devices, budgets), **self.assigned_worker_config(),
                'LIVESTACK_REGISTER': '0', 'LIVESTACK_MESH_ENABLED': '0',
                'POLYASR_WARM_ON_START': '0', 'POLYTTS_WARM_ON_START': '0',
-               'HARMONY_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
+               'YAKGRID_LLM_WARM_ON_START': '0', 'LIVESTACK_LISTEN_HOST':'127.0.0.1'}
         preexec = None
         if self.config.get('require_cgroup'):
             if sys.platform != 'linux':
@@ -923,7 +923,7 @@ class ProcessNode:
             relative = next(row[3:] for row in Path('/proc/self/cgroup').read_text().splitlines()
                             if row.startswith('0::'))
             parent = Path('/sys/fs/cgroup') / relative.lstrip('/')
-            group = parent / 'harmony-gpu-worker'
+            group = parent / 'yakgrid-gpu-worker'
             group.mkdir(exist_ok=True)
             if not (group / 'cgroup.kill').exists():
                 raise RuntimeError('process_node_cgroup_kill_required')
@@ -1073,7 +1073,7 @@ class ProcessNode:
         host's durable health gate. None admits."""
         return self.config.get('admission_hold') or host_health_hold(
             self.config.get('host_health_file') or os.environ.get('LIVESTACK_HOST_HEALTH_FILE')
-            or '/etc/harmony/host-health.json')
+            or '/etc/yakgrid/host-health.json')
 
     def owns(self, devices):
         """Can this node start its worker on `devices`?"""
@@ -1159,7 +1159,7 @@ class ProcessNode:
             return {}
 
     def note_measured_hold(self):
-        """MEASURED FOOTPRINTS (openspec harmony-fleet-units-measured-footprints-drain, tasks
+        """MEASURED FOOTPRINTS (openspec yakgrid-fleet-units-measured-footprints-drain, tasks
         1.1-1.3): while a unit is resident, what its worker holds on each card is read from the
         driver and kept as this load's per-card peak. The split's shares report that peak (never
         less than the grant's share). A peak above the unit's figure for this card layout is a
@@ -1379,7 +1379,7 @@ class ProcessNode:
                 # The broker's own lease list, never `/fleet`: `/fleet` probes every node's
                 # capability, which asked `/fleet` again. On xc-tower-ubuntu, 2026-12-03, that
                 # loop held every broker worker thread and drains and admissions waited minutes.
-                r = await self.http.get(broker+'/harmony/device-leases',
+                r = await self.http.get(broker+'/yakgrid/device-leases',
                                         headers=self._broker_headers(), timeout=3)
                 if r.status_code == 404:   # a broker older than the endpoint
                     r = await self.http.get(broker+'/fleet', headers=self._broker_headers(), timeout=3)
@@ -1398,7 +1398,7 @@ class ProcessNode:
         broker = self.config.get('broker_url', 'http://127.0.0.1:8799')
         headers = self._broker_headers()
         # How long the broker may hold the request for room instead of refusing on the
-        # first pass: the caller's own `harmony_wait_s` (`patience`), else the node's
+        # first pass: the caller's own `yakgrid_wait_s` (`patience`), else the node's
         # `admit_wait_s` (a residency floor lapses in seconds). Explicit 0 means ask now.
         wait_s = float(self.config.get('admit_wait_s', 0) or 0) if wait_s is None else float(wait_s)
         payload = {'kind':unit,'owner':'inference:'+self.config['node_id'],
@@ -1416,9 +1416,9 @@ class ProcessNode:
         """Admit one request; returns the hold token to hand to `finish`.
 
         `owner` is the task whose end ends the request (default: the caller's). `wait_s`
-        is how long the caller can wait for the device (`harmony_wait_s`); `None` (omitted)
+        is how long the caller can wait for the device (`yakgrid_wait_s`); `None` (omitted)
         uses the node's `admit_wait_s` config while explicit `0` asks immediately.
-        `device_lease_ids` the exclusive-device leases it holds (`X-Harmony-Device-Lease`).
+        `device_lease_ids` the exclusive-device leases it holds (`X-YakGrid-Device-Lease`).
         `purpose` is `real` or `probe`: a health probe is served like anyone, and is not a
         sign that anyone wants the unit."""
         # WS sessions call `begin` without `wait_s`; resolve the node's `admit_wait_s`
@@ -1477,7 +1477,7 @@ class ProcessNode:
         if immediate and self.refused_until.get(unit, 0) > began:
             import math
             delay = math.ceil(self.refused_until[unit] - began)
-            raise HTTPException(503, 'Harmony admission cooling down after refusal',
+            raise HTTPException(503, 'YakGrid admission cooling down after refusal',
                                 headers={'Retry-After': str(delay)})
         # A grant whose provider then fails to warm (its load ran out of GPU memory
         # because the card filled between plan and load, or the broker granted a
@@ -1502,10 +1502,10 @@ class ProcessNode:
                 if isinstance(exc, httpx.TransportError) and time.monotonic() < deadline:
                     # The broker is not answering for a moment (its restart): ask again
                     # within the window. 2026-12-02, a FLUX painting's round 3 was refused
-                    # "Harmony admission unavailable" this way.
+                    # "YakGrid admission unavailable" this way.
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
                     continue
-                raise HTTPException(503,f'Harmony admission unavailable (request {rid})') from None
+                raise HTTPException(503,f'YakGrid admission unavailable (request {rid})') from None
             granted = tuple(decision.get('devices') or (decision.get('device_id'),))
             if (decision.get('granted') is not True or decision.get('degraded') or
                     granted[0] != decision.get('device_id') or not self.owns(granted)):
@@ -1520,7 +1520,7 @@ class ProcessNode:
                     here = self.config.get('announce_url', f"http://127.0.0.1:{self.config['port']}/livestack")
                     if target.rstrip('/') == here.rstrip('/'):
                         retry = max(1, int(decision.get('retry_after_s') or 5))
-                        raise HTTPException(503, f'Harmony node draining (request {rid})',
+                        raise HTTPException(503, f'YakGrid node draining (request {rid})',
                                             headers={'Retry-After':str(retry)})
                 if failure is not None and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_RETRY_POLL_S)
@@ -1539,7 +1539,7 @@ class ProcessNode:
                     self.refused_until[unit] = time.monotonic() + self.refusal_delay_s
                 # The planner's own words, so a client (and the journal) can tell
                 # "image job holds the GPU" from "model failed to load".
-                raise HTTPException(503,'Harmony did not grant this device'+(f': {why}' if why else '')
+                raise HTTPException(503,'YakGrid did not grant this device'+(f': {why}' if why else '')
                                     +f' (request {rid})',
                                     headers={'Retry-After':'30'})
             self.refused_until.pop(unit, None)
@@ -1587,7 +1587,7 @@ class ProcessNode:
                     self.last_used = time.monotonic()
                     break
             if time.monotonic() >= deadline:
-                raise HTTPException(503,f'Harmony grant did not warm this provider (request {rid})')
+                raise HTTPException(503,f'YakGrid grant did not warm this provider (request {rid})')
             log.warning('grant did not warm this provider; asking the broker again (%.0fs left)',
                         deadline - time.monotonic())
             await asyncio.sleep(GRANT_RETRY_POLL_S)
@@ -1595,7 +1595,7 @@ class ProcessNode:
         return token
 
     def attach(self, unit=None):
-        """A hold on the running worker WITHOUT asking Harmony for room, or None when no worker
+        """A hold on the running worker WITHOUT asking YakGrid for room, or None when no worker
         runs. For reads of work already admitted (a managed job's status, artifacts, cancel):
         the job took its own admission, and asking again on every poll re-warmed an evicted
         unit to answer 'still running' (the pre-main drama3 facade did this; it was not landed
@@ -1607,7 +1607,7 @@ class ProcessNode:
         return token
 
     async def start_without_admission(self, unit=None):
-        """A hold on the worker, starting its PROCESS if needed, without asking Harmony for room.
+        """A hold on the worker, starting its PROCESS if needed, without asking YakGrid for room.
 
         For a worker that admits its own GPU work (`worker_admits: true`): xc-tower's
         perception service routes most requests to other nodes (the OCR units) and asks the
@@ -1732,13 +1732,13 @@ class ProcessNode:
                 return unit
         requested = None
         if headers is not None:
-            for key in ('x-harmony-unit', 'X-Harmony-Unit'):
+            for key in ('x-yakgrid-unit', 'X-YakGrid-Unit'):
                 try: value = headers.get(key)
                 except AttributeError: value = None
                 if value: requested = value; break
             if requested is None and hasattr(headers, 'items'):
                 for key, value in headers.items():
-                    if str(key).lower() == 'x-harmony-unit' and value:
+                    if str(key).lower() == 'x-yakgrid-unit' and value:
                         requested = value; break
         if not requested and query_params is not None:
             try: requested = query_params.get('unit')
@@ -1754,7 +1754,7 @@ class ProcessNode:
                 if not engine and data.get('voice_id'):
                     engine = self.voices().get(data['voice_id'],{}).get('engine','qwen')
                 if engine:
-                    # A request names the worker's ENGINE ("drama3"); a row is a Harmony unit KIND
+                    # A request names the worker's ENGINE ("drama3"); a row is a YakGrid unit KIND
                     # ("drama3_unconditioned"). xc-tower-ubuntu 2026-12-04: moved onto main, the drama3
                     # facade refused every take with 400 'unknown speech engine'; the facade it
                     # replaced had this rule and it was never landed. A row may name its engine;
@@ -1890,7 +1890,7 @@ class ProcessNode:
                     region=self.config.get('region'),units=list(self.rows),resident=sorted(self.resident),
                     identity={'state':'present'},
                     ready=not hold and not busy,
-                    detail=hold or busy or 'Harmony process-managed provider',
+                    detail=hold or busy or 'YakGrid process-managed provider',
                     # Explicit, so a ranker never has to parse `detail`: a node
                     # whose device an exclusive lease holds cannot LOAD either,
                     # so it is not a "cold" candidate.
@@ -1990,12 +1990,12 @@ def create_app(node):
             import hmac
             expected='Bearer '+Path(token_file).read_text().strip()
             if not hmac.compare_digest(request.headers.get('authorization',''),expected):
-                raise HTTPException(401,'Harmony node control credential required')
+                raise HTTPException(401,'YakGrid node control credential required')
         elif os.environ.get('LIVESTACK_NODE_TOKENS_FILE') or os.environ.get('LIVESTACK_NODE_TOKENS'):
             from livestack_node.fleet_auth import principals_from_env,bearer_token,principal_for
             principals=principals_from_env(file_var='LIVESTACK_NODE_TOKENS_FILE',inline_var='LIVESTACK_NODE_TOKENS')
             try:principal_for(principals,bearer_token(request.headers.get('authorization')))
-            except Exception:raise HTTPException(401,'Harmony node control credential required') from None
+            except Exception:raise HTTPException(401,'YakGrid node control credential required') from None
         return {'Authorization':request.headers['authorization']} if request.headers.get('authorization') else {}
 
     @app.post('/livestack/model/warm')
@@ -2041,9 +2041,9 @@ def create_app(node):
         return {'lease_id':ident,'expires_at':node.leases[ident]['deadline']}
 
     def device_leases(request):
-        # `X-Harmony-Device-Lease`: the ordered exclusive-device lease ids an ingress holds
+        # `X-YakGrid-Device-Lease`: the ordered exclusive-device lease ids an ingress holds
         # for this request. Honoured only where the deployment names their owner.
-        raw=request.headers.get('x-harmony-device-lease')
+        raw=request.headers.get('x-yakgrid-device-lease')
         if not raw or not node.config.get('device_lease_owner'):return None
         try:ids=json.loads(raw)
         except ValueError:raise HTTPException(400,'malformed device lease header') from None
@@ -2053,30 +2053,30 @@ def create_app(node):
         return ids
 
     def purpose(headers,start=None):
-        # `X-Harmony-Purpose: probe`, or `purpose` in a speech session's `start` frame (it
+        # `X-YakGrid-Purpose: probe`, or `purpose` in a speech session's `start` frame (it
         # survives the relays between a phone and here). Anything else is a real request: an
         # unknown word must not make a person's request invisible.
-        said=(headers or {}).get('x-harmony-purpose') or (start or {}).get('purpose')
+        said=(headers or {}).get('x-yakgrid-purpose') or (start or {}).get('purpose')
         return 'probe' if said=='probe' else 'real'
 
     def header_patience(headers):
-        raw=(headers or {}).get('x-harmony-wait-s')
+        raw=(headers or {}).get('x-yakgrid-wait-s')
         if raw is None:
             return None
         # A typo is the caller's to fix, not a silent "wait 0" and an unexplained refusal
         # (the pre-main drama3 facade, d446ef9c, answered 400 here).
         try:value=float(raw)
-        except (ValueError,TypeError):raise HTTPException(400,'malformed X-Harmony-Wait-S header') from None
+        except (ValueError,TypeError):raise HTTPException(400,'malformed X-YakGrid-Wait-S header') from None
         return max(0.0,min(value,3600))
 
     def patience(body,content_type,headers=None):
-        # `harmony_wait_s` in a JSON request body, or the `X-Harmony-Wait-S` header (any
+        # `yakgrid_wait_s` in a JSON request body, or the `X-YakGrid-Wait-S` header (any
         # method: a GET carries no body): how long the caller can wait for the device
         # (0..3600 s). `None` when the caller specified neither, so `begin` applies the
         # node's `admit_wait_s`; explicit `0` is kept as `0` (ask immediately).
         value=header_patience(headers)
         if 'json' in content_type:
-            try:raw=json.loads(body).get('harmony_wait_s')
+            try:raw=json.loads(body).get('yakgrid_wait_s')
             except (ValueError,TypeError,AttributeError):raw=None
             if raw is not None:
                 try:v=float(raw)
@@ -2089,7 +2089,7 @@ def create_app(node):
 
     def caller_allowed(request):
         """When the worker behind this node requires a bearer credential, the node checks it
-        before asking Harmony for room (`caller_token_file`, the worker's own token file):
+        before asking YakGrid for room (`caller_token_file`, the worker's own token file):
         2026-12-03, a FLUX depth request without one was admitted, loaded the 40 GB unit for
         five minutes, and only then got the worker's 401."""
         if not caller_token_file:
@@ -2103,7 +2103,7 @@ def create_app(node):
 
     @app.api_route('/{path:path}',methods=['GET','POST','PUT','DELETE','PATCH'])
     async def proxy(path:str,request:Request):
-        if path.startswith('livestack/'):raise HTTPException(404,'unknown Harmony control route')
+        if path.startswith('livestack/'):raise HTTPException(404,'unknown YakGrid control route')
         if request.method!='GET' and not caller_allowed(request):
             raise HTTPException(401,'credential required (checked before admission)')
         maximum=node.config.get('max_request_bytes',128*1024*1024)
@@ -2182,7 +2182,7 @@ def create_app(node):
         owner=asyncio.current_task()
         send_lock=asyncio.Lock()
         pending=None
-        header_unit=ws.headers.get('x-harmony-unit')
+        header_unit=ws.headers.get('x-yakgrid-unit')
         query_unit=dict(parse_qsl(ws.url.query,keep_blank_values=True)).get('unit')
         unit=header_unit or query_unit or node.config['default_unit']
 
@@ -2239,7 +2239,7 @@ def create_app(node):
                 await abandon();raise
             try:hold=task.result()
             except HTTPException as exc:await refuse(str(exc.detail))
-            except Exception as exc:await refuse('Harmony admission failed: '+type(exc).__name__)
+            except Exception as exc:await refuse('YakGrid admission failed: '+type(exc).__name__)
             else:
                 if hold:node.note_hold(hold,unit=selected_unit,owner=owner,explicit=True)
 
@@ -2356,7 +2356,7 @@ def create_app(node):
                 header_kw=('additional_headers' if 'additional_headers' in ws_params
                            else 'extra_headers' if 'extra_headers' in ws_params else None)
                 connect_kw={'max_size':node.config.get('max_request_bytes',128*1024*1024)}
-                if header_kw:connect_kw[header_kw]={'X-Harmony-Unit':unit}
+                if header_kw:connect_kw[header_kw]={'X-YakGrid-Unit':unit}
                 async with websockets.connect(backend_url,**connect_kw) as backend:
                     if start:
                         if session is not None and session['worker_pid']!=node.process.pid and session.get('start') is not None:
@@ -2410,7 +2410,7 @@ def create_app(node):
                         # frame (polyasr did, 2026-12-15) ends the socket abnormally.
                         # Once the final has gone to the client that is the end of a
                         # served session, not a refusal: the router logged every
-                        # successful dictation as 503 "Harmony inference unavailable:
+                        # successful dictation as 503 "YakGrid inference unavailable:
                         # ConnectionClosedError".
                         ended=False
                         try:
@@ -2451,9 +2451,9 @@ def create_app(node):
             finally:await release()
         except WebSocketDisconnect:pass
         except RuntimeError as exc:
-            await refuse('Harmony speech session unavailable: '+str(exc)[:60])
+            await refuse('YakGrid speech session unavailable: '+str(exc)[:60])
         except Exception as exc:
-            await refuse('Harmony inference unavailable: '+type(exc).__name__)
+            await refuse('YakGrid inference unavailable: '+type(exc).__name__)
         finally:
             if admission is not None and not admission.done():
                 admission.cancel()

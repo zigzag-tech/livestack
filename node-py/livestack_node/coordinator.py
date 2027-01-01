@@ -157,7 +157,7 @@ class LivestackCoordinator:
     def acquire(self, name: str, device: "Optional[str]" = None,
                 budget: "Optional[dict]" = None):
         m = self.mgr
-        # EXCLUSIVE OVERRIDES COLOAD (harmony-engine-units). A unit declaring
+        # EXCLUSIVE OVERRIDES COLOAD (yakgrid-engine-units). A unit declaring
         # `exclusive_device` claims the DEVICE, not a slot beside its siblings —
         # an engine that sizes its cache to the free VRAM will not start into a
         # busy card at all (measured: Strata saw 399 MiB free and its

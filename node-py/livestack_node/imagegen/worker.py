@@ -1,4 +1,4 @@
-"""A reusable image worker advertising one model as a Harmony managed unit."""
+"""A reusable image worker advertising one model as a YakGrid managed unit."""
 from __future__ import annotations
 
 import asyncio
@@ -139,9 +139,9 @@ def _verify_depth_startup(config):
 
 
 def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
-    config = config or json.loads(Path(os.environ["HARMONY_IMAGE_CONFIG"]).read_text())
+    config = config or json.loads(Path(os.environ["YAKGRID_IMAGE_CONFIG"]).read_text())
     if os.environ.get("LIVESTACK_DEVICE_IDS"):
-        # Started by a process node on the cards Harmony granted: those are this
+        # Started by a process node on the cards YakGrid granted: those are this
         # worker's devices, whatever a config file says.
         ids = json.loads(os.environ["LIVESTACK_DEVICE_IDS"])
         config = {**config, "device_ids": ids, "device_id": ids[0]}
@@ -290,7 +290,7 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
                        residency_policy=ResidencyPolicy.UNPINNED, min_resident=0,
                        attributes=attrs, spread_group="imagegen", priority=30,
                        min_residency_s=60, reload_cost=120)
-    app = FastAPI(title="Harmony image worker")
+    app = FastAPI(title="YakGrid image worker")
     manager, coordinator = attach(
         app, host_id=config["host_id"], kind="imagegen", units={unit_name: unit},
         idle_seconds=config.get("idle_seconds", 900), coload=True, gpu_call=gpu_call,
@@ -304,7 +304,7 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
     @app.post("/v1/images/generations")
     async def generate(http_request: Request, body: dict = Body(...),
                        authorization: str | None = Header(None),
-                       x_harmony_device_lease: str | None = Header(None)):
+                       x_yakgrid_device_lease: str | None = Header(None)):
         # A caller that hangs up stops the GPU work at the next denoising step
         # (runtime.stop_when) instead of leaving it to run for nobody: on
         # node-a, 2026-11-07, two cut FLUX.2 requests kept both cards
@@ -318,17 +318,17 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
 
         watcher = asyncio.ensure_future(watch())
         try:
-            return await run_in_threadpool(serve, body, authorization, x_harmony_device_lease, cancel)
+            return await run_in_threadpool(serve, body, authorization, x_yakgrid_device_lease, cancel)
         finally:
             watcher.cancel()
 
-    def serve(body, authorization, x_harmony_device_lease, cancel):
+    def serve(body, authorization, x_yakgrid_device_lease, cancel):
         if not secrets.compare_digest(authorization or "", f"Bearer {token}"):
             raise HTTPException(401, "image worker credential required")
         lease_ids = []
-        if x_harmony_device_lease:
+        if x_yakgrid_device_lease:
             try:
-                lease_ids = json.loads(x_harmony_device_lease)
+                lease_ids = json.loads(x_yakgrid_device_lease)
             except json.JSONDecodeError as exc:
                 raise HTTPException(503, "malformed gateway device lease evidence") from exc
             if (not isinstance(lease_ids, list) or len(lease_ids) != len(device_ids)
@@ -345,7 +345,7 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         if references > max_references:
             raise HTTPException(422, f"this worker takes at most {max_references} reference_images, not {references}"
                                 if max_references else "this worker cannot use reference_images")
-        if not satisfies(attrs, request["harmony_requires"]):
+        if not satisfies(attrs, request["yakgrid_requires"]):
             raise HTTPException(422, "worker does not satisfy the model requirements")
         if not upscale and max(request["width"], request["height"]) > max_dimension:
             raise HTTPException(422, f"this worker is qualified for dimensions up to {max_dimension}px")
@@ -354,14 +354,14 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
             if cancel.is_set():
                 raise HTTPException(503, "caller went away before its work started")
             started = time.monotonic()
-            leased = coordinator.acquire_lease(unit_name, "harmony-image", ttl_seconds=3600)
+            leased = coordinator.acquire_lease(unit_name, "yakgrid-image", ttl_seconds=3600)
             lease_id = leased.get("lease_id") if isinstance(leased, dict) else getattr(leased, "lease_id", None)
             try:
-                grant = admit(unit_name, owner_id="harmony-image", token=fleet_token,
+                grant = admit(unit_name, owner_id="yakgrid-image", token=fleet_token,
                               brokers=[config["broker"]], timeout=1200,
                               device_lease_ids=lease_ids or None)
                 if not grant.get("granted") or grant.get("device_id") != config["device_id"]:
-                    raise HTTPException(503, grant.get("reason") or "no concrete local Harmony grant")
+                    raise HTTPException(503, grant.get("reason") or "no concrete local YakGrid grant")
                 image, metrics = gpu_call(lambda: manager.run(
                     unit_name, lambda runtime: runtime.generate(request, cancel=cancel)))
             except GenerationCancelled as exc:
@@ -371,22 +371,22 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
                     coordinator.release_lease(lease_id)
             stream = io.BytesIO()
             image.save(stream, format="PNG")
-            harmony = {"model": config["model"], "revision": config.get("revision"),
+            yakgrid = {"model": config["model"], "revision": config.get("revision"),
                        "unit": unit_name, "host": config["host_id"], "device_id": config["device_id"],
                        "device_ids": device_ids,
-                       "task": request["harmony_requires"].get("task"),
+                       "task": request["yakgrid_requires"].get("task"),
                        "prompt": request.get("prompt"), "seed": request.get("seed"),
-                       "requirements": request["harmony_requires"], "local_grant": grant,
+                       "requirements": request["yakgrid_requires"], "local_grant": grant,
                        "total_s": round(time.monotonic()-started, 3),
                        "load_s": holder.get("load_s"), **metrics}
             if lease_ids:
-                harmony["device_leases"] = [
+                yakgrid["device_leases"] = [
                     {"lease_id": value, "device_id": device}
                     for value, device in zip(lease_ids, device_ids)]
-            harmony.update(width=image.size[0], height=image.size[1])
-            harmony.setdefault("depth_guide", None)
+            yakgrid.update(width=image.size[0], height=image.size[1])
+            yakgrid.setdefault("depth_guide", None)
             if config["model"] == QWEN_IMAGE_MODEL:
-                harmony["generation_settings"] = {
+                yakgrid["generation_settings"] = {
                     "steps": config["steps"],
                     "true_cfg_scale": config.get("true_cfg_scale", 4.0),
                     "negative_prompt": config.get("negative_prompt", ""),
@@ -395,13 +395,13 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
                 }
             return {"created": int(time.time()),
                     "data": [{"b64_json": base64.b64encode(stream.getvalue()).decode()}],
-                    "harmony": harmony}
+                    "yakgrid": yakgrid}
     return app
 
 
 def main():
     import uvicorn
-    config = json.loads(Path(os.environ["HARMONY_IMAGE_CONFIG"]).read_text())
+    config = json.loads(Path(os.environ["YAKGRID_IMAGE_CONFIG"]).read_text())
     uvicorn.run(create_app(config), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config["port"])
 
 

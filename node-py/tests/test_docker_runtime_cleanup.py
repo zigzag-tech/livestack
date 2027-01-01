@@ -11,7 +11,7 @@ import pytest
 
 from livestack_node.workloads.docker_runtime import RuntimeCleanupRefused, cleanup, prepare, runtime_path
 
-UNIT = 'harmony-attempt-abc'
+UNIT = 'yakgrid-attempt-abc'
 
 
 @pytest.fixture(autouse=True)

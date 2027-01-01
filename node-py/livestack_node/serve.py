@@ -140,7 +140,7 @@ def counting() -> WorkCounter:
 
 def _own_cgroup(proc_self: str = "/proc/self/cgroup") -> "str | None":
     """This process's cgroup v2 path, relative to the cgroup root
-    (`system.slice/harmony-llm.service`) — the same spelling a workload
+    (`system.slice/yakgrid-llm.service`) — the same spelling a workload
     worker's `host_services` entry uses. None off cgroup v2."""
     try:
         with open(proc_self, "r", encoding="utf-8") as fh:

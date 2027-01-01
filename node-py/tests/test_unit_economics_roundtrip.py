@@ -1,7 +1,7 @@
 """Unit economics thread end to end: unit file -> ManagedUnit -> /residence
 -> RestPeer.units() -> planner Unit.
 
-The 27B's measured numbers are the motivating case (HARMONY.md, "Unit
+The 27B's measured numbers are the motivating case (YAKGRID.md, "Unit
 economics, declared"): a ~50 s reload protected for 15 s and tie-broken at
 1.0 was evicted by a 0.6 B embedder 20 s after it loaded. Declared
 `min_residency_s: 60, reload_cost: 4` fix that. ABSENT values must keep
@@ -82,7 +82,7 @@ def test_reported_footprint_wins_and_legacy_default_only_fills_zero():
 
 
 def test_the_unit_file_accepts_the_three_fields(monkeypatch):
-    """The harmony-llm unit file parser: declared fields land on the spec and
+    """The yakgrid-llm unit file parser: declared fields land on the spec and
     the ManagedUnit; absent fields stay None and never reach /residence."""
     import importlib.util
     import json
@@ -97,18 +97,18 @@ def test_the_unit_file_accepts_the_three_fields(monkeypatch):
         "footprint_gb": 3,
     }]
     path = os.path.abspath(os.path.join(
-        os.path.dirname(__file__), "..", "examples", "harmony-llm",
+        os.path.dirname(__file__), "..", "examples", "yakgrid-llm",
         "server.py"))
-    monkeypatch.setenv("HARMONY_LLM_UNITS", json.dumps(units))
-    monkeypatch.setenv("HARMONY_LLM_WARM_ON_START", "0")
+    monkeypatch.setenv("YAKGRID_LLM_UNITS", json.dumps(units))
+    monkeypatch.setenv("YAKGRID_LLM_WARM_ON_START", "0")
     monkeypatch.setenv("LIVESTACK_REGISTER", "0")
     monkeypatch.setenv("LIVESTACK_ACT_SAMPLE_S", "0")
-    # The file variable wins over the inline one; test_harmony_llm_routing
+    # The file variable wins over the inline one; test_yakgrid_llm_routing
     # leaks it into os.environ globally, so clear it or the import below
     # would read that file instead of our inline units.
-    monkeypatch.delenv("HARMONY_LLM_UNITS_FILE", raising=False)
+    monkeypatch.delenv("YAKGRID_LLM_UNITS_FILE", raising=False)
     spec = importlib.util.spec_from_file_location(
-        "harmony_llm_econ_under_test", path)
+        "yakgrid_llm_econ_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 

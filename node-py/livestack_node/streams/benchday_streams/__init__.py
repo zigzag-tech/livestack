@@ -4,7 +4,7 @@
 # Standard library only. Do not edit here; fix upstream in benchday.
 """Benchday local-ingress producer SDK (Python, standard library only).
 
-Speaks the same frames as sdk/typescript/ingress-client.ts. Harmony's hostd (FastAPI over the Rust
+Speaks the same frames as sdk/typescript/ingress-client.ts. YakGrid's hostd (FastAPI over the Rust
 residency core) consumes it exactly as a third-party plugin would; it has no service-specific path.
 """
 from .client import (  # noqa: F401
