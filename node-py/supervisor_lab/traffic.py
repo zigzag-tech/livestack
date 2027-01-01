@@ -91,7 +91,6 @@ def jobs(rs, est, gap):
     return out
 
 
-CARDS = (8.3, 16.0, 23.8, 25.3, 32.0, 33.8)
 T0 = 1_000_000.0
 
 
@@ -113,8 +112,8 @@ class Mix:
 
     def __call__(self, idle="today"):
         r, H = random.Random(self.seed), 7200.0
-        cards = {c: r.choice(CARDS) for c in "ab"[:r.choice((1, 1, 1, 2))]}
-        fit = sorted(u for u in self.sources if self.units[u][0] * 1.15 < max(cards.values()))
+        cards = {c: round(r.uniform(8, 48), 1) for c in "abc"[:r.choice((1, 1, 1, 1, 2, 2, 3))]}
+        fit = sorted(u for u in self.sources if self.units[u][0] * 1.4 < max(cards.values()))
         kinds = collections.defaultdict(list)
         for u in fit:
             kinds[cls(u)].append(u)
@@ -124,20 +123,26 @@ class Mix:
             mine.add(r.choice(kinds[r.choice(sorted(kinds))]))
         hit = {x for x in ("memory", "slow_load", "long_items", "foreign", "lease", "shift") if r.random() < .15}
         rs, units = [], {}
+        rush = (r.uniform(0, H), r.uniform(300, 2400), r.choice((2, 4))) if r.random() < .3 else None
         for u in sorted(mine):
             gb, ld, prio, conc = self.units[u]
-            units[u] = (round(gb * r.uniform(.85, 1.15), 1), round(ld * r.uniform(.6, 1.6), 1), prio, conc)
-            busy = r.choice((.3, .6, 1, 1, 1, 2, 3))
+            units[u] = (round(gb * r.uniform(.6, 1.4), 1), round(ld * 3 ** r.uniform(-1, 1), 1), prio,
+                        max(1, conc + r.choice((-1, 0, 0, 1))))
+            busy = .2 * 20 ** r.random()
+            like = r.choice(sorted(self.sources)) if r.random() < .25 else u     # some other model's rhythm
+            pace = 2 ** r.uniform(-1, 1)            # the same stretch, denser or thinner
             slow = r.uniform(1.5, 4) if "long_items" in hit and r.random() < .5 else r.uniform(.8, 1.25)
             for k in range(-4, 1):                  # eight hours of history, then the world itself
                 b = busy * r.choice((.2, 4)) if k == 0 and "shift" in hit and r.random() < .6 else busy
                 for _ in range(max(1, round(b))):
-                    src, roll = r.choice(self.sources[u]), r.uniform(0, H)
+                    src, roll = r.choice(self.sources[like]), r.uniform(0, H)
                     p = min(1.0, b, 800 / len(src))
                     for t, secs in src:
-                        if r.random() < p:
-                            rs.append([T0 + k * H + (t + roll) % H, u, secs and secs * (slow if k == 0 else 1),
-                                       "", ""])
+                        at = (t * pace + roll) % H
+                        secs = None if like != u else secs and secs * (slow if k == 0 else 1)
+                        n = rush[2] if rush and k == 0 and rush[0] < at < sum(rush[:2]) else 1     # all at once
+                        for i in range(n if r.random() < p else 0):
+                            rs.append([T0 + k * H + min(H - 1, at + i * r.uniform(1, 30)), u, secs, "", ""])
         s = make(sorted(rs, key=lambda x: x[0]), cards, units, T0, idle=idle)
         for sp in s.specs.values():
             sp.true_gb = min(max(cards.values()), sp.gb * (r.uniform(1.1, 1.6) if "memory" in hit and r.random() < .5
@@ -148,6 +153,10 @@ class Mix:
             if sp.cls == "speech" and r.random() < .4:
                 t = r.uniform(0, H)
                 session(s, r, sp.kind, t, min(H, t + r.expovariate(1 / 600)), 1)
+        hurry = {k: 3 ** r.uniform(-1, 1) for k in s.specs}        # how soon this model's callers give up
+        for _, _, what, j in s.q:
+            if what == "arrive" and j.patience:
+                j.patience = round(max(8.0, j.patience * hurry[j.kind]))
         trouble(s, r, hit)
         return s
 
