@@ -4,7 +4,8 @@
 
 A shared reservation (`exclusive_run --shared`) is never pushed out for live work, so a training job can turn callers
 away. This waits until the host has been quiet, starts the job under such a reservation, and stops it as soon as the
-broker records any request, load, eviction or refusal that is not the job's own. Then it waits for quiet again.
+broker has anything to do that is not the job's own: a request (also one still waiting, or one for the whole card), a
+load, an eviction, a planned restart. Then it waits for quiet again. A broker that does not answer counts as busy.
 THE JOB MUST SAVE ITS PROGRESS AND RESUME BY ITSELF: it is stopped without warning, many times.
 
 It sees what the host broker decides. Chat with a model that is already loaded may not pass the broker: on a host
@@ -20,7 +21,7 @@ import sys
 import time
 import urllib.request
 
-LIVE = ("grant", "defer", "load", "evict")
+LIVE = ("grant", "defer", "load", "evict", "share")
 
 
 class Log:
@@ -61,6 +62,25 @@ def live(line, owner):
     return f"{r.get('decision', 'request')} {r.get('kind') or r.get('unit') or ''}".strip()
 
 
+class Broker:
+    """What the broker is doing right now. A claim on the whole card shows only here, never in the log."""
+    def __init__(self, url, owner=None):
+        self.url, self.owner, self.missed = url, owner, 0
+
+    def busy(self):
+        try:
+            with urllib.request.urlopen(self.url + "/yakgrid/admissions", timeout=2) as r:
+                a = json.load(r)
+            with urllib.request.urlopen(self.url + "/yakgrid/device-leases", timeout=2) as r:
+                held = [x for x in json.load(r)["device_leases"] if x.get("owner") != self.owner]
+        except (OSError, ValueError):
+            self.missed += 1
+            return "the broker does not answer" if self.missed >= 3 else None
+        self.missed = 0
+        return ("a request in progress" if a["in_progress"] else "a planned restart" if a["draining"] or a["restarts"]
+                else "the card is claimed" if held else None)
+
+
 def last_use(path):
     """When the file last changed: a safe stand-in for the last live request before we started."""
     try:
@@ -82,7 +102,7 @@ def stop(child):
         child.kill(); child.wait()
 
 
-def run(start, paths, owner, quiet, poll=.25, clock=time.time, sleep=time.sleep):
+def run(start, paths, owner, quiet, busy=lambda: None, poll=.25, clock=time.time, sleep=time.sleep):
     """start() -> a child process. Returns the job's exit status once it ends by itself."""
     logs = [Log(p) for p in paths]
     seen = max([last_use(p) for p in paths], default=0.0)
@@ -90,14 +110,14 @@ def run(start, paths, owner, quiet, poll=.25, clock=time.time, sleep=time.sleep)
         say("waiting", quiet_for=round(clock() - seen), need=quiet)
         while clock() - seen < quiet:
             sleep(min(5.0, max(poll, quiet - (clock() - seen))))
-            if any(live(l, owner) for g in logs for l in g.new()):
+            if busy() or any([live(l, owner) for g in logs for l in g.new()]):
                 seen = clock()
         child, why, t = start(), None, clock()
         say("running", pid=child.pid)
         try:
             while child.poll() is None and not why:
                 sleep(poll)
-                why = next((w for g in logs for l in g.new() if (w := live(l, owner))), None)
+                why = next((w for g in logs for l in g.new() if (w := live(l, owner))), None) or busy()
         finally:
             if child.poll() is None:
                 stop(child)
@@ -126,7 +146,7 @@ def main():
     def start():
         return subprocess.Popen([sys.executable, "-m", "livestack_node.exclusive_run", "--device-id", f"{host}/{card}",
                                  "--owner", a.owner, "--shared", "--min-free-gib", str(a.gib), "--", *cmd], start_new_session=True)
-    sys.exit(run(start, paths, a.owner, a.quiet))
+    sys.exit(run(start, paths, a.owner, a.quiet, Broker(a.broker.rstrip("/"), a.owner).busy))
 
 
 if __name__ == "__main__":

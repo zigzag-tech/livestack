@@ -44,3 +44,22 @@ def test_it_waits_for_quiet_gives_way_fast_and_comes_back(tmp_path):
         return c
     assert G.run(start, [p], "me", quiet=1.0, poll=.05) == 0
     assert len(starts) == 2 and starts[0] - t0 > .9 and ends[1] - ends[0] < 1 and starts[1] - ends[1] > .9
+
+
+def test_a_waiting_claim_on_the_whole_card_counts_and_so_does_silence():
+    import http.server
+    say = {"in_progress": 0, "draining": None, "restarts": [], "device_leases": []}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(say).encode())
+
+        def log_message(self, *a):
+            pass
+    h = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=h.serve_forever, daemon=True).start()
+    b = G.Broker(f"http://127.0.0.1:{h.server_port}", "me"); assert b.busy() is None
+    say["in_progress"] = 1; assert b.busy() == "a request in progress"
+    say.update(in_progress=0, restarts=[{"id": 1}]); assert b.busy() == "a planned restart"
+    say.update(restarts=[], device_leases=[{"owner": "me"}]); assert b.busy() is None
+    say.update(device_leases=[{"owner": "them"}]); assert b.busy() == "the card is claimed"
+    h.shutdown(); h.server_close(); assert [b.busy() for _ in range(3)][-1] == "the broker does not answer"
