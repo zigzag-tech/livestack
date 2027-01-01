@@ -915,6 +915,16 @@ def rank(view: dict, kind: str, vantage: str = "direct",
                 rows.append(RankedTarget(outcome="filtered", reason=f"filtered: {detail}",
                                          **common))
                 continue
+            # A serving fence applies before queue admission, even for a
+            # resident model. Exclude the endpoint only with positive
+            # evidence for every unit that could serve this exact request.
+            if kind == "llm":
+                matching = _matching_units(node, kind, require)
+                if matching and all(u.get("fenced") is True for u in matching):
+                    rows.append(RankedTarget(outcome="filtered",
+                                             reason="filtered: all matching llm units fenced",
+                                             **common))
+                    continue
             room = _room(view, node, kind, require)
             short = _shortfall(room)
             if short:
