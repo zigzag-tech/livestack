@@ -3893,10 +3893,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
 
 STOP_IDLE_S = 5.0
 
-# An idle socket's clock starts when we finish writing. The router only
-# starts its three-second pool clock after the reply arrives. Leave room
-# for a delayed reply and the next request to cross a relayed link.
-HTTP_KEEP_ALIVE_S = 12
+# The worker starts its idle clock on write, before the router starts
+# its three-second clock on receipt. Allow for both legs of a relayed
+# request. Observed transit bounds were 2.573 s back and 45.075 s out,
+# so the next headers can arrive after 51 s. This only bounds idle HTTP
+# reuse. Admission, requests in progress and STOP_IDLE_S stay independent.
+HTTP_KEEP_ALIVE_S = 60
 
 
 def _server(port: int):
