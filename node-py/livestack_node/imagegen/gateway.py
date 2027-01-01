@@ -268,8 +268,14 @@ def create_app(config=None, call=json_call):
         # painting was refused with nothing to look up).
         rid = (x_request_id or "").strip()[:64] or f"image-{secrets.token_hex(12)}"
         try:
-            result = await asyncio.wait_for(
-                run_in_threadpool(serve, body, authorization, x_yakgrid_owner, cancel, rid), limit)
+            # Not `wait_for`: it waits for the cancelled call to end, and with anyio 4.17 (not 4.15) that is when its
+            # thread ends, which needs the sockets cut first: a stalled upstream hung for good. Cut, then let it end.
+            served = asyncio.ensure_future(run_in_threadpool(serve, body, authorization, x_yakgrid_owner, cancel, rid))
+            served.add_done_callback(lambda task: task.cancelled() or task.exception())
+            done, _ = await asyncio.wait({served}, timeout=limit)
+            if not done:
+                raise asyncio.TimeoutError
+            result = served.result()
             result.setdefault("yakgrid", {})["request_id"] = rid
             return result
         except asyncio.TimeoutError:
