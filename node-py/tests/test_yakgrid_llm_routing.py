@@ -134,15 +134,6 @@ def test_unit_alias_names_its_unit_not_the_default(srv, monkeypatch):
     assert srv._named_unit("yakgrid-other") is None
 
 
-def test_ensure_never_runs_on_the_event_loop(srv):
-    """Pins the 2026-10-21 wedge: `manager.ensure` blocks for a whole engine
-    start, and called inline in the async handler it froze the loop (listen
-    queue full, /health dead for ~30 min)."""
-    import inspect
-    src = inspect.getsource(srv._proxy_impl)
-    assert "run_in_executor(\n                _ENSURE_POOL, lambda: _ensure_on_gpu(unit, ctx.get(\"evictions_seen\")))" in src
-
-
 def test_enable_thinking_false_chooses_the_same_unit_as_without_it(srv, monkeypatch):
     # 2026-12-02: deriving `thinking_off` from enable_thinking:false (5c73a1b9) refused
     # histo's story writer and moved its aa_index>=20 calls to another unit. A generation

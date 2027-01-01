@@ -1200,7 +1200,7 @@ async def _await_room(unit: str, body, why: str, request=None) -> None:
         await _while_connected(request, asyncio.sleep(pause), _nothing_held)
 
 
-def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None):
+def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None, *, warm_stamp=None):
     """The proxy's ensure: counted (`_ensure_while_counted`) and under
     `_gpu_call`, which fixes the lock order (see `_gpu_call`).
 
@@ -1215,6 +1215,8 @@ def _ensure_on_gpu(unit: str, evictions_seen: "dict | None" = None):
     which evictions also run under, so no eviction can land between the check
     and the load."""
     def ensure():
+        if warm_stamp is not None and not _same_resident(unit, warm_stamp):
+            raise _NoRoom(f"{unit} lost its warm resident before handoff")
         if (evictions_seen is not None and unit not in manager.resident
                 and manager.evictions.get(unit, 0) != evictions_seen.get(unit, 0)):
             raise _NoRoom(f"{unit} was evicted after this request was admitted")
@@ -2578,6 +2580,52 @@ def _stale_response(ctx: dict, reason: str, detail: str = ""):
         "node": SELF_BASE, "request_id": ctx.get("request_id")})
 
 
+# A health answer is valid for this resident alone. A new process or an
+# evict/reload during the HTTP read invalidates the observation.
+def _same_resident(name, stamp):
+    return (name in manager.resident
+            and stamp == (manager.evictions.get(name, 0), _engine_pid(name)))
+
+
+# Only in-progress work is shared. Keys belong to one loop and one unit.
+# All access for a key, including removal, runs on that loop.
+_WARM_READS = {}
+
+
+async def _warm_read(name, stamp):
+    loop = asyncio.get_running_loop()
+    key = (loop, name)
+    prior = _WARM_READS.get(key)
+    if prior is None or prior[1].done():
+        probe = asyncio.create_task(_off_loop(lambda: _vllm_up(name=name)))
+        _WARM_READS[key] = (stamp, probe)
+
+        def finished(done):
+            if _WARM_READS.get(key, (None, None))[1] is done:
+                del _WARM_READS[key]
+            # Readers can all disconnect before this thread finishes.
+            if not done.cancelled() and (error := done.exception()) is not None:
+                print(f"[yakgrid-llm] readiness for {name} failed: {type(error).__name__}", flush=True)
+
+        probe.add_done_callback(finished)
+    else:
+        observed, probe = prior
+        if observed != stamp:
+            return False
+    # Cancelling one caller must not cancel another caller's engine check.
+    return await asyncio.shield(probe)
+
+
+async def _warm_candidates(cands, seen):
+    ready = {}
+    for name in dict.fromkeys(cands):
+        stamp = (seen.get(name, 0), _engine_pid(name))
+        if _same_resident(name, stamp) and await _warm_read(name, stamp):
+            ready[name] = stamp
+    # Another candidate's probe may have yielded after the first answered.
+    return {n: stamp for n, stamp in ready.items() if _same_resident(n, stamp)}
+
+
 async def _off_loop(fn):
     """Run a blocking call (broker HTTP, peer probes) on a worker thread, so the
     loop keeps relaying the streams already in flight while it waits."""
@@ -2848,7 +2896,6 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # and is serving; asking the planner for permission to use what is already
     # on the card turns a working model into a 503 on every request — observed
     # exactly that way, a benchmark refused against its own loaded model.
-    already_here = unit in getattr(manager, "resident", ()) and _vllm_up(name=unit)
     # A WARM-ROUTED REQUEST IS SERVED RESIDENT-ONLY, OR REFUSED. The router's
     # view said a resident unit here would meet the request; this node is the
     # authority on whether that is still true. Anything else -- the unit was
@@ -2863,7 +2910,16 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     if warm_only:
         cands = ([n for n in _ordered(prefer) if _local_satisfies(n, requirement)]
                  if requirement is not None else [unit])
-        up = [n for n in cands if n in getattr(manager, "resident", ()) and _vllm_up(name=n)]
+        try:
+            if await _caller_gone(queue_reader):
+                raise _CallerGone()
+            ready = await _while_connected(
+                queue_reader, _warm_candidates(cands, ctx["evictions_seen"]), _nothing_held)
+            if await _caller_gone(queue_reader):
+                raise _CallerGone()
+        except _CallerGone as exc:
+            raise HTTPException(status_code=499, detail="caller left during warm readiness") from exc
+        up = [n for n in ready if _same_resident(n, ready[n])]
         stale, slot = None, None
         if not cands:
             stale = "unsatisfied"
@@ -2888,6 +2944,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             ctx["generation_revision"] = _model_revision(unit)
         ctx["shortcut"] = "warm-routed"
         already_here = True
+    else:
+        already_here = unit in getattr(manager, "resident", ()) and _vllm_up(name=unit)
     # A SPEED PREFERENCE IS A FLEET QUESTION (fleet_route.py). Everything below
     # answers within this host; a caller that asked for the fastest decode
     # wants the node whose unit has MEASURED fastest, wherever it is. Asked
@@ -3422,9 +3480,17 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # SIGKILLed (node-a 2026-10-21, llm_general failing to start
             # on a full card). A dedicated pool keeps those waits from also
             # starving the default executor the broker calls use.
-            await asyncio.get_running_loop().run_in_executor(
-                _ENSURE_POOL, lambda: _ensure_on_gpu(unit, ctx.get("evictions_seen")))
+            def handoff():
+                if warm_only:
+                    return _ensure_on_gpu(unit, ctx["evictions_seen"], warm_stamp=ready[unit])
+                return _ensure_on_gpu(unit, ctx.get("evictions_seen"))
+
+            await asyncio.get_running_loop().run_in_executor(_ENSURE_POOL, handoff)
         except _NoRoom as e:
+            if warm_only:
+                # No inference. Return the slot without crediting served work.
+                await _discard_slot(ctx.pop("queue_slot"))
+                return _stale_response(ctx, "not_resident")
             # The card filled between the grant and the start (the broker gave it
             # to another tenant). Ask for room again, within the caller's budget,
             # rather than start into it or give up at once.
