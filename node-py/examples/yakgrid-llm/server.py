@@ -3893,6 +3893,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
 
 STOP_IDLE_S = 5.0
 
+# An idle socket's clock starts when we finish writing. The router only
+# starts its three-second pool clock after the reply arrives. Leave room
+# for a delayed reply and the next request to cross a relayed link.
+HTTP_KEEP_ALIVE_S = 12
+
 
 def _server(port: int):
     """The HTTP server, whose stop waits for requests and not for connections.
@@ -3935,7 +3940,8 @@ def _server(port: int):
             except RuntimeError:
                 pass                        # the loop already closed: the stop is done
 
-    return _Server(uvicorn.Config(app, host="0.0.0.0", port=port))
+    return _Server(uvicorn.Config(app, host="0.0.0.0", port=port,
+                                  timeout_keep_alive=HTTP_KEEP_ALIVE_S))
 
 
 if __name__ == "__main__":
