@@ -1,0 +1,10 @@
+[
+  {"name": "asr", "repo": "Qwen/Qwen3-ASR-1.7B", "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"},
+  {"name": "aligner", "repo": "Qwen/Qwen3-ForcedAligner-0.6B", "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"},
+  {"name": "voxcpm", "repo": "openbmb/VoxCPM2", "revision": "32279effe8c19989596f05d353d1447f51d9e915"},
+  {"name": "diarization", "repo": "pyannote/speaker-diarization-3.1", "revision": "84fd25912480287da0247647c3d2b4853cb3ee5d", "require_weights": false},
+  {"name": "segmentation", "repo": "pyannote/segmentation-3.0", "revision": "e66f3d3b9eb0873085418a7b813d3b369bf160bb"},
+  {"name": "speaker-embedding", "repo": "pyannote/wespeaker-voxceleb-resnet34-LM", "revision": "837717ddb9ff5507820346191109dc79c958d614"},
+  {"name": "qwen-tts", "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "local_directory": "tts/Qwen3-TTS-12Hz-1.7B-Base"},
+  {"name": "klein", "repo": "black-forest-labs/FLUX.2-klein-4B"}
+]

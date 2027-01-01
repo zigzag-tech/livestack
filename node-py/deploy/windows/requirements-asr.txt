@@ -1,0 +1,22 @@
+# Native Windows Transformers backend; no vLLM or FlashAttention.
+qwen-asr==0.0.6
+soundfile==0.13.1
+numpy==2.4.4
+fastapi==0.136.0
+uvicorn==0.46.0
+python-multipart==0.0.26
+websockets==13.1
+silero-vad==6.2.1
+webrtcvad==2.0.10
+Resemblyzer==0.1.4
+librosa==0.11.0
+scipy
+typing-extensions
+# Resemblyzer declares the typing backport; newer backport releases exclude 3.12.
+typing==3.7.4.3
+onnxruntime-gpu==1.24.4
+pyannote.audio==4.0.5
+typeguard==4.4.4
+setuptools==80.9.0
+imageio-ffmpeg==0.6.0
+psutil==7.2.2

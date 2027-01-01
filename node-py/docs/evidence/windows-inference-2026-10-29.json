@@ -1,0 +1,308 @@
+{
+  "machine": "XC-WIN-1",
+  "qualified": false,
+  "installations": {
+    "tts": {
+      "launch_enabled": false,
+      "release_sha256": "f4eed172123bc083114357315f97388bced6f50017d2e692a8c39dafc281cfd5",
+      "release": "C:\\harmony\\inference\\releases\\source-e347be19998a\\livestack\\node-py",
+      "mesh": "0",
+      "register": "0",
+      "config_sha256": "d6ef619892d8d732d005e8e63c68b99888f847b5507f92c9b17f96178a589f17"
+    },
+    "asr": {
+      "launch_enabled": false,
+      "release_sha256": "f4eed172123bc083114357315f97388bced6f50017d2e692a8c39dafc281cfd5",
+      "release": "C:\\harmony\\inference\\releases\\source-e347be19998a\\livestack\\node-py",
+      "mesh": "0",
+      "register": "0",
+      "config_sha256": "8ab03cc466a5caaf069d9288c9e03470b79c507c5d526683d9d7991638a35468"
+    },
+    "image": {
+      "launch_enabled": false,
+      "release_sha256": "f4eed172123bc083114357315f97388bced6f50017d2e692a8c39dafc281cfd5",
+      "release": "C:\\harmony\\inference\\releases\\source-e347be19998a\\livestack\\node-py",
+      "mesh": "0",
+      "register": "0",
+      "config_sha256": "4b36e3c612ff110b98ac35a71367c3b1e8bcb1fae9df66a9059488060a4029ca"
+    }
+  },
+  "captured_at": "2026-10-29T14:43:24.0069808Z",
+  "activation": false,
+  "readiness": {
+    "tts": {
+      "qualified": false,
+      "imports": {
+        "torch": {
+          "ok": true,
+          "version": "2.11.0+cu130"
+        },
+        "torchaudio": {
+          "ok": true,
+          "version": "2.11.0+cu130"
+        },
+        "qwen_tts": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'qwen_tts'"
+        },
+        "voxcpm": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'voxcpm'"
+        },
+        "soundfile": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'soundfile'"
+        }
+      },
+      "missing_files": [],
+      "models": {
+        "C:\\harmony\\inference\\models\\qwen-tts-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\qwen-tts-receipt.json'"
+        },
+        "C:\\harmony\\inference\\models\\voxcpm-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\voxcpm-receipt.json'"
+        }
+      },
+      "cuda": {
+        "available": false,
+        "runtime": "13.0"
+      },
+      "state": "software-error",
+      "updated_at": 1793284844.9544473,
+      "launch_enabled": false
+    },
+    "asr": {
+      "qualified": false,
+      "imports": {
+        "torch": {
+          "ok": true,
+          "version": "2.11.0+cu130"
+        },
+        "torchaudio": {
+          "ok": true,
+          "version": "2.11.0+cu130"
+        },
+        "torchvision": {
+          "ok": true,
+          "version": "0.26.0+cu130"
+        },
+        "qwen_asr": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'qwen_asr'"
+        },
+        "silero_vad": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'silero_vad'"
+        },
+        "resemblyzer": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'resemblyzer'"
+        },
+        "soundfile": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'soundfile'"
+        }
+      },
+      "missing_files": [],
+      "models": {
+        "C:\\harmony\\inference\\models\\asr-receipt.json": {
+          "ok": true,
+          "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",
+          "files": 12
+        },
+        "C:\\harmony\\inference\\models\\aligner-receipt.json": {
+          "ok": true,
+          "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
+          "files": 8
+        },
+        "C:\\harmony\\inference\\models\\diarization-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\diarization-receipt.json'"
+        },
+        "C:\\harmony\\inference\\models\\segmentation-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\segmentation-receipt.json'"
+        },
+        "C:\\harmony\\inference\\models\\speaker-embedding-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\speaker-embedding-receipt.json'"
+        }
+      },
+      "cuda": {
+        "available": false,
+        "runtime": "13.0"
+      },
+      "state": "software-error",
+      "updated_at": 1793284853.7122765,
+      "launch_enabled": false
+    },
+    "image": {
+      "qualified": false,
+      "imports": {
+        "torch": {
+          "ok": true,
+          "version": "2.11.0+cu130"
+        },
+        "diffusers": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'diffusers'"
+        },
+        "transformers": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'transformers'"
+        },
+        "bitsandbytes": {
+          "ok": false,
+          "error": "ModuleNotFoundError: No module named 'bitsandbytes'"
+        },
+        "livestack_node.imagegen.klein": {
+          "ok": true,
+          "version": "unknown"
+        }
+      },
+      "missing_files": [],
+      "models": {
+        "C:\\harmony\\inference\\models\\klein-receipt.json": {
+          "ok": false,
+          "error": "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\harmony\\\\inference\\\\models\\\\klein-receipt.json'"
+        }
+      },
+      "cuda": {
+        "available": false,
+        "runtime": "13.0"
+      },
+      "state": "software-error",
+      "updated_at": 1793284840.0080154,
+      "launch_enabled": false
+    }
+  },
+  "gpu": [
+    {
+      "Name": "Intel(R) UHD Graphics 730"
+    }
+  ],
+  "tasks": [
+    {
+      "last_run": "2026-10-29T13:17:43.0000000Z",
+      "last_result": 1,
+      "name": "Harmony-Native-Inference-Prepare",
+      "state": "Ready"
+    },
+    {
+      "last_run": "2026-10-29T13:55:24.0000000Z",
+      "last_result": 267009,
+      "name": "Harmony-Native-Inference-Models",
+      "state": "Running"
+    }
+  ],
+  "services": [
+    {
+      "Name": "LivestackInference-asr",
+      "State": "Running",
+      "StartMode": "Auto",
+      "StartName": "NT AUTHORITY\\LocalService",
+      "ProcessId": 14880
+    },
+    {
+      "Name": "LivestackInference-tts",
+      "State": "Running",
+      "StartMode": "Auto",
+      "StartName": "NT AUTHORITY\\LocalService",
+      "ProcessId": 3952
+    },
+    {
+      "Name": "LivestackInference-image",
+      "State": "Running",
+      "StartMode": "Auto",
+      "StartName": "NT AUTHORITY\\LocalService",
+      "ProcessId": 9244
+    }
+  ],
+  "continuation": {
+    "phase": "installing-and-verifying-software",
+    "activation": false,
+    "qualified": false,
+    "source": "C:\\harmony\\inference\\releases\\source-e72de972879e",
+    "at": "2026-10-29T14:35:45.7515425Z"
+  },
+  "next_source": {
+    "sha256": "e72de972879e31b890abd6cedadbf45af63307eb76502e3fd8636562f0718663",
+    "root": "C:\\harmony\\inference\\releases\\source-e72de972879e"
+  },
+  "evidence": {
+    "seed-transfer-proof": {
+      "asr": {
+        "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",
+        "files": 12,
+        "bytes": 4703114308,
+        "hashes": "matched"
+      },
+      "aligner": {
+        "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
+        "files": 8,
+        "bytes": 1840013484,
+        "hashes": "matched"
+      },
+      "voxcpm": {
+        "revision": "32279effe8c19989596f05d353d1447f51d9e915",
+        "files": 9,
+        "bytes": 4960731866,
+        "hashes": "matched"
+      },
+      "diarization": {
+        "revision": "84fd25912480287da0247647c3d2b4853cb3ee5d",
+        "files": 1,
+        "bytes": 469,
+        "hashes": "matched"
+      },
+      "segmentation": {
+        "revision": "e66f3d3b9eb0873085418a7b813d3b369bf160bb",
+        "files": 1,
+        "bytes": 5905440,
+        "hashes": "matched"
+      },
+      "speaker-embedding": {
+        "revision": "837717ddb9ff5507820346191109dc79c958d614",
+        "files": 1,
+        "bytes": 26645418,
+        "hashes": "matched"
+      }
+    },
+    "native-ffmpeg-proof": {
+      "native_shared_ffmpeg_roundtrip": "passed",
+      "pcm_sha256": "6f34815c260b8acc74087613c195ed296f1c6db38b8682529dc518450f57bbf2",
+      "frames": 16000,
+      "archive_sha256": "a7d5a06f40f27b18f86bc8c04e377a99914dff94d96afbef011c97e387928c43",
+      "gpu_qualified": false
+    },
+    "system-planner-proof": {
+      "sid": "S-1-5-18",
+      "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "wheel_sha256": "4a6029d833a9dccb36536bae63b1cde28b76400a261726de74d6d3084baae9d7",
+      "wheel": "C:\\harmony\\inference\\wheels\\system-proof\\shared_py-0.1.0-cp312-cp312-win_amd64.whl",
+      "cpu_manager": "passed",
+      "qualified": false,
+      "gpu_qualified": false,
+      "source_archive_sha256": "8e68422d6e321c2ad606f903bd4ed0af3938f1db8b4896b93fda04d6d550e9b7"
+    },
+    "recovery": {
+      "at": "2026-10-29T13:33:30.0481342Z",
+      "service": "LivestackInference-asr",
+      "before_pid": 8836,
+      "after_pid": 4456,
+      "result": "passed"
+    },
+    "native_tests": {
+      "source_archive_sha256": "762f448462a598237e759c29239380af73f9d77a2dcfe9d80166fea42dee4afb",
+      "gpu_qualification": false,
+      "passed": 17
+    }
+  },
+  "overall_prepared": false,
+  "continuation_task": {
+    "TaskName": "Harmony-Native-Inference-Complete",
+    "State": 4
+  }
+}

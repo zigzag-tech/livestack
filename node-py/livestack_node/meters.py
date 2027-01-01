@@ -469,7 +469,15 @@ def _read_host_mem() -> Optional[dict]:
         out["total_bytes"] = int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
     except Exception:
         pass
-    if sys.platform.startswith("linux"):
+    if sys.platform == "win32":
+        try:
+            from .workloads.windows_proc import memory_status
+            memory = memory_status()
+            out["total_bytes"] = int(memory["total"])
+            out["available_bytes"] = int(memory["available"])
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
         try:
             with open("/proc/meminfo") as fh:
                 for line in fh:

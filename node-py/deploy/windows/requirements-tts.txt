@@ -1,0 +1,11 @@
+# Existing PolyTTS engines. Optional dots/CosyVoice are qualified separately.
+qwen-tts==0.1.1
+voxcpm==2.0.3
+fastapi==0.136.0
+uvicorn==0.46.0
+soundfile==0.13.1
+python-multipart==0.0.26
+numpy==2.4.4
+requests==2.32.5
+imageio-ffmpeg==0.6.0
+psutil==7.2.2
