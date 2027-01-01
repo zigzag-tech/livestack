@@ -461,7 +461,7 @@ still in other worktrees, asks for `/usr/bin/chromium` and fails on two cards.
 State at 09:50 UTC: on zz-tower2, zz-joe, xc-tower-ubuntu and zz-leaky. zz-whitby waits for a training to end.
 
 Release = main 7629512c + shared cards and quiet runs + the fault record. It replaces `share-c11d88b0`.
-**zz-tower0 stays on 2608cb91**: its histo-reader launcher refuses any other broker. xc-mac-studio (5896c833) stays too.
+**zz-tower0 stayed on 2608cb91** until 2027-01-01: its histo-reader launcher refuses any other broker. xc-mac-studio (5896c833) stays too.
 Both are tested beside this release: never judged faulty for being old, and no obstacle to calling a third host down.
 
 Order: zz-tower2 (observes only, no card), zz-joe (canary), zz-whitby, xc-tower-ubuntu, zz-leaky, zz-dragon.
@@ -546,6 +546,35 @@ facade answers new callers 429 `draining` with a retry time.
 Checked on zz-dragon with three overlapping embedding callers and no gap between requests: the request waited `PATIENCE_S` (600 s)
 as designed, then callers got 429 for about 10 s and refused connections for 2 s, and the restart was done. **A test shorter than
 10 minutes sees only the waiting phase** and looks as if the fix did nothing.
+
+## zz-tower0 on the common release, with evict-from-the-holder (c59cf39f), 2027-01-01
+
+The owner paused the histo training there and wants the 3090 used. hostd went from `hostd-main-2608cb91` to
+`hostd-main-53add56b-archive-hold-b68f0532-evict-c59cf39f`: the release of the other hosts plus the eviction fix in
+`hostbroker.py`, in one drop-in, `90-main-53add56b.conf`. What kept jobs away, in the order it showed:
+
+1. 2608cb91 does not report `os`, paths or disk, so every job that names one was refused: "host does not report its os".
+2. `fleet-reservations.json` (xc-setup) kept the card for `histo-reader`. Lifted while the training is paused. Put it back with
+   `scripts/yakgrid-fleet-brokers-sync.sh` when it resumes.
+3. hostd had no `LIVESTACK_NODE_CONTROL_TOKEN_FILE`. sam21 and paddleocr-vl refuse warm, evict and reclaim without it (401), and
+   a drain of the whole card waits on them. It holds the `histo` key of that host's own `perception-principals.json`, mode 0600.
+   **zz-joe and zz-dragon have no such file either.**
+4. The guessed chipgen seed (8844, retired) blocked whole-card leases for 15 minutes after each restart. `LIVESTACK_PEERS` names the
+   two real ones.
+5. polyasr and its first-speaker service both offer `asr_first_speaker`. The drain evicted the one that did not hold it, every
+   second, until the lease timed out. Fixed in c59cf39f. **zz-dragon has the same pair and needs this release.**
+
+**Prove a host with a whole-card job while dictation is loaded**, not only with `--plan`: 3, 4 and 5 all pass a plan.
+Checked that way: granted in 8 s, dictation answered afterwards (43 s cold). A score and an inpaint (Stable Audio 3) and a motion take
+(Kimodo) ran there too.
+
+The training launcher `harmony-gpu-3090-2608cb91-run.sh` checks the files of the old release and its record folder; the rename had
+already broken both. `~/histo/scripts/yakgrid-gpu-3090-run.sh` takes the client from the running broker and needs no new pin.
+
+Not for this host: MiniMax H3 (32 GiB RAM) and FLUX.2-dev depth on one card (54 GiB RAM). It has 30 GiB, two free slots, and its
+board takes 128 GB.
+
+Undo: `sudo rm` the drop-in, `daemon-reload`, `safe_restart.py`. 2608cb91 then applies again, with faults 1, 3, 4 and 5.
 
 ## What the YakGrid rename left behind on hosts, 2026-12-31
 
