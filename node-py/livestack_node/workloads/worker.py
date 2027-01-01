@@ -126,7 +126,8 @@ def release_labels(livestack_pkg=None):
 
 # Stall-watchdog limits (stall_watchdog.py): how long the main thread may stay in a
 # phase without announcing the next one. Each exceeds the longest bounded work the phase
-# does (the download budget is 3600 s), so only a wedge reaches them.
+# does (the download budget is 3600 s), so only a wedge reaches them. The result upload has
+# no such bound, so `handoff` is renewed by every chunk the authority acknowledges.
 STALL_STEP_SECONDS = 600
 STALL_TRANSFER_SECONDS = 3600 + 300
 STALL_MATERIALIZE_SECONDS = 1800
@@ -1233,7 +1234,10 @@ class WorkloadWorker:
                     self.local_artifacts.bind(bound)
                     artifact = dict(digest=bound['digest'], size=bound['size'], local=bound)
                 else:
-                    artifact = output_transfer.put(path, assignment=assignment)
+                    # Each acknowledged chunk renews the handoff deadline: it bounds silence, not the
+                    # size of the result over a slow link (2027-01-01: 2 GB at 1.4 MB/s needs 25 min).
+                    artifact = output_transfer.put(path, assignment=assignment, progress=lambda: self._beat(
+                        'handoff', STALL_HANDOFF_SECONDS))
             except ArtifactTooLarge as error:
                 if completion['outcome'] != 'infrastructure':
                     raise

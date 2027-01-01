@@ -81,3 +81,53 @@ def test_kept_connection_probes_idle_peers_with_tcp_keepalive():
     finally:
         kept.close()
         server.close()
+
+
+def _slow_upload_worker(config, fired, monkeypatch):
+    """A worker whose 14-byte result goes up one byte at a time, 0.1 s each: 1.4 s in all
+    against a handoff limit of 0.5 s (2027-01-01: 2 GB at 1.4 MB/s against 1800 s)."""
+    monkeypatch.setattr(worker_module, 'STALL_HANDOFF_SECONDS', .5)
+    worker = WorkloadWorker(config)
+    for transfer in (worker.transfer, *worker.output_transfers.values()):
+        for route in transfer.routes.routes:
+            route.chunk = 1
+            dial = route._dial
+
+            def slow(method, *args, _dial=dial, **kwargs):
+                if method == 'PUT':
+                    time.sleep(.1)
+                return _dial(method, *args, **kwargs)
+            route._dial = slow
+    worker.watchdog = StallWatchdog(poll=.02, on_stall=lambda phase, waited: fired.append(phase)).start()
+    return worker
+
+
+def test_result_upload_longer_than_the_handoff_limit_survives_while_it_moves(fleet, monkeypatch):  # noqa: F811
+    store, config, caller, digest = fleet
+    job = submit(caller, digest)
+    fired = []
+    worker = _slow_upload_worker(config, fired, monkeypatch)
+    try:
+        worker.step()
+    finally:
+        worker.watchdog.stop()
+        worker.close()
+    assert fired == []
+    assert caller.get(job['id'])['state'] == 'succeeded'
+
+
+def test_result_upload_that_stops_moving_is_still_stopped(fleet, monkeypatch):  # noqa: F811
+    store, config, caller, digest = fleet
+    submit(caller, digest)
+    fired = []
+    worker = _slow_upload_worker(config, fired, monkeypatch)
+    for transfer in worker.output_transfers.values():
+        put = transfer.put
+        # One chunk that hangs past the limit: nothing is acknowledged meanwhile.
+        transfer.put = lambda *a, _put=put, **k: time.sleep(1) or _put(*a, **k)
+    try:
+        worker.step()
+    finally:
+        worker.watchdog.stop()
+        worker.close()
+    assert fired == ['handoff']

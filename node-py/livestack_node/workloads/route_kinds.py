@@ -144,6 +144,8 @@ class HttpRoute(Route):
                 offset += length
                 moved += length
                 ctx['moved'] = ctx.get('moved', 0)+length
+                if ctx.get('progress'):
+                    ctx['progress']()  # the authority holds these bytes: the upload is moving, not wedged
                 if ack.get('complete'):
                     return {'digest': ack['digest'], 'size': ack['size']}
         if size == 0 or offset >= size:
