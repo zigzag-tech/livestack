@@ -248,10 +248,10 @@ def test_cousins_of_a_failure_keep_its_models_and_differ():
     assert {p.cls for p in traffic.Near(1)().specs.values()} == {"tts", "llm"}
 
 
-def test_the_supervisor_is_an_area_of_the_flywheel(tmp_path, capsys):
+def test_the_supervisor_is_an_area_of_the_regrind(tmp_path, capsys):
     import gzip, json
-    pytest.importorskip("flywheel", reason="clone zigzag-tech/flywheel and put it on PYTHONPATH")
-    from flywheel import Loop
+    pytest.importorskip("regrind", reason="clone zigzag-tech/regrind and put it on PYTHONPATH")
+    from regrind import Loop
     from supervisor_lab import area, traffic
     units = {"voxcpm": (7, 30, 20, 1), "qwen4_35b": (20, 10, 110, 3)}
     (tmp_path / "hosts.json").write_text(json.dumps({"h": dict(ssh="", start=0, cards={"a": 24.0}, units=units)}))

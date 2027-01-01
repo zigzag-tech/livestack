@@ -1,7 +1,7 @@
-"""The supervisor as an area of the shared flywheel package (github.com/zigzag-tech/flywheel, cloned at ~/flywheel).
+"""The supervisor as an area of the shared regrind package (github.com/zigzag-tech/regrind, cloned at ~/regrind).
 
-    export FLYWHEEL_DATA=DIR PYTHONPATH=.:$HOME/flywheel
-    python -m flywheel supervisor_lab.area:Supervisor COMMAND
+    export REGRIND_DATA=DIR PYTHONPATH=.:$HOME/regrind
+    python -m regrind supervisor_lab.area:Supervisor COMMAND
 
 DIR holds hosts.json: {host: {ssh, start, cards, units}}. A case is one recorded two-hour window, "HOST START".
 Arms: none, teacher, or a model directory. Cost: seconds of a person's waiting (sim.py). Reads hosts' logs; never
@@ -16,7 +16,7 @@ import zlib
 from multiprocessing import get_context
 from pathlib import Path
 
-from flywheel import Area, Limits
+from regrind import Area, Limits
 
 from . import commands, teacher, traffic, trial
 from .observe import text

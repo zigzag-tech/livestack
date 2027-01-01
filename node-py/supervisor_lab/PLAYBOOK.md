@@ -1,6 +1,6 @@
 # The supervisor's part of the playbook
 
-The loop itself, its rules and its commands: `~/flywheel/PLAYBOOK.md` (github.com/zigzag-tech/flywheel, private).
+The loop itself, its rules and its commands: `~/regrind/PLAYBOOK.md` (github.com/zigzag-tech/regrind, private).
 Here is only what belongs to this subject. Setup: top of `area.py`.
 
 - **Visits:** train and judge on `varied` timing. A fixed interval teaches a habit.

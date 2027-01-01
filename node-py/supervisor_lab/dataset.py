@@ -78,7 +78,7 @@ if __name__ == "__main__":
     p.add_argument("--start", type=int, default=TRAIN_FROM); p.add_argument("--procs", type=int, default=12)
     p.add_argument("--model", help="let this model drive")
     p.add_argument("--traffic", help="file of recorded stretches: worlds are mixed from these")
-    p.add_argument("--near", help="file of failures (flywheel `similar`): worlds are cousins of these")
+    p.add_argument("--near", help="file of failures (regrind `similar`): worlds are cousins of these")
     a = p.parse_args()
     assert a.start >= 10_000, "worlds below 10,000 are the test set"
     ws = range(a.start, a.start + a.worlds)

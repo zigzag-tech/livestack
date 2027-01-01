@@ -16,7 +16,7 @@ mechanical rules carry on alone. Nothing here contacts or changes a live host.
 | `dataset.py`, `train.py`, `model.py` | Examples (with `--model`, from worlds that model drives while the teacher marks it); stage `sft` copies the teacher, stage `rl` reinforces better lines |
 | `evaluate.py` | A trained model in unseen worlds |
 | `probe.py` | Single decisions scored in many futures: the steadier test between training steps |
-| `area.py`, `PLAYBOOK.md` | This subject's side of the shared `flywheel` loop. **Start with the playbook** |
+| `area.py`, `PLAYBOOK.md` | This subject's side of the shared `regrind` loop. **Start with the playbook** |
 | `on_card.sh` | Runs a GPU step on part of a card, through the host's YakGrid broker |
 
 Worlds 0-9,999 are only for testing; training starts at 100,000, and the scripts enforce it.
