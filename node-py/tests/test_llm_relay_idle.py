@@ -26,11 +26,16 @@ async def _worker(srv):
 
 
 async def _exchange(client, port, worker):
-    # Delay the first reply and the next outbound bytes. Only one TCP stream
+    # Reproduce the delivery envelope across both legs and the pool. One TCP stream
     # is allowed. A reconnect or a second dispatch must fail the test.
     loop = asyncio.get_running_loop()
     times = []
     closed = asyncio.Event()
+    # Worker and router clocks start on opposite sides of this link. The
+    # measured first response took up to 2.573 s. Stay inside the 3 s pool
+    # limit and deliver the next headers 51 s after the first response.
+    reply_delay, pool_idle, window = 2.573, 2.25, 51
+    header_delay = window - reply_delay - pool_idle
     with socket.socket() as edge:
         edge.bind(("127.0.0.1", 0))
         edge.listen(1)
@@ -47,7 +52,7 @@ async def _exchange(client, port, worker):
                 while data := await down.read(65536):
                     if len(times) == 1:
                         times.append(loop.time())
-                        await asyncio.sleep(3.6)
+                        await asyncio.sleep(header_delay)
                         times.append(loop.time())
                     worker_out.write(data)
                     await worker_out.drain()
@@ -57,7 +62,7 @@ async def _exchange(client, port, worker):
                 while data := await up.read(65536):
                     if not times:
                         times.append(loop.time())
-                        await asyncio.sleep(2.5)
+                        await asyncio.sleep(reply_delay)
                     router_out.write(data)
                     await router_out.drain()
                 closed.set()
@@ -74,19 +79,23 @@ async def _exchange(client, port, worker):
         relaying = asyncio.create_task(relay())
         try:
             for rid in ("first", "second"):
+                if rid == "second":
+                    await asyncio.sleep(pool_idle)
                 response = await client.post(
-                    url, headers={**WARM, "x-request-id": rid}, timeout=10,
+                    url, headers={**WARM, "x-request-id": rid}, timeout=window + 8,
                     json={"model": "require:class=llm,params_b>=20",
                           "messages": [{"role": "user", "content": "test"}]})
                 assert response.status_code == 409
                 assert response.json()["reason"] == "not_resident"
             assert [r["request_id"] for r in worker["demand"]] == ["first", "second"]
             assert worker["admit"] == worker["ensure"] == 0
-            assert len(times) == 3 and times[2] - times[0] >= 6
+            assert len(times) == 3 and times[2] - times[0] >= window - 0.1
             # Leave both ends alone. The listener must reclaim the connection.
             start = loop.time()
-            await asyncio.wait_for(closed.wait(), 15)
-            assert 11 <= loop.time() - start < 15
+            await asyncio.wait_for(closed.wait(), 66)
+            assert 59 <= loop.time() - start < 66
+            assert [r["request_id"] for r in worker["demand"]] == ["first", "second"]
+            assert worker["admit"] == worker["ensure"] == 0
         finally:
             if not relaying.done():
                 relaying.cancel()
