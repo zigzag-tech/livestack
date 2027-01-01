@@ -268,6 +268,12 @@ def test_the_supervisor_is_an_area_of_the_regrind(tmp_path, capsys):
     traffic.Near.cases = json.load(gzip.open(tmp_path / "near.gz", "rt")); assert trial.run(traffic.Near(1))["n_jobs"]
 
 
+def test_trivial_and_hopeless_worlds_are_not_taught():
+    from supervisor_lab.dataset import worth
+    assert not worth(dict(cost=1, n_refused=0, n_jobs=9)) and not worth(dict(cost=1e5, n_refused=400, n_jobs=900))
+    assert worth(dict(cost=300, n_refused=1, n_jobs=40))
+
+
 def test_a_retried_request_is_counted_once(tmp_path, monkeypatch, capsys):
     import json
     from supervisor_lab import extract

@@ -37,10 +37,18 @@ def example(s, last, seed, r, said=None):
     return best, x if said is None else dict(x, said=said)
 
 
+def worth(r):
+    """Is there anything to learn in this world? Not if nobody waits, nor if most are turned away whatever one does."""
+    return r["cost"] > 5 and r["n_refused"] < .25 * r["n_jobs"]
+
+
 def one(world):
     seed = getattr(world, "seed", world)
     out, r = [], random.Random(seed + 9)
     idle = "today" if world is not seed else r.choice(("today", "breakeven"))     # recorded traffic: today's rule
+
+    if not worth(trial.run(world, idle=idle)):
+        return []
 
     def decide(s, last):
         best, x = example(s, last, seed, r)
