@@ -40,7 +40,7 @@ from __future__ import annotations
 import enum
 import itertools
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Tuple, Union
+from typing import FrozenSet, Dict, List, Mapping, Optional, Tuple, Union
 
 from .requirements import attrs_meet
 
@@ -316,6 +316,9 @@ class Request:
     # of mixed work reshuffle VRAM instead of a caller naming the model and
     # hoping it is the one that fits.
     requires: Mapping[str, object] = field(default_factory=dict)
+    # Kinds `requires` may not resolve to now: an operator has drained them (drains.py).
+    # A named `kind` is refused before it is planned, so this does not apply to one.
+    exclude_kinds: FrozenSet[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -940,7 +943,8 @@ def candidate_kinds(world: WorldState, req: Request) -> List[str]:
         return []
     resident = {p.kind for p in world.placements}
     fits = [k for k, u in world.units.items()
-            if _unit_satisfies(u, req.requires)
+            if k not in req.exclude_kinds
+            and _unit_satisfies(u, req.requires)
             and not _specialist_only(u, req.requires)]
     return sorted(fits, key=lambda k: (k not in resident,
                                        _magnitude(world.units[k].footprint),

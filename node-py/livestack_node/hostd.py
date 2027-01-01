@@ -1024,6 +1024,17 @@ def build_app(broker: HostBroker):
             # does not override (it is refused now and asks again).
             budget_req = (replace(req, wait_budget_s=max(0.0, wait_s - (time.monotonic() - admit_started)))
                           if wait_s > 0 else req)
+            drained = {} if kind or not requires else drain_store.drained_kinds()
+            if drained:
+                budget_req = replace(budget_req, exclude_kinds=frozenset(drained))
+                from .planner import _specialist_only, _unit_satisfies
+                units = getattr(broker, "_last_units", {}) or {}
+                able = [k for k, u in units.items()
+                        if _unit_satisfies(u, requires) and not _specialist_only(u, requires)]
+                if able and all(k in drained for k in able):
+                    # Everything that could serve it is drained: the answer a named kind gets.
+                    drain_store.note_refused(drained[able[0]]["drain_id"], owner)
+                    return _fence_answer(drained[able[0]])
             try:
                 if device_lease_id is None:
                     p = broker.plan_and_apply([budget_req], state["last_evicted_at"])
@@ -1140,7 +1151,7 @@ def build_app(broker: HostBroker):
                         out = attempt()
                         if out.get("granted"):
                             outcome = "done"
-                        if out.get("granted") or time.monotonic() >= deadline:
+                        if out.get("granted") or out.get("draining") or time.monotonic() >= deadline:
                             return out
                         if holding:
                             broker.admission_deferred(req.id, attempted_at)

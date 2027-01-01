@@ -11,6 +11,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
+from livestack_node.planner import Device, Load, Unit, WorldState, plan  # noqa: E402
 from test_hostd_admit_wait import _Broker, _client  # noqa: E402
 
 PAINT = {"kind": "flux", "owner": "agent:a_painter"}
@@ -192,3 +193,49 @@ def test_a_request_waiting_for_room_is_told_to_ask_again_when_a_drain_begins(led
     t.join(5)
     assert answer["draining"] and answer["drain_id"] == d["drain_id"] and answer["retry_after_s"]
     assert _wait_state(c, d["drain_id"], "drained") == "drained"
+
+
+LLM = {"requires": {"class": "llm", "aa_index>=": 20}, "owner": "account:hub"}
+
+
+class _Fleet(_Broker):
+    """Answers `/admit` with the real planner over one empty card."""
+
+    def __init__(self, **units):
+        super().__init__(grant_after=0)
+        self._last_units = {k: Unit(kind=k, footprint={"vram_bytes": 10}, attributes=a) for k, a in units.items()}
+        self.loaded = []
+
+    def plan_and_apply(self, requests, _last):
+        self.passes += 1
+        p = plan(WorldState(devices=(Device(id="gpu0", host_id="h", capacity={"vram_bytes": 30}),),
+                            units=self._last_units, requests=tuple(requests), now=time.monotonic()))
+        self.loaded += [a.kind for a in p.of(Load)]
+        return p
+
+
+def _drain(c, kind):
+    return c.post("/yakgrid/drain", json={"scope": "unit", "target": kind, "reason": "video first"}).json()
+
+
+@pytest.mark.parametrize("wait_s", [0, 5])
+def test_a_requirement_never_loads_a_drained_unit(ledger, monkeypatch, wait_s):
+    broker = _Fleet(qwen={"class": "llm", "aa_index": 25})
+    c = _client(monkeypatch, broker)
+    d = _drain(c, "qwen")
+    began = time.monotonic()
+    out = c.post("/admit", json={**LLM, "wait_s": wait_s}).json()
+    assert out["draining"] and out["drain_id"] == d["drain_id"] and not out["granted"]
+    assert time.monotonic() - began < 2                       # told at once, not at the end of its wait
+    assert broker.loaded == []
+    c.delete(f"/yakgrid/drain/{d['drain_id']}?outcome=done")
+    c.post("/admit", json=LLM)
+    assert broker.loaded == ["qwen"]                          # the same request loads it once lifted
+
+
+def test_a_requirement_goes_to_the_unit_that_is_not_drained(ledger, monkeypatch):
+    broker = _Fleet(qwen={"class": "llm", "aa_index": 25}, spare={"class": "llm", "aa_index": 30})
+    c = _client(monkeypatch, broker)
+    _drain(c, "qwen")
+    assert "draining" not in c.post("/admit", json=LLM).json()
+    assert broker.loaded == ["spare"]

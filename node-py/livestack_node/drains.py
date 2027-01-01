@@ -189,6 +189,16 @@ class DrainStore:
                 return r
         return None
 
+    def drained_kinds(self) -> Dict[str, dict]:
+        """Kinds a unit or node drain fences, with the drain. A request that states a
+        requirement names no kind, so `fence_for` cannot refuse it: these are the kinds it
+        must not resolve to (zz-dragon 2027-01-01: a drained LLM was loaded 95 times for
+        requests asking by `aa_index`, and every one was then refused service). A drain
+        held by a waiting request (`Yields`) is short and is left to the planner."""
+        return {k: r for r in list(self.records.values())
+                if r["state"] in OPEN and r["scope"] != "broker" and not r.get("waiter")
+                for k in r.get("kinds") or ()}
+
     def update(self, drain_id: str, **fields) -> Optional[dict]:
         with self._lock:
             r = self.records.get(drain_id)
