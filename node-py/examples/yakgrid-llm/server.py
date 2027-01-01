@@ -1288,6 +1288,26 @@ def _check_drain(ctx, name):
                             headers={"Retry-After": str(fence["retry_after_s"])})
 
 
+def _check_host_wait(reply, *, positive_wait: bool, expired: bool):
+    """Only the broker's ungranted FIFO expiry proves no engine work began."""
+    if "queue_error" not in reply:
+        return
+    # A contradictory denial (including a purported grant) cannot authorize
+    # either loading a unit or accounting the call as a queue refusal.
+    if (positive_wait and expired and reply.get("queue_error") == "queue_deadline_exceeded"
+            and set(reply) == {"granted", "device_id", "plan", "queue_error", "reason",
+                              "defer_reason", "request_id"}
+            and reply["granted"] is False and reply["device_id"] is None
+            and reply["plan"] == {} and reply["defer_reason"] is None
+            and isinstance(reply["request_id"], str) and reply["request_id"].strip()
+            and isinstance(reply["reason"], str) and reply["reason"].strip()):
+        # Use the same minimum backoff as an exhausted resident queue.
+        # The host does not know when competing work will finish.
+        raise HTTPException(status_code=429, detail={"error": "queue_deadline_exceeded"},
+                            headers={"Retry-After": "1"})
+    raise HTTPException(status_code=503, detail="unconfirmed host queue refusal")
+
+
 def _retry_after(detail) -> dict:
     """When a refused caller's own wait budget would fit the queue, clamped 1..300 s.
     A 429 without it was retried every 0.15 s for hours (public-tokyo, 2026-12-22)."""
@@ -3116,9 +3136,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # full answered 503 at once (xc-tower-ubuntu 2026-12-02). Bounded so
             # the HTTP call outlives the broker's wait.
             try:
-                admit_wait = min(_wait_budget(parsed_body), max(0.0, ADMIT_TIMEOUT - 30.0))
+                caller_wait = _wait_budget(parsed_body)
+                admit_wait = min(caller_wait, max(0.0, ADMIT_TIMEOUT - 30.0))
             except ValueError:
-                admit_wait = 0.0
+                caller_wait = admit_wait = 0.0
             # ...but only for a need one of THIS node's units can meet: the host
             # broker places only them (another host's unit is reached by fleet
             # routing, before this point), so for any other need waiting can
@@ -3160,6 +3181,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         if await _pause(2.0, retry_until):
                             continue
                         raise
+                    if path == "chat/completions":
+                        # A local transport cap can be shorter than the caller's
+                        # allowance. It cannot prove that allowance expired.
+                        _check_host_wait(res, positive_wait=explicit_wait and wait_s > 0,
+                                         expired=time.monotonic() >= asked_from + caller_wait)
                     if not res.get("granted") and res.get("retry_after_s"):
                         if await _pause(min(float(res["retry_after_s"]), 30.0), retry_until):
                             continue
