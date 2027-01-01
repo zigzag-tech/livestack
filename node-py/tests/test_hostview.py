@@ -41,19 +41,19 @@ def test_readers_take_real_proc_files(tmp_path):
     assert cgroup_nonreclaimable(tmp_path/'absent') is None
 
 
-def test_sample_reports_every_harmony_tenant_on_the_host(tmp_path):
+def test_sample_reports_every_yakgrid_tenant_on_the_host(tmp_path):
     proc = proc_tree(tmp_path/'proc')
     root = tmp_path/'cgroup'
     app = root/'user.slice/user-1000.slice/user@1000.service/app.slice'
     mine, sibling = 'a'*32, 'b'*32
-    cgroup(app/f'harmony-work-{"1"*16}-{mine}.service', 3*GIB, cache=4*GIB)
-    cgroup(app/f'harmony-work-{"2"*16}-{sibling}.service', 2*GIB, shmem=GIB)
+    cgroup(app/f'yakgrid-work-{"1"*16}-{mine}.service', 3*GIB, cache=4*GIB)
+    cgroup(app/f'yakgrid-work-{"2"*16}-{sibling}.service', 2*GIB, shmem=GIB)
     cgroup(app/'some-other.service', 7*GIB)
     # klein-0 just after a load, as measured 2026-10-02 02:52 UTC: 17.8 GB
     # memory.current, 1.36 GB anon, the rest the safetensors in page cache.
-    cgroup(root/'system.slice/harmony-klein-0.service', int(1.36*GIB), cache=int(16.4*GIB),
+    cgroup(root/'system.slice/yakgrid-klein-0.service', int(1.36*GIB), cache=int(16.4*GIB),
            kernel=GIB, slab_reclaimable=int(.75*GIB))
-    view = HostView(services=['system.slice/harmony-klein-0.service', 'system.slice/stopped.service'],
+    view = HostView(services=['system.slice/yakgrid-klein-0.service', 'system.slice/stopped.service'],
                     peaks_path=tmp_path/'peaks.json', attempts_dir=app, reserve_bytes=GIB,
                     proc=proc, cgroup_root=root)
     sample = view.sample()
@@ -63,7 +63,7 @@ def test_sample_reports_every_harmony_tenant_on_the_host(tmp_path):
     assert sample['attempts'] == {mine: 3*GIB, sibling: 3*GIB}
     klein = int(1.36*GIB) + GIB - int(.75*GIB)
     assert sample['services'] == {
-        'system.slice/harmony-klein-0.service': {'current_bytes': klein, 'peak_bytes': klein},
+        'system.slice/yakgrid-klein-0.service': {'current_bytes': klein, 'peak_bytes': klein},
         # Stopped: holds nothing now and has never been seen; it may start and load.
         'system.slice/stopped.service': {'current_bytes': 0, 'peak_bytes': 0}}
     assert sample['psi']['memory']['full_avg60'] == 6.5
@@ -76,8 +76,8 @@ def test_attempt_accounting_includes_rootless_path_isolation_units(tmp_path):
     uid = os.getuid()
     user_slice = root/f'user.slice/user-{uid}.slice/user@{uid}.service/app.slice'
     user_attempt, isolated_attempt = 'c'*32, 'd'*32
-    cgroup(user_slice/f'harmony-work-{"3"*16}-{user_attempt}.service', 2*GIB)
-    cgroup(root/'system.slice'/f'harmony-work-{"4"*16}-{isolated_attempt}.service', 3*GIB)
+    cgroup(user_slice/f'yakgrid-work-{"3"*16}-{user_attempt}.service', 2*GIB)
+    cgroup(root/'system.slice'/f'yakgrid-work-{"4"*16}-{isolated_attempt}.service', 3*GIB)
     sample = HostView(proc=proc, cgroup_root=root).sample()
     assert sample['attempts'] == {user_attempt: 2*GIB, isolated_attempt: 3*GIB}
 

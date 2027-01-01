@@ -9,20 +9,20 @@ import socket
 import sys
 
 PROTOCOL = "exec-v1"
-FD_ENV = "HARMONY_ROUTER_INHERITED_LISTENER"
-WORK = Path("node-py/examples/harmony-llm")
+FD_ENV = "YAKGRID_ROUTER_INHERITED_LISTENER"
+WORK = Path("node-py/examples/yakgrid-llm")
 active = False
 
 
 def managed(hosts, public, revision):
     """Only the single-loopback, service-managed archive. Refuse an orphan fd."""
-    base = Path.home() / ".local/share/harmony-router"
+    base = Path.home() / ".local/share/yakgrid-router"
     src = base / "src"
     if (sys.platform == "linux" and not public and hosts == ["127.0.0.1"]
             and re.fullmatch("[0-9a-f]{40}", revision)
             and Path(sys.executable) == base / "venv/bin/python"
             and sys.argv == ["router.py"] and Path.cwd() == src / WORK
-            and not (base.parent / "harmony-fleetd").exists()
+            and not (base.parent / "yakgrid-fleetd").exists()
             and (src / ".archive-rev").is_file()
             and (src / ".archive-rev").read_text().strip() == revision):
         return base
@@ -69,10 +69,10 @@ def _exchange(base, current):
         if not re.fullmatch("[0-9a-f]{40}", revision) or revision == current:
             return None
         old_env = (staging / "env").read_text()
-        new_env = (Path.home() / ".config/harmony-router/env").read_text()
-        before = "HARMONY_ROUTER_REV=" + current + "\n"
+        new_env = (Path.home() / ".config/yakgrid-router/env").read_text()
+        before = "YAKGRID_ROUTER_REV=" + current + "\n"
         if (old_env.count(before) != 1 or
-                old_env.replace(before, "HARMONY_ROUTER_REV=" + revision + "\n") != new_env):
+                old_env.replace(before, "YAKGRID_ROUTER_REV=" + revision + "\n") != new_env):
             return None
         return revision
     finally:
@@ -95,7 +95,7 @@ def run(server, base, revision, bind):
         except OSError:
             upgrade = None
         if not upgrade:
-            os.write(2, b"[harmony-router] handoff refused, no guarded exchange\n")
+            os.write(2, b"[yakgrid-router] handoff refused, no guarded exchange\n")
             return
         server.should_exit = True
 
@@ -113,6 +113,6 @@ def run(server, base, revision, bind):
         if _exchange(base, revision) != upgrade:
             raise RuntimeError("guarded archive changed while draining")
         os.chdir(base / "src" / WORK)
-        env = {**os.environ, "HARMONY_ROUTER_REV": upgrade, FD_ENV: str(listener.fileno())}
+        env = {**os.environ, "YAKGRID_ROUTER_REV": upgrade, FD_ENV: str(listener.fileno())}
         listener.set_inheritable(True)
         os.execve(sys.executable, [sys.executable, "-B", "router.py"], env)

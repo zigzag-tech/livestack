@@ -1,5 +1,5 @@
-"""J.2: attempt environment carries HARMONY_OWNER/HARMONY_FLEET_URL/
-HARMONY_FLEET_TOKEN; lease_helper admits under the label owner; attempt
+"""J.2: attempt environment carries YAKGRID_OWNER/YAKGRID_FLEET_URL/
+YAKGRID_FLEET_TOKEN; lease_helper admits under the label owner; attempt
 cleanup releases leases.json leftovers even after a killed handler."""
 import hashlib
 import json
@@ -24,7 +24,7 @@ from livestack_node.workloads.worker import WorkloadWorker
 
 class FakeFleetBroker:
     """Records /fleet/admit calls and lease releases; a released lease is no
-    longer live. Stands in for the Harmony fleet broker."""
+    longer live. Stands in for the YakGrid fleet broker."""
 
     def __init__(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -109,17 +109,17 @@ def test_attempt_env_carries_owner_and_fleet_credentials(tmp_path, fleet_broker)
                   'spec': {'input_digest': 'd'*64,
                            'labels': {'owner': 'attune:acct_a'}, 'payload': {}}}
     env = worker._attempt_env(assignment, root, output, objects, 'attempt1')
-    assert env['HARMONY_OWNER'] == 'attune:acct_a'
-    assert env['HARMONY_INPUT_DIGEST'] == 'd'*64
-    assert env['HARMONY_FLEET_URL'] == fleet_broker.url
-    assert env['HARMONY_FLEET_TOKEN'] == 'f'*32
+    assert env['YAKGRID_OWNER'] == 'attune:acct_a'
+    assert env['YAKGRID_INPUT_DIGEST'] == 'd'*64
+    assert env['YAKGRID_FLEET_URL'] == fleet_broker.url
+    assert env['YAKGRID_FLEET_TOKEN'] == 'f'*32
     # Without a label owner the principal itself owns the attempt.
     unlabelled = dict(assignment, spec={'input_digest': 'd'*64, 'payload': {}})
-    assert worker._attempt_env(unlabelled, root, output, objects, 'attempt1')['HARMONY_OWNER'] == 'attune-hub'
+    assert worker._attempt_env(unlabelled, root, output, objects, 'attempt1')['YAKGRID_OWNER'] == 'attune-hub'
     # No fleet configured: no fleet env leaks into the handler.
     plain = WorkloadWorker(worker_config(tmp_path/'plain', 'http://127.0.0.1:1'))
     env = plain._attempt_env(unlabelled, root, output, objects, 'attempt1')
-    assert 'HARMONY_FLEET_URL' not in env and 'HARMONY_FLEET_TOKEN' not in env
+    assert 'YAKGRID_FLEET_URL' not in env and 'YAKGRID_FLEET_TOKEN' not in env
 
 
 def test_cleanup_releases_leases_left_by_a_crashed_handler(tmp_path, fleet_broker, monkeypatch):
@@ -178,9 +178,9 @@ def authority(tmp_path, monkeypatch, fleet_broker):
     script.write_text(f'''import os, sys, time
 sys.path.insert(0, {package_parent!r})
 from livestack_node.workloads import lease_helper
-lease = lease_helper.admit(os.environ['HARMONY_FLEET_URL'],
-                           os.environ['HARMONY_FLEET_TOKEN'],
-                           os.environ['HARMONY_OWNER'], 'polytts')
+lease = lease_helper.admit(os.environ['YAKGRID_FLEET_URL'],
+                           os.environ['YAKGRID_FLEET_TOKEN'],
+                           os.environ['YAKGRID_OWNER'], 'polytts')
 print('admitted', lease['lease_id'], flush=True)
 while True:
     time.sleep(1)

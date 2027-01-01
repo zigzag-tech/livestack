@@ -1,6 +1,6 @@
 {
- "source": "node-a journal, unit harmony-llm (vLLM 0.28.0 10-second 'Engine 000: ... Running: N reqs, Waiting: N reqs[, Deferred: N reqs], GPU KV cache usage: X%' lines), extracted 2026-09-28",
- "how": "journalctl -u harmony-llm --since -7d --no-pager -o short-unix | grep -E 'Running: [0-9]+ reqs' ; split at the first 'GPU KV cache size: 37,981 tokens' line (ts 1790565512, the chips+jemm/fp8 restart); deciles are floor(kv%/10)*10 capped at 100",
+ "source": "node-a journal, unit yakgrid-llm (vLLM 0.28.0 10-second 'Engine 000: ... Running: N reqs, Waiting: N reqs[, Deferred: N reqs], GPU KV cache usage: X%' lines), extracted 2026-09-28",
+ "how": "journalctl -u yakgrid-llm --since -7d --no-pager -o short-unix | grep -E 'Running: [0-9]+ reqs' ; split at the first 'GPU KV cache size: 37,981 tokens' line (ts 1790565512, the chips+jemm/fp8 restart); deciles are floor(kv%/10)*10 capped at 100",
  "caveat": "journald retained only ~2 days (2026-09-26 05:33 .. 2026-09-28) although --since -7d was asked; the 'waiting only at 91-100% KV' claim in the design does NOT hold in these samples (waiting>0 is seen at every KV decile, mode 80-90%). Waiting also counts vLLM 0.28's Deferred requests and requests queued for reasons other than KV (prefill token budget, LoRA load), and KV usage is instantaneous at the sample while vLLM allocates KV incrementally, not prompt+completion up front.",
  "windows": [
   {

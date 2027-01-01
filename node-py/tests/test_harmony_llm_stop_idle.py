@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("uvicorn")
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture()
@@ -24,16 +24,16 @@ def running(tmp_path, monkeypatch):
     units = tmp_path / "units.json"
     units.write_text(json.dumps([{"name": "u", "model": "m/8b", "port": 8189, "footprint_gb": 8,
                                   "attributes": {"class": "llm"}}]))
-    monkeypatch.setenv("HARMONY_LLM_UNITS_FILE", str(units))
-    monkeypatch.setenv("HARMONY_LLM_WARM_ON_START", "0")
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_stop", HERE)
+    monkeypatch.setenv("YAKGRID_LLM_UNITS_FILE", str(units))
+    monkeypatch.setenv("YAKGRID_LLM_WARM_ON_START", "0")
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_stop", HERE)
     srv = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_stop"] = srv
+    sys.modules["yakgrid_llm_server_stop"] = srv
     try:
         spec.loader.exec_module(srv)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     monkeypatch.setattr(srv, "STOP_IDLE_S", 1.0)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

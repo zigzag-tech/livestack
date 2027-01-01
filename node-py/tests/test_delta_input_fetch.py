@@ -78,7 +78,7 @@ def test_gzip_deltas_compare_uncompressed_bytes_and_reproduce_the_digest(tmp_pat
 
     def fetch(data, expected=0):
         out.write_bytes(b'')
-        run = subprocess.run([sys.executable, str(TOOL), '--harmony-gzip', '--source', f'test-peer:{source}',
+        run = subprocess.run([sys.executable, str(TOOL), '--yakgrid-gzip', '--source', f'test-peer:{source}',
                               '--state', str(state), put(data), str(out)], capture_output=True, text=True, timeout=60)
         assert run.returncode == expected, run.stderr
         assert out.read_bytes() == (b'' if expected else data)

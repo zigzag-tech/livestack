@@ -1,6 +1,6 @@
 """Regional routing: a view that is TTL'd and a target that validates.
 
-Covers harmony-regional-llm-routing: the routed-request contract (`expect`,
+Covers yakgrid-regional-llm-routing: the routed-request contract (`expect`,
 `409 route_stale`, version), the router's one retry, the request id that joins
 route and demand records, bounded stale views, region allowances, router mode.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 
 import fleet_route  # noqa: E402
@@ -201,7 +201,7 @@ class _Target:
                     on_request()
                 n = int(self.headers.get("content-length") or 0)
                 outer.got.append({"body": json.loads(self.rfile.read(n) or b"{}"),
-                                  "routed": self.headers.get("x-harmony-routed"),
+                                  "routed": self.headers.get("x-yakgrid-routed"),
                                   "rid": self.headers.get("x-request-id"),
                                   "auth": self.headers.get("authorization")})
                 step = outer.script.pop(0) if outer.script else ("200", {"ok": 1})
@@ -442,17 +442,17 @@ def srv(tmp_path_factory):
          "attributes": {"class": "llm", "params_b": 125, "context_len": 131072}},
     ]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
-        "HARMONY_LLM_WARM_ON_START": "0",
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_LLM_WARM_ON_START": "0",
     })
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_regional", HERE / "server.py")
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_regional", HERE / "server.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_regional"] = module
+    sys.modules["yakgrid_llm_server_regional"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -504,7 +504,7 @@ def _chat(client, headers=None, **extra):
     return client.post("/v1/chat/completions", json=body, headers=headers or {})
 
 
-WARM = {"x-harmony-routed": "lappy;expect=warm;v=1"}
+WARM = {"x-yakgrid-routed": "lappy;expect=warm;v=1"}
 
 
 def test_a_warm_routed_request_for_a_unit_that_is_gone_is_refused_not_loaded(srv, node):
@@ -520,7 +520,7 @@ def test_a_warm_routed_request_for_a_unit_that_is_gone_is_refused_not_loaded(srv
 
 def test_a_cold_or_unmarked_request_still_admits_as_before(srv, node):
     with _client(srv) as c:
-        r = _chat(c, {"x-harmony-routed": "lappy;expect=cold;v=1"})
+        r = _chat(c, {"x-yakgrid-routed": "lappy;expect=cold;v=1"})
         r2 = _chat(c)
     assert r.status_code == r2.status_code == 503
     assert node["admit"] == 2                                  # today's behaviour: ask the broker
@@ -545,7 +545,7 @@ def test_a_saturated_unit_with_zero_wait_budget_gets_final_admission_refusal(srv
     try:
         with _client(srv) as c:
             r = c.post("/v1/chat/completions", headers=WARM,
-                       json={"model": "local", "harmony_max_wait_s": 0,
+                       json={"model": "local", "yakgrid_max_wait_s": 0,
                              "messages": [{"role": "user", "content": "hi"}]})
         assert r.status_code == 429
         assert r.json()["detail"]["error"] == "wait_budget_exceeded"
@@ -591,7 +591,7 @@ def test_the_unit_is_pinned_against_eviction_while_a_warm_request_holds_it(srv, 
 
 def test_a_router_speaking_a_newer_contract_is_refused_naming_both_versions(srv, node):
     with _client(srv) as c:
-        r = _chat(c, {"x-harmony-routed": "lappy;expect=warm;v=9"})
+        r = _chat(c, {"x-yakgrid-routed": "lappy;expect=warm;v=9"})
     assert r.status_code == 409
     assert r.json() == {"error": "route_contract", "router_version": 9, "supported": 1}
     assert node["admit"] == 0
@@ -632,7 +632,7 @@ def test_an_indifferent_request_with_nothing_warm_here_goes_to_a_warm_peer(srv, 
         t.close()
 
 
-SERVED_BY = "x-harmony-served-by"
+SERVED_BY = "x-yakgrid-served-by"
 
 
 def test_an_answer_from_this_nodes_engine_names_this_host(srv, node, monkeypatch):
@@ -811,7 +811,7 @@ def test_a_request_may_not_widen_its_principals_region_allowance(srv, node, monk
     monkeypatch.setattr(srv, "_request_principal",
                         lambda request: Principal(name="hub", owner="hub", regions=frozenset({"na"})))
     with _client(srv) as c:
-        r = _chat(c, harmony_regions=["cn"])
+        r = _chat(c, yakgrid_regions=["cn"])
     assert r.status_code == 403
     assert "cn" in r.text and "na" in r.text and "hub" in r.text
 
@@ -841,7 +841,7 @@ def test_no_target_in_the_allowed_regions_is_a_refusal_not_an_out_of_policy_serv
         monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
         monkeypatch.setattr(srv, "_fleet_view", lambda url: view)
         with _client(srv) as c:
-            r = _chat(c, harmony_regions=["cn"])
+            r = _chat(c, yakgrid_regions=["cn"])
         assert r.status_code == 503 and "cn" in r.text
         assert node["admit"] == 0 and na.got == []
     finally:
@@ -892,7 +892,7 @@ def test_the_dry_run_shows_vantage_regions_and_expectation(srv, node, monkeypatc
         monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
         monkeypatch.setattr(srv, "_fleet_view", lambda url: _fleet_with(t))
         with _client(srv) as c:
-            r = c.post("/harmony/route", json={"model": "require:class=llm",
+            r = c.post("/yakgrid/route", json={"model": "require:class=llm",
                                                "messages": [{"role": "user", "content": "x"}]})
         fleet = r.json()["fleet"]
         assert fleet["trigger"] == "no_warm_local" and fleet["expect"] == "warm"
@@ -903,9 +903,9 @@ def test_the_dry_run_shows_vantage_regions_and_expectation(srv, node, monkeypatc
 
 
 def test_health_reports_the_revision_even_when_the_script_is_a_symlink(srv, tmp_path, monkeypatch):
-    # Deployed nodes run `~/harmony-llm/server.py`, a symlink into a livestack
+    # Deployed nodes run `~/yakgrid-llm/server.py`, a symlink into a livestack
     # worktree; the revision must come from the real checkout, not the link's dir.
-    monkeypatch.delenv("HARMONY_LLM_REV", raising=False)
+    monkeypatch.delenv("YAKGRID_LLM_REV", raising=False)
     rev = srv._git_revision()
     assert len(rev) == 40 or rev == "unknown"
     from fastapi.testclient import TestClient
@@ -959,7 +959,7 @@ def test_a_need_nothing_ever_declared_meets_is_refused_at_once(srv, node, monkey
         monkeypatch.setattr(srv, "_fleet_view", lambda u: full)
         started = time.time()
         with _client(srv) as c:
-            r = _chat(c, model="require:class=llm,params_b=[100000,]", harmony_max_wait_s=300)
+            r = _chat(c, model="require:class=llm,params_b=[100000,]", yakgrid_max_wait_s=300)
         assert r.status_code == 503 and time.time() - started < 5
         assert t.got == []
     finally:
@@ -982,7 +982,7 @@ def test_a_need_met_only_by_a_node_gone_past_the_memory_is_an_outage_not_unsatis
         monkeypatch.setattr(srv, "_fleet_view", lambda u: {"generated_at": time.time(), "hosts": {}})
         started = time.time()
         with _client(srv) as c:
-            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=300)
+            r = _chat(c, model="require:class=llm,family=qwen", yakgrid_max_wait_s=300)
         assert r.status_code == 503 and time.time() - started < 5, r.text
         detail = r.json()["detail"]
         assert detail.startswith("unreachable:") and "flash_next" in detail and "xc-tower-ubuntu" in detail
@@ -1089,7 +1089,7 @@ def test_a_target_refusing_connections_while_it_restarts_is_retried_within_the_b
 
         monkeypatch.setattr(srv, "_fleet_view", view)
         with _client(srv) as c:
-            r = _chat(c, model="require:class=llm,family=qwen", harmony_max_wait_s=30)
+            r = _chat(c, model="require:class=llm,family=qwen", yakgrid_max_wait_s=30)
         assert r.status_code == 200, r.text
         assert t.got and t.got[0]["routed"].endswith(";expect=cold;v=1")
     finally:
@@ -1111,6 +1111,6 @@ def test_a_need_this_node_meets_still_fails_over_at_once(srv, node, monkeypatch)
                                                        "hosts": {"far": {"nodes": [dead]}}})
     started = time.time()
     with _client(srv) as c:
-        r = _chat(c, harmony_max_wait_s=30)              # params_b>=20: a local unit meets it
+        r = _chat(c, yakgrid_max_wait_s=30)              # params_b>=20: a local unit meets it
     assert time.time() - started < 10
     assert r.status_code in (502, 503)

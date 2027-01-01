@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -40,17 +40,17 @@ def srv(tmp_path_factory):
          "attributes": {"class": "llm", "params_b": 125, "context_len": 131072}},
     ]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
-        "HARMONY_LLM_WARM_ON_START": "0",
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_LLM_WARM_ON_START": "0",
     })
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_loop", HERE)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_loop", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_loop"] = module
+    sys.modules["yakgrid_llm_server_loop"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -125,7 +125,7 @@ def test_a_fleet_routed_request_travels_as_asked(srv, monkeypatch):
         def do_POST(self):
             n = int(self.headers.get("content-length") or 0)
             got["body"] = json.loads(self.rfile.read(n))
-            got["routed"] = self.headers.get("x-harmony-routed")
+            got["routed"] = self.headers.get("x-yakgrid-routed")
             out = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
@@ -146,7 +146,7 @@ def test_a_fleet_routed_request_travels_as_asked(srv, monkeypatch):
     acquired = []
     monkeypatch.setattr(srv._QUEUES, "acquire", lambda *a, **k: acquired.append(a))
     body = {"model": "require:class=llm,params_b>=300",
-            "harmony_prefer": [{"metric": "llm.decode_tok_s", "direction": "max"}],
+            "yakgrid_prefer": [{"metric": "llm.decode_tok_s", "direction": "max"}],
             "messages": [{"role": "user", "content": "x"}]}
     try:
         with TestClient(srv.app) as client:
@@ -211,7 +211,7 @@ def test_explicit_chips_budget_is_shared_by_all_broker_retries(srv, monkeypatch,
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
     with TestClient(srv.app) as client:
         response = client.post("/v1/chat/completions", json={
-            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": .05,
+            "model": "require:class=llm,context_len>=100000", "yakgrid_max_wait_s": .05,
             "messages": [{"role": "user", "content": "x"}]})
     assert response.status_code == 503, response.text
     assert attempts[0] == .05
@@ -235,7 +235,7 @@ def test_explicit_zero_cannot_enter_a_host_memory_drain(srv, monkeypatch):
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
     with TestClient(srv.app) as client:
         response = client.post("/v1/chat/completions", json={
-            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 0,
+            "model": "require:class=llm,context_len>=100000", "yakgrid_max_wait_s": 0,
             "messages": [{"role": "user", "content": "x"}]})
     assert response.status_code == 503, response.text
     assert attempts == [0]
@@ -263,7 +263,7 @@ def test_the_drain_wait_is_bounded(srv, monkeypatch):
 
 def test_admission_may_wait_as_long_as_the_caller_will(srv, monkeypatch):
     # A card briefly full (a worker still loading, a lease about to end) is a
-    # wait, not a refusal: the caller's harmony_max_wait_s rides into admission
+    # wait, not a refusal: the caller's yakgrid_max_wait_s rides into admission
     # as the broker's wait_s (xc-tower-ubuntu 2026-12-02 answered 503 at once).
     from fastapi.testclient import TestClient
     seen = []
@@ -274,7 +274,7 @@ def test_admission_may_wait_as_long_as_the_caller_will(srv, monkeypatch):
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
     with TestClient(srv.app) as client:
         client.post("/v1/chat/completions", json={
-            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 120,
+            "model": "require:class=llm,context_len>=100000", "yakgrid_max_wait_s": 120,
             "messages": [{"role": "user", "content": "x"}]})
         client.post("/v1/chat/completions", json={
             "model": "require:class=llm,context_len>=100000",
@@ -308,7 +308,7 @@ def test_a_need_no_unit_here_can_meet_is_refused_without_waiting(srv, monkeypatc
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
     with TestClient(srv.app) as client:
         r = client.post("/v1/chat/completions", json={
-            "model": "require:class=llm,params_b=[100000,]", "harmony_max_wait_s": 300,
+            "model": "require:class=llm,params_b=[100000,]", "yakgrid_max_wait_s": 300,
             "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 503 and "nothing satisfies" in r.text
     assert seen and all(w == 0.0 for w in seen)
@@ -331,7 +331,7 @@ def test_a_start_refused_for_no_room_asks_for_room_again_until_it_starts(srv, mo
     monkeypatch.setattr(srv, "admit", admit)
     monkeypatch.setattr(srv, "_ensure_on_gpu", ensure)
     monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
-    asyncio.run(srv._await_room("flash_next", {"harmony_max_wait_s": 30}, "first start: no room"))
+    asyncio.run(srv._await_room("flash_next", {"yakgrid_max_wait_s": 30}, "first start: no room"))
     assert calls == {"admit": 3, "ensure": 3}      # two more refusals, then it starts
 
 
@@ -340,7 +340,7 @@ def test_no_room_past_the_budget_is_a_no_room_answer(srv, monkeypatch):
     monkeypatch.setattr(srv, "admit", lambda *a, **k: {"granted": False, "reason": "no room"})
     monkeypatch.setattr(srv, "NO_ROOM_POLL_S", 0.01)
     with pytest.raises(srv._NoRoom):
-        asyncio.run(srv._await_room("flash_next", {"harmony_max_wait_s": 0.2}, "no room"))
+        asyncio.run(srv._await_room("flash_next", {"yakgrid_max_wait_s": 0.2}, "no room"))
 
 
 def test_a_degraded_admission_is_asked_again_within_the_budget(srv, monkeypatch):
@@ -357,7 +357,7 @@ def test_a_degraded_admission_is_asked_again_within_the_budget(srv, monkeypatch)
     monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: set()))
     with TestClient(srv.app) as client:
         r = client.post("/v1/chat/completions", json={
-            "model": "require:class=llm,context_len>=100000", "harmony_max_wait_s": 30,
+            "model": "require:class=llm,context_len>=100000", "yakgrid_max_wait_s": 30,
             "messages": [{"role": "user", "content": "x"}]})
     assert len(seen) == 2                       # asked again, not refused on the degrade
     assert r.status_code == 503 and "arbitration unavailable" not in r.text

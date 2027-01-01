@@ -4,7 +4,7 @@
   "device_id": "node-a/OWNER_APPROVED_CUDA_DEVICE_ID",
   "broker": "http://127.0.0.1:18799",
   "port": 18215,
-  "token_file": "/home/ubuntu/harmony-image/worker.token",
+  "token_file": "/home/ubuntu/yakgrid-image/worker.token",
   "model": "Qwen/Qwen-Image-2512",
   "revision": "25468b98e3276ca6700de15c6628e51b7de54a26",
   "snapshot": "/home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen-Image-2512/snapshots/25468b98e3276ca6700de15c6628e51b7de54a26",

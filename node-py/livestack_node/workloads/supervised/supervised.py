@@ -141,7 +141,7 @@ class Context:
 
 
 def supervised(contract, *, mode=None, clock=time.monotonic, backend=None, sink=None):
-    mode = mode or os.environ.get('HARMONY_SUPERVISED_MODE', 'report')
+    mode = mode or os.environ.get('YAKGRID_SUPERVISED_MODE', 'report')
 
     def wrap(handler):
         def run(*args, **kwargs):

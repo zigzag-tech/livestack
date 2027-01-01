@@ -1,5 +1,5 @@
 #!/bin/sh
-# Strata deployment helper (openspec/changes/harmony-offload-engine-units).
+# Strata deployment helper (openspec/changes/yakgrid-offload-engine-units).
 #
 #   strata.sh setup    the PINNED install: rev from STRATA_VERSION, the gcc-14
 #                      nvcc drop-in this host needs, the size/context the unit
@@ -21,8 +21,8 @@ REV="$(cat STRATA_VERSION 2>/dev/null || echo unknown)"
 
 case "${1:-}" in
 setup)
-    # --no-start: Harmony owns the lifecycle; the unit starts the engine
-    # through its adapter. The gcc-14 drop-in is HARMONY.md's fp8 note: CUDA
+    # --no-start: YakGrid owns the lifecycle; the unit starts the engine
+    # through its adapter. The gcc-14 drop-in is YAKGRID.md's fp8 note: CUDA
     # 12.9 nvcc cannot identify itself under gcc 15.
     exec env NVCC_PREPEND_FLAGS="${NVCC_PREPEND_FLAGS:--ccbin /usr/bin/g++-14}" \
              CUDAHOSTCXX="${CUDAHOSTCXX:-/usr/bin/g++-14}" \

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -24,14 +24,14 @@ def srv(tmp_path_factory):
         {"name": "candidate", "model": "m/candidate", "port": 8192, "footprint_gb": 20,
          "attributes": {"class": "llm", "params_b": 26.4, "trial": True}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_specialist", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_specialist", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_specialist"] = module
+    sys.modules["yakgrid_llm_server_specialist"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 

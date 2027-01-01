@@ -19,8 +19,8 @@
   "default": true,
   "warm_on_start": true,
   "adapters": {
-   "chips-settinghead-v1": "/var/lib/harmony/adapters/chips-settinghead-v1",
-   "jemm": "/var/lib/harmony/adapters/jemm"
+   "chips-settinghead-v1": "/var/lib/yakgrid/adapters/chips-settinghead-v1",
+   "jemm": "/var/lib/yakgrid/adapters/jemm"
   },
   "lora_base": "Qwen/Qwen3.8-27B"
  }

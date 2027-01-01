@@ -1,8 +1,8 @@
-"""Private seed embed peers (`HARMONY_EMBED_SEED_PEERS`) and `scope` grants on /v1/embeddings.
+"""Private seed embed peers (`YAKGRID_EMBED_SEED_PEERS`) and `scope` grants on /v1/embeddings.
 
 A loopback embed node with LIVESTACK_REGISTER=0 never joins a shared broker's
 /fleet, so no other machine's router can route to it. A router naming it in
-HARMONY_EMBED_SEED_PEERS discovers its declared unit attributes from the node
+YAKGRID_EMBED_SEED_PEERS discovers its declared unit attributes from the node
 itself, prefers it locally, and falls back to fleet nodes when it cannot serve.
 Separately, a node row carrying a `scope` owner grant is only offered to callers
 whose credential resolves to an owner that scope admits.
@@ -20,7 +20,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 import fleet_embed as fe  # noqa: E402
 import fleet_route  # noqa: E402
@@ -29,9 +29,9 @@ from livestack_node.fleet_auth import Principal  # noqa: E402
 
 @pytest.fixture(scope="module")
 def router():
-    spec = importlib.util.spec_from_file_location("harmony_router_seeds_scope", HERE / "router.py")
+    spec = importlib.util.spec_from_file_location("yakgrid_router_seeds_scope", HERE / "router.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_router_seeds_scope"] = module
+    sys.modules["yakgrid_router_seeds_scope"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -116,8 +116,8 @@ class _Rows:
 
 @pytest.fixture(autouse=True)
 def _clean_router_state(router, monkeypatch):
-    monkeypatch.setenv("HARMONY_EMBED_SEED_TTL_S", "0")
-    monkeypatch.delenv("HARMONY_EMBED_SEED_PEERS", raising=False)
+    monkeypatch.setenv("YAKGRID_EMBED_SEED_TTL_S", "0")
+    monkeypatch.delenv("YAKGRID_EMBED_SEED_PEERS", raising=False)
     fe._SEED_CACHE.clear()
     monkeypatch.setattr(router, "EMBED_DISTANCE", fe.NetDistance())
     router._EMBED_PINGS.clear()
@@ -196,17 +196,17 @@ def test_fetch_seed_nodes_reads_real_attributes_and_skips_unready_or_dead():
 
 def test_unregistered_loopback_seed_serves_when_broker_view_is_unavailable(router, monkeypatch):
     seed = _EmbedStub(model="google/embeddinggemma-2")
-    monkeypatch.setenv("HARMONY_EMBED_SEED_PEERS", seed.base)
+    monkeypatch.setenv("YAKGRID_EMBED_SEED_PEERS", seed.base)
     try:
         def down(*a, **k):
             raise HTTPException(status_code=503, detail="no fleet view")
         monkeypatch.setattr(router, "_view", down)
         r = TestClient(router.app).post("/v1/embeddings", json={
-            "model": "require:class=embed,dim=512", "input": ["雪山湖泊"], "harmony_requires": {"class": "embed"}})
+            "model": "require:class=embed,dim=512", "input": ["雪山湖泊"], "yakgrid_requires": {"class": "embed"}})
         assert r.status_code == 200, r.text
         assert len(seed.got) == 1
         assert seed.got[0]["model"] == "google/embeddinggemma-2"
-        assert "harmony_requires" not in seed.got[0]
+        assert "yakgrid_requires" not in seed.got[0]
     finally:
         seed.close()
 
@@ -215,7 +215,7 @@ def test_router_prefers_local_seed_then_falls_back_to_fleet_when_it_cannot_serve
     seed = _EmbedStub(model="m1")
     fleet_node = _EmbedStub(model="m1")
     try:
-        monkeypatch.setenv("HARMONY_EMBED_SEED_PEERS", seed.base)
+        monkeypatch.setenv("YAKGRID_EMBED_SEED_PEERS", seed.base)
         monkeypatch.setattr(fleet_route, "fleet_view", lambda *a, **k: _fleet_view(_fleet_row(fleet_node.base, "m1")))
         # Measured loopback seed distance vs a farther fleet node (both are loopback stubs here).
         router.EMBED_DISTANCE.record(seed.base, 5.0, 0)
@@ -269,7 +269,7 @@ def test_router_enforces_scope_grant_for_anonymous_and_token_owners(router, monk
         assert r.status_code == 503 and len(alice_node.got) == 1
         # A fixed-owner token cannot assert someone else's owner header to reach their node.
         r = client.post("/v1/embeddings", json={"model": "require:class=embed", "input": "hi"},
-                        headers={"authorization": "Bearer tok-b", "x-harmony-owner": "alice"})
+                        headers={"authorization": "Bearer tok-b", "x-yakgrid-owner": "alice"})
         assert r.status_code == 403 and len(alice_node.got) == 1
     finally:
         alice_node.close()

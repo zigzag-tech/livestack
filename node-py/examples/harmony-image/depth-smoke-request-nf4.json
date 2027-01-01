@@ -9,7 +9,7 @@
     "sha256": "dec1050c3abb9c5a1fd1e091a312432e5932b0f051f47350ab25e0f5cff8a85b"
   },
   "controlnet_conditioning_scale": 0.8,
-  "harmony_requires": {
+  "yakgrid_requires": {
     "class": "imagegen",
     "task": "text_to_image",
     "depth_guide": true,

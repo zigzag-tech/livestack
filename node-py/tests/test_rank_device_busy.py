@@ -20,11 +20,11 @@ def view(*nodes):
 
 
 def test_a_leased_node_alone_is_filtered_with_its_reason_not_chosen_cold():
-    r = rank(view(node("http://a/livestack", ready=False, busy="device held exclusively by harmony-image")),
+    r = rank(view(node("http://a/livestack", ready=False, busy="device held exclusively by yakgrid-image")),
              "polyasr", now=1000.0)
     assert r["chosen"] is None
     row = r["candidates"][0]
-    assert row.outcome == "filtered" and "device busy" in row.reason and "harmony-image" in row.reason
+    assert row.outcome == "filtered" and "device busy" in row.reason and "yakgrid-image" in row.reason
 
 
 def test_without_the_flag_an_unready_node_is_still_the_cold_fallback():

@@ -1,4 +1,4 @@
-"""Owner through the engine: harmony-llm reads X-Harmony-Owner and admits as
+"""Owner through the engine: yakgrid-llm reads X-YakGrid-Owner and admits as
 the asserted owner; the ledger ends up with one resident unit and two Grant
 records under two different owners.
 
@@ -21,16 +21,16 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 _SERVER_PATH = os.path.abspath(os.path.join(
-    os.path.dirname(__file__), "..", "examples", "harmony-llm", "server.py"))
+    os.path.dirname(__file__), "..", "examples", "yakgrid-llm", "server.py"))
 
 
 def _load_server(monkeypatch):
-    monkeypatch.setenv("HARMONY_LLM_HOST_ID", "test-node")
-    monkeypatch.setenv("HARMONY_LLM_WARM_ON_START", "0")
+    monkeypatch.setenv("YAKGRID_LLM_HOST_ID", "test-node")
+    monkeypatch.setenv("YAKGRID_LLM_WARM_ON_START", "0")
     monkeypatch.setenv("LIVESTACK_REGISTER", "0")
     monkeypatch.setenv("LIVESTACK_ACT_SAMPLE_S", "0")
     spec = importlib.util.spec_from_file_location(
-        "harmony_llm_server_under_test", _SERVER_PATH)
+        "yakgrid_llm_server_under_test", _SERVER_PATH)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -59,14 +59,14 @@ def test_the_hub_asserted_owner_is_admitted_as_owner(monkeypatch):
     client = TestClient(mod.app)
     r = client.post("/v1/chat/completions",
                     json={"model": "require:class=llm"},
-                    headers={"X-Harmony-Owner": "benchday:acct_b"})
+                    headers={"X-YakGrid-Owner": "benchday:acct_b"})
     assert r.status_code == 503           # the fake declined; the call happened
     assert len(fake.calls) == 1
     call = fake.calls[0]
     assert call["cancel"] is not None and not call["cancel"].cancelled
     assert call["owner_id"] == "benchday:acct_b"
     assert call["owner_asserted"] is True
-    assert call["token"] is None          # HARMONY_LLM_FLEET_TOKEN unset here
+    assert call["token"] is None          # YAKGRID_LLM_FLEET_TOKEN unset here
 
 
 def test_without_the_header_the_engine_charges_its_own_identity(monkeypatch):
@@ -78,7 +78,7 @@ def test_without_the_header_the_engine_charges_its_own_identity(monkeypatch):
                     json={"model": "require:class=llm"})
     assert r.status_code == 503
     call = fake.calls[0]
-    assert call["owner_id"] == "harmony-llm:test-node"
+    assert call["owner_id"] == "yakgrid-llm:test-node"
     assert call["owner_asserted"] is False
 
 
@@ -124,7 +124,7 @@ def test_two_apps_one_unit_two_owners_in_the_ledger(tmp_path, monkeypatch):
         [peer], clock=lambda: 1000.0, ledger=led)
     broker.fleet_principals = None  # auth off: owners come from the body
 
-    # As Harmony's /admit received them from the engine path (B.1): the owner
+    # As YakGrid's /admit received them from the engine path (B.1): the owner
     # resolved from the engine's delegating credential, owner_asserted set by
     # the engine because its hub vouched the owner.
     broker.plan_and_apply([

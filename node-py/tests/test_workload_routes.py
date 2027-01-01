@@ -83,7 +83,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if fault and fault[0] == 'stall':
             time.sleep(fault[1])
             return self.rst()
-        headers = {k: v for k, v in self.headers.items() if k.lower() != 'x-harmony-block-encoding'}
+        headers = {k: v for k, v in self.headers.items() if k.lower() != 'x-yakgrid-block-encoding'}
         upstream = http.client.HTTPConnection('127.0.0.1', self.server.upstream_port, timeout=10)
         try:
             upstream.request(self.command, self.path, body=body or None, headers=headers)

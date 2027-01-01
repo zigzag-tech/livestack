@@ -1,8 +1,8 @@
-"""FLUX.2-klein-4B runtime for the Harmony image worker (`imagegen.worker`).
+"""FLUX.2-klein-4B runtime for the YakGrid image worker (`imagegen.worker`).
 
-Deployed on node-f as `harmony-klein-{0,1}` (one process per RTX 2070):
+Deployed on node-f as `yakgrid-klein-{0,1}` (one process per RTX 2070):
 
-    HARMONY_IMAGE_CONFIG=~/harmony-image/klein/worker-N.json \\
+    YAKGRID_IMAGE_CONFIG=~/yakgrid-image/klein/worker-N.json \\
         python -m livestack_node.imagegen.klein
 
 Everything the unit holds lives on its GPU for the whole residency: the NF4
@@ -43,7 +43,7 @@ class KleinRuntime:
                 load_in_4bit=True, bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)
         # The selected worker's visible device is its broker-advertised device.
-        # This runtime never chooses another GPU or bypasses Harmony admission.
+        # This runtime never chooses another GPU or bypasses YakGrid admission.
         transformer = Flux2Transformer2DModel.from_pretrained(
             snapshot, subfolder="transformer", torch_dtype=torch.bfloat16,
             device_map={"": "cuda:0"}, local_files_only=True, **kwargs)
@@ -103,7 +103,7 @@ def main():
     from pathlib import Path
     import uvicorn
     from livestack_node.imagegen.worker import create_app
-    config = json.loads(Path(os.environ["HARMONY_IMAGE_CONFIG"]).read_text())
+    config = json.loads(Path(os.environ["YAKGRID_IMAGE_CONFIG"]).read_text())
     uvicorn.run(create_app(config, runtime_factory=KleinRuntime), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config["port"])
 
 

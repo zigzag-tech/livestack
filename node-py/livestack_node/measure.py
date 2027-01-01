@@ -64,7 +64,7 @@ class ActivationTracker:
     without a GPU; the allocator sampling lives in the node sampler.
 
     The reported ``activation_headroom`` feeds ``planner.Unit.activation_headroom``,
-    which the Harmony planner reserves on the device while the unit is resident.
+    which the YakGrid planner reserves on the device while the unit is resident.
 
     ``store_path`` makes the learned high-water **durable across restarts**: a peak
     that a unit reached hours ago is not re-learned the hard way (i.e. via another OOM)

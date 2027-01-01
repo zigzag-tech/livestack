@@ -33,7 +33,7 @@ from .docker_cache import namespace
 SCHEMA = 1
 MANIFEST = '.livestack/dependency-cache.json'
 COMMIT_FILE = 'dependency-cache-commit.json'
-ENV_HANDSHAKE = 'HARMONY_DEPENDENCY_CACHE_HANDSHAKE'
+ENV_HANDSHAKE = 'YAKGRID_DEPENDENCY_CACHE_HANDSHAKE'
 REQUEST_FILE = 'request.json'
 RESPONSE_FILE = 'response.json'
 KEYS = {'enabled', 'path', 'max_bytes', 'epoch', 'refresh_every', 'audit_every', 'max_component_bytes'}

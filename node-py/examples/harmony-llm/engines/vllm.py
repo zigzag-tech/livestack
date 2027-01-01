@@ -21,7 +21,7 @@ import httpx
 
 from . import Engine, LineCapture, terminate_and_wait
 
-# The harmony-llm directory (the parent of this package), where the deployment
+# The yakgrid-llm directory (the parent of this package), where the deployment
 # keeps its venv — `venv/bin/vllm`.
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -76,7 +76,7 @@ def adapters_for(spec: dict) -> "dict[str, tuple[str, int]]":
             with open(os.path.join(str(path), "adapter_config.json"), "r", encoding="utf-8") as fh:
                 rank = int(json.load(fh)["r"])
         except Exception as e:  # noqa: BLE001 -- any unreadable adapter is excluded
-            print(f"[harmony-llm] unit {spec.get('name')}: adapter {name!r} at {path} "
+            print(f"[yakgrid-llm] unit {spec.get('name')}: adapter {name!r} at {path} "
                   f"is NOT served ({type(e).__name__}: {e})", flush=True)
             continue
         out[str(name)] = (str(path), rank)
@@ -194,7 +194,7 @@ class VllmEngine(Engine):
                 if free > 0:
                     sized = min(sized, (free * 0.94) / total)
                 fraction = f"{max(0.10, min(float(spec['gpu_fraction']), sized)):.3f}"
-                print(f"[harmony-llm] {spec['name']}: planner granted "
+                print(f"[yakgrid-llm] {spec['name']}: planner granted "
                       f"{want/(1<<30):.1f} GiB -> --gpu-memory-utilization {fraction}",
                       flush=True)
         elif not budget:
@@ -210,7 +210,7 @@ class VllmEngine(Engine):
             if total > 0 and free > 0:
                 cap = max(0.10, min(0.97, (free * 0.94) / total))
                 if cap < float(fraction):
-                    print(f"[harmony-llm] {spec['name']}: no planner grant and "
+                    print(f"[yakgrid-llm] {spec['name']}: no planner grant and "
                           f"{free/(1<<30):.1f} GiB free -> --gpu-memory-utilization "
                           f"{cap:.3f} (configured {fraction})", flush=True)
                     fraction = f"{cap:.3f}"
@@ -247,7 +247,7 @@ class VllmEngine(Engine):
         # pressure, identical to the three ASR/TTS nodes actually on card 0.
         # The unit sets CUDA_VISIBLE_DEVICES process-wide so the wrapper, its
         # meter and the child all agree.
-        cuda = os.environ.get("HARMONY_LLM_CUDA_DEVICE", "1")
+        cuda = os.environ.get("YAKGRID_LLM_CUDA_DEVICE", "1")
         if "CUDA_VISIBLE_DEVICES" not in env and cuda:
             env["CUDA_VISIBLE_DEVICES"] = cuda
         return env

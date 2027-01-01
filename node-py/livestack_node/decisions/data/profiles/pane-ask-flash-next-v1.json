@@ -16,7 +16,7 @@
   "calibration_hash": "unqualified",
   "qualification_hash": "unqualified",
   "physical_kinds": [],
-  "harmony_requires": {
+  "yakgrid_requires": {
     "class": "llm",
     "family": "qwen",
     "params_b": "[120,130)"

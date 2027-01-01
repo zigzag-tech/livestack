@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-DIR = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+DIR = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(DIR))
 import fleet_embed as fe  # noqa: E402
 
@@ -78,14 +78,14 @@ def srv(tmp_path_factory, request):
                                   "attributes": {"class": "llm", "params_b": 9}}]))
     env = pytest.MonkeyPatch()
     request.addfinalizer(env.undo)
-    env.setenv("HARMONY_LLM_UNITS_FILE", str(units))
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_fleet", DIR / "server.py")
+    env.setenv("YAKGRID_LLM_UNITS_FILE", str(units))
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_fleet", DIR / "server.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_fleet"] = module
+    sys.modules["yakgrid_llm_server_fleet"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -105,11 +105,11 @@ def test_the_gateway_forwards_an_embeddings_need_to_the_fleet_node(srv, monkeypa
         r = c.post("/v1/embeddings", json={"model": "require:class=embed,dim=512,multilingual=true",
                                            "input": ["你好"]})
         assert r.status_code == 200, r.text
-        assert r.headers["x-harmony-served-by"] == "h"          # the leaf node says nothing itself
+        assert r.headers["x-yakgrid-served-by"] == "h"          # the leaf node says nothing itself
         path, body = _Node.seen[-1]
         assert path == "/v1/embeddings"
         assert body["model"] == "google/embeddinggemma-2"      # the node's name, not our require: string
-        assert "harmony_requires" not in body
+        assert "yakgrid_requires" not in body
         # a need the node does not meet is the refusal it always was, not a guess
         r = c.post("/v1/embeddings", json={"model": "require:class=embed,dim=1024", "input": ["x"]})
         assert r.status_code == 503 and "nothing satisfies" in r.text
@@ -174,7 +174,7 @@ def test_a_busy_lane_past_the_wait_is_the_nodes_own_503(srv, monkeypatch):
     from fastapi.testclient import TestClient
     httpd = _busy_node(shed=10**6)
     try:
-        monkeypatch.setenv("HARMONY_EMBED_BUSY_WAIT_S", "0.3")
+        monkeypatch.setenv("YAKGRID_EMBED_BUSY_WAIT_S", "0.3")
         monkeypatch.setattr(srv, "_fetch_fleets", lambda *_a: [_fleet(httpd.server_address[1])])
         r = TestClient(srv.app).post("/v1/embeddings", json={"model": "require:class=embed", "input": ["x"]})
         assert r.status_code == 503 and "query lane full" in r.text
@@ -278,7 +278,7 @@ class _Refuses(_Node):
     def do_POST(self):
         type(self).calls += 1
         self.rfile.read(int(self.headers["content-length"]))
-        out = json.dumps({"detail": "Harmony did not grant this device: insufficient host memory"}).encode()
+        out = json.dumps({"detail": "YakGrid did not grant this device: insufficient host memory"}).encode()
         self.send_response(503)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(out)))

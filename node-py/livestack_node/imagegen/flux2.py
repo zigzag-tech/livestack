@@ -170,7 +170,7 @@ class Flux2ImageRuntime:
         validate_depth_variant(model, unit, quantization)
         if not videox_fun_root:
             raise DepthConfigurationError("FLUX.2 requires a pinned videox_fun_root")
-        # `auto`: the configured per-card split, spilling to CPU; `granted`: the cards Harmony granted, nothing
+        # `auto`: the configured per-card split, spilling to CPU; `granted`: the cards YakGrid granted, nothing
         # off the GPU (see below). Rejecting `granted` here left the placement=gpu unit unloadable (2026-11-29).
         if not isinstance(offload, dict) or offload.get("strategy") not in ("auto", "granted"):
             raise DepthConfigurationError("FLUX.2 requires automatic or granted device offload")
@@ -235,7 +235,7 @@ class Flux2ImageRuntime:
         meta += [name for name, value in transformer.named_buffers() if value.is_meta]
         if meta:
             raise DepthConfigurationError(f"FLUX.2 tensors were not materialized: {meta[:8]}")
-        # `granted`: the cards Harmony chose and what it left free on each, and
+        # `granted`: the cards YakGrid chose and what it left free on each, and
         # NOTHING on CPU or disk (placement=gpu), unless `host_ram_gib` lets the blocks that do not
         # fit one card wait in host RAM. Otherwise the configured split.
         self.granted = offload.get("strategy") == "granted"
@@ -276,7 +276,7 @@ class Flux2ImageRuntime:
             if elsewhere:
                 # accelerate adds "cpu"/"disk" by itself when the weights do not fit;
                 # a placement=gpu unit must not quietly become a 75-minute one.
-                # It says what it needs, so Harmony grants that next time.
+                # It says what it needs, so YakGrid grants that next time.
                 block = max((sum(stored_bytes(t) for t in list(m.parameters()) + list(m.buffers()))
                              for m in transformer.modules() if type(m).__name__ in no_split),
                             default=0)
@@ -427,7 +427,7 @@ class Flux2ImageRuntime:
         return pictures, {"image_sha256": digests, "sizes": [list(picture.size) for picture in pictures]}
 
     def generate(self, request: dict, cancel=None):
-        if request["harmony_requires"].get("task") == "inpaint":
+        if request["yakgrid_requires"].get("task") == "inpaint":
             return self._inpaint(request, cancel)
         torch = self.torch
         # Unguided text_to_image (the unit advertises it): the Fun-Union pipeline always runs its control

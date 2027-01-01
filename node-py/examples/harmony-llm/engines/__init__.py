@@ -1,4 +1,4 @@
-"""The engine seam of harmony-llm.
+"""The engine seam of yakgrid-llm.
 
 ONE question per engine: what do I launch (``argv``/``env``), is it up
 (``ready``), what did it cost (``measure``), what does its launch line MEAN
@@ -11,7 +11,7 @@ host RAM and whose cache sizes itself to the free VRAM), and the day the
 second one arrived with its own adapter is the day the seam paid for itself.
 
 An engine is NEVER a requestable attribute: a caller states what it needs
-(``class=llm,context_len=[131072,]``) and Harmony picks who serves it.
+(``class=llm,context_len=[131072,]``) and YakGrid picks who serves it.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def terminate_and_wait(proc, label: str) -> None:
     cleanly), then SIGKILL for one that ignores it."""
     if proc is None or proc.poll() is not None:
         return
-    print(f"[harmony-llm] stopping {label}", flush=True)
+    print(f"[yakgrid-llm] stopping {label}", flush=True)
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
     except Exception:
@@ -39,7 +39,7 @@ def terminate_and_wait(proc, label: str) -> None:
     try:
         proc.wait(timeout=60)
     except subprocess.TimeoutExpired:
-        print(f"[harmony-llm] {label} ignored SIGTERM; killing", flush=True)
+        print(f"[yakgrid-llm] {label} ignored SIGTERM; killing", flush=True)
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except Exception:
@@ -76,10 +76,10 @@ class NoRoom(RuntimeError):
 
 
 class Engine:
-    """What harmony-llm must know to run one unit's engine. Nothing more.
+    """What yakgrid-llm must know to run one unit's engine. Nothing more.
 
     The exact shape follows this server's needs; the CONTENT is fixed by
-    `openspec/changes/harmony-offload-engine-units` design §2: the engine owns
+    `openspec/changes/yakgrid-offload-engine-units` design §2: the engine owns
     argv/env/ready-measure/stop and the attributes it can derive from its own
     launch line, and the server keeps routing, admission and the queue.
     """

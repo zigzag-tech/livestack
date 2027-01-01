@@ -68,7 +68,7 @@ def fetch_seed_nodes(seeds: Iterable[str], get: Callable = None, timeout: float 
 
     Unlike `embed_nodes` (which reads broker `/fleet` rows and therefore only
     ever sees nodes that registered with a shared broker), seed nodes are named
-    by the router itself (`HARMONY_EMBED_SEED_PEERS`). A private loopback node
+    by the router itself (`YAKGRID_EMBED_SEED_PEERS`). A private loopback node
     running with `LIVESTACK_REGISTER=0` never appears in any shared broker view,
     yet its local router can still serve it to its own callers -- and no other
     machine's router can. Unit `attributes` come from each node's own
@@ -114,15 +114,15 @@ _SEED_CACHE: dict = {}
 
 
 def seed_embed_nodes(ttl: float = None) -> "list[dict]":
-    """Cached `fetch_seed_nodes` for `HARMONY_EMBED_SEED_PEERS` (comma-separated base URLs).
+    """Cached `fetch_seed_nodes` for `YAKGRID_EMBED_SEED_PEERS` (comma-separated base URLs).
 
     Empty list when unset: callers that configure no seeds are untouched."""
-    raw = os.environ.get("HARMONY_EMBED_SEED_PEERS", "")
+    raw = os.environ.get("YAKGRID_EMBED_SEED_PEERS", "")
     bases = tuple(s.strip() for s in raw.split(",") if s.strip())
     if not bases:
         return []
     if ttl is None:
-        ttl = float(os.environ.get("HARMONY_EMBED_SEED_TTL_S", "5"))
+        ttl = float(os.environ.get("YAKGRID_EMBED_SEED_TTL_S", "5"))
     now = time.monotonic()
     hit = _SEED_CACHE.get(bases)
     if hit and now - hit[0] < ttl:
@@ -214,7 +214,7 @@ def pick(requires: Mapping, nodes: Iterable[Mapping], owner: Optional[str] = Non
 
 
 # One `/fleet` may take 3-15 s on a many-node mesh; see fleet_route.FLEET_FETCH_TIMEOUT_S.
-FLEET_FETCH_TIMEOUT_S = float(os.environ.get("HARMONY_FLEET_FETCH_TIMEOUT_S", "20"))
+FLEET_FETCH_TIMEOUT_S = float(os.environ.get("YAKGRID_FLEET_FETCH_TIMEOUT_S", "20"))
 
 
 def fetch_fleets(brokers: Iterable[str], get: Callable) -> "list[dict]":

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -25,15 +25,15 @@ def srv(tmp_path_factory):
     units = root / "units.json"
     units.write_text(json.dumps([{"name": "u", "model": "m/8b", "port": 8189, "footprint_gb": 8, "default": True,
                                   "attributes": {"class": "llm", "params_b": 8, "context_len": 8192}}]))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units), "HARMONY_UNIT_COSTS_FILE": str(root / "c.jsonl"),
-                       "HARMONY_LLM_WARM_ON_START": "0"})
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_orphan", HERE)
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units), "YAKGRID_UNIT_COSTS_FILE": str(root / "c.jsonl"),
+                       "YAKGRID_LLM_WARM_ON_START": "0"})
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_orphan", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_orphan"] = module
+    sys.modules["yakgrid_llm_server_orphan"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 

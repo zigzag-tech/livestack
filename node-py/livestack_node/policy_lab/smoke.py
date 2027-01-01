@@ -68,7 +68,7 @@ def replay_smoke(manifest: Mapping[str, Any]) -> dict[str, Any]:
     )
     result = {
         "schema_version": 1,
-        "kind": "harmony_policy_lab_smoke_result",
+        "kind": "yakgrid_policy_lab_smoke_result",
         "event_ids": [event["event_id"] for _, event in ordered],
     }
     result["semantic_sha256"] = hashlib.sha256(_canonical_json(result)).hexdigest()

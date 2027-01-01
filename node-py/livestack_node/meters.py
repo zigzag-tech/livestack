@@ -5,7 +5,7 @@ A meter is a zero-arg callable returning::
     {"capacity": {"vram_bytes": <int>}, "free": {"vram_bytes": <int>}}
 
 read off the REAL device, or ``None`` on any failure (the broker then falls back to
-its configured budget). This is what lets the Harmony planner reconcile against
+its configured budget). This is what lets the YakGrid planner reconcile against
 *measured* free memory instead of trusting static footprint bookkeeping — robust to
 non-fleet processes, footprint drift, and (on Metal) unified-memory pressure.
 
@@ -24,7 +24,7 @@ def nvidia_smi_meter(gpu_uuid: str, device_id: Optional[str] = None) -> Callable
     """Free/total of one card read from the driver with ``nvidia-smi``, without creating a
     CUDA context in this process.
 
-    For a control process that runs on the CPU but speaks for a card (harmony-llm, whose
+    For a control process that runs on the CPU but speaks for a card (yakgrid-llm, whose
     engine is a separate vLLM or llama.cpp process): every torch reading of free memory
     opens a context on the card, a few hundred MB of the memory it was asked to measure.
     The card is named by its physical UUID (``LIVESTACK_NVML_GPU_UUID``), and the reading
@@ -88,7 +88,7 @@ def cuda_self_meter(device: int = 0) -> Callable[[], Optional[dict]]:
 
     `cuda_meter` above answers "how full is the card"; it cannot answer "who is
     holding it, and is any of it reclaimable". That gap produced a real outage:
-    a TTS node reported every unit `resident: false` — Harmony had evicted them —
+    a TTS node reported every unit `resident: false` — YakGrid had evicted them —
     while the process still held 14.7 GB, because PyTorch's caching allocator
     keeps freed blocks in its reserved pool. Declared state said "nothing
     resident", the driver said "full", and the planner had no lever, because you
@@ -382,7 +382,7 @@ def host_ram_meter() -> Callable[[], Optional[dict]]:
 
 # -- host RAM ---------------------------------------------------------------
 #
-# VRAM is what Harmony arbitrates; it is not all a node OCCUPIES. An ASR server
+# VRAM is what YakGrid arbitrates; it is not all a node OCCUPIES. An ASR server
 # holds decoded audio and feature buffers in host RAM, an LLM wrapper holds a
 # tokenizer and page tables, and a CPU-only node (a build host) holds nothing on
 # a card at all — so a view built from `device_mem` alone shows a machine as

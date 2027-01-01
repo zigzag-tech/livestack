@@ -28,7 +28,7 @@ from livestack_node.workloads.model import WorkloadError, encode  # noqa: E402
 from livestack_node.workloads.store import WorkloadStore  # noqa: E402
 
 
-CONTRACT = "harmony.workload/1"
+CONTRACT = "yakgrid.workload/1"
 INPUT = b"temporary-workload-input"
 
 
@@ -63,7 +63,7 @@ class WorkloadAuthorityIntegration(unittest.IsolatedAsyncioTestCase):
         await self.ingress.start()
         self.addAsyncCleanup(self.ingress.stop)
 
-        env = {"HARMONY_STREAMS": "1", "HARMONY_STREAMS_SOCKET": str(root / "ingress.sock")}
+        env = {"YAKGRID_STREAMS": "1", "YAKGRID_STREAMS_SOCKET": str(root / "ingress.sock")}
         with patch.dict(os.environ, env), patch.object(hostd_streams, "enabled", return_value=True), \
                 patch.object(hostd_streams, "_run_in_thread",
                              side_effect=lambda runtime, _log: runtime.start()):

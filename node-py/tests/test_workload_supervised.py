@@ -140,7 +140,7 @@ def test_report_mode_logs_the_breach_and_carries_on(caplog):
 
 
 def test_real_backend_ticks_per_output_chunk_and_enforce_kills_a_silent_child(tmp_path, monkeypatch):
-    monkeypatch.setenv('HARMONY_OUTPUT', str(tmp_path))
+    monkeypatch.setenv('YAKGRID_OUTPUT', str(tmp_path))
     seen = []
 
     @sv.supervised({'max_silence_seconds': 30}, sink=seen.append)
@@ -161,7 +161,7 @@ def test_real_backend_ticks_per_output_chunk_and_enforce_kills_a_silent_child(tm
 
 
 def test_write_progress_accepts_beat_and_refuses_junk(tmp_path, monkeypatch):
-    monkeypatch.setenv('HARMONY_OUTPUT', str(tmp_path))
+    monkeypatch.setenv('YAKGRID_OUTPUT', str(tmp_path))
     lease_helper.write_progress({'phase': 'x', 'beat': 3})
     assert json.loads((tmp_path/'progress.json').read_text()) == {'phase': 'x', 'beat': 3}
     with pytest.raises(WorkloadError):

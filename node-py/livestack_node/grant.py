@@ -1,4 +1,4 @@
-"""What a worker says when the cards Harmony granted cannot hold its load."""
+"""What a worker says when the cards YakGrid granted cannot hold its load."""
 from __future__ import annotations
 
 

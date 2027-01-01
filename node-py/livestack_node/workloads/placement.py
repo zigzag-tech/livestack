@@ -1,4 +1,4 @@
-"""Adapt durable worker claims to Harmony's existing pure fleet scheduler.
+"""Adapt durable worker claims to YakGrid's existing pure fleet scheduler.
 
 Called only inside the authority's immediate transaction. Assign one attempt per
 worker initially; all environments on the same physical host share claims.
@@ -424,7 +424,7 @@ def _ledger(db, now, limits, principals):
     # acknowledges, and nothing else releases the hold, so the charge became
     # permanent.
     #
-    # Measured 2026-09-22: `node-b-harmony` had held one for 26 hours
+    # Measured 2026-09-22: `node-b-yakgrid` had held one for 26 hours
     # with its lease 26 hours expired. It stayed marked busy and its host
     # stayed short that attempt's vector for a day.
     #
@@ -642,7 +642,7 @@ def place(db, now, limits, principals=None, compilation_policy=None, *, only_job
     stale_capacity, busy, running, caps = ledger.stale_capacity, ledger.busy, ledger.running, ledger.caps
     worker_free, worker_room = ledger.worker_free, ledger.worker_room
     host_free, views, memory_terms = ledger.host_free, ledger.views, ledger.memory_terms
-    # Priority is caller intent, while Harmony still owns capability/resource
+    # Priority is caller intent, while YakGrid still owns capability/resource
     # admission and the final worker choice. Legacy persisted specs omit the
     # field and retain their original priority-zero FIFO behavior.
     fresh = None  # every fresh worker regardless of readiness, loaded on first need

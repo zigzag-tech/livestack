@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -23,16 +23,16 @@ def srv(tmp_path_factory):
          "max_model_len": "131072", "default": True,
          "attributes": {"class": "llm", "family": "inkling", "params_b": 26.4}},
     ]))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units),
-                       "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
-                       "HARMONY_LLM_WARM_ON_START": "0"})
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_runs", HERE)
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units),
+                       "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+                       "YAKGRID_LLM_WARM_ON_START": "0"})
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_runs", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_runs"] = module
+    sys.modules["yakgrid_llm_server_runs"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -90,7 +90,7 @@ def test_a_class_the_request_contradicts_is_refused_not_overwritten(srv, monkeyp
 
 def test_a_matching_class_is_still_served_as_asked():
     import importlib
-    srv = sys.modules["harmony_llm_server_runs"]
+    srv = sys.modules["yakgrid_llm_server_runs"]
     assert srv._and_derived({"class": "llm", "family!=": "x"}, {"class": "llm"}) == \
         {"class": "llm", "family!=": "x"}
 
@@ -99,7 +99,7 @@ def _require_vision(client):
     return client.post("/v1/chat/completions", json={
         # These checks cover the terminal response, including a permanent
         # degrade. Do not wait out the 300-second admission lease per case.
-        "model": "require:class=llm", "max_tokens": 1, "harmony_max_wait_s": 0,
+        "model": "require:class=llm", "max_tokens": 1, "yakgrid_max_wait_s": 0,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": "what is this"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]})

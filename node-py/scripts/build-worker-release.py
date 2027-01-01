@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, hash and verify a Harmony workload-worker release from a git commit.
+"""Build, hash and verify a YakGrid workload-worker release from a git commit.
 
 A release is the directory a worker unit puts on PYTHONPATH:
 
@@ -170,7 +170,7 @@ def verifier_drift(release, sdk, host):
         return 0
     print('\n'.join(drift))
     print(f'VERIFIER SDK DRIFT: {len(drift)} of {len(modules)} modules; stage a verifier SDK built from this release '
-          f'and repoint the harmony-compilation-* drop-ins before rolling workers')
+          f'and repoint the yakgrid-compilation-* drop-ins before rolling workers')
     return 1
 
 

@@ -54,7 +54,7 @@ def test_store_counts_what_it_drops_and_shows_the_names(tmp_path):
 def test_manifest_metrics_are_optional_validated_and_part_of_the_release_identity():
     import json
     from pathlib import Path
-    base = json.loads((Path(__file__).parent/'fixtures'/'harmony-handler-release-v1'/'manifest.json').read_text())
+    base = json.loads((Path(__file__).parent/'fixtures'/'yakgrid-handler-release-v1'/'manifest.json').read_text())
     plain = validate_manifest(base)['release_digest']
     assert plain == '0c86a76fb84316c50bf284c4e7b53b3ff9767febc631c777d2c6799e1658f93b'  # old releases keep their digest
     declared = validate_manifest(dict(base, metrics=[DEFINE]))

@@ -1,1 +1,1 @@
-"""Durable, resource-admitted Harmony workloads, independent of GPU residency."""
+"""Durable, resource-admitted YakGrid workloads, independent of GPU residency."""

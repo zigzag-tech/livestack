@@ -1,4 +1,4 @@
-from livestack_node.policy_lab.adapters.harmony import correlate_harmony_records
+from livestack_node.policy_lab.adapters.yakgrid import correlate_yakgrid_records
 
 
 def test_tentative_grant_load_failure_and_actual_serving_are_distinct():
@@ -9,7 +9,7 @@ def test_tentative_grant_load_failure_and_actual_serving_are_distinct():
         {"kind": "first_output", "decision_id": "d2", "request_id": "r2", "attempt_id": "a2", "model_revision": "model"},
         {"kind": "execution_finished", "decision_id": "d2", "request_id": "r2", "attempt_id": "a2", "outcome": "completed"},
     ]
-    correlated = correlate_harmony_records(records)
+    correlated = correlate_yakgrid_records(records)
     assert correlated["r1"].tentative_grants == ("d1",)
     assert correlated["r1"].prepare_failures == ("missing_weights",)
     assert correlated["r1"].served_attempts == ()
@@ -19,7 +19,7 @@ def test_tentative_grant_load_failure_and_actual_serving_are_distinct():
 
 
 def test_missing_serving_event_stays_unknown():
-    correlated = correlate_harmony_records(
+    correlated = correlate_yakgrid_records(
         [{"kind": "decision", "decision_id": "d", "request_id": "r", "chosen": "worker"}]
     )
     assert correlated["r"].terminal_outcome == "unknown"

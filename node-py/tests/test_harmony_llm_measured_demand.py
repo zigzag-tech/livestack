@@ -1,4 +1,4 @@
-"""harmony-llm reports what its engine SAID it costs, and records what it served.
+"""yakgrid-llm reports what its engine SAID it costs, and records what it served.
 
 Two things the 2026-09-28 recomposition of `llm_general` could not see: the unit
 declared 21 GB while the engine reported ~23.5 GiB all-in, and nothing recorded
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 FIX = Path(__file__).resolve().parent / "fixtures" / "vllm_startup"
 
 
@@ -23,7 +23,7 @@ FIX = Path(__file__).resolve().parent / "fixtures" / "vllm_startup"
 def srv(tmp_path_factory, request):
     env = pytest.MonkeyPatch()
     request.addfinalizer(env.undo)
-    root = tmp_path_factory.mktemp("harmony")
+    root = tmp_path_factory.mktemp("yakgrid")
     for name in ("chips", "jemm"):
         d = root / name
         d.mkdir()
@@ -37,21 +37,21 @@ def srv(tmp_path_factory, request):
         "lora_base": "Qwen/Qwen3.8-27B",
         "attributes": {"class": "llm", "family": "qwen", "params_b": 27}}]))
     for name, value in {
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_DEMAND_LOG_AGE_DAYS": "21",
-        "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
-        "HARMONY_ADAPTER_DIR": str(root),
-        "HARMONY_KV_DTYPES": "auto,fp8",
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_DEMAND_LOG_AGE_DAYS": "21",
+        "YAKGRID_DEMAND_LOG_DIR": str(root / "demand"),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_ADAPTER_DIR": str(root),
+        "YAKGRID_KV_DTYPES": "auto,fp8",
     }.items():
         env.setenv(name, value)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_md", HERE)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_md", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_md"] = module
+    sys.modules["yakgrid_llm_server_md"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # shared_py/vLLM absent in this venv
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     module._test_root = root
     return module
 
@@ -158,7 +158,7 @@ def test_every_forwarded_request_leaves_one_record(srv, upstream):
     client = TestClient(srv.app)
     before = len(_demand_rows(srv))
     r = client.post("/v1/chat/completions",
-                    headers={"x-harmony-owner": "benchday:acct_123"},
+                    headers={"x-yakgrid-owner": "benchday:acct_123"},
                     json={"model": "jemm", "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200
     assert _Upstream.seen[-1]["model"] == "jemm"

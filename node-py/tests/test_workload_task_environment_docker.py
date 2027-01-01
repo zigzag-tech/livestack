@@ -61,7 +61,7 @@ cache.write_text('partial build state')
 subprocess.run(['docker','run','-d','--name=taskenv-expiry',image,'sleep','120'],check=True)
 pid = int(subprocess.check_output(['docker','inspect','--format','{{{{.State.Pid}}}}','taskenv-expiry'],text=True))
 group = Path(f'/proc/{{pid}}/cgroup').read_text().strip().split('::',1)[1]
-Path(os.environ['HARMONY_OUTPUT'],'container.json').write_text(json.dumps({{'pid':pid,'group':group}}))
+Path(os.environ['YAKGRID_OUTPUT'],'container.json').write_text(json.dumps({{'pid':pid,'group':group}}))
 time.sleep(120)
 ''')
 

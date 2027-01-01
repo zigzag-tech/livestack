@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"))
 import fleet_route  # noqa: E402
 from own_sends import GRACE_S, OwnSends  # noqa: E402
 from unit_queue import Slot, UnitQueue, _Ticket  # noqa: E402
-from test_harmony_router import _Rows, router  # noqa: E402,F401
+from test_yakgrid_router import _Rows, router  # noqa: E402,F401
 
 T = "http://a:8188"
 
@@ -223,7 +223,7 @@ def test_held_general_tickets_do_not_hide_real_protected_capacity(router, monkey
             snapshot = _view(a)
             monkeypatch.setattr(router, "_view", lambda: snapshot)
             monkeypatch.setattr(router, "OWN", OwnSends())
-            request = {"model": "require:class=llm", "max_tokens": 200, "harmony_urgency": "background",
+            request = {"model": "require:class=llm", "max_tokens": 200, "yakgrid_urgency": "background",
                        "messages": [{"role": "user", "content": "inspect the changed file"}]}
 
             def offer(body, path="chat/completions"):
@@ -277,7 +277,7 @@ def test_classifier_uses_the_same_short_offer_as_its_one_token_chat(router, monk
         q = {"type": "choice", "instructions": "Pick the most useful next action.",
              "criteria": {"inspect": "Inspect parser", "review": "Review the parser test"}}
         body = {"model": "require:class=llm", "state": {"answer": "Parser test paused."},
-                "questions": {"chips": q}, "harmony_urgency": "background", "harmony_max_wait_s": 10}
+                "questions": {"chips": q}, "yakgrid_urgency": "background", "yakgrid_max_wait_s": 10}
         chats = []
 
         async def invoke(chat):
@@ -374,7 +374,7 @@ def test_interactive_chat_reaches_an_available_peer_when_occupants_are_overdue(r
         monkeypatch.setattr(router, "_PRINCIPALS", None)
         monkeypatch.setattr(router, "OWN", OwnSends())
         body = {"model": "require:class=llm", "messages": [{"role": "user", "content": "check"}],
-                "harmony_urgency": "interactive", "harmony_max_wait_s": 30, "max_tokens": 200}
+                "yakgrid_urgency": "interactive", "yakgrid_max_wait_s": 30, "max_tokens": 200}
         with TestClient(router.app) as client:
             def route():
                 res = client.post("/v1/chat/completions", json=body)
@@ -429,7 +429,7 @@ def test_single_question_uses_prior_service_and_replays_the_same_placement(route
         monkeypatch.setattr(router, "OWN", OwnSends())
         choice = {"type": "choice", "criteria": {"a": "Inspect", "b": "Test"}}
         body = {"model": "require:class=llm", "state": {"message": "A task."}, "questions": {"a": choice},
-                "harmony_max_wait_s": 30, "harmony_urgency": "interactive"}
+                "yakgrid_max_wait_s": 30, "yakgrid_urgency": "interactive"}
         with TestClient(router.app) as client:
             def post(path, data):
                 result = client.post("/v1/" + path, json=data)
@@ -443,7 +443,7 @@ def test_single_question_uses_prior_service_and_replays_the_same_placement(route
             assert record["targets"][1]["estimated_service_s"] == 5.0
             assert "classifier" in record["targets"][0]["reason"]
             assert record["targets"][0]["classifier_samples"] == 12
-            assert post("classifier", {**body, "harmony_max_wait_s": 0})["chosen"] == available.base
+            assert post("classifier", {**body, "yakgrid_max_wait_s": 0})["chosen"] == available.base
             for path, change in [("classifier", {"questions": {"a": choice, "b": choice}}),
                                  ("chat/completions", {"max_tokens": 1})]:
                 rec = post(path, {**body, **change})
@@ -584,7 +584,7 @@ def test_classifier_is_priced_per_question_when_the_faster_server_is_full(router
         monkeypatch.setattr(router, "OWN", sends)
         question = {"type": "choice", "criteria": {"a": "Inspect the change", "b": "Run its tests"}}
         body = {"model": "require:class=llm", "state": {"message": "Review pending."},
-                "questions": {"action": question}, "harmony_urgency": "interactive"}
+                "questions": {"action": question}, "yakgrid_urgency": "interactive"}
         with TestClient(router.app) as client:
             for sent, n in enumerate((1, 3), start=1):
                 request = {**body, "questions": {str(i): question for i in range(n)}}
@@ -636,11 +636,11 @@ def test_router_sends_chat_and_classifier_where_background_can_start(router, mon
         monkeypatch.setattr(router, "ROUTES", _Rows())
         monkeypatch.setattr(router, "_PRINCIPALS", None)
         monkeypatch.setattr(router, "OWN", OwnSends())
-        body = {"model": "require:class=llm", "max_tokens": 400, "harmony_urgency": "background",
-                "harmony_max_wait_s": 10, "messages": [{"role": "user", "content": "x"}]}
+        body = {"model": "require:class=llm", "max_tokens": 400, "yakgrid_urgency": "background",
+                "yakgrid_max_wait_s": 10, "messages": [{"role": "user", "content": "x"}]}
         with TestClient(router.app) as client:
             for urgency, target in [("background", free), ("normal", fast), ("interactive", fast)]:
-                r = client.post("/harmony/route", json={**body, "harmony_urgency": urgency})
+                r = client.post("/yakgrid/route", json={**body, "yakgrid_urgency": urgency})
                 assert r.status_code == 200, r.text
                 assert r.json()["fleet"]["chosen"] == target.base
                 if urgency == "background" and wait == 12:
@@ -650,8 +650,8 @@ def test_router_sends_chat_and_classifier_where_background_can_start(router, mon
                     assert targets[1]["estimated_wait_s"] == 12 and not targets[1]["slot_available"]
                     assert "queue budget" in targets[0]["reason"]
             if wait == 12:
-                patient = {**body, "harmony_max_wait_s": 12}
-                assert client.post("/harmony/route", json=patient).json()["fleet"]["chosen"] == fast.base
+                patient = {**body, "yakgrid_max_wait_s": 12}
+                assert client.post("/yakgrid/route", json=patient).json()["fleet"]["chosen"] == fast.base
             assert (fast.got, free.got) == (0, 0)
             for path in ("/v1/chat/completions", "/v1/classifier"):
                 r = client.post(path, json=body)
@@ -659,16 +659,16 @@ def test_router_sends_chat_and_classifier_where_background_can_start(router, mon
             assert (fast.got, free.got) == (0, 2)
             route = router.ROUTES.rows[-1]["fleet_route"]
             assert route["max_wait_s"] == 10 and route["chosen"] == free.base
-            assert client.post("/v1/chat/completions", json={**body, "harmony_urgency": "interactive"}).status_code == 200
-            for path in ("/harmony/route", "/v1/chat/completions", "/v1/classifier"):
-                assert client.post(path, json={**body, "harmony_urgency": "asap"}).status_code == 400
+            assert client.post("/v1/chat/completions", json={**body, "yakgrid_urgency": "interactive"}).status_code == 200
+            for path in ("/yakgrid/route", "/v1/chat/completions", "/v1/classifier"):
+                assert client.post(path, json={**body, "yakgrid_urgency": "asap"}).status_code == 400
             assert (fast.got, free.got) == (1, 2)
             # A call sent after sampling occupies the last background lane.
             # The dry run and the actual router both count it exactly once.
             pending = router.OWN.begin(free.base, 4000, 120)
             try:
-                patient = {**body, "harmony_max_wait_s": 45}
-                assert client.post("/harmony/route", json=patient).json()["fleet"]["chosen"] == fast.base
+                patient = {**body, "yakgrid_max_wait_s": 45}
+                assert client.post("/yakgrid/route", json=patient).json()["fleet"]["chosen"] == fast.base
                 assert client.post("/v1/classifier", json=patient).status_code == 200
                 assert (fast.got, free.got) == (2, 2)
             finally:

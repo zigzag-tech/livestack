@@ -14,9 +14,9 @@ from fastapi import FastAPI, Request, Response
 from livestack_node.process_node import ProcessNode, create_app
 from test_exclusive_caller_gone import _admit, _until, serve  # noqa: F401
 from test_exclusive_http import _Peer, _broker, _exclusive_body
-from test_harmony_llm_caller_placement import _facade
-from test_harmony_llm_fleet_embed import _fleet, srv  # noqa: F401
-from test_harmony_router import router  # noqa: F401
+from test_yakgrid_llm_caller_placement import _facade
+from test_yakgrid_llm_fleet_embed import _fleet, srv  # noqa: F401
+from test_yakgrid_router import router  # noqa: F401
 
 
 def _send(address):
@@ -173,7 +173,7 @@ def test_embedding_departure_cuts_busy_redispatch(srv, monkeypatch):
     received, reply = Event(), Event()
     calls = []
     worker = FastAPI()
-    monkeypatch.setenv("HARMONY_EMBED_BUSY_WAIT_S", "1")
+    monkeypatch.setenv("YAKGRID_EMBED_BUSY_WAIT_S", "1")
 
     @worker.post("/v1/embeddings")
     def embed():

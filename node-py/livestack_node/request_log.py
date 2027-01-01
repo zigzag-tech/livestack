@@ -7,7 +7,7 @@ service journals, and it turned out access lines do not reach the journal on
 every service — so the R.3 gate ("zero 401s from an address not in the
 inventory over 24 h") was unverifiable. This is the fix: the audit line is
 written by the app itself, through the same stdout facility every other
-[harmony]/[livestack] line uses, so it lands wherever the unit sends stdout —
+[yakgrid]/[livestack] line uses, so it lands wherever the unit sends stdout —
 and the unit is configured to send it to the journal.
 
 Scope, deliberately narrow:

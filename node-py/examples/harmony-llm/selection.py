@@ -1,4 +1,4 @@
-"""Unit selection under a caller's `prefer` (harmony-engine-units design §4b.3).
+"""Unit selection under a caller's `prefer` (yakgrid-engine-units design §4b.3).
 
 `prefer` orders units that already satisfied the request's HARD requirement.
 It never swaps anything on its own (a resident unit keeps answering) and it
@@ -8,7 +8,7 @@ a zero.
 
 What one unit publishes here is what its launch line says (`params_b`, served
 `context_len`, the declared `aa_index`) plus what its engine MEASURED (`decode_tok_s`,
-`first_token_ms`) — carried from harmony-llm's fitted cost rows with their
+`first_token_ms`) — carried from yakgrid-llm's fitted cost rows with their
 sample counts, exactly like the `asr.*` metrics. The `model_revision` is what
 makes the numbers comparable across units: the composition hash a measurement
 was taken for, or the declared model when nothing has been measured.

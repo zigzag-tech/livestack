@@ -30,20 +30,20 @@ def json_call(base: str, method: str, path: str, body=None, token=None, timeout=
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if lease_id:
-        headers["X-Harmony-Device-Lease"] = lease_id
+        headers["X-YakGrid-Device-Lease"] = lease_id
     try:
         status, _, raw = transport.dial(base, method, path, headers=headers,
                                       body=json.dumps(body).encode() if body is not None else None, timeout=timeout,
                                       cancel=cancel)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Harmony HTTP {e.code}: {e.read().decode()[:500]}") from e
+        raise RuntimeError(f"YakGrid HTTP {e.code}: {e.read().decode()[:500]}") from e
     if status >= 400:
-        raise RuntimeError(f"Harmony HTTP {status}: {raw.decode()[:500]}")
+        raise RuntimeError(f"YakGrid HTTP {status}: {raw.decode()[:500]}")
     return json.loads(raw)
 
 
 def _verify_guided_result(request, actual, target):
-    requirements = request["harmony_requires"]
+    requirements = request["yakgrid_requires"]
     if (actual.get("model") != requirements["model"]
             or actual.get("revision") != requirements["revision"]):
         raise RuntimeError("worker result does not match the requested base model/revision")
@@ -138,7 +138,7 @@ def _exclusive_units(config):
 def _device_leases(profile, token, wait_deadline, cancel=None):
     """Whole-device leases for ``profile``, in the profile's order. While
     another request holds a device, this one queues on the host broker until
-    ``wait_deadline`` (the caller's ``harmony_wait_s``, monotonic) rather than
+    ``wait_deadline`` (the caller's ``yakgrid_wait_s``, monotonic) rather than
     being refused, keeping the devices it already holds.
 
     Holding while waiting is safe only because every request takes its devices
@@ -218,10 +218,10 @@ def _await_worker_idle(call, endpoint, deadline, poll_s=None, unreachable_s=30.0
 
 
 def create_app(config=None, call=json_call):
-    config = config or json.loads(Path(os.environ["HARMONY_IMAGE_GATEWAY_CONFIG"]).read_text())
+    config = config or json.loads(Path(os.environ["YAKGRID_IMAGE_GATEWAY_CONFIG"]).read_text())
     worker_token = Path(config["worker_token_file"]).read_text().strip()
     fleet_token = Path(config["fleet_token_file"]).read_text().strip()
-    # Callers authenticate as fleet principals (fleet_auth: `Authorization` names the principal, `X-Harmony-Owner`
+    # Callers authenticate as fleet principals (fleet_auth: `Authorization` names the principal, `X-YakGrid-Owner`
     # the owner a delegating one acts for), from a 0600 file in LIVESTACK_FLEET_TOKENS shape. The worker token is the
     # gateway's credential for its own call to the worker; callers that still present it are admitted as before,
     # under the configured owner, and logged by fingerprint so they can be moved to their own principal, after which
@@ -232,7 +232,7 @@ def create_app(config=None, call=json_call):
     if isinstance(request_timeout, bool) or not isinstance(request_timeout, (int, float)) or request_timeout <= 0:
         raise ValueError("request_timeout_s must be positive")
     exclusive_units = _exclusive_units(config)
-    app = FastAPI(title="Harmony requirement-routed image generation")
+    app = FastAPI(title="YakGrid requirement-routed image generation")
 
     @app.get("/health")
     def health():
@@ -241,7 +241,7 @@ def create_app(config=None, call=json_call):
     @app.post("/v1/images/generations")
     async def generate(http_request: Request, body: dict = Body(...),
                        authorization: str | None = Header(None),
-                       x_harmony_owner: str | None = Header(None),
+                       x_yakgrid_owner: str | None = Header(None),
                        x_request_id: str | None = Header(None)):
         # A caller that hangs up must not keep GPUs: its leases are released and
         # its work is not started (or is cut, which the worker's facade sees).
@@ -260,7 +260,7 @@ def create_app(config=None, call=json_call):
         # admission, lease queueing, the worker call and the idle wait can add up (histo's icon request sat
         # on an open socket for 14 h, 2026-11-13/14). The whole request has one wall-clock limit; at it the
         # request's sockets are cut (so the far ends stop working for nobody) and the caller is answered 504.
-        wait_s = body.get("harmony_wait_s", 0)
+        wait_s = body.get("yakgrid_wait_s", 0)
         wait_s = wait_s if type(wait_s) in (int, float) and 0 <= wait_s <= 3600 else 0
         limit = config.get("total_timeout_s") or wait_s + 2 * request_timeout + 300
         # One id for the whole request: the fleet admission is made under it and every refusal
@@ -269,8 +269,8 @@ def create_app(config=None, call=json_call):
         rid = (x_request_id or "").strip()[:64] or f"image-{secrets.token_hex(12)}"
         try:
             result = await asyncio.wait_for(
-                run_in_threadpool(serve, body, authorization, x_harmony_owner, cancel, rid), limit)
-            result.setdefault("harmony", {})["request_id"] = rid
+                run_in_threadpool(serve, body, authorization, x_yakgrid_owner, cancel, rid), limit)
+            result.setdefault("yakgrid", {})["request_id"] = rid
             return result
         except asyncio.TimeoutError:
             cancel.cancel()
@@ -287,8 +287,8 @@ def create_app(config=None, call=json_call):
     def caller(authorization, requested_owner):
         """The owner this request is admitted and accounted under, decided by the credential."""
         if worker_token_callers and secrets.compare_digest(authorization or "", f"Bearer {worker_token}"):
-            print(f"image ingress: caller on the worker token (owner {config.get('owner', 'acct_harmony-image')}); give it a principal", flush=True)
-            return config.get("owner", "acct_harmony-image"), None
+            print(f"image ingress: caller on the worker token (owner {config.get('owner', 'acct_yakgrid-image')}); give it a principal", flush=True)
+            return config.get("owner", "acct_yakgrid-image"), None
         if not principals:
             raise HTTPException(401, "image ingress credential required")
         try:
@@ -306,30 +306,30 @@ def create_app(config=None, call=json_call):
         try:
             # The observe-only fleet planner picks the unit and device; the worker's
             # local broker is the only authority allowed to load or evict there.
-            # A request may say it can wait (`harmony_wait_s`): Harmony then holds it in its own queue until
+            # A request may say it can wait (`yakgrid_wait_s`): YakGrid then holds it in its own queue until
             # the planner can place it (a unit still registering, a device being cleared), and answers with the
             # planner's last reason if the window runs out first. The call outlives the window, so the HTTP
             # timeout is the window plus a margin.
-            wait_s = request["harmony_wait_s"]
+            wait_s = request["yakgrid_wait_s"]
             wait_deadline = time.monotonic() + wait_s
             # The fleet broker admits under the gateway's own fleet principal, which may act only for its own owners
             # (the hub's prefix): a caller's owner reaches the broker only where that principal relays callers
             # (`admit_as_caller`, a fleet principal with delegate_prefix "*"). Otherwise the gateway's configured
             # owner is admitted, and the caller's owner and principal are kept on the result.
             admission = {
-                "requires": request["harmony_requires"],
+                "requires": request["yakgrid_requires"],
                 "wait_s": wait_s,
-                "owner": owner if config.get("admit_as_caller") else config.get("owner", "acct_harmony-image"),
+                "owner": owner if config.get("admit_as_caller") else config.get("owner", "acct_yakgrid-image"),
                 **({"id": rid} if rid else {}),
             }
             grant = call(config["fleet"], "POST", "/admit", admission, token=fleet_token,
                          timeout=wait_s + 60, cancel=cancel)
             view = call(config["fleet"], "GET", "/fleet", cancel=cancel)
-            target = resolve_worker(view, grant, request["harmony_requires"])
+            target = resolve_worker(view, grant, request["yakgrid_requires"])
             endpoint = target["peer"].removesuffix("/livestack")
             profile = exclusive_units.get(grant["kind"])
             # A unit declared exclusive runs only while its host broker holds
-            # whole-device leases for it: Harmony drains the other tenants itself
+            # whole-device leases for it: YakGrid drains the other tenants itself
             # (never an external stop), and other admissions wait for the release.
             with _device_leases(profile, fleet_token, wait_deadline, cancel) as device_grants:
                 lease_ids = [lease["lease_id"] for lease in device_grants]
@@ -352,7 +352,7 @@ def create_app(config=None, call=json_call):
                         print(f"image ingress: {endpoint} released after cut: {why}; "
                               "releasing device leases", flush=True)
                     raise
-                actual = result.get("harmony", {})
+                actual = result.get("yakgrid", {})
                 # The worker ran this unit on cards of the node the grant resolved to. A node that
                 # starts its worker on the cards its host broker grants (device_candidates) may name
                 # another of them primary than the fleet's plan did: xc-tower-ubuntu 2026-12-04, a
@@ -367,11 +367,11 @@ def create_app(config=None, call=json_call):
                         {"lease_id": value, "device_id": device}
                         for value, device in zip(lease_ids, profile["device_ids"])]:
                     raise RuntimeError("worker result does not match every device lease")
-                if request["harmony_requires"].get("depth_guide") is True:
+                if request["yakgrid_requires"].get("depth_guide") is True:
                     _verify_guided_result(request, actual, target)
                 if "reference_images" in request:
                     _verify_reference_result(request, actual)
-                if request["harmony_requires"].get("upscale") is True:
+                if request["yakgrid_requires"].get("upscale") is True:
                     _verify_upscale_result(request, actual)
                 actual["fleet_grant"] = grant
                 actual["owner"] = owner
@@ -390,7 +390,7 @@ def create_app(config=None, call=json_call):
 
 def main():
     import uvicorn
-    config = json.loads(Path(os.environ["HARMONY_IMAGE_GATEWAY_CONFIG"]).read_text())
+    config = json.loads(Path(os.environ["YAKGRID_IMAGE_GATEWAY_CONFIG"]).read_text())
     uvicorn.run(create_app(config), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"), port=config.get("port", 8211))
 
 

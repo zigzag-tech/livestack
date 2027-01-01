@@ -64,10 +64,10 @@ def test_without_a_token_no_header_is_sent_and_behaviour_is_todays():
     byte-for-byte what it was before the token existed."""
     srv, base = _server()
     try:
-        admit("llm", owner_id="harmony-llm:test", brokers=[base])
+        admit("llm", owner_id="yakgrid-llm:test", brokers=[base])
         req = _Capture.seen[0]
         assert req["authorization"] is None
-        assert req["body"] == {"kind": "llm", "owner": "harmony-llm:test"}
+        assert req["body"] == {"kind": "llm", "owner": "yakgrid-llm:test"}
     finally:
         srv.shutdown()
 
@@ -77,7 +77,7 @@ def test_owner_asserted_is_omitted_unless_true():
     as the millions of requests that predate the field."""
     srv, base = _server()
     try:
-        admit("llm", owner_id="harmony-llm:test", token="t" * 40, brokers=[base])
+        admit("llm", owner_id="yakgrid-llm:test", token="t" * 40, brokers=[base])
         assert "owner_asserted" not in _Capture.seen[0]["body"]
     finally:
         srv.shutdown()

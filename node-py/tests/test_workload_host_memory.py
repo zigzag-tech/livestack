@@ -12,7 +12,7 @@ from livestack_node.workloads.store import WorkloadStore
 
 GIB = 1024**3
 E2E = 'benchday.e2e.full.v1'
-KLEIN = 'system.slice/harmony-klein-0.service'
+KLEIN = 'system.slice/yakgrid-klein-0.service'
 
 
 @pytest.fixture

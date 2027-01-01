@@ -144,7 +144,7 @@ def main():
         if 'github_remote' in config:
             # GitHub dispatch is optional. Keep its third-party crypto
             # dependency out of authorities that do not configure that
-            # provider (including the source-only Harmony test runtime).
+            # provider (including the source-only YakGrid test runtime).
             from .github_remote import GitHubRemote
             github_remote = GitHubRemote(config['github_remote'])
         else:
@@ -195,7 +195,7 @@ def main():
         signal.signal(signal.SIGHUP, lambda *_: threading.Thread(
             target=reload_principals, args=(server, args.config), daemon=True).start())
         logging.info('workload authority started on %s', server.server_address)
-        # Native stream producers (services-own-their-streams). A no-op unless HARMONY_STREAMS=1.
+        # Native stream producers (services-own-their-streams). A no-op unless YAKGRID_STREAMS=1.
         from ..hostd_streams import start_for_workload_authority, stop_streams_runtime
         stream_host_id = os.environ.get('LIVESTACK_HOST_ID') or socket.gethostname()
         identity_reader = server.identity_facts if server.identity_publisher is not None else None

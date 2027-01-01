@@ -25,7 +25,7 @@ from livestack_node.workloads.supervision import WorkerJournal
 from livestack_node.workloads.transfer import InputTransfer
 from livestack_node.workloads.worker import WorkloadWorker
 
-FIXTURE = Path(__file__).parent/'fixtures'/'harmony-handler-release-v1'
+FIXTURE = Path(__file__).parent/'fixtures'/'yakgrid-handler-release-v1'
 MAC_BASE = {'backend': 'native', 'outputs': ['e2e-result.json'], 'max_seconds': 60}
 UNRELATED = [f'e2e.u{i}.v1' for i in range(8)]
 

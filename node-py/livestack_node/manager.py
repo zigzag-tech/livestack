@@ -1,4 +1,4 @@
-"""ModelManager — Harmony's per-process *local executor* of model residency.
+"""ModelManager — YakGrid's per-process *local executor* of model residency.
 
 This is the seam shared by polyasr and polytts (which each used to embed a
 mirrored copy as ``AsrModelManager`` / ``ModelManager``). The manager owns the
@@ -84,7 +84,7 @@ class ManagedUnit:
                  health_check: "Optional[Callable[[object], bool]]" = None,
                  spread_group: str = "",
                  attributes: "Optional[dict]" = None,
-                 # Unit economics, declared by the operator (the harmony-llm unit
+                 # Unit economics, declared by the operator (the yakgrid-llm unit
                  # file). None = undeclared: /residence omits the field and the
                  # broker keeps its own defaults, so a node that declares
                  # nothing is byte-for-byte the node it was. Declared, they
@@ -270,14 +270,14 @@ class ModelManager:
         else:
             model = unit.load(device, budget)
         self._planner.commit_loaded(name)
-        self._log(f"[harmony] loaded {name} (resident={self._planner.resident()})")
+        self._log(f"[yakgrid] loaded {name} (resident={self._planner.resident()})")
         return model
 
     def _evict(self, name: str) -> None:
         self.units[name].unload()
         self._planner.commit_evicted(name)
         self.evictions[name] = self.evictions.get(name, 0) + 1
-        self._log(f"[harmony] evicted {name} (resident={self._planner.resident()})")
+        self._log(f"[yakgrid] evicted {name} (resident={self._planner.resident()})")
 
     def _reload(self, name: str) -> object:
         """Evict (if resident) then load — the unit-level self-heal for a
@@ -321,7 +321,7 @@ class ModelManager:
         """``with manager.run_scope(name) as model: ...`` — make ``name`` resident and
         bracket the block with the activation observer: it resets the device peak counter
         on entry and, on exit, attributes (peak − measured resident baseline) to ``name``
-        as its exact per-op activation, which the Harmony planner reserves so the unit
+        as its exact per-op activation, which the YakGrid planner reserves so the unit
         never OOMs at its runtime peak. Callers MUST serialize GPU ops (polyasr
         ``_transcribe_lock`` / polytts single-thread executor already do); the observer
         keeps one in-flight baseline. With no observer wired this is a plain ``ensure``.
@@ -401,7 +401,7 @@ class ModelManager:
             to_reload = self._planner.plan_recover(degraded, now, min_interval)
             rate_limited = set(degraded) - set(to_reload)
             for name in rate_limited:
-                self._log(f"[harmony] {name} degraded but recover rate-limited")
+                self._log(f"[yakgrid] {name} degraded but recover rate-limited")
             for name in to_reload:
                 self._reload(name)
                 self._planner.mark_recovered(name, now)

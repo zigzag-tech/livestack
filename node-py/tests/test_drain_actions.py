@@ -1,4 +1,4 @@
-"""Drain actions carried out by the broker (openspec harmony-drain-restart 2.3) and the
+"""Drain actions carried out by the broker (openspec yakgrid-drain-restart 2.3) and the
 broker's ledger handoff across its own restart (2.4)."""
 import types
 
@@ -100,21 +100,21 @@ def test_a_node_drain_with_an_action_is_carried_out_by_the_broker(tmp_path, monk
     b = _Broker(grant_after=0)
     b.peer_units = {("flux", "http://n:1/livestack"): object()}
     b.peers = [types.SimpleNamespace(base="http://n:1/livestack",
-                                     _snap={"service": "harmony-flux.service", "units": []})]
+                                     _snap={"service": "yakgrid-flux.service", "units": []})]
     c = _client(monkeypatch, b)
-    d = c.post("/harmony/drain", json={"scope": "node", "target": "http://n:1/livestack",
+    d = c.post("/yakgrid/drain", json={"scope": "node", "target": "http://n:1/livestack",
                                        "action": "restart", "reason": "new release"}).json()
-    assert d["service"] == "harmony-flux.service"
+    assert d["service"] == "yakgrid-flux.service"
     import time
     for _ in range(300):
-        if c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "done":
+        if c.get(f"/yakgrid/drain/{d['drain_id']}").json()["state"] == "done":
             break
         time.sleep(0.02)
-    assert c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "done"
-    assert fake.calls == [["restart", "harmony-flux.service"]]
+    assert c.get(f"/yakgrid/drain/{d['drain_id']}").json()["state"] == "done"
+    assert fake.calls == [["restart", "yakgrid-flux.service"]]
     # A node that reports no service cannot be acted on; nothing else can be named.
     b.peers[0]._snap = {"units": []}
-    assert c.post("/harmony/drain", json={"scope": "node", "target": "http://n:1/livestack",
+    assert c.post("/yakgrid/drain", json={"scope": "node", "target": "http://n:1/livestack",
                                           "action": "restart"}).status_code == 409
 
 
@@ -132,7 +132,7 @@ def test_a_broker_that_restarted_itself_reloads_its_handoff_before_planning(tmp_
     b.reservations = ReservationLedger(log=lambda m: None)
     c = _client(monkeypatch, b)                                   # the broker that starts next
     assert b.reservations.reserved[("flux", "g0")] == {"vram_bytes": 20e9}
-    assert c.get(f"/harmony/drain/{rec['drain_id']}").json()["state"] == "done"
+    assert c.get(f"/yakgrid/drain/{rec['drain_id']}").json()["state"] == "done"
 
 
 def test_a_launchd_job_is_restarted_with_launchctl_and_other_actions_are_refused_by_name(monkeypatch):
@@ -170,16 +170,16 @@ def test_the_service_listening_on_a_port_is_read_without_error():
 
 
 def test_a_user_unit_is_acted_on_through_its_users_manager():
-    assert da.valid_unit("user:ubuntu:harmony-polytts-drama3-unconditioned.service")
+    assert da.valid_unit("user:ubuntu:yakgrid-polytts-drama3-unconditioned.service")
     fake = FakeSystemd()
-    out, _ = run({"action": "restart", "service": "user:ubuntu:harmony-polytts-drama3-unconditioned.service",
+    out, _ = run({"action": "restart", "service": "user:ubuntu:yakgrid-polytts-drama3-unconditioned.service",
                   "target": "http://n:8227/livestack", "ready_timeout_s": 60}, fake, lambda: {"ready": True})
     assert out["state"] == "done"
-    assert fake.calls == [["--user", "--machine=ubuntu@", "restart", "harmony-polytts-drama3-unconditioned.service"]]
+    assert fake.calls == [["--user", "--machine=ubuntu@", "restart", "yakgrid-polytts-drama3-unconditioned.service"]]
 
 
 def test_an_idle_node_counts_as_up_a_failed_readiness_probe_does_not(monkeypatch):
-    """A facade's `ready` means warm: a cold harmony-llm answers `ready: false, no unit
+    """A facade's `ready` means warm: a cold yakgrid-llm answers `ready: false, no unit
     resident` until something loads, and its switch-release was rolled back for it
     (xc-tower-ubuntu 2026-12-04). A readiness probe that failed is still not up."""
     import io

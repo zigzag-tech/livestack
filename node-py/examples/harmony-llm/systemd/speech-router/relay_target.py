@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""add|remove the relay target harmony-asr in the relay settings, touching nothing else.
+"""add|remove the relay target yakgrid-asr in the relay settings, touching nothing else.
 Run as root. Prints only what it did, never a value from the file (it holds secrets)."""
 import json, os, sys, tempfile
 CFG = "/etc/benchday/relay/regional-relay-node-e-cn.json"
-ENTRY = "harmony-asr=http://127.0.0.1:8189"
+ENTRY = "yakgrid-asr=http://127.0.0.1:8189"
 op = sys.argv[1]
 st = os.stat(CFG)
 d = json.load(open(CFG))
@@ -24,4 +24,4 @@ with os.fdopen(fd, "w") as f:
 os.chmod(tmp, st.st_mode & 0o7777)
 os.chown(tmp, st.st_uid, st.st_gid)
 os.replace(tmp, CFG)
-print("%s: harmony-asr target; asr targets now %d" % (op, len(items)))
+print("%s: yakgrid-asr target; asr targets now %d" % (op, len(items)))

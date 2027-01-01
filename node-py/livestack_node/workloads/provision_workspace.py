@@ -23,7 +23,7 @@ def _allocate_image(root, image, mount, marker, expected, size, account,
                     *, retained=False):
     features = 'project,quota' if retained else ''
     mount_options = 'loop,nodev,nosuid' + (',prjquota' if retained else '')
-    description = 'Harmony retained task environments' if retained else 'Harmony bounded workload workspace'
+    description = 'YakGrid retained task environments' if retained else 'YakGrid bounded workload workspace'
     if image.exists():
         if image.is_symlink() or not marker.exists() or json.loads(marker.read_text()) != expected:
             raise ValueError('existing workspace does not match owned provisioning metadata')

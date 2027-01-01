@@ -1,4 +1,4 @@
-"""Pure construction of Harmony perception admission requests."""
+"""Pure construction of YakGrid perception admission requests."""
 
 LOCATEANYTHING_CUDA_UNIT = "ground_locateanything_nvidia_3b"
 LOCATEANYTHING_MLX_UNIT = "ground_locateanything_mlx_3b_8bit"

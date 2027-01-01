@@ -14,7 +14,7 @@ import uvicorn
 from livestack_node import announce
 from test_exclusive_caller_gone import _admit, _until, serve  # noqa: F401
 from test_exclusive_http import _Peer, _broker, _exclusive_body
-from test_harmony_llm_loop_blocking import srv  # noqa: F401
+from test_yakgrid_llm_loop_blocking import srv  # noqa: F401
 
 
 @contextlib.contextmanager
@@ -36,7 +36,7 @@ def _facade(app):
 def _caller(address, path, wait=12):
     data = json.dumps({"model": "llm_title", "max_tokens": 12,
                        "messages": [{"role": "user", "content": "check"}],
-                       "harmony_max_wait_s": wait}).encode()
+                       "yakgrid_max_wait_s": wait}).encode()
     conn = socket.create_connection(address, timeout=5)
     conn.sendall(f"POST /v1/{path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"
                  f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)

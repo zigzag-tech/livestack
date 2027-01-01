@@ -16,7 +16,7 @@ import pytest
 
 @pytest.fixture
 def router(monkeypatch):
-    here = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+    here = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
     monkeypatch.syspath_prepend(str(here))
     spec = importlib.util.spec_from_file_location("router_startup_test", here / "router.py")
     module = importlib.util.module_from_spec(spec)
@@ -133,7 +133,7 @@ def test_concurrent_first_requests_share_one_discovery(router, broker):
 
 
 def test_broker_error_with_hosts_is_not_a_view_and_late_success_recovers(router, broker, monkeypatch):
-    monkeypatch.setenv("HARMONY_ROUTER_VIEW_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("YAKGRID_ROUTER_VIEW_TIMEOUT_S", "0.5")
     broker.code = 503
     broker.release.set()
     router.VIEW_REFRESH_S = 0.08

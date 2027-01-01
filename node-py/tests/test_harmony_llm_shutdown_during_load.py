@@ -1,9 +1,9 @@
 """A stop that arrives while an engine is loading must not wait out the load.
 
-2026-10-07, node-a: a reboot a minute after boot found harmony-llm in
+2026-10-07, node-a: a reboot a minute after boot found yakgrid-llm in
 the middle of starting vLLM. systemd's SIGTERM reached the engine while it was
 still initialising, where it was ignored; `_load` kept polling for the port
-(up to HARMONY_LLM_START_TIMEOUT, 900 s) from a request thread, so uvicorn's
+(up to YAKGRID_LLM_START_TIMEOUT, 900 s) from a request thread, so uvicorn's
 graceful shutdown waited for it and systemd ran out the full 90 s stop timeout
 and SIGKILLed the unit. `_load` has to notice the shutdown, kill the engine it
 started and give up -- without recording a start failure, which would put a
@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from engines import Engine
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 # An engine that is "still initialising": ignores SIGTERM and never serves.
 _STUBBORN = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
@@ -34,14 +34,14 @@ def srv(tmp_path_factory):
         {"name": "llm_title", "model": "m/8b", "port": 8189, "footprint_gb": 8,
          "attributes": {"class": "llm", "params_b": 8}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_shutdown", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_shutdown", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_shutdown"] = module
+    sys.modules["yakgrid_llm_server_shutdown"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 

@@ -1,7 +1,7 @@
 """A port answered by another node's engine is not ours to "load" -- or evict for.
 
-2026-09-22, node-a: two harmony-llm nodes read one units file with no
-HARMONY_LLM_PORT_OFFSET, so each unit had the same port on both. An embedding
+2026-09-22, node-a: two yakgrid-llm nodes read one units file with no
+YAKGRID_LLM_PORT_OFFSET, so each unit had the same port on both. An embedding
 request reached the GPU-1 node, whose peer lookup skipped the (busy, `suspect`)
 GPU-0 node that held `embed_multi`. It ensured the embedder locally, coload-off
 evicted its resident 27B, and its readiness poll was answered at once by GPU-0's
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -27,14 +27,14 @@ def srv(tmp_path_factory):
         {"name": "embed_multi", "model": "m/embed", "port": 8210, "footprint_gb": 3,
          "extra_args": "--runner pooling", "attributes": {"multilingual": True}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_foreign", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_foreign", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_foreign"] = module
+    sys.modules["yakgrid_llm_server_foreign"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -77,7 +77,7 @@ def test_load_refuses_a_foreign_port_without_spawning(srv, monkeypatch):
     def no_spawn(*a, **k):
         raise AssertionError("must not start a second engine on a served port")
     monkeypatch.setattr(srv.subprocess, "Popen", no_spawn)
-    with pytest.raises(RuntimeError, match="HARMONY_LLM_PORT_OFFSET"):
+    with pytest.raises(RuntimeError, match="YAKGRID_LLM_PORT_OFFSET"):
         srv._load("embed_multi")
 
 

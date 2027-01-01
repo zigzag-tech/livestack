@@ -26,16 +26,16 @@ from .identity_facts import (
 )
 from . import fleet_rank_stream
 
-HOST = "harmony.host/1"
-FLEET = "harmony.fleet/2"
-JOBS = "harmony.jobs/1"
-WORKLOAD = "harmony.workload/1"
-REQUEST = "harmony.request/1"
+HOST = "yakgrid.host/1"
+FLEET = "yakgrid.fleet/2"
+JOBS = "yakgrid.jobs/1"
+WORKLOAD = "yakgrid.workload/1"
+REQUEST = "yakgrid.request/1"
 FLEET_RANK = fleet_rank_stream.CONTRACT
 
-PACKAGE = "livestack/harmony"
+PACKAGE = "livestack/yakgrid"
 MAX_JOB_SUBJECTS = 256
-JOB_HEARTBEAT_S = 30.0       # harmony.jobs/1 ttl is 60 s
+JOB_HEARTBEAT_S = 30.0       # yakgrid.jobs/1 ttl is 60 s
 TERMINAL_JOB_HEARTBEAT_S = 600.0
 
 
@@ -308,7 +308,7 @@ class StreamsRuntime:
         ack = await self.publish_state(FLEET, {"node": self.host}, "ok", body)
         self.fleet_published += 1
         if ack.get("shadowed") and self.fleet_published == 1:
-            self.log("streams: harmony.fleet/2 is in shadow (compared with the adapter, not emitted)")
+            self.log("streams: yakgrid.fleet/2 is in shadow (compared with the adapter, not emitted)")
 
     async def _fleet_rank_tick(self) -> None:
         loop = asyncio.get_event_loop()

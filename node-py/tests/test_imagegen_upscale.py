@@ -35,7 +35,7 @@ def test_an_init_image_and_a_scale_make_an_upscale_request():
     """Upscaling is derived from what is sent, like inpainting: the task and the specialist
     attribute are set by the contract, so the worker never takes a generation request."""
     out = validate_request(_upscale_body())
-    assert out["harmony_requires"] == {"class": "imagegen", "task": "upscale", "upscale": True}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "upscale", "upscale": True}
     assert (out["width"], out["height"]) == (2880, 1300)
     assert out["init_size"] == [1440, 650]
     assert out["scale"] == 2
@@ -72,22 +72,22 @@ def test_an_upscale_request_takes_no_generation_fields(field, value):
 def test_a_mask_makes_it_an_inpaint_again():
     body = {"prompt": "continue the sign", "width": 640, "height": 384,
             "init_image": _image(_png(640, 384)), "mask_image": _image(_png(640, 384))}
-    assert validate_request(body)["harmony_requires"]["task"] == "inpaint"
+    assert validate_request(body)["yakgrid_requires"]["task"] == "inpaint"
 
 
 def test_stating_upscale_without_an_image_is_refused():
     with pytest.raises(ValueError, match="task=text_to_image"):
-        validate_request({"prompt": "x", "harmony_requires": {"task": "upscale"}})
+        validate_request({"prompt": "x", "yakgrid_requires": {"task": "upscale"}})
 
 
 def test_upscale_false_is_refused_as_a_contradiction():
     with pytest.raises(ValueError, match="derived"):
-        validate_request(_upscale_body(harmony_requires={"upscale": False}))
+        validate_request(_upscale_body(yakgrid_requires={"upscale": False}))
 
 
 def test_upscale_cannot_be_depth_guided():
     with pytest.raises(ValueError, match="depth-guided"):
-        validate_request(_upscale_body(harmony_requires={"depth_guide": True}))
+        validate_request(_upscale_body(yakgrid_requires={"depth_guide": True}))
 
 
 def test_the_input_side_is_bounded():
@@ -150,7 +150,7 @@ def test_generic_imagegen_demand_does_not_reach_the_upscaler():
     cannot generate."""
     generic = candidate_kinds(_world(), Request(id="g", kind="", requires={"class": "imagegen"}))
     assert generic == ["qwen_image_2512"]
-    upscale = validate_request(_upscale_body())["harmony_requires"]
+    upscale = validate_request(_upscale_body())["yakgrid_requires"]
     assert candidate_kinds(_world(), Request(id="u", kind="", requires=upscale)) == ["upscale_realesrgan"]
 
 
@@ -229,10 +229,10 @@ def test_an_upscale_worker_serves_an_upscale_request(tmp_path, monkeypatch):
     response = client.post("/v1/images/generations", json=_upscale_body(),
                            headers={"Authorization": "Bearer secret"})
     assert response.status_code == 200, response.text
-    harmony = response.json()["harmony"]
-    assert (harmony["width"], harmony["height"]) == (2880, 1300)
-    assert harmony["upscale"]["scale"] == 2
-    assert harmony["task"] == "upscale"
+    yakgrid = response.json()["yakgrid"]
+    assert (yakgrid["width"], yakgrid["height"]) == (2880, 1300)
+    assert yakgrid["upscale"]["scale"] == 2
+    assert yakgrid["task"] == "upscale"
     assert sink and sink[0]["init_size"] == [1440, 650]
 
 

@@ -53,7 +53,7 @@ class Backend:
 
 
 def headers():
-    return {"authorization": f"Bearer {TOKEN}", "x-harmony-realm": "research", "x-harmony-owner": "histo"}
+    return {"authorization": f"Bearer {TOKEN}", "x-yakgrid-realm": "research", "x-yakgrid-owner": "histo"}
 
 
 def test_request_and_result_contract_reject_cross_reference_and_bounds():
@@ -85,7 +85,7 @@ def test_missing_auth_and_direct_worker_never_run_inference():
     service = PerceptionService(
         principals=PRINCIPALS, backends={"cuda": backend}, admit=lambda **_: {"backend": "cuda"},
     )
-    assert service.handle(request(), {"x-harmony-realm": "research"})[0] == 401
+    assert service.handle(request(), {"x-yakgrid-realm": "research"})[0] == 401
     assert service.direct_worker(request())[0] == 403
     assert backend.calls == 0
 

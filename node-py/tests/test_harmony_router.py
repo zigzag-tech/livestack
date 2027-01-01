@@ -1,4 +1,4 @@
-"""The localhost router: a facade with zero units (harmony-regional-llm-routing).
+"""The localhost router: a facade with zero units (yakgrid-regional-llm-routing).
 
 It routes every request, is never a routing target, holds no fleet credential,
 and forwards bytes untouched."""
@@ -13,17 +13,17 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def router():
-    os.environ.setdefault("HARMONY_ROUTER_ID", "test-router")
-    spec = importlib.util.spec_from_file_location("harmony_router_under_test", HERE / "router.py")
+    os.environ.setdefault("YAKGRID_ROUTER_ID", "test-router")
+    spec = importlib.util.spec_from_file_location("yakgrid_router_under_test", HERE / "router.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_router_under_test"] = module
+    sys.modules["yakgrid_router_under_test"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
@@ -157,20 +157,20 @@ def test_a_hop_by_hop_connection_header_is_not_relayed(router, wired):
 
 def test_the_target_sees_the_contract_header_and_never_a_router_credential(wired, monkeypatch):
     client, node, _ = wired
-    monkeypatch.setenv("HARMONY_LLM_FLEET_TOKEN", "fleet-secret-token-do-not-send")
+    monkeypatch.setenv("YAKGRID_LLM_FLEET_TOKEN", "fleet-secret-token-do-not-send")
     client.post("/v1/chat/completions", json=_body(), headers={"authorization": "Bearer caller-token-1234567"})
     client.post("/v1/chat/completions", json=_body())
     with_creds, without = node.got
     assert with_creds["h"]["authorization"] == "Bearer caller-token-1234567"   # the caller's, unchanged
     assert "authorization" not in without["h"]                                 # none invented
     assert "fleet-secret-token" not in json.dumps([with_creds["h"], without["h"]])
-    assert with_creds["h"]["x-harmony-routed"] == "test-router;expect=warm;v=1"
+    assert with_creds["h"]["x-yakgrid-routed"] == "test-router;expect=warm;v=1"
 
 
 def test_a_caller_cannot_forge_the_routed_header(wired):
     client, node, _ = wired
-    client.post("/v1/chat/completions", json=_body(), headers={"x-harmony-routed": "me;expect=cold;v=1"})
-    assert node.got[0]["h"]["x-harmony-routed"].startswith("test-router;")
+    client.post("/v1/chat/completions", json=_body(), headers={"x-yakgrid-routed": "me;expect=cold;v=1"})
+    assert node.got[0]["h"]["x-yakgrid-routed"].startswith("test-router;")
 
 
 def test_health_says_what_a_rollout_checks_and_holds_no_units(router):
@@ -197,7 +197,7 @@ def test_the_router_makes_no_registration_call(router, wired, monkeypatch):
 
 def test_the_router_is_never_its_own_target(wired):
     client, node, _ = wired
-    r = client.post("/harmony/route", json=_body())
+    r = client.post("/yakgrid/route", json=_body())
     fleet = r.json()["fleet"]
     assert fleet["chosen"] == node.base and fleet["decision"] == "forward"
     assert fleet["self"].startswith("router://")
@@ -205,14 +205,14 @@ def test_the_router_is_never_its_own_target(wired):
 
 def test_a_dry_run_names_vantage_regions_and_sends_nothing(wired):
     client, node, _ = wired
-    fleet = client.post("/harmony/route", json=_body(harmony_regions=["na"])).json()["fleet"]
+    fleet = client.post("/yakgrid/route", json=_body(yakgrid_regions=["na"])).json()["fleet"]
     assert fleet["regions"] == ["na"] and fleet["regions_source"] == "request" and "vantage" in fleet
     assert node.got == []
 
 
 def test_no_target_is_a_503_that_says_why_and_leaves_a_route_record(wired):
     client, node, routes = wired
-    r = client.post("/v1/chat/completions", json=_body(harmony_regions=["cn"]))
+    r = client.post("/v1/chat/completions", json=_body(yakgrid_regions=["cn"]))
     assert r.status_code == 503 and "cn" in r.text
     assert node.got == [] and routes.rows[-1]["outcome"] == "refused"
 
@@ -327,16 +327,16 @@ def test_two_accounts_sharing_a_router_never_see_each_other(wired, monkeypatch):
     client, node, routes = wired
     tok_a, tok_b = "tok-account-a-0123456789", "tok-account-b-0123456789"
     import sys
-    router = sys.modules["harmony_router_under_test"]
+    router = sys.modules["yakgrid_router_under_test"]
     monkeypatch.setattr(router, "_PRINCIPALS", {tok_a: Principal(name="acct-a", owner="a"),
                                                  tok_b: Principal(name="acct-b", owner="b")})
     client.post("/v1/chat/completions", json=_body(),
-                headers={"authorization": f"Bearer {tok_a}", "x-harmony-owner": "tenant-a:acct_1"})
+                headers={"authorization": f"Bearer {tok_a}", "x-yakgrid-owner": "tenant-a:acct_1"})
     client.post("/v1/chat/completions", json=_body(),
-                headers={"authorization": f"Bearer {tok_b}", "x-harmony-owner": "tenant-b:acct_1"})
+                headers={"authorization": f"Bearer {tok_b}", "x-yakgrid-owner": "tenant-b:acct_1"})
     a, b = node.got
-    assert a["h"]["authorization"].endswith(tok_a) and a["h"]["x-harmony-owner"] == "tenant-a:acct_1"
-    assert b["h"]["authorization"].endswith(tok_b) and b["h"]["x-harmony-owner"] == "tenant-b:acct_1"
+    assert a["h"]["authorization"].endswith(tok_a) and a["h"]["x-yakgrid-owner"] == "tenant-a:acct_1"
+    assert b["h"]["authorization"].endswith(tok_b) and b["h"]["x-yakgrid-owner"] == "tenant-b:acct_1"
     ra, rb = routes.rows
     assert (ra["principal"], rb["principal"]) == ("acct-a", "acct-b")
     assert ra["owner_ns"] and rb["owner_ns"] and ra["owner_ns"] != rb["owner_ns"]
@@ -346,7 +346,7 @@ def test_two_accounts_sharing_a_router_never_see_each_other(wired, monkeypatch):
 
 
 # --- speech: one declarative request, the router places and fails over -------
-# (openspec change harmony-speech-routing). A speech node's units declare no
+# (openspec change yakgrid-speech-routing). A speech node's units declare no
 # `class` attribute, so these also pin that the llm default clause is not applied.
 
 class _SpeechNode:
@@ -366,7 +366,7 @@ class _SpeechNode:
                 outer.got.append({"raw": self.rfile.read(n), "path": self.path,
                                   "h": {k.lower(): v for k, v in self.headers.items()}})
                 if busy or bare_503:
-                    out = (b'{"status":"device_busy","detail":"device held exclusively by harmony-image"}'
+                    out = (b'{"status":"device_busy","detail":"device held exclusively by yakgrid-image"}'
                            if busy else b'{"detail":"boom"}')
                     self.send_response(503)
                     if busy:
@@ -385,7 +385,7 @@ class _SpeechNode:
 
     def row(self, region="na", in_flight=0):
         return {"peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
-                "kinds": ["polyasr"], "region": region, "detail": "Harmony process-managed provider",
+                "kinds": ["polyasr"], "region": region, "detail": "YakGrid process-managed provider",
                 "load": {"in_flight": in_flight},
                 "units": [{"kind": "asr", "resident": True}, {"kind": "align", "resident": False}]}
 
@@ -454,9 +454,9 @@ def test_when_no_speech_provider_can_serve_the_client_gets_only_unavailable_and_
     # the diagnosis moved, it did not vanish: server-side log by request id + decision record
     logged = [json.loads(l) for l in capfd.readouterr().out.splitlines() if "router_public_error" in l]
     assert logged and logged[-1]["request_id"] == "req-abc.1"
-    assert "route_failed" in logged[-1]["detail"] and "harmony-image" in logged[-1]["detail"]
+    assert "route_failed" in logged[-1]["detail"] and "yakgrid-image" in logged[-1]["detail"]
     attempts = routes.rows[-1]["fleet_route"]["attempts"]
-    assert len(attempts) == 2 and "harmony-image" in attempts[0]["result"]
+    assert len(attempts) == 2 and "yakgrid-image" in attempts[0]["result"]
     assert routes.rows[-1]["outcome"] == "refused"
 
 
@@ -470,7 +470,7 @@ def test_a_retry_after_less_failure_still_tells_the_client_when_to_retry(speech)
 def test_the_attempt_budget_is_bounded(speech):
     client, nodes, _ = speech(*[({"busy": True}, {"in_flight": i}) for i in range(5)])
     r = client.post("/v1/audio/transcriptions", files=_WAV)
-    assert r.status_code == 503 and sum(len(n.got) for n in nodes) == 3   # HARMONY_ROUTER_SPEECH_ATTEMPTS
+    assert r.status_code == 503 and sum(len(n.got) for n in nodes) == 3   # YAKGRID_ROUTER_SPEECH_ATTEMPTS
 
 
 def test_a_speech_request_with_no_node_says_so(speech):
@@ -492,8 +492,8 @@ def test_batch_asr_logs_never_hold_the_audio_or_the_form_fields(speech, router, 
     """Privacy: the placement and route logs record features and outcomes only."""
     from livestack_node import placement
     from livestack_node.demand_log import demand_log_from_env
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_AGE_DAYS", "1")
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_AGE_DAYS", "1")
     log = demand_log_from_env("placement")
     placement.set_decision_log(log)
     routes = demand_log_from_env("routes")
@@ -559,19 +559,19 @@ def test_a_background_refresher_keeps_the_view_fresh_so_requests_never_fetch(rou
 
 # --- A.6: nothing about the fleet reaches a client ------------------------------
 # Strings seeded into every upstream failure; none may appear in any response.
-LEAKS = ("ENGINE-ID-7f3a", "gpu-host-secret.internal", "harmony-image", "10.99.88.77",
+LEAKS = ("ENGINE-ID-7f3a", "gpu-host-secret.internal", "yakgrid-image", "10.99.88.77",
          "RTX-SECRET-DEVICE")
 
 
 class _LeakyNode(_SpeechNode):
     """Fails in every way a real engine does, naming engine/host/device in the
-    body AND in headers (Server, X-Harmony-*)."""
+    body AND in headers (Server, X-YakGrid-*)."""
 
     def __init__(self, status=503, retry_after=None):
         self.got, outer = [], self
         body = json.dumps({"status": "device_busy", "engine": "ENGINE-ID-7f3a",
                            "host": "gpu-host-secret.internal", "ip": "10.99.88.77",
-                           "detail": "device RTX-SECRET-DEVICE held exclusively by harmony-image"}).encode()
+                           "detail": "device RTX-SECRET-DEVICE held exclusively by yakgrid-image"}).encode()
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -584,8 +584,8 @@ class _LeakyNode(_SpeechNode):
                 outer.got.append(1)
                 self.send_response(status)
                 self.send_header("server", "ENGINE-ID-7f3a/1.0")
-                self.send_header("x-harmony-engine", "ENGINE-ID-7f3a")
-                self.send_header("x-harmony-host", "gpu-host-secret.internal")
+                self.send_header("x-yakgrid-engine", "ENGINE-ID-7f3a")
+                self.send_header("x-yakgrid-host", "gpu-host-secret.internal")
                 if retry_after:
                     self.send_header("retry-after", retry_after)
                 self.send_header("content-type", "application/json")
@@ -629,7 +629,7 @@ def test_no_upstream_failure_text_or_header_reaches_the_client(router, monkeypat
         for leak in LEAKS:
             assert leak not in whole, leak
         assert "server" not in r.headers or "ENGINE" not in r.headers["server"]
-        assert not [h for h in r.headers if h.lower().startswith("x-harmony")]
+        assert not [h for h in r.headers if h.lower().startswith("x-yakgrid")]
         assert (expect == "unavailable" or retry_after is not None) == ("retry-after" in r.headers)
     finally:
         node.close()
@@ -649,11 +649,11 @@ def test_exhausted_failover_over_leaky_nodes_leaks_nothing(router, monkeypatch):
             n.close()
 
 
-def test_a_successful_answer_carries_no_upstream_server_or_harmony_headers(speech, monkeypatch):
+def test_a_successful_answer_carries_no_upstream_server_or_yakgrid_headers(speech, monkeypatch):
     client, (ok,), _ = speech(({}, {}))
     r = client.post("/v1/audio/transcriptions", files=_WAV)
     assert r.status_code == 200 and r.json() == {"text": "hello"}
-    assert not [h for h in r.headers if h.lower() in ("server", "via") or h.lower().startswith("x-harmony")]
+    assert not [h for h in r.headers if h.lower() in ("server", "via") or h.lower().startswith("x-yakgrid")]
 
 
 def test_positive_control_the_leak_test_fails_when_the_scrub_is_removed(router, monkeypatch):
@@ -683,15 +683,15 @@ def test_public_all_covers_health_explain_and_unknown_paths(router, monkeypatch)
     client = _leaky_world(router, monkeypatch)             # no nodes: no provider
     h = client.get("/health")
     assert h.status_code == 503 and h.json() == {"error": "unavailable"}
-    assert client.post("/harmony/route", json={}).json()["error"] == "bad_request"
+    assert client.post("/yakgrid/route", json={}).json()["error"] == "bad_request"
     r = client.get("/v1/not-a-thing")
-    assert r.json()["error"] == "bad_request" and "harmony-router routes" not in r.text
+    assert r.json()["error"] == "bad_request" and "yakgrid-router routes" not in r.text
 
 
 def test_public_off_keeps_the_llm_router_detail_for_operators(wired):
     client, _, _ = wired
     r = client.get("/v1/not-a-thing")
-    assert r.status_code == 404 and "harmony-router routes" in r.text
+    assert r.status_code == 404 and "yakgrid-router routes" in r.text
 
 
 def test_a_public_health_names_neither_the_fleet_nor_its_pool(router, monkeypatch):
@@ -746,7 +746,7 @@ def test_an_engine_refusal_on_a_public_path_records_a_bounded_cause(router, monk
         node.close()
 
 
-# ---- HARMONY_ROUTER_HOST: one address or a list (asr-harmony-only 3.2) ----
+# ---- YAKGRID_ROUTER_HOST: one address or a list (asr-yakgrid-only 3.2) ----
 
 def test_router_host_is_one_address_or_a_deduplicated_list(router):
     assert router.bind_hosts("127.0.0.1") == ["127.0.0.1"]
@@ -787,7 +787,7 @@ def test_router_answers_on_every_named_address_and_no_other(router):
 
 
 def test_the_wait_header_sets_the_routers_budget_for_a_body_that_cannot_carry_one(router):
-    # 2026-12-04: a multipart transcription sent X-Harmony-Wait-S 900; the node honoured it, the
+    # 2026-12-04: a multipart transcription sent X-YakGrid-Wait-S 900; the node honoured it, the
     # router cut the request at its default budget.
     assert router.header_wait_s("900") == 900.0
     assert router.header_wait_s(None) == 0.0
@@ -837,7 +837,7 @@ def test_models_lists_every_routable_unit_with_its_nodes_architecture(router, mo
     assert got["inkling_mini"]["architecture"]["input_modalities"] == ["text", "image", "video"]
     assert got["flash_next"]["architecture"]["input_modalities"] == ["text"]          # derived
     assert got["embed_multi"]["architecture"]["output_modalities"] == ["embedding"]
-    assert got["inkling_mini"]["harmony"]["attributes"]["vision"] is True
+    assert got["inkling_mini"]["yakgrid"]["attributes"]["vision"] is True
 
 
 def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
@@ -846,14 +846,14 @@ def test_a_stopping_router_closes_open_connections_after_a_bounded_wait(router):
     import re
     cfg = router.server_config("127.0.0.1")
     assert cfg.timeout_graceful_shutdown == router.GRACEFUL_S == 15.0
-    for unit in ("router/harmony-router.service", "speech-router/harmony-speech-router.service"):
+    for unit in ("router/yakgrid-router.service", "speech-router/yakgrid-speech-router.service"):
         text = (HERE / "systemd" / unit).read_text()
         stop = float(re.search(r"^TimeoutStopSec=(\d+)", text, re.M).group(1))
         assert router.GRACEFUL_S < stop <= router.GRACEFUL_S + 15, unit
 
 
 # --- TTS mount: /tts and /tts/{path} to kind polytts, voice_id -> inventory ----
-# (openspec change harmony-speech-routing, task 3.2).
+# (openspec change yakgrid-speech-routing, task 3.2).
 
 class _TtsNode:
     def __init__(self, voices=(), busy=False, retry_after="20", delay_s=0):
@@ -876,7 +876,7 @@ class _TtsNode:
                 if outer.delay_s:
                     time.sleep(outer.delay_s)
                 if outer.busy:
-                    out = b'{"detail":"Harmony did not grant this device: device resource contention"}'
+                    out = b'{"detail":"YakGrid did not grant this device: device resource contention"}'
                     self.send_response(503)
                     self.send_header("retry-after", retry_after)
                 else:
@@ -893,7 +893,7 @@ class _TtsNode:
 
     def row(self, region="na", in_flight=0):
         return {"peer": f"{self.base}/livestack", "state": "fresh", "ready": True,
-                "kinds": ["polytts"], "region": region, "detail": "Harmony process-managed provider",
+                "kinds": ["polytts"], "region": region, "detail": "YakGrid process-managed provider",
                 "inventory": {"voice": list(self.voices)},
                 "load": {"in_flight": in_flight},
                 "units": [{"kind": "voxcpm", "resident": True}]}
@@ -995,19 +995,19 @@ def test_tts_sends_admission_patience_and_times_out_a_stalled_node(tts, router, 
         ({"voices": ["v1"]}, {"in_flight": 1}),
     )
     monkeypatch.setattr(router, "SPEECH_ADMIT_WAIT_S", "4")
-    monkeypatch.setenv("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("YAKGRID_ROUTER_SPEECH_TIMEOUT_S", "0.5")
     r = client.post("/tts", json={"voice_id": "v1", "text": "hi"})
     assert r.status_code == 200 and r.json() == {"audio": "ok"}
     assert len(nodes[0].got) == 1 and len(nodes[1].got) == 1
-    assert nodes[1].got[0]["h"]["x-harmony-wait-s"] == "4"
+    assert nodes[1].got[0]["h"]["x-yakgrid-wait-s"] == "4"
 
 
 def test_tts_preserves_caller_explicit_wait_header(tts, router, monkeypatch):
     monkeypatch.setattr(router, "SPEECH_ADMIT_WAIT_S", "4")
     client, nodes, _ = tts(({"voices": ["v1"]}, {"in_flight": 0}))
     r = client.post("/tts", json={"voice_id": "v1", "text": "hi"},
-                    headers={"x-harmony-wait-s": "11"})
-    assert r.status_code == 200 and nodes[0].got[0]["h"]["x-harmony-wait-s"] == "11"
+                    headers={"x-yakgrid-wait-s": "11"})
+    assert r.status_code == 200 and nodes[0].got[0]["h"]["x-yakgrid-wait-s"] == "11"
 
 
 def test_the_operators_floor_applies_only_where_the_caller_stated_none(router, monkeypatch):
@@ -1015,7 +1015,7 @@ def test_the_operators_floor_applies_only_where_the_caller_stated_none(router, m
     plan = lambda **b: router._plan("chat/completions", {"model": "require:class=llm", "messages": [], **b})[0]
     assert plan() == {"class": "llm", "decode_tok_s>=": 10.0}
     assert plan(model="require:class=llm,decode_tok_s>=0")["decode_tok_s>="] == 0
-    assert plan(harmony_urgency="background") == {"class": "llm"}
+    assert plan(yakgrid_urgency="background") == {"class": "llm"}
     assert "decode_tok_s>=" not in router._plan("embeddings", {"model": "embeddinggemma-2", "input": "x"})[0]
     monkeypatch.setattr(router, "MIN_DECODE_TOK_S", 0.0)
     assert plan() == {"class": "llm"}

@@ -1,7 +1,7 @@
 """A node reports what IT serves, not what answers on its ports.
 
 `_vllm_up` asks the port. Where two nodes on one host read one units file
-without distinct `HARMONY_LLM_PORT_OFFSET`s, the other node's engine answers —
+without distinct `YAKGRID_LLM_PORT_OFFSET`s, the other node's engine answers —
 and the node then advertises units it never started.
 
 Measured on node-a 2026-09-23: `node-a-gpu0` ran no vLLM at
@@ -16,7 +16,7 @@ import re
 import pytest
 
 SERVER = (pathlib.Path(__file__).resolve().parents[1]
-          / "examples" / "harmony-llm" / "server.py")
+          / "examples" / "yakgrid-llm" / "server.py")
 
 
 def readiness_with(up, foreign, specs=("llm_title", "embed_multi"), clients=0):
@@ -57,7 +57,7 @@ def test_it_NAMES_the_misconfiguration_rather_than_going_quiet():
     r = readiness_with(up={"llm_title", "embed_multi"},
                        foreign={"llm_title", "embed_multi"})
     assert "llm_title" in r["detail"] and "embed_multi" in r["detail"]
-    assert "HARMONY_LLM_PORT_OFFSET" in r["detail"]
+    assert "YAKGRID_LLM_PORT_OFFSET" in r["detail"]
 
 
 def test_a_node_with_nothing_loaded_is_cold_not_misconfigured():

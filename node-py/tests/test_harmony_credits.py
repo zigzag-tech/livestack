@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/harmony-llm"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/yakgrid-llm"))
 import credits
 from credits import HAIKU, LUNA, Ledger, candidates, create_app, provider_payload
 from credit_ledger import Grant, Rolling, price, window
@@ -27,7 +27,7 @@ class CreditsTest(unittest.TestCase):
         self.assertEqual(list(candidates(dict(CHAT, tools=[PING]))), [HAIKU, LUNA])
         for clause in ("locality=local", "aa_index>=25", "thinking_off=true"):
             self.assertEqual(list(candidates({"model": "require:class=llm," + clause})), [])
-        for fields in ({"model": "local"}, {"harmony_regions": ["cn"]}, {"grammar": "root ::= x"},
+        for fields in ({"model": "local"}, {"yakgrid_regions": ["cn"]}, {"grammar": "root ::= x"},
                        {"tools": [{"type": "web_search"}]},
                        {"messages": [{"role": "user", "content": [{"type": "file", "file": {}}]}]}):
             self.assertEqual(list(candidates({**CHAT, **fields})), [])
@@ -158,22 +158,22 @@ class TransportTest(unittest.TestCase):
 
     def post(self, client, name, body=CHAT):
         return client.post("/v1/chat/completions", headers={
-            "Authorization": "Bearer "+self.tokens[name], "X-Harmony-Owner": "owner",
+            "Authorization": "Bearer "+self.tokens[name], "X-YakGrid-Owner": "owner",
             "X-Request-Id": "id1"}, json=body)
 
     def test_both_principals_skip_ineligible_budget_before_dispatch(self):
         expired = {"remaining_cents": 100, "expires_at": "2001-01-01T00:00:00Z"}
         with self.client(expired, 1) as client:
-            self.assertEqual(client.get("/harmony/credits").status_code, 401)
+            self.assertEqual(client.get("/yakgrid/credits").status_code, 401)
             self.assertEqual(client.post("/v1/chat/completions", json=CHAT).status_code, 401)
             for name in self.tokens:
                 reply = self.post(client, name)
-                self.assertEqual(reply.headers["x-harmony-route"], "local")
+                self.assertEqual(reply.headers["x-yakgrid-route"], "local")
                 self.assertEqual(reply.json()["model"], "qwen")
         self.assertEqual([p for p, _, _ in self.calls], ["/router", "/router"])
         for _, headers, body in self.calls:
             self.assertNotIn("Authorization", headers)
-            self.assertEqual(headers["X-Harmony-Owner"], "owner")
+            self.assertEqual(headers["X-YakGrid-Owner"], "owner")
             self.assertEqual(headers["X-Request-Id"], "id1")
             self.assertEqual(body, CHAT)
 
@@ -181,23 +181,23 @@ class TransportTest(unittest.TestCase):
         for name in self.tokens:
             with self.client(100, 100) as client:
                 self.assertEqual(self.post(client, name).json()["model"], "qwen")
-                status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens[name]})
+                status = client.get("/yakgrid/credits", headers={"Authorization": "Bearer "+self.tokens[name]})
                 self.assertTrue(all(p["exhausted"] for p in status.json()["providers"].values()))
         self.assertEqual([p for p, _, _ in self.calls], ["/luna", "/haiku", "/router", "/router"])
         self.assertEqual(self.calls[0][1]["Authorization"], "Bearer luna-test")
         self.assertEqual(self.calls[1][1]["Authorization"], "Bearer haiku-test")
-        self.assertNotIn("X-Harmony-Owner", self.calls[0][1])
-        self.assertNotIn("X-Harmony-Owner", self.calls[1][1])
+        self.assertNotIn("X-YakGrid-Owner", self.calls[0][1])
+        self.assertNotIn("X-YakGrid-Owner", self.calls[1][1])
 
     def test_atomic_grant_change_allows_calls_without_restart_or_monthly_reset(self):
         headers = {"Authorization": "Bearer " + self.tokens["attune"]}
         config = self.root / "policy.json"
         with self.client() as client:
-            self.assertEqual(self.post(client, "attune").headers["x-harmony-route"], "local")
+            self.assertEqual(self.post(client, "attune").headers["x-yakgrid-route"], "local")
             set_grant(self.root, "openai", 100, "2100-01-16T00:00:00Z")
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-            data = client.get("/harmony/credits", headers=headers).json()
-            self.assertEqual(data["source"], "harmony_ledger")
+            data = client.get("/yakgrid/credits", headers=headers).json()
+            self.assertEqual(data["source"], "yakgrid_ledger")
             luna = data["providers"][LUNA]
             self.assertEqual(luna["budget_type"], "grant")
             self.assertEqual((luna["effort"], luna["aa_index"]), ("max", 24))
@@ -205,10 +205,10 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(luna["estimated_remaining_usd"], 1)
             self.assertGreater(luna["minimum_reservation_usd"], 0)
             self.post(client, "overlord")
-            self.assertTrue(client.get("/harmony/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
+            self.assertTrue(client.get("/yakgrid/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
             set_grant(self.root, "openai", 0, None)
             set_grant(self.root, "openai", 100, "2100-01-16T08:00:00+08:00")
-            self.assertTrue(client.get("/harmony/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
+            self.assertTrue(client.get("/yakgrid/credits", headers=headers).json()["providers"][LUNA]["exhausted"])
             config.write_text(json.dumps(dict(clients=self.tokens, openai_cents="provider", anthropic_cents=0)))
             error = self.post(client, "attune")
             self.assertEqual(error.status_code, 503)
@@ -238,12 +238,12 @@ class TransportTest(unittest.TestCase):
             self.assertTrue(ledger.reserve(period, LUNA, 3_000_000, 50))
             set_grant(self.root, "openai", 50, "rolling-31d")
             for name in self.tokens:
-                status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens[name]})
+                status = client.get("/yakgrid/credits", headers={"Authorization": "Bearer "+self.tokens[name]})
                 luna = status.json()["providers"][LUNA]
                 self.assertEqual(luna["budget_type"], "rolling_31d")
                 self.assertEqual(luna["budget_usd"], 0.5)
                 self.assertEqual(luna["estimated_remaining_usd"], 0.2)
-                self.assertEqual(self.post(client, name).headers["x-harmony-route"], "local")
+                self.assertEqual(self.post(client, name).headers["x-yakgrid-route"], "local")
             self.assertEqual([p for p, _, _ in self.calls], ["/router", "/router"])
 
     def test_rate_limit_uses_other_provider_then_skips_cooling_provider(self):
@@ -253,8 +253,8 @@ class TransportTest(unittest.TestCase):
                 dict(message=dict(role="assistant", content="OK"), finish_reason="stop")]))
         with self.client(100, 100) as client:
             for name in self.tokens:
-                self.assertEqual(self.post(client, name).headers["x-harmony-model"], HAIKU)
-            status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens["attune"]})
+                self.assertEqual(self.post(client, name).headers["x-yakgrid-model"], HAIKU)
+            status = client.get("/yakgrid/credits", headers={"Authorization": "Bearer "+self.tokens["attune"]})
             luna = status.json()["providers"][LUNA]
             self.assertGreater(luna["cooldown_seconds"], 0)
             self.assertFalse(luna["exhausted"])
@@ -266,12 +266,12 @@ class TransportTest(unittest.TestCase):
             usage=dict(input_tokens=25, output_tokens=30, total_tokens=55), output=[
                 dict(type="message", content=[dict(type="output_text", text="private unfinished reply")])]))
         with self.client(100) as client:
-            with self.assertLogs("harmony.credits", "WARNING") as logs:
+            with self.assertLogs("yakgrid.credits", "WARNING") as logs:
                 reply = self.post(client, "attune", dict(CHAT, max_tokens=30))
             self.assertNotIn("private", "\n".join(logs.output))
             self.assertIn("output=30 limit=30", logs.output[0])
-            self.assertEqual(reply.headers["x-harmony-route"], "local")
-            status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens["overlord"]})
+            self.assertEqual(reply.headers["x-yakgrid-route"], "local")
+            status = client.get("/yakgrid/credits", headers={"Authorization": "Bearer "+self.tokens["overlord"]})
             self.assertEqual(status.json()["providers"][LUNA]["spent_or_reserved_usd"], 0.0000175)
         self.assertEqual([p for p, _, _ in self.calls], ["/luna", "/router"])
 
@@ -279,7 +279,7 @@ class TransportTest(unittest.TestCase):
         self.responses["/luna"] = (503, {"error": "lost response"})
         for name in self.tokens:
             with self.client(30, 0) as client:
-                self.assertEqual(self.post(client, name).headers["x-harmony-route"], "local")
+                self.assertEqual(self.post(client, name).headers["x-yakgrid-route"], "local")
         self.assertEqual([p for p, _, _ in self.calls], ["/luna", "/router", "/router"])
 
     def test_max_effort_tool_stream_skips_local_and_settles_once(self):
@@ -288,11 +288,11 @@ class TransportTest(unittest.TestCase):
                 dict(type="reasoning"), dict(type="function_call", call_id="call_1", name="ping", arguments="{}")]))
         with self.client(100) as client:
             reply = self.post(client, "overlord", dict(CHAT, tools=[PING], stream=True))
-            self.assertEqual(reply.headers["x-harmony-route"], "credit")
+            self.assertEqual(reply.headers["x-yakgrid-route"], "credit")
             self.assertIn("data: [DONE]", reply.text)
             chunk = json.loads(reply.text.splitlines()[0][6:])
             self.assertEqual(chunk["choices"][0]["delta"]["tool_calls"][0]["id"], "call_1")
-            status = client.get("/harmony/credits", headers={"Authorization": "Bearer "+self.tokens["attune"]})
+            status = client.get("/yakgrid/credits", headers={"Authorization": "Bearer "+self.tokens["attune"]})
             self.assertEqual(status.json()["providers"][LUNA]["spent_or_reserved_usd"], 0.0000075)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.calls[0][2]["reasoning"]["effort"], "max")

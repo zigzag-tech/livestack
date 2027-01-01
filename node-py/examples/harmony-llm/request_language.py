@@ -1,6 +1,6 @@
 """The request language, parsed -- with no units in sight.
 
-`model: "require:class=llm,params_b=[20,30)"` and `harmony_requires` are turned
+`model: "require:class=llm,params_b=[20,30)"` and `yakgrid_requires` are turned
 into the flat `key<op>: value` clauses the planner and the fleet ranker compare,
 and a request's path/body imply clauses of their own (an image implies vision).
 None of that depends on which units a node declares, so a node with no units at
@@ -104,7 +104,7 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
     """A stated NEED instead of a model name, in either of two shapes.
 
     Body field (what an OpenAI SDK sends via extra_body):
-        {"harmony_requires": {"class": "llm", "params_b>": 7, "params_b<=": 10}}
+        {"yakgrid_requires": {"class": "llm", "params_b>": 7, "params_b<=": 10}}
     Model string (for clients that can only set `model`):
         {"model": "require:class=llm,params_b>7,params_b<=10"}
 
@@ -113,7 +113,7 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
     business, and asking a caller to know it is what makes a GPU fleet feel like
     a set of machines instead of one.
     """
-    raw_req = body_json.get("harmony_requires")
+    raw_req = body_json.get("yakgrid_requires")
     entries: "list[tuple[str, object]]" = []
     if isinstance(raw_req, dict) and raw_req:
         entries = list(raw_req.items())
@@ -148,7 +148,7 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
                 # requirement" and the caller got whatever was resident.
                 raise HTTPException(
                     status_code=400,
-                    detail=f"harmony: cannot parse requirement clause {clause!r}")
+                    detail=f"yakgrid: cannot parse requirement clause {clause!r}")
 
     out: dict = {}
     for key, val in entries:
@@ -170,7 +170,7 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
         except ValueError as e:
             raise HTTPException(
                 status_code=400,
-                detail=f"harmony: bad requirement {key!r}: {e}")
+                detail=f"yakgrid: bad requirement {key!r}: {e}")
     for key, val in out.items():
         name, op = split_key(key)
         # Nothing measured can equal a figure, and nobody needs a slow unit: a
@@ -179,11 +179,11 @@ def requirement_from(body_json: dict, is_adapter=lambda model: False) -> "dict |
                                  or not 0 <= val < math.inf):
             raise HTTPException(
                 status_code=400,
-                detail=f"harmony: {name} takes a floor, as in {name}>=20, not {key}{'' if op else '='}{val}")
+                detail=f"yakgrid: {name} takes a floor, as in {name}>=20, not {key}{'' if op else '='}{val}")
     if not out:
         raise HTTPException(
             status_code=400,
-            detail="harmony: a requirement was given but constrains nothing")
+            detail="yakgrid: a requirement was given but constrains nothing")
     return out
 
 
@@ -247,7 +247,7 @@ def derived_requirements(path: str, body_json: dict) -> dict:
             break
 
     # Thinking: the PARAMETER implies the CAPABILITY. These are two different
-    # things (see docs/livestack-harmony.md) and conflating them is the bug.
+    # things (see docs/livestack-yakgrid.md) and conflating them is the bug.
     kwargs = body_json.get("chat_template_kwargs")
     if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True:
         out["thinking"] = True

@@ -212,12 +212,12 @@ def server_uid(connection):
 
 def environment_request(compilation_class, env=None):
     env = os.environ if env is None else env
-    fields = dict(worker='HARMONY_WORKER', host='HARMONY_PHYSICAL_HOST',
-                  policy_revision='HARMONY_POLICY_REVISION', boot='HARMONY_BOOT',
-                  job_id='HARMONY_JOB', attempt_id='HARMONY_ATTEMPT', input_digest='HARMONY_INPUT_DIGEST')
+    fields = dict(worker='YAKGRID_WORKER', host='YAKGRID_PHYSICAL_HOST',
+                  policy_revision='YAKGRID_POLICY_REVISION', boot='YAKGRID_BOOT',
+                  job_id='YAKGRID_JOB', attempt_id='YAKGRID_ATTEMPT', input_digest='YAKGRID_INPUT_DIGEST')
     request = {key: env.get(variable) for key, variable in fields.items()}
     try:
-        request.update(version=VERSION, fence=int(env.get('HARMONY_FENCE', '')), **{'class': compilation_class})
+        request.update(version=VERSION, fence=int(env.get('YAKGRID_FENCE', '')), **{'class': compilation_class})
     except ValueError as error:
         raise WorkloadError('compilation_not_admitted: missing attempt metadata', 403) from error
     return request

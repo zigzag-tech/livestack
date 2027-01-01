@@ -1,7 +1,7 @@
 """Every streamed chat-completion chunk says when the serving node generated it.
 
 A lossy link between a node and its caller turns a smooth token stream into
-bursts. With `"harmony": {"t_ms": N}` on each `data:` chunk (milliseconds since
+bursts. With `"yakgrid": {"t_ms": N}` on each `data:` chunk (milliseconds since
 the node received the request, stamped when the engine's bytes arrived) a client
 can re-pace the stream like an RTP playout buffer. These tests drive a fake
 engine that streams with known delays through the real proxy.
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 # (delay before writing, bytes). The third chunk's line is split across two
 # writes; the stamp is taken when the read that completes it arrives.
@@ -24,7 +24,7 @@ SCRIPT = [
     (0.0, b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'),
     (0.3, b'data: {"choices":[{"delta":{"content":"b"}},], "x":1}\n\n'.replace(b"},]", b"}]")),
     (0.3, b'data: {"choices":[{"delta":{"con'),
-    (0.3, b'tent":"c"}}],"harmony":{"node":"n1"}}\n\n: keepalive\n\n'),
+    (0.3, b'tent":"c"}}],"yakgrid":{"node":"n1"}}\n\n: keepalive\n\n'),
     (0.0, b"data: not json\n\n"),
     (0.0, b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":3}}\n\n'),
     (0.0, b"data: [DONE]\n\n"),
@@ -43,18 +43,18 @@ def srv(tmp_path_factory):
         "max_model_len": "24576",
         "attributes": {"class": "llm", "family": "qwen", "params_b": 27}}]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units),
-        "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
-        "HARMONY_LLM_WARM_ON_START": "0",
+        "YAKGRID_LLM_UNITS_FILE": str(units),
+        "YAKGRID_DEMAND_LOG_DIR": str(root / "demand"),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"),
+        "YAKGRID_LLM_WARM_ON_START": "0",
     })
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_stamps", HERE)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_stamps", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_stamps"] = module
+    sys.modules["yakgrid_llm_server_stamps"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # shared_py/vLLM absent in this venv
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -113,7 +113,7 @@ def test_each_chunk_carries_when_the_engine_produced_it(srv, engine):
     lines = _data_lines(r.text)
     chunks = [json.loads(l) for l in lines if l.startswith("{")]
     assert len(chunks) == 4
-    t = [c["harmony"]["t_ms"] for c in chunks]
+    t = [c["yakgrid"]["t_ms"] for c in chunks]
     assert all(isinstance(x, int) for x in t)
     assert t == sorted(t)                                    # non-decreasing
     # Engine delays: a @0, b @+300, c completes @+600 more (split line), usage @0 more.
@@ -125,8 +125,8 @@ def test_each_chunk_carries_when_the_engine_produced_it(srv, engine):
     assert chunks[0]["choices"][0]["delta"]["content"] == "a"
     assert chunks[1]["x"] == 1
     assert chunks[2]["choices"][0]["delta"]["content"] == "c"
-    # An existing `harmony` object is merged into, not replaced.
-    assert chunks[2]["harmony"] == {"node": "n1", "t_ms": t[2]}
+    # An existing `yakgrid` object is merged into, not replaced.
+    assert chunks[2]["yakgrid"] == {"node": "n1", "t_ms": t[2]}
     # [DONE], non-JSON data and comments pass byte-for-byte.
     assert "data: [DONE]\n\n" in r.text
     assert "data: not json\n\n" in r.text
@@ -149,17 +149,17 @@ def test_a_relay_of_another_node_keeps_the_serving_nodes_stamp(srv, engine, monk
     r = _post(srv, stream=True)
     assert r.status_code == 200
     chunks = [json.loads(l) for l in _data_lines(r.text) if l.startswith("{")]
-    assert [c.get("harmony") for c in chunks] == [None, None, {"node": "n1"}, None]
+    assert [c.get("yakgrid") for c in chunks] == [None, None, {"node": "n1"}, None]
 
 
 def test_the_stamper_on_its_own(srv):
     now = [10.0]
     s = srv.SseStamper(10.0, clock=lambda: now[0])
-    assert s.feed(b'data: {"a":1}\r\n\r\ndata: {"b"') == b'data: {"a":1,"harmony":{"t_ms":0}}\r\n\r\n'
+    assert s.feed(b'data: {"a":1}\r\n\r\ndata: {"b"') == b'data: {"a":1,"yakgrid":{"t_ms":0}}\r\n\r\n'
     now[0] = 10.25
     assert s.feed(b':2}\n\ndata: [DONE]\n\n') == \
-        b'data: {"b":2,"harmony":{"t_ms":250}}\n\ndata: [DONE]\n\n'
+        b'data: {"b":2,"yakgrid":{"t_ms":250}}\n\ndata: [DONE]\n\n'
     assert s.feed(b'data: [1,2]\n') == b'data: [1,2]\n'          # JSON, not an object
     assert s.feed(b'data: {"c":"\xe4\xb8\xad"}') == b""          # no newline yet
     now[0] = 10.5
-    assert s.flush() == 'data: {"c":"中","harmony":{"t_ms":500}}'.encode()
+    assert s.flush() == 'data: {"c":"中","yakgrid":{"t_ms":500}}'.encode()

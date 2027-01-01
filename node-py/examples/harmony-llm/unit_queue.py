@@ -23,7 +23,7 @@ import time
 
 DEFAULT_MAX_WAITING = 64
 DEFAULT_MAX_WAIT_S = 300.0
-URGENCY_FIELD = "harmony_urgency"
+URGENCY_FIELD = "yakgrid_urgency"
 URGENCIES = {"interactive": 0, "normal": 1, "background": 2}
 BACKGROUND_PATIENCE_S = 60.0
 
@@ -102,10 +102,10 @@ def view_for_urgency(view, urgency, short=False):
 
 
 def wait_budget(body: dict | None) -> float:
-    value = (body or {}).get("harmony_max_wait_s", DEFAULT_MAX_WAIT_S)
+    value = (body or {}).get("yakgrid_max_wait_s", DEFAULT_MAX_WAIT_S)
     if (isinstance(value, bool) or not isinstance(value, (float, int))
             or not math.isfinite(value) or not 0 <= value <= 3600):
-        raise ValueError("harmony_max_wait_s must be a finite number from 0 to 3600")
+        raise ValueError("yakgrid_max_wait_s must be a finite number from 0 to 3600")
     return float(value)
 
 

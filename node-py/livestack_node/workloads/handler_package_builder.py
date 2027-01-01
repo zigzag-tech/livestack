@@ -1,4 +1,4 @@
-"""General builder for harmony-handler-package.v1 releases.
+"""General builder for yakgrid-handler-package.v1 releases.
 
 Builds immutable handler packages from a directory of files: a canonical
 manifest (validated by ``handler_release.validate_manifest`` so the digest is
@@ -165,7 +165,7 @@ def build_release_package(root, out_dir, *, handler_id, release_version, runtime
         files.append(dict(path=relative, mode=0o555 if info.st_mode & 0o111 else 0o444,
                           size=info.st_size, sha256=_sha256(absolute), absolute=absolute))
     manifest = dict(
-        format='harmony-handler-package.v1', handler_id=handler_id, release_version=release_version,
+        format='yakgrid-handler-package.v1', handler_id=handler_id, release_version=release_version,
         execution_contract=1, payload_schema=payload_schema, result_schema=result_schema,
         platform=platform, architecture=architecture, backend=backend, runtime_id=runtime_id,
         entrypoint=entrypoint, arguments=list(arguments),

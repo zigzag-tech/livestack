@@ -6,7 +6,7 @@ first 2,000 tokens and then differ for 400 therefore reuse nothing. Reading the 
 the checkpoint where it is useful (both servers, 2026-12-10: 0 of ~2,540 tokens reused unprimed, ~1,980 primed;
 openspec change `llm-prefix-affinity`).
 
-The caller says where its stable part ends: `"harmony_prefix": {"message": 0, "chars": 8123}`: the first `chars`
+The caller says where its stable part ends: `"yakgrid_prefix": {"message": 0, "chars": 8123}`: the first `chars`
 characters (code points) of that message, and every message before it, are the same from call to call. `message`
 defaults to 0. The node primes that part inside the caller's own slot right before the request, so the tokens are
 read once either way and the first request costs little more than it did.
@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict
 from typing import Optional
 
-FIELD = "harmony_prefix"
+FIELD = "yakgrid_prefix"
 # Below this the prime's own round trip costs more than the reading it saves.
 MIN_CHARS = 2000
 # Handles remembered per unit. The engine's prompt cache holds about 27 prompts (8 GiB), so more are never all held.

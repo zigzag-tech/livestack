@@ -3,7 +3,7 @@
 A node's own path (resident unit here, a same-host peer that holds it, the host
 broker's admission) never looks past this host: the fleet broker plans and
 records, and the chat path did not ask it. So a caller that said
-`harmony_prefer: [{"metric": "llm.decode_tok_s", "direction": "max"}]` got the
+`yakgrid_prefer: [{"metric": "llm.decode_tok_s", "direction": "max"}]` got the
 fastest unit ON THE HOST IT HAPPENED TO DIAL, which is a preference about the
 caller's address book, not about speed.
 
@@ -20,11 +20,11 @@ resident, unsaturated and in-policy on this node can serve it (`trigger` on the
 route record): travelling then costs one hop, and staying costs a model load.
 
 What a route is: a VIEW (the fleet broker's `/fleet`, cached, bounded stale) plus
-a target that VALIDATES. `x-harmony-routed` carries the router's id, what it
+a target that VALIDATES. `x-yakgrid-routed` carries the router's id, what it
 expects (`expect=warm|cold`) and the contract version (`v=`). A warm-routed
 request is served resident-only by the target or refused `409 route_stale`
 before any byte; the router retries once (`send_routed`) and never after a
-body byte has reached its caller. See openspec change harmony-regional-llm-routing.
+body byte has reached its caller. See openspec change yakgrid-regional-llm-routing.
 """
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ CLASS_KINDS = frozenset({"llm", "embed"})
 SPEED_METRICS = frozenset({"llm.decode_tok_s", "llm.first_token_ms"})
 # Set on a request this routing already placed. The receiver must not route it
 # again: two nodes with different views could otherwise bounce it.
-ROUTED_HEADER = "x-harmony-routed"
+ROUTED_HEADER = "x-yakgrid-routed"
 # Version of the routed-request contract (the header's grammar and the
 # `route_stale` refusal). A target that does not support the version a router
 # sends answers 409 `route_contract` naming both, rather than misbehaving.
@@ -119,17 +119,17 @@ _VIEW_TTL_S = 10.0
 # How long one `GET /fleet` may take. The federated view of a many-node mesh
 # answers in 3-15 s (observed 2026-11-14: the tower's fleetd, cold) -- a 3 s cap
 # read that as "no fleet view" and refused requests a node could serve.
-FLEET_FETCH_TIMEOUT_S = float(os.environ.get("HARMONY_FLEET_FETCH_TIMEOUT_S", "20"))
+FLEET_FETCH_TIMEOUT_S = float(os.environ.get("YAKGRID_FLEET_FETCH_TIMEOUT_S", "20"))
 # How long the last good view may stand in when the fleet broker cannot be
 # reached. Past it the node serves locally / same-host only: a view that old
 # looks authoritative and is not.
-STALE_MAX_S = float(os.environ.get("HARMONY_LLM_VIEW_STALE_MAX_S", "300"))
+STALE_MAX_S = float(os.environ.get("YAKGRID_LLM_VIEW_STALE_MAX_S", "300"))
 # The answer length assumed when a request sets no `max_tokens`: a typical
 # chat reply. It only prices a cold host against a warm one (fleet_rank's
 # finish-time rule); the request itself is forwarded unchanged.
 DEFAULT_EXPECTED_TOKENS = 512
 
-BUSY_MARK_TTL_S = float(os.environ.get("HARMONY_FLEET_BUSY_MARK_TTL_S", "20"))
+BUSY_MARK_TTL_S = float(os.environ.get("YAKGRID_FLEET_BUSY_MARK_TTL_S", "20"))
 
 _lock = threading.Lock()
 _cache: "dict[str, tuple[float, dict]]" = {}
@@ -462,7 +462,7 @@ def mark_cold(url: str, target_id: str) -> None:
 
 
 def mark_busy(url: str, target_id: str) -> None:
-    """Overlay a busy target for `HARMONY_FLEET_BUSY_MARK_TTL_S` (default 20 s) without
+    """Overlay a busy target for `YAKGRID_FLEET_BUSY_MARK_TTL_S` (default 20 s) without
     mutating the cached view or its timestamp, so a stale broker view cannot pin it
     busy for `STALE_MAX_S` when refreshes fail."""
     now = time.time()
@@ -510,7 +510,7 @@ def node_vantage() -> str:
     when this machine's host id is declared, else `region:<LIVESTACK_NODE_REGION>`,
     else the broker's own ("direct"). Vantage is measurement origin, never a region
     eligibility filter."""
-    host_id = (os.environ.get("LIVESTACK_HOST_ID") or os.environ.get("HARMONY_HOST_ID")
+    host_id = (os.environ.get("LIVESTACK_HOST_ID") or os.environ.get("YAKGRID_HOST_ID")
                or os.environ.get("LIVESTACK_MACHINE_ID") or "").strip()
     if host_id:
         return f"host:{host_id}"
@@ -548,7 +548,7 @@ def choose(view: dict, require: "dict | None", prefer: list, self_base: str,
 
     The record is the explanation: who won, every ranked target with its
     reason and preference receipt, and every filtered one with the rule that
-    removed it. It goes on the demand record and is what `/harmony/route`
+    removed it. It goes on the demand record and is what `/yakgrid/route`
     returns for a dry run. `expect` says whether the chosen target was warm in
     the ranking (the receiver then serves resident-only) or cold (it may load).
     `exclude` drops targets a first attempt already failed against."""
@@ -680,7 +680,7 @@ async def send_routed(*, first: "tuple[str, str]", rechoose: "Callable[[list], t
         if remaining <= 0:
             return None
         request = json.loads(body)
-        request["harmony_max_wait_s"] = min(remaining, request["harmony_max_wait_s"])
+        request["yakgrid_max_wait_s"] = min(remaining, request["yakgrid_max_wait_s"])
         return json.dumps(request, separators=(",", ":")).encode()
 
     owned = client is None

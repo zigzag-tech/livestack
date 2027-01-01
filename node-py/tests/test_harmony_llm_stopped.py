@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 def _free_port():
@@ -27,14 +27,14 @@ def srv(tmp_path_factory):
         {"name": "llm_a", "model": "m/a", "port": _free_port(), "footprint_gb": 21,
          "attributes": {"class": "llm", "params_b": 27}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_stopped", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_stopped", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_stopped"] = module
+    sys.modules["yakgrid_llm_server_stopped"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 

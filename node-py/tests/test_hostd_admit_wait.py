@@ -129,7 +129,7 @@ class _FaultyBroker(_Broker):
 
 def test_a_planning_fault_does_not_answer_a_request_that_can_wait(monkeypatch):
     # xc-tower-ubuntu 2026-12-04: an evict made to fit a FLUX painting timed out inside
-    # planning; the broker answered "degraded" and the painting (harmony_wait_s 3600) was
+    # planning; the broker answered "degraded" and the painting (yakgrid_wait_s 3600) was
     # refused at once. A waiter stays in line and is planned again.
     broker = _FaultyBroker(faults=2)
     out = _client(monkeypatch, broker).post("/admit", json={**BODY, "id": "flux-1", "wait_s": 5}).json()
@@ -153,23 +153,23 @@ def test_every_answer_names_its_request(monkeypatch):
 
 
 @pytest.mark.parametrize("how", ["body", "header"])
-def test_harmony_wait_s_and_the_header_hold_the_request_like_wait_s(monkeypatch, how):
-    # 2026-12-04: histo's ASR admits sent harmony_wait_s 900 and X-Harmony-Wait-S, /admit read
+def test_yakgrid_wait_s_and_the_header_hold_the_request_like_wait_s(monkeypatch, how):
+    # 2026-12-04: histo's ASR admits sent yakgrid_wait_s 900 and X-YakGrid-Wait-S, /admit read
     # only wait_s, and each was refused on its first pass.
     broker = _Broker(grant_after=3)
     client = _client(monkeypatch, broker)
     if how == "body":
-        r = client.post("/admit", json={**BODY, "harmony_wait_s": 5})
+        r = client.post("/admit", json={**BODY, "yakgrid_wait_s": 5})
     else:
-        r = client.post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "5"})
+        r = client.post("/admit", json=BODY, headers={"X-YakGrid-Wait-S": "5"})
     assert r.json()["granted"] is True
     assert broker.passes == 4
 
 
 def test_a_malformed_wait_header_is_refused(monkeypatch):
     broker = _Broker(grant_after=0)
-    r = _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "soon"})
-    assert r.status_code == 400 and "X-Harmony-Wait-S" in r.json()["detail"]
+    r = _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-YakGrid-Wait-S": "soon"})
+    assert r.status_code == 400 and "X-YakGrid-Wait-S" in r.json()["detail"]
     assert broker.passes == 0
 
 
@@ -189,5 +189,5 @@ def test_the_waiters_budget_reaches_the_planner(monkeypatch):
     # The planner's waiter-fairness rule (a protected holder stands aside once the waiter has
     # waited its reload) weighs the request's remaining budget: a header wait must arrive there.
     broker = _BudgetBroker()
-    _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-Harmony-Wait-S": "30"})
+    _client(monkeypatch, broker).post("/admit", json=BODY, headers={"X-YakGrid-Wait-S": "30"})
     assert broker.budgets and all(b and 0 < b <= 30 for b in broker.budgets)

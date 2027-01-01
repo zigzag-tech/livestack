@@ -1,4 +1,4 @@
-"""harmony-llm's "broker forgot" fallback respects a real refusal, and a failed
+"""yakgrid-llm's "broker forgot" fallback respects a real refusal, and a failed
 engine start is not respawned on every request.
 
 2026-09-30 05:29-15:42: the broker refused llm_general ("no device can fit even
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -24,15 +24,15 @@ def srv(tmp_path_factory):
     units = root / "units.json"
     units.write_text(json.dumps([{"name": "llm_general", "model": "m", "port": 8189,
                                   "footprint_gb": 21, "attributes": {"class": "llm", "params_b": 27}}]))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units), "HARMONY_UNIT_COSTS_FILE": str(root / "c.jsonl")})
-    os.environ.pop("HARMONY_DEMAND_LOG_AGE_DAYS", None)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_fb", HERE)
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units), "YAKGRID_UNIT_COSTS_FILE": str(root / "c.jsonl")})
+    os.environ.pop("YAKGRID_DEMAND_LOG_AGE_DAYS", None)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_fb", HERE)
     m = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_fb"] = m
+    sys.modules["yakgrid_llm_server_fb"] = m
     try:
         spec.loader.exec_module(m)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return m
 
 

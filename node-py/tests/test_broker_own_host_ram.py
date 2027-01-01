@@ -1,6 +1,6 @@
 """A host broker reads its own host's RAM when no node on the host reports it.
 
-zz-whitby 2026-12-02: its harmony-llm reports no `host_mem`, so a broker upgrade
+zz-whitby 2026-12-02: its yakgrid-llm reports no `host_mem`, so a broker upgrade
 called the host unmeasured and refused inkling_mini (12 GB `ram_bytes`) outright."""
 from livestack_node import meters
 from livestack_node.hostbroker import HostBroker

@@ -53,11 +53,11 @@ if __name__ == "__main__":
     parser.add_argument("cents", nargs="?", type=int, help="total allocation in US cents, 0 disables")
     parser.add_argument("expiry", nargs="?", help="ISO 8601 expiry with timezone or rolling-31d")
     args = parser.parse_args()
-    root = Path.home() / ".config/harmony-credits"
+    root = Path.home() / ".config/yakgrid-credits"
     try:
         path = root / "usage.sqlite"
         if not path.is_file():
-            raise RuntimeError("missing Harmony usage ledger")
+            raise RuntimeError("missing YakGrid usage ledger")
         ledger = Ledger(path)
         if args.provider == "show":
             if args.cents is not None:

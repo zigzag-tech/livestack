@@ -26,8 +26,8 @@ IMAGE = 'docker.m.daocloud.io/library/alpine@sha256:48b0309ca019d89d40f670aa1bc0
 ])
 def test_native_route_refuses_before_creating_runtime(tmp_path, address, reason, monkeypatch):
     # An inherited source environment is deliberately not a declaration.
-    monkeypatch.setenv('HARMONY_NATIVE_HOST_ADDRESS', '100.64.230.1')
-    unit = 'harmony-network-refusal-'+uuid.uuid4().hex+'.service'
+    monkeypatch.setenv('YAKGRID_NATIVE_HOST_ADDRESS', '100.64.230.1')
+    unit = 'yakgrid-network-refusal-'+uuid.uuid4().hex+'.service'
     with pytest.raises(WorkloadError, match='native_docker_host_address_'+reason):
         prepare(unit, ['/bin/true'], tmp_path, tmp_path,
                 native_client=True, native_host_address=address)
@@ -38,7 +38,7 @@ def test_native_route_refuses_before_creating_runtime(tmp_path, address, reason,
 def test_native_host_gateway_reaches_handler_and_preserves_peer_identity(tmp_path):
     if not all(shutil.which(tool) for tool in ('rootlesskit', 'slirp4netns', 'newuidmap', 'dockerd')):
         pytest.skip('requires installed private rootless Docker prerequisites')
-    address = os.environ.get('HARMONY_TEST_NATIVE_HOST_ADDRESS')
+    address = os.environ.get('YAKGRID_TEST_NATIVE_HOST_ADDRESS')
     if address is None:
         pytest.skip('requires an explicit operator-declared native test host address')
     executor = SystemdExecutor('native-route-'+uuid.uuid4().hex)

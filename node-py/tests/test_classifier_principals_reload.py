@@ -15,7 +15,7 @@ import pytest
 from livestack_node.fleet_auth import load_principals
 
 SRC = (pathlib.Path(__file__).resolve().parents[1]
-       / "examples" / "harmony-llm" / "server.py").read_text()
+       / "examples" / "yakgrid-llm" / "server.py").read_text()
 TOK_A, TOK_B = "a" * 40, "b" * 40
 
 

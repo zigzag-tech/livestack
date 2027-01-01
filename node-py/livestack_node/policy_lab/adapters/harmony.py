@@ -1,4 +1,4 @@
-"""Correlate existing Harmony facts without upgrading tentative decisions."""
+"""Correlate existing YakGrid facts without upgrading tentative decisions."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from ..contracts import ContractError
 
 
 @dataclass(frozen=True)
-class HarmonyCorrelation:
+class YakGridCorrelation:
     request_id: str
     tentative_grants: tuple[str, ...]
     prepare_failures: tuple[str, ...]
@@ -17,14 +17,14 @@ class HarmonyCorrelation:
     terminal_outcome: str
 
 
-def correlate_harmony_records(
+def correlate_yakgrid_records(
     records: Iterable[Mapping[str, Any]],
-) -> dict[str, HarmonyCorrelation]:
+) -> dict[str, YakGridCorrelation]:
     grouped: dict[str, dict[str, Any]] = {}
     for record in records:
         request_id = record.get("request_id")
         if not isinstance(request_id, str) or not request_id:
-            raise ContractError("Harmony correlation record requires request_id")
+            raise ContractError("YakGrid correlation record requires request_id")
         state = grouped.setdefault(
             request_id,
             {"grants": set(), "failures": [], "served": set(), "outcome": "unknown"},
@@ -48,7 +48,7 @@ def correlate_harmony_records(
             if kind == "execution_finished":
                 state["outcome"] = record.get("outcome", "unknown")
     return {
-        request_id: HarmonyCorrelation(
+        request_id: YakGridCorrelation(
             request_id,
             tuple(sorted(state["grants"])),
             tuple(state["failures"]),

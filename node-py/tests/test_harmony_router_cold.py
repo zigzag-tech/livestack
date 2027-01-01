@@ -16,11 +16,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from test_harmony_router import _Rows, router  # noqa: F401  (the router fixture)
+from test_yakgrid_router import _Rows, router  # noqa: F401  (the router fixture)
 import fleet_route
 
-CHUNKS = [b'data: {"choices":[{"delta":{"content":"he"}}],"harmony":{"t_ms":1}}\n\n',
-          b'data: {"choices":[{"delta":{"content":"llo"}}],"harmony":{"t_ms":2}}\n\n',
+CHUNKS = [b'data: {"choices":[{"delta":{"content":"he"}}],"yakgrid":{"t_ms":1}}\n\n',
+          b'data: {"choices":[{"delta":{"content":"llo"}}],"yakgrid":{"t_ms":2}}\n\n',
           b"data: [DONE]\n\n"]
 ANSWER = b'{"id":"x","choices":[{"message":{"content":"hello"}}]}'
 
@@ -57,7 +57,7 @@ class _ColdNode:
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("content-length") or 0))
-                outer.got.append({"raw": raw, "routed": self.headers.get("x-harmony-routed")})
+                outer.got.append({"raw": raw, "routed": self.headers.get("x-yakgrid-routed")})
                 if refuse:
                     return self._send(503, "application/json", json.dumps({
                         "detail": "flash_next was not admitted: the planner could not "
@@ -167,7 +167,7 @@ def test_concurrent_cold_requests_trigger_one_load_and_are_all_served(cold_fleet
         t.join(30)
     for status, raw, streamed in results:
         assert status == 200
-        # chunks (and their `harmony.t_ms` stamps) are relayed byte for byte
+        # chunks (and their `yakgrid.t_ms` stamps) are relayed byte for byte
         assert raw == (b"".join(CHUNKS) if streamed else ANSWER)
     assert loading.loads == 1                   # one load, shared by every request
     assert len(refusing.got) == len(loading.got) == len(results)

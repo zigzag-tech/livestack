@@ -43,7 +43,7 @@ def verifier(authority, tmp_path):
     assert assignment.get('compilation') is not None
     journal = WorkerJournal(tmp_path/'journal')
     journal.write(dict(assignment=assignment, phase='running'))
-    runtime = '/run/harmony-launch-it-'+uuid.uuid4().hex[:16]
+    runtime = '/run/yakgrid-launch-it-'+uuid.uuid4().hex[:16]
     registry = runtime+'/registry.json'
     endpoint = runtime+'/verify.sock'
     config = dict(version=1, worker='builder', worker_uid=os.getuid(), host='physical-builder',
@@ -113,7 +113,7 @@ def launch(verifier, script, *, memory=512*1024**2, cpu=1, lease_file=None,
                    env=env, cpu=cpu, memory_bytes=memory, max_seconds=60,
                    tasks=512 if rootless_native else 64, lease_file=lease_file,
                    rootless_docker=rootless_native, rootless_native=rootless_native,
-                   native_host_address=os.environ.get('HARMONY_TEST_NATIVE_HOST_ADDRESS'), **options)
+                   native_host_address=os.environ.get('YAKGRID_TEST_NATIVE_HOST_ADDRESS'), **options)
     return output
 
 
@@ -167,7 +167,7 @@ try: Path(os.environ['TEST_ENV_HIDDEN']).read_text()
 except (PermissionError,FileNotFoundError): pass
 else: raise AssertionError('sibling task environment was readable')
 assert os.environ['DOCKER_HOST'].startswith('unix:///proc/')
-assert subprocess.check_output(['docker','info','--format','{{.DockerRootDir}}'],text=True).strip()=='/run/harmony/data'
+assert subprocess.check_output(['docker','info','--format','{{.DockerRootDir}}'],text=True).strip()=='/run/yakgrid/data'
 subprocess.run(['docker','build','--progress=plain','-t','tiny-proof',str(root/'build-context')],check=True)
 digest=subprocess.check_output(['docker','image','inspect','--format','{{.Id}}','tiny-proof'],text=True).strip()
 assert digest.startswith('sha256:')
@@ -356,15 +356,15 @@ from pathlib import Path
 from livestack_node.workloads.launch_guard import require_compilation
 from livestack_node.workloads.model import WorkloadError
 request=json.loads(Path(os.environ['TEST_REQUEST']).read_text())
-names={'worker':'HARMONY_WORKER','host':'HARMONY_PHYSICAL_HOST','policy_revision':'HARMONY_POLICY_REVISION',
-       'boot':'HARMONY_BOOT','job_id':'HARMONY_JOB','attempt_id':'HARMONY_ATTEMPT','fence':'HARMONY_FENCE','input_digest':'HARMONY_INPUT_DIGEST'}
+names={'worker':'YAKGRID_WORKER','host':'YAKGRID_PHYSICAL_HOST','policy_revision':'YAKGRID_POLICY_REVISION',
+       'boot':'YAKGRID_BOOT','job_id':'YAKGRID_JOB','attempt_id':'YAKGRID_ATTEMPT','fence':'YAKGRID_FENCE','input_digest':'YAKGRID_INPUT_DIGEST'}
 os.environ.update({variable:str(request[key]) for key,variable in names.items()})
-os.environ['HARMONY_OUTPUT']=str(Path(os.environ['TEST_ROOT'])/'out')
+os.environ['YAKGRID_OUTPUT']=str(Path(os.environ['TEST_ROOT'])/'out')
 registry=os.environ['TEST_REGISTRY']
 for _ in range(3): require_compilation('rust',registry_path=registry)
-path=Path(os.environ['HARMONY_OUTPUT'])/'compilation-rust.json'
+path=Path(os.environ['YAKGRID_OUTPUT'])/'compilation-rust.json'
 assert json.loads(path.read_text())['admitted'] is True
-os.environ['HARMONY_FENCE']='999'
+os.environ['YAKGRID_FENCE']='999'
 try:
     require_compilation('rust',registry_path=registry)
 except WorkloadError:
@@ -519,11 +519,11 @@ def test_multi_class_launch_uses_one_live_check_and_refuses_missing_class(verifi
 from pathlib import Path
 from livestack_node.workloads.launch_guard import require_compilations
 request=json.loads(Path(os.environ['TEST_REQUEST']).read_text())
-names={'worker':'HARMONY_WORKER','host':'HARMONY_PHYSICAL_HOST','policy_revision':'HARMONY_POLICY_REVISION',
-       'boot':'HARMONY_BOOT','job_id':'HARMONY_JOB','attempt_id':'HARMONY_ATTEMPT','fence':'HARMONY_FENCE','input_digest':'HARMONY_INPUT_DIGEST'}
+names={'worker':'YAKGRID_WORKER','host':'YAKGRID_PHYSICAL_HOST','policy_revision':'YAKGRID_POLICY_REVISION',
+       'boot':'YAKGRID_BOOT','job_id':'YAKGRID_JOB','attempt_id':'YAKGRID_ATTEMPT','fence':'YAKGRID_FENCE','input_digest':'YAKGRID_INPUT_DIGEST'}
 os.environ.update({variable:str(request[key]) for key,variable in names.items()})
 root=Path(os.environ['TEST_ROOT'])
-os.environ['HARMONY_OUTPUT']=str(root/'out')
+os.environ['YAKGRID_OUTPUT']=str(root/'out')
 """
     program += 'require_compilations('+repr(classes)+",registry_path=os.environ['TEST_REGISTRY'])\n"
     program += "(root/'tiny.rs').write_text('fn main() {}')\n"

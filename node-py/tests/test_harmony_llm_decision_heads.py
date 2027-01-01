@@ -20,7 +20,7 @@ def test_a_strata_unit_advertises_the_heads_it_registers():
     attrs = StrataEngine().launch_attributes({
         "name": "u", "model": "m", "strata_root": "/nonexistent",
         "attributes": {"head.stale": True},
-        "decision_heads": {"pane-status-v1": "/var/lib/harmony/heads/p.npz"}})
+        "decision_heads": {"pane-status-v1": "/var/lib/yakgrid/heads/p.npz"}})
     assert attrs["head.pane-status-v1"] is True
     assert "head.stale" not in attrs          # declared, not registered: a lie
 
@@ -29,15 +29,15 @@ def test_the_units_file_registers_heads_with_the_classifier(monkeypatch):
     pytest.importorskip("fastapi")
     units = [{"name": "flash_next", "model": "m", "port": 8199, "engine": "strata",
               "strata_root": "/nonexistent",
-              "decision_heads": {"pane-status-v1": "/var/lib/harmony/heads/p.npz"}}]
-    monkeypatch.setenv("HARMONY_LLM_UNITS", json.dumps(units))
-    monkeypatch.setenv("HARMONY_LLM_WARM_ON_START", "0")
+              "decision_heads": {"pane-status-v1": "/var/lib/yakgrid/heads/p.npz"}}]
+    monkeypatch.setenv("YAKGRID_LLM_UNITS", json.dumps(units))
+    monkeypatch.setenv("YAKGRID_LLM_WARM_ON_START", "0")
     monkeypatch.setenv("LIVESTACK_REGISTER", "0")
     monkeypatch.setenv("LIVESTACK_ACT_SAMPLE_S", "0")
-    monkeypatch.delenv("HARMONY_LLM_UNITS_FILE", raising=False)
-    path = os.path.join(os.path.dirname(__file__), "..", "examples", "harmony-llm", "server.py")
-    spec = importlib.util.spec_from_file_location("harmony_llm_heads_under_test", os.path.abspath(path))
+    monkeypatch.delenv("YAKGRID_LLM_UNITS_FILE", raising=False)
+    path = os.path.join(os.path.dirname(__file__), "..", "examples", "yakgrid-llm", "server.py")
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_heads_under_test", os.path.abspath(path))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod._decision_heads() == {"pane-status-v1": "/var/lib/harmony/heads/p.npz"}
+    assert mod._decision_heads() == {"pane-status-v1": "/var/lib/yakgrid/heads/p.npz"}
     assert mod.SPECS["flash_next"]["attributes"]["head.pane-status-v1"] is True

@@ -1,6 +1,6 @@
-"""Draining the host broker before a restart (openspec harmony-drain-restart, scope broker).
+"""Draining the host broker before a restart (openspec yakgrid-drain-restart, scope broker).
 
-2026-12-02: a FLUX painting's round 3 got "Harmony admission unavailable": a hostd restart
+2026-12-02: a FLUX painting's round 3 got "YakGrid admission unavailable": a hostd restart
 dropped the admission waiting inside it. A drain fences new admissions (refused with
 `retry_after_s`, which callers honour), lets those in progress finish, and reports
 `drained`; only then is the broker restarted."""
@@ -24,16 +24,16 @@ def test_a_drain_waits_for_the_admission_in_progress_and_fences_new_ones(monkeyp
     waiting = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 0}))
     waiting.start()
     for _ in range(100):
-        if c.get("/harmony/admissions").json()["in_progress"] == 1:
+        if c.get("/yakgrid/admissions").json()["in_progress"] == 1:
             break
         time.sleep(0.01)
-    d = c.post("/harmony/drain", json={"reason": "test", "deadline_s": 30}).json()
+    d = c.post("/yakgrid/drain", json={"reason": "test", "deadline_s": 30}).json()
     assert d["scope"] == "broker" and d.get("target") is None
     assert d["state"] == "fencing" and d["in_progress"] == 1
     fenced = c.post("/admit", json=BODY).json()
     assert fenced["granted"] is False and fenced["retry_after_s"] and fenced["draining"]
     waiting.join(5)
-    assert c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "drained"
+    assert c.get(f"/yakgrid/drain/{d['drain_id']}").json()["state"] == "drained"
 
 
 def test_a_drain_past_its_deadline_times_out_and_lifts_the_fence(monkeypatch):
@@ -45,12 +45,12 @@ def test_a_drain_past_its_deadline_times_out_and_lifts_the_fence(monkeypatch):
     t = threading.Thread(target=lambda: c.post("/admit", json={**BODY, "wait_s": 0}))
     t.start()
     for _ in range(100):
-        if c.get("/harmony/admissions").json()["in_progress"] == 1:
+        if c.get("/yakgrid/admissions").json()["in_progress"] == 1:
             break
         time.sleep(0.01)
-    d = c.post("/harmony/drain", json={"deadline_s": 0.1}).json()
+    d = c.post("/yakgrid/drain", json={"deadline_s": 0.1}).json()
     time.sleep(0.2)
-    assert c.get(f"/harmony/drain/{d['drain_id']}").json()["state"] == "timeout"
+    assert c.get(f"/yakgrid/drain/{d['drain_id']}").json()["state"] == "timeout"
     assert "draining" not in c.post("/admit", json=BODY).json()
     t.join(5)
 
@@ -60,7 +60,7 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
     from pathlib import Path
     spec = importlib.util.spec_from_file_location(
         "safe_restart_under_test",
-        Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "safe_restart.py")
+        Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "safe_restart.py")
     sr = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sr)
     calls = []
@@ -71,12 +71,12 @@ def test_safe_restart_drains_the_broker_before_it_restarts_it(monkeypatch):
                          "in_progress": 1, "reason": body["reason"]})
     monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drain_id": "d1", "state": next(states),
                                                      "in_progress": 1}
-                        if p.startswith("/harmony/drain/") else {"in_progress": 0, "drains": []})
+                        if p.startswith("/yakgrid/drain/") else {"in_progress": 0, "drains": []})
     ran = []
     monkeypatch.setattr(sr.subprocess, "run", lambda cmd: ran.append(cmd) or
                         type("R", (), {"returncode": 0})())
     assert sr.main(["--broker", "http://b", "--wait-s", "5", "--poll-s", "0"]) == 0
-    assert calls == [("post", "/harmony/drain")]
+    assert calls == [("post", "/yakgrid/drain")]
     assert ran == [["sudo", "-n", "systemctl", "restart", "livestack-hostd"]]
 
 
@@ -86,7 +86,7 @@ def _safe_restart():
     from pathlib import Path
     spec = importlib.util.spec_from_file_location(
         "safe_restart_under_test",
-        Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "safe_restart.py")
+        Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "safe_restart.py")
     sr = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sr)
     return sr
@@ -116,7 +116,7 @@ def test_a_slow_status_read_does_not_end_the_drain_and_a_failed_one_lifts_its_fe
     monkeypatch.setattr(sr, "_get", always_slow)
     ok, why = sr.drain_broker("http://b", 0.05, 0.01, "t")
     assert not ok and "unknown (TimeoutError)" in why
-    assert deleted == ["http://b/harmony/drain/d1"]           # the fence is lifted
+    assert deleted == ["http://b/yakgrid/drain/d1"]           # the fence is lifted
 
 
 def test_a_drain_post_that_times_out_is_found_by_its_token_and_adopted(monkeypatch):
@@ -128,7 +128,7 @@ def test_a_drain_post_that_times_out_is_found_by_its_token_and_adopted(monkeypat
         raise TimeoutError("timed out")
     monkeypatch.setattr(sr, "_post", post)
     monkeypatch.setattr(sr.time, "sleep", lambda s: None)
-    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drains": ["late"]} if p == "/harmony/admissions"
+    monkeypatch.setattr(sr, "_get", lambda b, p, t: {"drains": ["late"]} if p == "/yakgrid/admissions"
                         else {"drain_id": "late", "scope": "broker", "state": "drained", "reason": opened["reason"]})
     assert sr.drain_broker("http://b", 5, 0, "t") == (True, "late")
 

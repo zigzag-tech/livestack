@@ -1,7 +1,7 @@
 """Raw GPU time, asked for by NEED: which card in the fleet should this job take?
 
 A caller that runs its own program (training, an experiment) used to name a card
-(`exclusive_run --device-id zz-whitby/298bce32`), so Harmony could say yes or no but never
+(`exclusive_run --device-id zz-whitby/298bce32`), so YakGrid could say yes or no but never
 "not there". On 2026-12-19 such a run took the card that served every classifier call,
 while other cards were never considered. Here the caller states what the job needs and
 this ranks the cards. Pure: adverts and host facts in, every card out with a verdict.

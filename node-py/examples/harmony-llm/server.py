@@ -1,8 +1,8 @@
-"""A local LLM as a Harmony unit.
+"""A local LLM as a YakGrid unit.
 
-The point of routing an LLM through Harmony rather than letting it hold VRAM
+The point of routing an LLM through YakGrid rather than letting it hold VRAM
 statically: on a box that also serves ASR and TTS, the LLM is the largest
-resident and the most interruptible. Harmony can shed it when someone is
+resident and the most interruptible. YakGrid can shed it when someone is
 dictating and bring it back when they stop. A bare `vllm serve` cannot be shed —
 it owns the card until someone kills it.
 
@@ -41,7 +41,7 @@ from livestack_node.preferences import (PreferenceError as _PreferenceError,
 from livestack_node.vllm_startup import (REQUIRED as _STARTUP_REQUIRED, StartupCapture,
                                          composition_hash, key_from_launch)
 
-# THE ENGINE SEAM (examples/harmony-llm/engines/): what it takes to drive one
+# THE ENGINE SEAM (examples/yakgrid-llm/engines/): what it takes to drive one
 # unit's engine — argv/env/ready/measure/stop and the launch-line attributes —
 # lives behind `engine_for(spec)`. This module keeps routing, admission, the
 # queue and forwarding, engine-blind. The package sits beside this file, so a
@@ -85,23 +85,23 @@ from livestack_node.fleet_rank import (SLOW_DECODE_TOK_S as _SLOW_DECODE_TOK_S, 
                                        slow_answer_s as _slow_answer_s)
 from livestack_node.requirements import declared_only as _declared_only  # noqa: E402
 
-HOST_ID = os.environ.get("HARMONY_LLM_HOST_ID", "node-a")
-MODEL = os.environ.get("HARMONY_LLM_MODEL", "Qwen/Qwen3-8B")
-NODE_PORT = int(os.environ.get("HARMONY_LLM_PORT", "8188"))
-VLLM_PORT = int(os.environ.get("HARMONY_LLM_VLLM_PORT", "8189"))
-GPU_FRACTION = os.environ.get("HARMONY_LLM_GPU_FRACTION", "0.60")
-MAX_MODEL_LEN = os.environ.get("HARMONY_LLM_MAX_MODEL_LEN", "")
-CUDA_DEVICE = os.environ.get("HARMONY_LLM_CUDA_DEVICE", "1")
+HOST_ID = os.environ.get("YAKGRID_LLM_HOST_ID", "node-a")
+MODEL = os.environ.get("YAKGRID_LLM_MODEL", "Qwen/Qwen3-8B")
+NODE_PORT = int(os.environ.get("YAKGRID_LLM_PORT", "8188"))
+VLLM_PORT = int(os.environ.get("YAKGRID_LLM_VLLM_PORT", "8189"))
+GPU_FRACTION = os.environ.get("YAKGRID_LLM_GPU_FRACTION", "0.60")
+MAX_MODEL_LEN = os.environ.get("YAKGRID_LLM_MAX_MODEL_LEN", "")
+CUDA_DEVICE = os.environ.get("YAKGRID_LLM_CUDA_DEVICE", "1")
 
 # MORE THAN ONE MODEL, ONE PER UNIT.
 #
 # A node used to serve exactly one model, so "which model" and "which card" were
 # the same question and both were answered in a systemd file. That is the
-# decision Harmony exists to make: with two models declared as two units, the
+# decision YakGrid exists to make: with two models declared as two units, the
 # planner places them, and a workload that alternates between them settles them
 # one per card because sharing would thrash (livestack planner `_contention_cost`).
 #
-#   HARMONY_LLM_UNITS='[{"name":"llm_title","model":"ibm-granite/granite-4.2-8b",
+#   YAKGRID_LLM_UNITS='[{"name":"llm_title","model":"ibm-granite/granite-4.2-8b",
 #                        "port":8189,"footprint_gb":18,"gpu_fraction":"0.85"},
 #                       {"name":"llm_judge","model":"cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit",
 #                        "port":8191,"footprint_gb":15,"gpu_fraction":"0.62"}]'
@@ -109,34 +109,34 @@ CUDA_DEVICE = os.environ.get("HARMONY_LLM_CUDA_DEVICE", "1")
 # Unset => exactly one unit named "llm" from the single-model variables above,
 # so an existing deployment is byte-for-byte unchanged.
 #
-# Prefer HARMONY_LLM_UNITS_FILE for a systemd deployment: systemd processes
+# Prefer YAKGRID_LLM_UNITS_FILE for a systemd deployment: systemd processes
 # quotes in `Environment=`, which silently mangles inline JSON — the value
 # arrives with its property-name quotes stripped and json.loads fails at
 # `line 1 column 3`. A file has no such rules.
-_UNITS_FILE = os.environ.get("HARMONY_LLM_UNITS_FILE", "").strip()
-_UNITS_ENV = os.environ.get("HARMONY_LLM_UNITS", "").strip()
+_UNITS_FILE = os.environ.get("YAKGRID_LLM_UNITS_FILE", "").strip()
+_UNITS_ENV = os.environ.get("YAKGRID_LLM_UNITS", "").strip()
 if _UNITS_FILE:
     with open(_UNITS_FILE, "r", encoding="utf-8") as _fh:
         _UNITS_ENV = _fh.read().strip()
-IDLE_EVICT_SECONDS = int(os.environ.get("HARMONY_LLM_IDLE_EVICT_SECONDS", "900"))
+IDLE_EVICT_SECONDS = int(os.environ.get("YAKGRID_LLM_IDLE_EVICT_SECONDS", "900"))
 # Extra words for the `vllm serve` argv, split with shlex so quoted values
 # survive ("--max-num-seqs 32 --dtype bfloat16"). Empty by default; model swaps
 # (e.g. INT4 candidates needing --quantization) ride this instead of a code edit.
-EXTRA_ARGS = shlex.split(os.environ.get("HARMONY_LLM_EXTRA_ARGS", ""))
+EXTRA_ARGS = shlex.split(os.environ.get("YAKGRID_LLM_EXTRA_ARGS", ""))
 # Warm-on-start: after attach, pre-load the LLM so the first request does not
 # eat the cold start. Any value but "0"/"false" means on; set "0" to debug
 # cold-start behaviour without the preload racing your observation.
-WARM_ON_START = os.environ.get("HARMONY_LLM_WARM_ON_START", "1").strip().lower() not in {"0", "false"}
+WARM_ON_START = os.environ.get("YAKGRID_LLM_WARM_ON_START", "1").strip().lower() not in {"0", "false"}
 # Declared footprint. Qwen3-8B bf16 weights are ~16 GB; the rest is KV cache
 # governed by GPU_FRACTION. The planner reconciles this against the live CUDA
 # meter and uses the TIGHTER of the two, so an under-declaration here cannot
 # cause an OOM grant — it would only make the planner over-optimistic until the
 # meter corrects it.
-FOOTPRINT = int(float(os.environ.get("HARMONY_LLM_FOOTPRINT_GB", "17")) * (1 << 30))
+FOOTPRINT = int(float(os.environ.get("YAKGRID_LLM_FOOTPRINT_GB", "17")) * (1 << 30))
 # Units in one contention class are alternatives for the same sort of work. The
 # planner charges for co-residence in proportion to the DEMAND waiting for each,
 # so alternating traffic separates them and idle siblings cost nothing.
-SPREAD_GROUP = os.environ.get("HARMONY_LLM_SPREAD_GROUP", "llm")
+SPREAD_GROUP = os.environ.get("YAKGRID_LLM_SPREAD_GROUP", "llm")
 # The kind this node advertises to livestack (see attach() below). Named here so
 # _peer_at can ask "does that peer serve what I serve?" without re-spelling the
 # literal, which is how the two would drift apart.
@@ -152,7 +152,7 @@ NODE_KIND = "llm"
 # Without this, each node declares its own list, each unit exists on exactly one
 # card in the planner's world, and "which model goes on which GPU" is decided in
 # a service file again — the decision the planner exists to make.
-PORT_OFFSET = int(os.environ.get("HARMONY_LLM_PORT_OFFSET", "0"))
+PORT_OFFSET = int(os.environ.get("YAKGRID_LLM_PORT_OFFSET", "0"))
 
 
 def _is_pooling(joined: str) -> bool:
@@ -273,7 +273,7 @@ def _unit_specs() -> "list[dict]":
             "lora_base": spec.get("lora_base"),
         })
     if not out:
-        raise RuntimeError("HARMONY_LLM_UNITS is set but declares no units")
+        raise RuntimeError("YAKGRID_LLM_UNITS is set but declares no units")
     return out
 
 
@@ -370,11 +370,11 @@ def _expected_tokens(parsed_body: "dict | None") -> "int | None":
 
 
 def _prefer_from(parsed_body: "dict | None") -> "list[dict]":
-    """The request's `harmony_prefer` clauses (design §4b: same vocabulary as
-    fleet_rank's `prefer`, in the body beside `harmony_requires`)."""
+    """The request's `yakgrid_prefer` clauses (design §4b: same vocabulary as
+    fleet_rank's `prefer`, in the body beside `yakgrid_requires`)."""
     if not isinstance(parsed_body, dict):
         return []
-    return _parse_prefer(parsed_body.get("harmony_prefer"))
+    return _parse_prefer(parsed_body.get("yakgrid_prefer"))
 
 # coload=False means acquiring ONE unit evicts the others IN THIS PROCESS. That
 # is right for a node with a single model, and wrong the moment a node declares
@@ -384,12 +384,12 @@ def _prefer_from(parsed_body: "dict | None") -> "list[dict]":
 #
 # With several units, eviction belongs to the PLANNER — it knows the footprints,
 # the demand and the whole card, and this process knows only its own units. So a
-# multi-unit node coloads by default and lets Harmony decide what goes. An
+# multi-unit node coloads by default and lets YakGrid decide what goes. An
 # explicit false is a local safety invariant for a node whose units cannot fit
 # together: even if the broker's residence snapshot briefly lags, the manager
 # evicts this process's other unit before loading rather than trusting a stale
 # grant and running vLLM into occupied VRAM.
-_coload_env = os.environ.get("HARMONY_LLM_COLOAD")
+_coload_env = os.environ.get("YAKGRID_LLM_COLOAD")
 COLOAD = (len(SPECS) > 1) if _coload_env is None else \
     _coload_env.strip().lower() in {"1", "true", "yes"}
 try:
@@ -406,7 +406,7 @@ _procs: "dict[str, subprocess.Popen]" = {}
 _lock = threading.RLock()
 
 # Set the moment this node is told to stop (SIGTERM/SIGINT, see `__main__`).
-# `_load` blocks a request thread for up to HARMONY_LLM_START_TIMEOUT waiting on
+# `_load` blocks a request thread for up to YAKGRID_LLM_START_TIMEOUT waiting on
 # the engine, and uvicorn's graceful shutdown waits for that thread -- so a stop
 # that arrives mid-load (a reboot a minute after boot) ran out systemd's whole
 # stop timeout, because the engine ignores SIGTERM while it initialises.
@@ -423,7 +423,7 @@ def _note_start_failure(name: str, why: str) -> None:
     fails = _START_FAILURES.get(name, (0, 0.0, ""))[0] + 1
     wait = min(_START_BACKOFF_MAX_S, _START_BACKOFF_S * 2 ** (fails - 1))
     _START_FAILURES[name] = (fails, time.time() + wait, why)
-    print(f"[harmony-llm] {name}: start failed ({why}), {fails} in a row; "
+    print(f"[yakgrid-llm] {name}: start failed ({why}), {fails} in a row; "
           f"next start not before {wait:.0f}s unless the broker grants one", flush=True)
 
 
@@ -446,10 +446,10 @@ def _broker_did_not_know(res: dict) -> bool:
 # (livestack_node/vllm_startup.py); the declared `footprint_gb` is only a
 # prior until then. Keyed by unit name.
 _COMPOSITION: "dict[str, str]" = {}
-_COSTS = UnitCostStore(os.environ.get("HARMONY_UNIT_COSTS_FILE") or os.path.join(
+_COSTS = UnitCostStore(os.environ.get("YAKGRID_UNIT_COSTS_FILE") or os.path.join(
     os.path.expanduser("~"), ".cache", "livestack", "unit-costs.jsonl"))
 # One record per forwarded request (openspec: inference-demand-log). Disabled,
-# and saying so, when HARMONY_DEMAND_LOG_AGE_DAYS is unset.
+# and saying so, when YAKGRID_DEMAND_LOG_AGE_DAYS is unset.
 DEMAND = demand_log_from_env(HOST_ID, log=lambda m: print(m, flush=True))
 # What THIS node placed elsewhere (fleet_route.route_row), apart from what it
 # served: the demand log's readers count a record as a request served.
@@ -462,10 +462,10 @@ SPEED = SpeedStats()
 PRIMED = _prefix.Primed()
 # How long each unit took to load here: what a cold unit costs a caller before
 # its first token, published as `llm.load_s` for fleet_rank's finish-time rule.
-LOADS = LoadTimes(os.environ.get("HARMONY_UNIT_LOADS_FILE") or os.path.join(
+LOADS = LoadTimes(os.environ.get("YAKGRID_UNIT_LOADS_FILE") or os.path.join(
     os.path.expanduser("~"), ".cache", "livestack", "unit-loads.jsonl"))
 if getattr(DEMAND, "enabled", False):
-    print(f"[harmony-llm] speed evidence: {SPEED.seed(DEMAND.path)} sample(s) "
+    print(f"[yakgrid-llm] speed evidence: {SPEED.seed(DEMAND.path)} sample(s) "
           f"re-read from {DEMAND.path}", flush=True)
 
 
@@ -516,10 +516,10 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
         # the reserve exists to cover activation that declared footprints omit,
         # and a measured footprint already contains it. Handing the planner the
         # measurement before that double count is fixed made a reload of this
-        # unit unplaceable (2026-09-28). See HARMONY.md, "Unit composition".
+        # unit unplaceable (2026-09-28). See YAKGRID.md, "Unit composition".
         unit.measured_cost = row
     if row.get("measured") == "unknown":
-        print(f"[harmony-llm] {name}: engine memory report did NOT parse "
+        print(f"[yakgrid-llm] {name}: engine memory report did NOT parse "
               f"(missing {row.get('unmatched')}); footprint is UNKNOWN, not "
               f"{spec.get('footprint_gb')} GB", flush=True)
         return
@@ -528,7 +528,7 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
         ("weights_nontorch", "peak_activation", "kv_bytes", "cuda_graphs") if k in row)
     if "kv_tokens" in row:
         parts += f" = {row['kv_tokens']} tokens"
-    print(f"[harmony-llm] {name}: measured {row['footprint'] / (1 << 30):.2f} GiB "
+    print(f"[yakgrid-llm] {name}: measured {row['footprint'] / (1 << 30):.2f} GiB "
           f"({parts}) for {chash[:19] or 'an unhashed composition'}", flush=True)
     if not chash:
         # Cost rows are keyed by composition hash (base, adapters, KV dtype,
@@ -548,7 +548,7 @@ def _record_measurement(name: str, spec: dict, cmd: list, capture: StartupCaptur
         _COSTS.put({**row, **kept, "unit": name, "host_id": HOST_ID,
                     **({"composition": composition} if composition else {})})
     except Exception as exc:              # persistence is for proposals, never for serving
-        print(f"[harmony-llm] {name}: could not persist measured cost: {exc}", flush=True)
+        print(f"[yakgrid-llm] {name}: could not persist measured cost: {exc}", flush=True)
 
 
 def _device_total_bytes() -> float:
@@ -572,7 +572,7 @@ def _foreign_listener(name: str) -> bool:
     """Is this unit's port answered by a vLLM THIS node did not start?
 
     `_vllm_up` asks the port, not the process, so on a host where two nodes read
-    one units file without distinct HARMONY_LLM_PORT_OFFSETs, each node's
+    one units file without distinct YAKGRID_LLM_PORT_OFFSETs, each node's
     "is my vLLM up?" is answered by the OTHER node's engine. Measured on
     node-a 2026-09-22: a bulk run of embedding requests reached the
     GPU-1 node, which does not hold `embed_multi`; the GPU-0 node did, on the
@@ -603,7 +603,7 @@ def _load(name: str = "", device: "str | None" = None,
     instead of quietly loading in the wrong place and letting the planner
     believe its own plan.
 
-    Returning before the server is up would let Harmony mark the unit resident
+    Returning before the server is up would let YakGrid mark the unit resident
     and let a request through to a port that is not listening yet.
     """
     name = name or next(iter(SPECS))
@@ -628,12 +628,12 @@ def _load(name: str = "", device: "str | None" = None,
             raise RuntimeError(
                 f"{name}: port {spec['port']} is already served by a "
                 f"{engine.name} this node did not start; refusing to load a second "
-                f"copy. Give each node on this host its own HARMONY_LLM_PORT_OFFSET.")
+                f"copy. Give each node on this host its own YAKGRID_LLM_PORT_OFFSET.")
         engine.check_placement(spec, DEVICE_ID_SELF, device)
         env = engine.env(spec, dict(os.environ))
         cmd = engine.argv(spec, budget)
         started = time.time()
-        print(f"[harmony-llm] starting {engine.name} for {name}"
+        print(f"[yakgrid-llm] starting {engine.name} for {name}"
               f"{f' (planner chose {device})' if device else ''}: {' '.join(cmd)}", flush=True)
         proc = subprocess.Popen(cmd, env=env, start_new_session=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -642,7 +642,7 @@ def _load(name: str = "", device: "str | None" = None,
         capture = engine.capture()
         threading.Thread(target=_tee_engine_output, args=(proc, capture),
                          name=f"{engine.name}-out-{name}", daemon=True).start()
-        deadline = time.time() + float(os.environ.get("HARMONY_LLM_START_TIMEOUT", "900"))
+        deadline = time.time() + float(os.environ.get("YAKGRID_LLM_START_TIMEOUT", "900"))
         while time.time() < deadline:
             if _SHUTDOWN.is_set():
                 # Not a failed start: no cooldown, and SIGKILL the engine now
@@ -665,7 +665,7 @@ def _load(name: str = "", device: "str | None" = None,
                                           f"(rc={proc.returncode})")
                 raise RuntimeError(
                     f"{engine.name} exited during startup of {name} "
-                    f"(rc={proc.returncode}); see `journalctl -u harmony-llm` "
+                    f"(rc={proc.returncode}); see `journalctl -u yakgrid-llm` "
                     f"for its stderr")
             if _vllm_up(name=name):
                 try:
@@ -675,13 +675,13 @@ def _load(name: str = "", device: "str | None" = None,
                     _note_start_failure(name, str(exc)[:240])
                     raise
                 load_s = time.time() - started
-                print(f"[harmony-llm] {engine.name} ready: {name} after {load_s:.1f}s",
+                print(f"[yakgrid-llm] {engine.name} ready: {name} after {load_s:.1f}s",
                       flush=True)
                 _START_FAILURES.pop(name, None)
                 try:
                     LOADS.observe(name, load_s)
                 except OSError as exc:    # evidence, never a reason to fail a load
-                    print(f"[harmony-llm] {name}: could not record load time: {exc}",
+                    print(f"[yakgrid-llm] {name}: could not record load time: {exc}",
                           flush=True)
                 return proc
             time.sleep(2)
@@ -815,7 +815,7 @@ def _load_classifier_principals():
 # The table above is read at startup, so activating a new principal used to
 # mean restarting the service -- which kills every in-flight classifier/title
 # request and takes the vLLM units down for minutes. `kill -HUP` (or
-# `systemctl reload harmony-llm`) re-reads the SAME source and swaps it in.
+# `systemctl reload yakgrid-llm`) re-reads the SAME source and swaps it in.
 #
 # The swap is one reference assignment and every request reads the module
 # global once, so a request sees the old table or the new one, never a mix.
@@ -872,16 +872,16 @@ async def _shared_client() -> httpx.AsyncClient:
         async with _SHARED_CLIENT_LOCK:
             if _SHARED_CLIENT is None:
                 _SHARED_CLIENT = httpx.AsyncClient(
-                    timeout=float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")),
+                    timeout=float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")),
                     # Bounded on purpose. Unbounded pooling against a single
                     # upstream is the same descriptor problem one layer down.
                     limits=httpx.Limits(max_connections=int(
-                        os.environ.get("HARMONY_LLM_MAX_CONNECTIONS", "64")),
+                        os.environ.get("YAKGRID_LLM_MAX_CONNECTIONS", "64")),
                         max_keepalive_connections=16))
     return _SHARED_CLIENT
 
 
-app = FastAPI(title="harmony-llm", version="1.0.0")
+app = FastAPI(title="yakgrid-llm", version="1.0.0")
 
 # EAGER. The whole point: a credential source that cannot be read is a startup
 # line, not a per-request 500 discovered by whoever was calling at the time.
@@ -935,7 +935,7 @@ _UNITS = {
                    if spec.get("ram_gb") else int(spec["footprint_gb"] * (1 << 30))),
         # WHOLE-DEVICE claim, and WHICH ENGINE runs it (rev pinned, for the
         # ledger record). Neither is requestable: how a unit runs is not what
-        # it is (harmony-engine-units design §4, §6).
+        # it is (yakgrid-engine-units design §4, §6).
         exclusive_device=bool(spec.get("exclusive_device", False)),
         engine=str(spec.get("engine") or "vllm"),
         engine_rev=_engine_for(spec).rev(spec),
@@ -943,7 +943,7 @@ _UNITS = {
         # its first request, against the hub's 35 s title timeout and 15 s
         # attention timeout — a cold start is a missed title every time. Not
         # HARD_PIN: HARD_PIN means "never preempted", and the point of routing
-        # the LLM through Harmony is that it CAN shed the LLM under real
+        # the LLM through YakGrid is that it CAN shed the LLM under real
         # pressure — SOFT_PIN still evicts then, HARD_PIN refuses to.
         # PER-UNIT, falling back to the node default. One node now serves models
         # with different claims on the card: the hub's title model must stay warm
@@ -954,7 +954,7 @@ _UNITS = {
         residency_policy=getattr(
             ResidencyPolicy,
             str(spec.get("residency")
-                or os.environ.get("HARMONY_LLM_RESIDENCY", "SOFT_PIN")).upper()),
+                or os.environ.get("YAKGRID_LLM_RESIDENCY", "SOFT_PIN")).upper()),
         health_check=_health_probe_for(name),
         spread_group=SPREAD_GROUP,
         attributes=spec.get("attributes") or {},
@@ -1009,7 +1009,7 @@ def _watch_warm_elsewhere():
             _WARM_ELSEWHERE = _warm_elsewhere_in(_fleet_view(FLEET_URL), SELF_BASE)
         except Exception as e:
             _WARM_ELSEWHERE = frozenset()       # unknown is not "yes"
-            print(f"[harmony-llm] fleet view unreadable: {type(e).__name__}: {e}", flush=True)
+            print(f"[yakgrid-llm] fleet view unreadable: {type(e).__name__}: {e}", flush=True)
         time.sleep(WARM_ELSEWHERE_EVERY_S)
 
 
@@ -1034,7 +1034,7 @@ def _readiness() -> dict:
     """What this node can serve ITSELF, not what answers on its ports.
 
     `_vllm_up` asks the PORT. On a host where two nodes read one units file
-    without distinct `HARMONY_LLM_PORT_OFFSET`s, the other node's engine answers
+    without distinct `YAKGRID_LLM_PORT_OFFSET`s, the other node's engine answers
     — so this node reported `ready: true` and `serving llm_title, embed_multi`
     for units it never started and does not hold.
 
@@ -1059,7 +1059,7 @@ def _readiness() -> dict:
         # one line, and the node is the only thing positioned to notice it.
         detail = ("no unit resident; " + ", ".join(foreign)
                   + " on this host are served by a vLLM this node did not start "
-                    "— give each node its own HARMONY_LLM_PORT_OFFSET")
+                    "— give each node its own YAKGRID_LLM_PORT_OFFSET")
     else:
         detail = "no unit resident"
     return {
@@ -1100,11 +1100,11 @@ app.add_middleware(_CountRequests)
 # bounded FIFO of 64 waiting, 429 with the queue state beyond that.
 _QUEUES = _Queues(reserves={n: s.get("short_slots", 0) for n, s in SPECS.items()})
 _SERVICE_HISTORY = ServiceHistory()
-_SLOT_RECEIPT = "x-harmony-slot-receipt"
+_SLOT_RECEIPT = "x-yakgrid-slot-receipt"
 
 
 from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
-_ENSURE_POOL = _TPE(max_workers=int(os.environ.get("HARMONY_LLM_ENSURE_THREADS", "16")),
+_ENSURE_POOL = _TPE(max_workers=int(os.environ.get("YAKGRID_LLM_ENSURE_THREADS", "16")),
                     thread_name_prefix="ensure")
 
 
@@ -1160,14 +1160,14 @@ async def _await_room(unit: str, body, why: str, request=None) -> None:
     except ValueError:
         budget = 0.0
     deadline = time.time() + budget
-    print(f"[harmony-llm] {unit}: {why}; asking for room again for up to {budget:.0f}s", flush=True)
+    print(f"[yakgrid-llm] {unit}: {why}; asking for room again for up to {budget:.0f}s", flush=True)
     while True:
         remaining = deadline - time.time()
         if remaining <= 0:
             raise _NoRoom(why)
         seen = dict(manager.evictions)
         res = await _admit_while_connected(
-            request, unit, owner_id=f"harmony-llm:{HOST_ID}", token=_FLEET_TOKEN,
+            request, unit, owner_id=f"yakgrid-llm:{HOST_ID}", token=_FLEET_TOKEN,
             timeout=ADMIT_TIMEOUT, queue_wait_s=remaining)
         if res.get("granted"):
             try:
@@ -1285,7 +1285,7 @@ async def _queue_admit(name, body, ctx, request=None):
     receipt = ctx["queue_receipt"] = _QueueReceipt(ctx.get("t0_mono"))
     try:
         broker_ms = ctx.get("broker_wait_ms", 0.0)
-        if isinstance(body, dict) and "harmony_max_wait_s" in body:
+        if isinstance(body, dict) and "yakgrid_max_wait_s" in body:
             budget = max(0.0, budget - broker_ms / 1000)
         queued_at = time.monotonic()
         price = _SERVICE_HISTORY.quote(
@@ -1353,7 +1353,7 @@ def _launch_recipe() -> dict:
     """How this node runs its units, for the unit catalog (livestack catalog_node.py writes a
     host's unit file from it): the unit rows exactly as declared, the interpreter and the
     directory. Rows hold no credentials (tokens live in the environment, not here)."""
-    return {"kind": "harmony-llm", "argv": [_sys.executable, os.path.abspath(_sys.argv[0])],
+    return {"kind": "yakgrid-llm", "argv": [_sys.executable, os.path.abspath(_sys.argv[0])],
             "cwd": os.getcwd(), "units": json.loads(_UNITS_ENV) if _UNITS_ENV else []}
 
 
@@ -1393,28 +1393,28 @@ def _view_with_self(view):
     return {**view, "hosts": hosts}
 
 
-@app.post("/harmony/route")
+@app.post("/yakgrid/route")
 async def route_explain(request: Request):
     """DRY RUN: where would this chat request be served, and why — computed by
     the same functions the proxy uses, loading and forwarding nothing.
 
-    Body: the chat-completions body you would send (`harmony_requires`,
-    `harmony_prefer`, `model`, `tools`, ...). Answer: the requirement as
+    Body: the chat-completions body you would send (`yakgrid_requires`,
+    `yakgrid_prefer`, `model`, `tools`, ...). Answer: the requirement as
     resolved, this node's units in preference order with their receipts and
     measured speed, and — for a speed preference — the fleet ranking with each
-    candidate's reason. `x-harmony-routed` on the request is honoured exactly as
+    candidate's reason. `x-yakgrid-routed` on the request is honoured exactly as
     the proxy honours it."""
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="harmony: body must be JSON")
+        raise HTTPException(status_code=400, detail="yakgrid: body must be JSON")
     requirement = _requirement_from(body)
     try:
         prefer = _prefer_from(body)
         budget = _wait_budget(body)
         urgency = _urgency_of(body)
     except (_PreferenceError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=f"harmony: {e}")
+        raise HTTPException(status_code=400, detail=f"yakgrid: {e}")
     derived = _derived_requirements("chat/completions", body)
     if requirement is not None and derived:
         requirement = _and_derived(requirement, derived)
@@ -1425,7 +1425,7 @@ async def route_explain(request: Request):
         offer = _queue_offer(_QUEUES.status(n, _max_concurrent(n)), urgency, short)
         price = _SERVICE_HISTORY.quote(
             n, body, _service_estimate(n, body),
-            classifier=request.headers.get("x-harmony-origin") == "classifier")
+            classifier=request.headers.get("x-yakgrid-origin") == "classifier")
         local.append({"unit": n,
                       "satisfies": requirement is None or _local_satisfies(n, requirement),
                       "resident": n in getattr(manager, "resident", ()),
@@ -1492,7 +1492,7 @@ def _reap(name: str):
 
 def _reap_dead_units():
     while True:
-        time.sleep(float(os.environ.get("HARMONY_LLM_REAP_SECONDS", "20")))
+        time.sleep(float(os.environ.get("YAKGRID_LLM_REAP_SECONDS", "20")))
         try:
             for name in list(getattr(manager, "resident", ()) or ()):
                 proc = _procs.get(name)
@@ -1500,7 +1500,7 @@ def _reap_dead_units():
                     continue                      # alive
                 if _vllm_up(name=name):
                     continue                      # someone else's, still serving
-                print(f"[harmony-llm] {name} is marked resident but its vLLM is gone "
+                print(f"[yakgrid-llm] {name} is marked resident but its vLLM is gone "
                       f"— dropping it so the planner stops reserving its footprint",
                       flush=True)
                 _procs.pop(name, None)
@@ -1513,10 +1513,10 @@ def _reap_dead_units():
                     # reserving 21 GB for a dead vLLM, and every request 503'd
                     # with the node reporting itself healthy. A reaper that
                     # cannot die must still say loudly what stopped it.
-                    print(f"[harmony-llm] reap of {name} failed: "
+                    print(f"[yakgrid-llm] reap of {name} failed: "
                           f"{type(e).__name__}: {e}", flush=True)
         except Exception as e:
-            print(f"[harmony-llm] reaper error: {e}", flush=True)
+            print(f"[yakgrid-llm] reaper error: {e}", flush=True)
 
 
 threading.Thread(target=_reap_dead_units, daemon=True).start()
@@ -1530,7 +1530,7 @@ if WARM_ON_START:
         # Let the peer list populate before asking who holds what: every node
         # announces itself on startup, and a check against an empty list sees no
         # holder and loads.
-        time.sleep(float(os.environ.get("HARMONY_LLM_WARM_SETTLE", "10")))
+        time.sleep(float(os.environ.get("YAKGRID_LLM_WARM_SETTLE", "10")))
         # What is hot after a reboot is an OPERATOR decision and must not share
         # a mechanism with request routing. `next(iter(SPECS))` warmed whichever
         # unit was declared first, so reordering the config silently changed
@@ -1543,14 +1543,14 @@ if WARM_ON_START:
             names = [n for n in sorted(SPECS, key=_selection_rank)
                      if SPECS[n].get("default")]
         if not names:
-            print("[harmony-llm] warm-on-start: no unit declares warm_on_start "
+            print("[yakgrid-llm] warm-on-start: no unit declares warm_on_start "
                   "or default — warming nothing", flush=True)
             return
         if len(names) > 1:
             # This process owns ONE card. Warming two units that cannot coload
             # is the eviction fight described at COLOAD, so say so out loud
             # instead of letting them take turns unloading each other.
-            print(f"[harmony-llm] warm-on-start: {len(names)} units flagged "
+            print(f"[yakgrid-llm] warm-on-start: {len(names)} units flagged "
                   f"({', '.join(names)}) — they must fit this card together",
                   flush=True)
         # `warm_on_start` is a claim about the HOST, not about this process:
@@ -1581,19 +1581,19 @@ if WARM_ON_START:
         for n in names:
             held = _held_elsewhere(n)
             if held:
-                print(f"[harmony-llm] warm-on-start: {n} already held by {held} "
+                print(f"[yakgrid-llm] warm-on-start: {n} already held by {held} "
                       f"— not loading a second copy", flush=True)
                 continue
             if _foreign_listener(n):
-                print(f"[harmony-llm] warm-on-start: {n}'s port {SPECS[n]['port']} is already "
+                print(f"[yakgrid-llm] warm-on-start: {n}'s port {SPECS[n]['port']} is already "
                       f"served by a vLLM this node did not start — not loading. Two nodes "
-                      f"share this port: give each its own HARMONY_LLM_PORT_OFFSET.", flush=True)
+                      f"share this port: give each its own YAKGRID_LLM_PORT_OFFSET.", flush=True)
                 continue
             try:
                 _gpu_call(lambda n=n: manager.ensure(n))
-                print(f"[harmony-llm] warm-on-start: {n} resident", flush=True)
+                print(f"[yakgrid-llm] warm-on-start: {n} resident", flush=True)
             except Exception as e:
-                print(f"[harmony-llm] warm-on-start failed for {n}: {e}", flush=True)
+                print(f"[yakgrid-llm] warm-on-start failed for {n}: {e}", flush=True)
 
     threading.Thread(target=_warm_on_start, daemon=True).start()
 
@@ -1604,7 +1604,7 @@ BROKER_URLS = [u.strip() for u in
 # `LIVESTACK_BROKER_URL` lists the host broker first and the fleet broker after
 # it, so the last of two entries is the fleet one; a node announcing to its
 # host broker alone has no fleet to route over and keeps local behaviour.
-FLEET_URL = (os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
+FLEET_URL = (os.environ.get("YAKGRID_LLM_FLEET_URL", "").strip()
              or (BROKER_URLS[-1] if len(BROKER_URLS) > 1 else ""))
 # How the fleet names THIS node: the announced address (LIVESTACK_NODE_HOST).
 SELF_BASE = (f"http://{os.environ.get('LIVESTACK_NODE_HOST', '127.0.0.1').strip()}"
@@ -1613,31 +1613,31 @@ if FLEET_URL:
     threading.Thread(target=_watch_warm_elsewhere, name="warm-elsewhere", daemon=True).start()
 # A single-unit node on a single-card box has nothing to arbitrate; going
 # through admission there would only add a round trip. Set this when a node
-# shares its card with other tenants that Harmony may need to shed for it.
-MULTI_NODE = os.environ.get("HARMONY_LLM_ADMIT", "").strip().lower() in {"1", "true", "yes"}
+# shares its card with other tenants that YakGrid may need to shed for it.
+MULTI_NODE = os.environ.get("YAKGRID_LLM_ADMIT", "").strip().lower() in {"1", "true", "yes"}
 # How long a start refused for a full card waits before asking for room again.
-NO_ROOM_POLL_S = float(os.environ.get("HARMONY_LLM_NO_ROOM_POLL_S", "5"))
+NO_ROOM_POLL_S = float(os.environ.get("YAKGRID_LLM_NO_ROOM_POLL_S", "5"))
 # How often a request waiting for a remembered fleet node re-reads the view.
-FLEET_REMEMBERED_POLL_S = float(os.environ.get("HARMONY_LLM_FLEET_REMEMBERED_POLL_S", "2"))
+FLEET_REMEMBERED_POLL_S = float(os.environ.get("YAKGRID_LLM_FLEET_REMEMBERED_POLL_S", "2"))
 # How long BACKGROUND work waits for a fast unit when the only one free has collapsed
 # (fleet_rank.SLOW_DECODE_TOK_S). 2026-12-23: the fast host's card was lent to dictation for
 # 2.5 minutes and its model came back in 6 s, while requests settled into 25-minute answers here.
-SLOW_WAIT_S = float(os.environ.get("HARMONY_LLM_SLOW_WAIT_S", "180"))
+SLOW_WAIT_S = float(os.environ.get("YAKGRID_LLM_SLOW_WAIT_S", "180"))
 # Long: admission BLOCKS while the broker evicts victims and warms the grant,
 # and warming a 15 GB model is minutes, not seconds.
-ADMIT_TIMEOUT = float(os.environ.get("HARMONY_LLM_ADMIT_TIMEOUT", "600"))
+ADMIT_TIMEOUT = float(os.environ.get("YAKGRID_LLM_ADMIT_TIMEOUT", "600"))
 # How long a load refused for HOST MEMORY keeps asking while task attempts on
 # this machine drain (host_ledger.py), and how often. The ceiling matches the
 # proxy timeout's order: past it the caller gets the refusal and its reason.
-DRAIN_WAIT_S = float(os.environ.get("HARMONY_LLM_DRAIN_WAIT_S", "900"))
-DRAIN_POLL_S = float(os.environ.get("HARMONY_LLM_DRAIN_POLL_S", "5"))
+DRAIN_WAIT_S = float(os.environ.get("YAKGRID_LLM_DRAIN_WAIT_S", "900"))
+DRAIN_POLL_S = float(os.environ.get("YAKGRID_LLM_DRAIN_POLL_S", "5"))
 # This engine's fleet credential. Sent as Authorization on every /admit; the
 # broker resolves the owner above against this token's principal (delegating,
 # prefix "" — a mesh-reachable engine relays what its hub asserted). Unset =
 # no header, which is exactly right until the token rollout reaches this
 # deployment: against a broker with no principals configured the admission
 # path is unchanged.
-_FLEET_TOKEN = os.environ.get("HARMONY_LLM_FLEET_TOKEN") or None
+_FLEET_TOKEN = os.environ.get("YAKGRID_LLM_FLEET_TOKEN") or None
 
 
 def _same_kind_peers() -> "list[tuple[str, str]]":
@@ -1851,7 +1851,7 @@ def _named_unit(requested: str) -> "str | None":
         if spec["model"] == r:
             return name
     # `aliases`: other names callers send for this unit. Without them a caller's
-    # own name for a model ("harmony-flash-next") is an unknown model, which
+    # own name for a model ("yakgrid-flash-next") is an unknown model, which
     # resolves to the DEFAULT unit -- on a two-unit node, the wrong engine.
     for name, spec in SPECS.items():
         if r and r in (spec.get("aliases") or ()):
@@ -1895,7 +1895,7 @@ def _model_choice(body) -> "str | None":
     existing caller sends meaning this node's DEFAULT model. The alias is a
     CHOICE, not "no opinion": a resident flash_next would otherwise answer for
     the 27B through the reuse shortcut with nothing in the exchange saying so
-    (harmony-engine-units scenario: "Named local still reaches the 27B ...
+    (yakgrid-engine-units scenario: "Named local still reaches the 27B ...
     never by flash_next"). `_named_unit` stays strict — "does this name a
     UNIT?" — because that answer is needed too ("no opinion must be TELLABLE
     from asked for something"); the alias resolves through `_unit_for_model`,
@@ -1929,12 +1929,12 @@ def _unit_for_model(requested: str) -> str:
         return named
     default = _default_unit()
     # Silent substitution hid a removed unit: on 2026-10-21 a `flash_next` unit
-    # had been dropped from the units file, `harmony-flash-next` fell through to
+    # had been dropped from the units file, `yakgrid-flash-next` fell through to
     # the default 27B, and the 503 blamed llm_general with nothing saying the
     # caller had asked for something else. Say it once per distinct name.
     if requested and requested != "local" and requested not in _WARNED_UNKNOWN_MODELS:
         _WARNED_UNKNOWN_MODELS.add(requested)
-        print(f"[harmony-llm] model {requested!r} names no declared unit "
+        print(f"[yakgrid-llm] model {requested!r} names no declared unit "
               f"({sorted(SPECS)}); serving it as the default unit {default!r}",
               flush=True)
     return default
@@ -2009,13 +2009,13 @@ def composition_facts(since: float = 0.0, limit: int = 50_000):
             "max_num_seqs": int(_flag(args, "--max-num-seqs") or 0),
             "gpu_fraction": float(spec.get("gpu_fraction") or 0),
             "extra_args": " ".join(args),
-            "residency": str(spec.get("residency") or os.environ.get("HARMONY_LLM_RESIDENCY", "SOFT_PIN")).upper(),
+            "residency": str(spec.get("residency") or os.environ.get("YAKGRID_LLM_RESIDENCY", "SOFT_PIN")).upper(),
             "resident": name in getattr(manager, "resident", ()),
             "composition_hash": _COMPOSITION.get(name),
             "measured": getattr(_UNITS.get(name), "measured_cost", None),
         })
     catalogue = []
-    root = os.environ.get("HARMONY_ADAPTER_DIR", "/var/lib/harmony/adapters")
+    root = os.environ.get("YAKGRID_ADAPTER_DIR", "/var/lib/yakgrid/adapters")
     try:
         names = sorted(os.listdir(root))
     except OSError:
@@ -2035,7 +2035,7 @@ def composition_facts(since: float = 0.0, limit: int = 50_000):
         # Engine facts as data: which KV dtypes this host's engine can start
         # with. fp8 needs the gcc-14 NVCC drop-in on node-a, so it is
         # listed only where an operator has said so.
-        "kv_dtypes": [d.strip() for d in os.environ.get("HARMONY_KV_DTYPES", "auto").split(",") if d.strip()],
+        "kv_dtypes": [d.strip() for d in os.environ.get("YAKGRID_KV_DTYPES", "auto").split(",") if d.strip()],
         "units": units,
         "adapter_catalogue": catalogue,
         "measured_rows": list(_COSTS.load().values()),
@@ -2066,13 +2066,13 @@ async def classifier(request: Request):
         try:
             if _URGENCY_FIELD in payload:
                 admission[_URGENCY_FIELD] = _urgency_of(payload)
-            if "harmony_max_wait_s" in payload:
+            if "yakgrid_max_wait_s" in payload:
                 wait_s = _wait_budget(payload)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        payload = {k: v for k, v in payload.items() if k not in (_URGENCY_FIELD, "harmony_max_wait_s")}
+        payload = {k: v for k, v in payload.items() if k not in (_URGENCY_FIELD, "yakgrid_max_wait_s")}
 
-    owner = request.headers.get("x-harmony-owner")
+    owner = request.headers.get("x-yakgrid-owner")
     authorization = request.headers.get("authorization")
 
     # UNCONDITIONAL, with the condition in the message. A line that appeared
@@ -2101,19 +2101,19 @@ async def classifier(request: Request):
 
     async def invoke_chat(body: dict) -> dict:
         nonlocal waited_ms
-        headers = {"content-type": "application/json", "x-harmony-origin": "classifier",
+        headers = {"content-type": "application/json", "x-yakgrid-origin": "classifier",
                    "x-request-id": request_id}
         if route:
             headers[_ROUTED_HEADER] = route
         if receipt:
             headers[_SLOT_RECEIPT] = receipt
         if owner:
-            headers["x-harmony-owner"] = owner
+            headers["x-yakgrid-owner"] = owner
         if authorization:
             headers["authorization"] = authorization
         client = await _shared_client()
         if wait_s is not None:
-            admission["harmony_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
+            admission["yakgrid_max_wait_s"] = max(0.0, wait_s - waited_ms / 1000)
         # Each classification calls chat over a new HTTP hop. Otherwise the
         # queue sees this node's client as alive even after the reader leaves.
         send = client.post(f"http://127.0.0.1:{NODE_PORT}/v1/chat/completions",
@@ -2186,8 +2186,8 @@ async def classifier(request: Request):
 QUEUE_WAIT_HEADER = "x-arbiter-queue-wait-ms"
 # The fleet host whose engine produced the answer, relayed or not. Absent when this node
 # cannot know, so a caller that must keep data on its own hosts can refuse the answer.
-# The public router drops every x-harmony-* response header.
-SERVED_BY_HEADER = "x-harmony-served-by"
+# The public router drops every x-yakgrid-* response header.
+SERVED_BY_HEADER = "x-yakgrid-served-by"
 
 _DEMAND_PATHS = {"chat/completions", "completions", "embeddings"}
 
@@ -2269,8 +2269,8 @@ async def proxy(path: str, request: Request):
            # router's route record and the target's demand record join on it.
            "request_id": (request.headers.get("x-request-id") or "").strip() or _new_request_id(),
            "routed_in": routed, "routed_by": routed.router_id if routed else None,
-           "route": request.headers.get("x-harmony-origin"),
-           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner")),
+           "route": request.headers.get("x-yakgrid-origin"),
+           "owner_ns": owner_namespace(request.headers.get("x-yakgrid-owner")),
            # Before any residency check or admission: see `_ensure_on_gpu`.
            "evictions_seen": dict(manager.evictions)}
     try:
@@ -2335,7 +2335,7 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
     """Send an embeddings request to the fleet embed node chosen for it.
 
     The body is restated in the node's own terms (its model id; ours are
-    `require:` strings and `harmony_requires`, which it would not know). A dead
+    `require:` strings and `yakgrid_requires`, which it would not know). A dead
     node is a 502 that NAMES it -- an embedding request that vanishes into an
     empty reply is how a search quietly stops being semantic.
 
@@ -2343,20 +2343,20 @@ async def _forward_to_embed_node(nodes: "list[dict]", parsed_body: dict, request
     caller that fires more than a lane's worth at once -- entity resolution
     does -- would see the node's limit as its own error. The gateway is where
     queueing belongs: it tries the other nodes of the same model, then retries
-    the nearest with backoff until HARMONY_EMBED_BUSY_WAIT_S (default 30) is
+    the nearest with backoff until YAKGRID_EMBED_BUSY_WAIT_S (default 30) is
     spent, and only then returns the node's own `busy` answer."""
     ctx["forwarded"] = True           # the node's demand record, not ours
-    timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
-    deadline = time.monotonic() + float(os.environ.get("HARMONY_EMBED_BUSY_WAIT_S", "30"))
+    timeout = httpx.Timeout(float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")))
+    deadline = time.monotonic() + float(os.environ.get("YAKGRID_EMBED_BUSY_WAIT_S", "30"))
     delay = 0.05
     refused = None
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             dead, busy_resp = None, None
             for node in nodes:
-                out = {k: v for k, v in parsed_body.items() if k != "harmony_requires"}
+                out = {k: v for k, v in parsed_body.items() if k != "yakgrid_requires"}
                 out["model"] = node["model"]
-                print(f"[harmony-llm] {requirement} -> {node['model']} @ {node['base']} (fleet embed node)",
+                print(f"[yakgrid-llm] {requirement} -> {node['model']} @ {node['base']} (fleet embed node)",
                       flush=True)
                 try:
                     resp = await _post_embedding(request, client, f"{node['base']}/v1/embeddings",
@@ -2406,13 +2406,13 @@ def _request_principal(request: Request):
 
 def _request_regions(request: Request, parsed_body) -> "tuple[list[str] | None, str]":
     """Regions this request may run in: the principal's allowance, narrowed by
-    `harmony_regions`, never widened (a 403 naming region and allowance)."""
+    `yakgrid_regions`, never widened (a 403 naming region and allowance)."""
     from livestack_node.fleet_auth import AuthError, effective_regions
-    asked = parsed_body.get("harmony_regions") if isinstance(parsed_body, dict) else None
+    asked = parsed_body.get("yakgrid_regions") if isinstance(parsed_body, dict) else None
     try:
         regions, source = effective_regions(_request_principal(request), asked)
     except AuthError as e:
-        raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
+        raise HTTPException(status_code=e.status, detail=f"yakgrid: {e.detail}")
     return regions, source
 
 
@@ -2420,8 +2420,8 @@ NODE_REGION = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
 
 
 def _git_revision() -> str:
-    """The livestack revision this process runs (HARMONY_LLM_REV overrides)."""
-    env = os.environ.get("HARMONY_LLM_REV", "").strip()
+    """The livestack revision this process runs (YAKGRID_LLM_REV overrides)."""
+    env = os.environ.get("YAKGRID_LLM_REV", "").strip()
     if env:
         return env
     try:
@@ -2496,7 +2496,7 @@ def _say_slow() -> None:
     for n, rate in _slow_units().items():
         if time.time() - _SLOW_SAID.get(n, 0.0) >= 600:
             _SLOW_SAID[n] = time.time()
-            print(f"[harmony-llm] FAULT slow_unit: {n} decodes {rate} tok/s (healthy is over "
+            print(f"[yakgrid-llm] FAULT slow_unit: {n} decodes {rate} tok/s (healthy is over "
                   f"{_SLOW_DECODE_TOK_S:.0f}); long answers are routed past it", flush=True)
 
 
@@ -2518,7 +2518,7 @@ async def _off_loop(fn):
 
 
 class SseStamper:
-    """Adds `"harmony": {"t_ms": N}` to every `data:` JSON chunk of an SSE stream.
+    """Adds `"yakgrid": {"t_ms": N}` to every `data:` JSON chunk of an SSE stream.
 
     N is integer milliseconds from when this node received the request to when
     it received the chunk's bytes from the engine. A lossy link between this
@@ -2528,7 +2528,7 @@ class SseStamper:
     only a line split across reads waits, for the read that completes it.
 
     `data: [DONE]`, comments, `event:` lines and any non-JSON payload pass
-    through byte-for-byte; a chunk that already carries a `harmony` object keeps
+    through byte-for-byte; a chunk that already carries a `yakgrid` object keeps
     its other keys. Unknown top-level fields are tolerated by the OpenAI-
     compatible parsers our clients use (AI SDK `looseObject`, serde's default).
     """
@@ -2566,8 +2566,8 @@ class SseStamper:
             return line
         if not isinstance(obj, dict):
             return line
-        prev = obj.get("harmony")
-        obj["harmony"] = {**(prev if isinstance(prev, dict) else {}), "t_ms": t_ms}
+        prev = obj.get("yakgrid")
+        obj["yakgrid"] = {**(prev if isinstance(prev, dict) else {}), "t_ms": t_ms}
         return b"data: " + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + end
 
 
@@ -2577,12 +2577,12 @@ class SseStamper:
 # engine afterwards, and a caller that disconnected mid-generation left the engine generating — with no max_tokens,
 # llama.cpp's n_predict is -1, and two such orphans held both Inkling slots for over an hour (34k and 26k tokens)
 # while every other caller timed out behind them. Three bounds, each enough on its own for one of the paths:
-#   - every chat/completions request gets an output bound when it names none (HARMONY_LLM_DEFAULT_MAX_TOKENS);
+#   - every chat/completions request gets an output bound when it names none (YAKGRID_LLM_DEFAULT_MAX_TOKENS);
 #   - a request whose caller left while it was queued is not sent;
 #   - while the engine works on a request (a non-streamed one sends nothing until it is done, so the response
 #     stream cannot notice the caller leaving), the caller is checked every second and the upstream request is
 #     cancelled when it has gone.
-_DEFAULT_MAX_TOKENS = int(os.environ.get("HARMONY_LLM_DEFAULT_MAX_TOKENS", "4096"))
+_DEFAULT_MAX_TOKENS = int(os.environ.get("YAKGRID_LLM_DEFAULT_MAX_TOKENS", "4096"))
 
 
 def _bound_output(path: str, parsed_body, body: bytes) -> bytes:
@@ -2628,7 +2628,7 @@ async def _prime_prefix(client, unit: str, path: str, body: bytes, mark, headers
         ctx["prefix_state"] = "primed"
     except Exception as e:
         ctx["prefix_state"] = "prime_failed"
-        print(f"[harmony-llm] {ctx.get('request_id')}: priming {ctx['prefix']} on {unit} failed "
+        print(f"[yakgrid-llm] {ctx.get('request_id')}: priming {ctx['prefix']} on {unit} failed "
               f"({type(e).__name__}: {e or 'no message'}); served without it", flush=True)
     ctx["prime_ms"] = round((time.monotonic() - started) * 1000, 1)
 
@@ -2652,12 +2652,12 @@ def _and_derived(requirement: dict, derived: dict) -> dict:
 
 async def _proxy_impl(path: str, request: Request, ctx: dict):
     """OpenAI-compatible surface. Every call goes through `manager.ensure`, so a
-    request against an evicted unit reloads it through Harmony's admission
+    request against an evicted unit reloads it through YakGrid's admission
     (which makes room first) rather than racing the planner."""
     body = await request.body()
     # Route by the requested model, so one node can serve several. The unit is
     # ensured BEFORE the request goes anywhere: a call against an evicted unit
-    # reloads it through Harmony's admission (which makes room first) rather
+    # reloads it through YakGrid's admission (which makes room first) rather
     # than racing the planner.
     unit = next(iter(SPECS))
     requirement = None
@@ -2685,14 +2685,14 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # first declared unit", so a caller that asked for 27B and typoed the
             # clause got a 4B model and a 200.
             requirement = _requirement_from(parsed_body)
-            # `prefer` beside `harmony_requires`: an ORDERING over whatever
+            # `prefer` beside `yakgrid_requires`: an ORDERING over whatever
             # satisfies the requirement (design §4b.3), same vocabulary as
             # fleet_rank's `prefer`. Malformed is a 400 the caller can fix —
             # swallowing it would answer a request they did not ask.
             try:
                 prefer = _prefer_from(parsed_body)
             except _PreferenceError as e:
-                raise HTTPException(status_code=400, detail=f"harmony: {e}")
+                raise HTTPException(status_code=400, detail=f"yakgrid: {e}")
             regions, ctx["regions_source"] = _request_regions(request, parsed_body)
             try:
                 _wait_budget(parsed_body)
@@ -2741,7 +2741,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 unmet = {k: v for k, v in (derived or {}).items()
                          if not _local_satisfies(named, {k: v})}
                 if unmet:
-                    print(f"[harmony-llm] {named} was named explicitly and does not declare "
+                    print(f"[yakgrid-llm] {named} was named explicitly and does not declare "
                           f"{unmet}, which this request implies — serving it anyway. State a "
                           f"requirement instead of a model name to have the planner choose.",
                           flush=True)
@@ -2762,7 +2762,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             nodes = _pick_embed_all(requirement, await _EMBED_VIEW.get(
                 lambda: _fetch_fleets(BROKER_URLS, httpx.get)))
         except AmbiguousEmbedder as e:
-            raise HTTPException(status_code=400, detail=f"harmony: {e}")
+            raise HTTPException(status_code=400, detail=f"yakgrid: {e}")
         if nodes:
             return await _forward_to_embed_node(nodes, parsed_body, request, ctx, requirement)
     # ADMISSION FIRST, then load. Loading straight off the request is how a node
@@ -2772,7 +2772,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     #   ValueError: Free memory on device cuda:0 (6.9/23.56 GiB) on startup is
     #   less than desired GPU memory utilization (0.62, 14.61 GiB)
     #
-    # `admit` asks Harmony to make room and returns WHERE it granted. The broker
+    # `admit` asks YakGrid to make room and returns WHERE it granted. The broker
     # evicts victims and warms the grant before it answers, so by this point the
     # unit is resident on the granted device. Two consequences worth stating:
     # the placement is the planner's, not this node's, and a broker that does
@@ -2896,9 +2896,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 raise HTTPException(status_code=499,
                                     detail="the caller went away while waiting for a fast unit") from e
             waited = time.time() - waited_from
-            if "harmony_max_wait_s" in parsed_body:
+            if "yakgrid_max_wait_s" in parsed_body:
                 # The wait came out of the caller's own allowance, here and wherever it goes.
-                parsed_body = {**parsed_body, "harmony_max_wait_s":
+                parsed_body = {**parsed_body, "yakgrid_max_wait_s":
                                max(0.0, _wait_budget(parsed_body) - waited)}
                 body = json.dumps(parsed_body).encode()
             ctx["fleet_route"]["waited_for_fast_s"] = round(waited, 1)
@@ -2919,7 +2919,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 except ValueError:
                     budget = 0.0
                 waited_from = time.time()
-                print(f"[harmony-llm] {route_require}: met only by {known}, not in the live "
+                print(f"[yakgrid-llm] {route_require}: met only by {known}, not in the live "
                       f"fleet view; waiting up to {budget:.0f}s for it", flush=True)
                 while not fleet_target and time.time() - waited_from < budget:
                     await asyncio.sleep(FLEET_REMEMBERED_POLL_S)
@@ -2964,10 +2964,10 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 # policy can serve it: refuse, naming the rule.
                 raise HTTPException(
                     status_code=503,
-                    detail=f"harmony: no llm target in {'/'.join(regions)}: "
+                    detail=f"yakgrid: no llm target in {'/'.join(regions)}: "
                            f"{ctx['fleet_route'].get('reason')}")
         if fleet_target:
-            print(f"[harmony-llm] fleet route ({trigger}): "
+            print(f"[yakgrid-llm] fleet route ({trigger}): "
                   f"{(f'unit {named_route} ' if named_route else '')}{route_require or 'class=llm'} "
                   f"prefer {[c.get('metric') for c in prefer]} -> {fleet_target}",
                   flush=True)
@@ -3035,7 +3035,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     granted, degraded, refused = None, None, None
     if not already_here and not held_peer and not fleet_target and (requirement is not None or len(SPECS) > 1 or MULTI_NODE):
         # WHO IS ASKING, asserted by the hub that authenticated this caller and
-        # relayed here as X-Harmony-Owner (see HARMONY.md, "Who is asking").
+        # relayed here as X-YakGrid-Owner (see YAKGRID.md, "Who is asking").
         # The header is an ASSERTION, not a credential: this engine is reachable
         # only on the mesh, so it is trusted to relay what its hub vouched for,
         # and the fleet broker resolves the owner against THIS engine's
@@ -3055,14 +3055,14 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             if not ask_kind:
                 raise HTTPException(status_code=503, detail=f"too slow: {next(iter(slow.values()))}")
             ask_requires = None
-        asserted = (request.headers.get("x-harmony-owner") or "").strip()
+        asserted = (request.headers.get("x-yakgrid-owner") or "").strip()
         try:
             # OFF THE LOOP: admission is blocking HTTP, and the broker planning
             # it probes this very node's /livestack/residence. Run on the loop,
             # the probe cannot be answered until the broker answers — a 5.0 s
             # probe timeout per admission, during which every stream this node
             # is relaying stops being read and its engine stops decoding
-            # (node-g 2026-10-18; tests/test_harmony_llm_loop_blocking.py).
+            # (node-g 2026-10-18; tests/test_yakgrid_llm_loop_blocking.py).
             # The caller's own wait budget is how long the broker may hold the
             # admission for room (an idle tenant evicted, a lease ended, a worker
             # done loading) before a refusal is final. Without it a card briefly
@@ -3086,7 +3086,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # try immediate service, even when the wait budget is zero.
             asked_from = time.monotonic()
             retry_until = asked_from + admit_wait
-            explicit_wait = isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body
+            explicit_wait = isinstance(parsed_body, dict) and "yakgrid_max_wait_s" in parsed_body
 
             async def _pause(seconds, deadline):
                 # A retry arriving exactly at the deadline cannot start a
@@ -3106,7 +3106,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         first_attempt = False
                         res = await _admit_while_connected(
                             queue_reader, ask_kind, requires=ask_requires,
-                            owner_id=asserted or f"harmony-llm:{HOST_ID}",
+                            owner_id=asserted or f"yakgrid-llm:{HOST_ID}",
                             owner_asserted=bool(asserted), token=_FLEET_TOKEN, timeout=ADMIT_TIMEOUT,
                             queue_wait_s=wait_s)
                     except OSError:
@@ -3122,7 +3122,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                         # configured host drain window.
                         if drain_started is None:
                             drain_started = time.monotonic()
-                            print(f"[harmony-llm] {requirement or unit}: waiting for host RAM "
+                            print(f"[yakgrid-llm] {requirement or unit}: waiting for host RAM "
                                   f"(draining task attempts): {res.get('defer_reason')}", flush=True)
                         drain_until = drain_started + DRAIN_WAIT_S
                         if explicit_wait:
@@ -3152,7 +3152,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 started = next((n for n in _ordered(prefer)
                                 if _local_satisfies(n, requirement) and n in _procs), None)
                 if started is None:
-                    print(f"[harmony-llm] admit(requires={requirement}) answered without a "
+                    print(f"[yakgrid-llm] admit(requires={requirement}) answered without a "
                           f"unit ({why}); refusing", flush=True)
                     # No unit here meets it at all: that is still "nothing
                     # satisfies", now with the degrade named beside it.
@@ -3164,7 +3164,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     raise HTTPException(
                         status_code=503,
                         detail=f"cannot resolve {requirement}: arbitration unavailable ({why})")
-                print(f"[harmony-llm] admit(requires={requirement}) answered without a unit "
+                print(f"[yakgrid-llm] admit(requires={requirement}) answered without a unit "
                       f"({why}); serving {started}, already started on this node", flush=True)
                 served = started
                 res = {**res, "kind": started, "device_id": DEVICE_ID_SELF, "degraded": None}
@@ -3196,7 +3196,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 local_declared = next((n for n in _ordered(prefer)
                                        if _local_satisfies(n, requirement)), None)
                 if local_declared:
-                    print(f"[harmony-llm] broker temporarily forgot {requirement}; "
+                    print(f"[yakgrid-llm] broker temporarily forgot {requirement}; "
                           f"using locally declared {local_declared}", flush=True)
                     served = local_declared
                     res = {**res, "kind": served, "granted": True,
@@ -3206,7 +3206,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # naming what it asked for, and nothing says what the planner
             # decided or why. That gap cost an afternoon.
             if requirement is not None and not res.get("granted"):
-                print(f"[harmony-llm] admit(requires={requirement}) refused -> "
+                print(f"[yakgrid-llm] admit(requires={requirement}) refused -> "
                       f"kind={res.get('kind')!r} reason={res.get('reason')!r}", flush=True)
             if requirement is not None:
                 if not served:
@@ -3225,7 +3225,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 # at all — the whole reason it took a response body's `model`
                 # field to notice a 27B request being served by a 9B.
                 if served != unit:
-                    print(f"[harmony-llm] {requirement} -> {served}"
+                    print(f"[yakgrid-llm] {requirement} -> {served}"
                           + (f" (request named {unit})" if unit else ""), flush=True)
                 unit = served
             granted, degraded = res.get("device_id"), res.get("degraded")
@@ -3241,7 +3241,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                     refused += f" ({res['defer_reason']})"
                 if ctx.get("drain_ms") is not None:
                     refused += (f"; waited {ctx['drain_ms'] / 1000:.0f} s for task "
-                                f"attempts to drain (HARMONY_LLM_DRAIN_WAIT_S)")
+                                f"attempts to drain (YAKGRID_LLM_DRAIN_WAIT_S)")
         except _CallerGone as e:
             ctx["queue_ms"] = ctx["broker_wait_ms"]
             raise HTTPException(status_code=499, detail="the caller went away during placement") from e
@@ -3258,7 +3258,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             status_code=503,
             detail=f"cannot resolve {requirement}: arbitration unavailable ({degraded})")
     if degraded:
-        print(f"[harmony-llm] admission unavailable for {unit} "
+        print(f"[yakgrid-llm] admission unavailable for {unit} "
               f"({degraded}) — loading without it", flush=True)
     if refused:
         raise HTTPException(status_code=503,
@@ -3287,16 +3287,16 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         holder = await _off_loop(lambda: _held_on_host(unit))
         if holder:
             ctx["shortcut"] = "same-host peer"
-            print(f"[harmony-llm] {unit} is held by {holder} — forwarding "
+            print(f"[yakgrid-llm] {unit} is held by {holder} — forwarding "
                   f"rather than loading a second copy", flush=True)
             elsewhere = holder
 
     foreign = not elsewhere and not already_here and _foreign_listener(unit)
     if foreign:
-        print(f"[harmony-llm] {unit}: port {SPECS[unit]['port']} is served by a vLLM this "
+        print(f"[yakgrid-llm] {unit}: port {SPECS[unit]['port']} is served by a vLLM this "
               f"node did not start -- forwarding to it rather than loading, which would "
               f"evict this node's residents. Two nodes share this port: give each its own "
-              f"HARMONY_LLM_PORT_OFFSET.", flush=True)
+              f"YAKGRID_LLM_PORT_OFFSET.", flush=True)
 
     ctx["unit"] = unit
     ctx["requirement_hash"] = requirement_hash(requirement)
@@ -3304,7 +3304,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     if prefer:
         _k, ctx["preference_receipt"] = _prefer_key(unit, prefer)
     # PER-UNIT ADMISSION QUEUE (design §4a): the engine admits `max_concurrent`
-    # requests; the rest wait by `harmony_urgency` (bound 64), and the overflow is a 429 naming
+    # requests; the rest wait by `yakgrid_urgency` (bound 64), and the overflow is a 429 naming
     # the queue state — never an unbounded pile-up inside a saturated engine.
     # `queue_ms` (how long this one waited) goes on the demand record.
     # OFF THE EVENT LOOP: `acquire` BLOCKS while the engine is at its limit
@@ -3324,7 +3324,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     if not elsewhere and not fleet_target and unit in SPECS and isinstance(parsed_body, dict):
         _why = _engine_for(SPECS[unit]).request_refusal(SPECS[unit], path, parsed_body)
         if _why:
-            print(f"[harmony-llm] refused for {unit}: {_why[:160]}", flush=True)
+            print(f"[yakgrid-llm] refused for {unit}: {_why[:160]}", flush=True)
             raise HTTPException(status_code=400, detail=_why)
     if not fleet_target and not warm_only:
         _slot = await _queue_admit(unit, parsed_body, ctx, queue_reader)
@@ -3357,8 +3357,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             # rather than start into it or give up at once.
             try:
                 remaining_body = parsed_body
-                if isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body:
-                    remaining_body = {**parsed_body, "harmony_max_wait_s":
+                if isinstance(parsed_body, dict) and "yakgrid_max_wait_s" in parsed_body:
+                    remaining_body = {**parsed_body, "yakgrid_max_wait_s":
                                       max(0.0, _wait_budget(parsed_body) - ctx.get("queue_ms", 0.0) / 1000)}
                 room_from = time.monotonic()
                 try:
@@ -3387,11 +3387,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # A same-host peer forward is the same: the peer is a facade with its own
     # unit table, so it gets the requirement, not this node's idea of it.
     if (not elsewhere and isinstance(parsed_body, dict)
-            and (requirement is not None or "harmony_requires" in parsed_body)):
+            and (requirement is not None or "yakgrid_requires" in parsed_body)):
         out = dict(parsed_body)
-        out.pop("harmony_max_wait_s", None)
-        out.pop("harmony_requires", None)          # ours, not the backend's
-        out.pop("harmony_regions", None)           # policy for the router, not the engine
+        out.pop("yakgrid_max_wait_s", None)
+        out.pop("yakgrid_requires", None)          # ours, not the backend's
+        out.pop("yakgrid_regions", None)           # policy for the router, not the engine
         served = SPECS.get(unit, {}).get("model") or unit
         if str(out.get("model", "")).startswith("require:") or requirement is not None:
             out["model"] = served
@@ -3407,7 +3407,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             _busy.release()
             _release_slot(ctx)
             raise HTTPException(status_code=400,
-                                detail=f"harmony: one request can use one adapter, asked for {wanted}")
+                                detail=f"yakgrid: one request can use one adapter, asked for {wanted}")
         if wanted:
             out["model"] = wanted[0]
             ctx["adapter"] = wanted[0]
@@ -3421,9 +3421,9 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
 
     # Named/local requests also carry the queue contract; engines do not.
     if not elsewhere and not fleet_target and isinstance(parsed_body, dict) \
-            and any(k in parsed_body for k in ("harmony_max_wait_s", _URGENCY_FIELD, _prefix.FIELD)):
+            and any(k in parsed_body for k in ("yakgrid_max_wait_s", _URGENCY_FIELD, _prefix.FIELD)):
         engine_body = json.loads(body)
-        engine_body.pop("harmony_max_wait_s", None)
+        engine_body.pop("yakgrid_max_wait_s", None)
         engine_body.pop(_URGENCY_FIELD, None)
         engine_body.pop(_prefix.FIELD, None)
         body = json.dumps(engine_body).encode()
@@ -3441,7 +3441,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", _SLOT_RECEIPT}}
     headers["x-request-id"] = ctx["request_id"]
-    timeout = httpx.Timeout(_wait_budget(parsed_body) + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    timeout = httpx.Timeout(_wait_budget(parsed_body) + float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")))
     if fleet_target and named_route is not None and isinstance(parsed_body, dict) \
             and str(parsed_body.get("model") or "").strip() == "local":
         # `local` means "the receiving node's default", which on another node may
@@ -3472,7 +3472,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         route_from = time.monotonic()
         # Re-reading a remembered view cannot restore time spent at a receiver.
         wait = (_wait_budget(parsed_body) if path in ("chat/completions", "completions")
-                and isinstance(parsed_body, dict) and "harmony_max_wait_s" in parsed_body else 0.0)
+                and isinstance(parsed_body, dict) and "yakgrid_max_wait_s" in parsed_body else 0.0)
         wait_until = route_from + wait if wait else None
         # This facade owns the upstream pool for one forwarded call. Stop
         # its retries too if the reader leaves between attempts.
@@ -3545,7 +3545,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
             _busy.release()
             _release_slot(ctx)
             await client.aclose()
-            print(f"[harmony-llm] {ctx.get('request_id')}: the caller went away; not served", flush=True)
+            print(f"[yakgrid-llm] {ctx.get('request_id')}: the caller went away; not served", flush=True)
             raise HTTPException(status_code=499, detail="the caller went away")
         except Exception as e:
             await client.aclose()
@@ -3569,11 +3569,11 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
     # prompt (system text plus ~46 tool schemas) had outgrown the unit's window
     # by ONE token.
     #
-    # Harmony cannot derive this need up front — token counts depend on the
+    # YakGrid cannot derive this need up front — token counts depend on the
     # candidate model's tokenizer and template, which is why
-    # docs/livestack-harmony.md refuses to gate on a body-size estimate. But it
+    # docs/livestack-yakgrid.md refuses to gate on a body-size estimate. But it
     # does not have to estimate: the unit MEASURED it and said so. So the answer
-    # is restated in Harmony's own terms, naming the need and whether anything
+    # is restated in YakGrid's own terms, naming the need and whether anything
     # on this node could serve it — the difference between "the vendor said no"
     # and "you asked for more context than this node has".
     if resp.status_code == 400:
@@ -3644,12 +3644,12 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                 want = {**(requirement or {}), "context_len>=": total}
                 if any(n != unit and _local_satisfies(n, want) for n in SPECS):
                     ctx["context_rerouted"] = True
-                    print(f"[harmony-llm] context refusal on {unit} ({total} tokens) "
+                    print(f"[yakgrid-llm] context refusal on {unit} ({total} tokens) "
                           f"— re-routing once to require:class=llm,context_len>={total}",
                           flush=True)
                     rerouted = dict(parsed_body)
-                    rerouted.pop("harmony_requires", None)
-                    rerouted["harmony_requires"] = want
+                    rerouted.pop("yakgrid_requires", None)
+                    rerouted["yakgrid_requires"] = want
                     return await _proxy_impl(
                         path, _Retargeted(request, json.dumps(rerouted).encode()), ctx)
             served_here = int(_attributes_for(SPECS[unit]).get("context_len") or 0) if unit in SPECS else 0
@@ -3666,7 +3666,7 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
                           f"for output) and was served by {unit} at {served_here}. {widest_name} "
                           f"serves {widest} — state the need, e.g. "
                           f"require:class=llm,context_len>={total}.")
-            print(f"[harmony-llm] context refusal on {unit}: needed={needed} widest={widest}",
+            print(f"[yakgrid-llm] context refusal on {unit}: needed={needed} widest={widest}",
                   flush=True)
             raise HTTPException(status_code=413, detail=detail)
         # Any other 400 is the caller's own and passes through unchanged.
@@ -3679,8 +3679,8 @@ async def _proxy_impl(path: str, request: Request, ctx: dict):
         )
 
     # Stamp each streamed chunk with when this node got it from its ENGINE
-    # (`harmony.t_ms`, see SseStamper). Only when the upstream IS the engine: a
-    # node relaying another Harmony node (fleet-placed, or a same-kind peer that
+    # (`yakgrid.t_ms`, see SseStamper). Only when the upstream IS the engine: a
+    # node relaying another YakGrid node (fleet-placed, or a same-kind peer that
     # holds the unit) passes the serving node's stamp through, which is the one
     # taken nearest the engine.
     stamper = None
@@ -3785,7 +3785,7 @@ def _server(port: int):
             def drop():
                 left = [c for c in list(self.server_state.connections) if getattr(c, "transport", None)]
                 if left or self.server_state.tasks:
-                    print(f"[harmony-llm] stopping: no request in flight for {STOP_IDLE_S:.0f}s, "
+                    print(f"[yakgrid-llm] stopping: no request in flight for {STOP_IDLE_S:.0f}s, "
                           f"dropping {len(left)} open connection(s)", flush=True)
                 for c in left:
                     c.transport.abort()

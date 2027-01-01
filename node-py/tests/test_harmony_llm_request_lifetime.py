@@ -10,15 +10,15 @@ import httpx
 import pytest
 
 from livestack_node import drain_actions, drains
-from test_harmony_llm_regional_routing import node, srv  # noqa: F401
-from test_harmony_llm_safe_restart import sr
-from test_harmony_reader_disconnect import _listener, _until
+from test_yakgrid_llm_regional_routing import node, srv  # noqa: F401
+from test_yakgrid_llm_safe_restart import sr
+from test_yakgrid_reader_disconnect import _listener, _until
 from unit_queue import Queues
 
 
 def _chat(client, base, rid):
     return client.post(base + "/v1/chat/completions",
-                       headers={"x-request-id": rid, "x-harmony-routed": "test;expect=cold;v=1"},
+                       headers={"x-request-id": rid, "x-yakgrid-routed": "test;expect=cold;v=1"},
                        json={"model": "require:class=llm,params_b>=20", "max_tokens": 1,
                              "messages": [{"role": "user", "content": "check"}]})
 
@@ -116,8 +116,8 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
 
     _local(srv, node, tmp_path, monkeypatch)
     disconnect = ending == "disconnect"
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_AGE_DAYS", "1")
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_AGE_DAYS", "1")
     demand = demand_log_from_env("body-outcome")
     monkeypatch.setattr(srv, "DEMAND", demand)
     monkeypatch.setattr(srv, "SPEED", srv.SpeedStats())
@@ -162,7 +162,7 @@ def test_open_stream_is_counted_until_the_final_byte_or_reader_disconnect(
             monkeypatch.setattr(srv, "_base_of", lambda unit: upstream)
             async with httpx.AsyncClient(timeout=8) as client:
                 async with client.stream("POST", base + "/v1/chat/completions",
-                                         headers={"x-harmony-routed": "test;expect=warm;v=1"},
+                                         headers={"x-yakgrid-routed": "test;expect=warm;v=1"},
                                          json={"model": "require:class=llm", "stream": streaming, "max_tokens": 200,
                                                "messages": [{"role": "user", "content": "check"}]}) as r:
                     assert r.status_code == 200

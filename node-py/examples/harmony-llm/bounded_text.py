@@ -6,7 +6,7 @@ _FIELDS = frozenset({
     "model", "messages", "temperature", "max_tokens", "stream", "n", "best_of",
     "chat_template_kwargs", "continue_final_message", "add_generation_prompt",
     "logprobs", "top_logprobs", "priority", "structured_outputs",
-    "harmony_urgency", "harmony_max_wait_s", "harmony_prefer", "harmony_requires", "harmony_regions",
+    "yakgrid_urgency", "yakgrid_max_wait_s", "yakgrid_prefer", "yakgrid_requires", "yakgrid_regions",
 })
 _MAX_TEXT_BYTES = 8192
 

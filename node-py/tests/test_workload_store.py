@@ -550,7 +550,7 @@ def test_a_cleanup_hold_from_a_vanished_worker_stops_charging_its_host(harness):
     never acknowledges, and nothing else released the hold, so the charge was
     permanent.
 
-    Measured 2026-09-22: node-b-harmony held one for 26 hours with its
+    Measured 2026-09-22: node-b-yakgrid held one for 26 hours with its
     lease 26 hours expired, staying busy and keeping its host short that
     attempt's vector for a day."""
     store, now, _ = harness
@@ -716,8 +716,8 @@ def test_avoid_labels_carry_the_rule_across_a_new_job(harness):
     store, _, _ = harness
     register(store, 'w1', 'host1', handlers=['test.v1'])
     register(store, 'w2', 'host2')
-    store.submit('owner', request(labels={'harmony.avoid.worker': 'w1',
-                                          'harmony.avoid.signature': 'URLError-deadbeef'}))
+    store.submit('owner', request(labels={'yakgrid.avoid.worker': 'w1',
+                                          'yakgrid.avoid.signature': 'URLError-deadbeef'}))
     assert store.claim('w1', 'boot1') is None
     assert store.claim('w2', 'boot1')['fence'] == 1
 

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -36,14 +36,14 @@ def srv(tmp_path_factory):
          "attributes": {"class": "llm", "params_b": 9}},
     ]))
     import os
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server"] = module
+    sys.modules["yakgrid_llm_server"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -68,10 +68,10 @@ def test_a_caller_with_no_opinion_still_gets_a_unit(srv):
 
 def test_unknown_model_fallback_is_logged_once(srv, capsys):
     srv._WARNED_UNKNOWN_MODELS.clear()
-    assert srv._unit_for_model("harmony-nope") == "llm_title"
-    assert srv._unit_for_model("harmony-nope") == "llm_title"
+    assert srv._unit_for_model("yakgrid-nope") == "llm_title"
+    assert srv._unit_for_model("yakgrid-nope") == "llm_title"
     out = capsys.readouterr().out
-    assert out.count("names no declared unit") == 1 and "harmony-nope" in out
+    assert out.count("names no declared unit") == 1 and "yakgrid-nope" in out
     srv._unit_for_model("local")
     assert "'local'" not in capsys.readouterr().out
 
@@ -128,10 +128,10 @@ def test_request_count_is_released_when_unit_load_fails(srv):
 
 def test_unit_alias_names_its_unit_not_the_default(srv, monkeypatch):
     """A caller's own name for a model must reach that unit, not the default."""
-    monkeypatch.setitem(srv.SPECS["llm_small"], "aliases", ["harmony-small"])
-    assert srv._unit_for_model("harmony-small") == "llm_small"
-    assert srv._named_unit("harmony-small") == "llm_small"
-    assert srv._named_unit("harmony-other") is None
+    monkeypatch.setitem(srv.SPECS["llm_small"], "aliases", ["yakgrid-small"])
+    assert srv._unit_for_model("yakgrid-small") == "llm_small"
+    assert srv._named_unit("yakgrid-small") == "llm_small"
+    assert srv._named_unit("yakgrid-other") is None
 
 
 def test_ensure_never_runs_on_the_event_loop(srv):

@@ -8,9 +8,9 @@ import time
 import httpx
 import pytest
 
-from test_harmony_llm_regional_routing import _Target, node, srv  # noqa: F401
-from test_harmony_router import _Rows, router  # noqa: F401
-from test_harmony_router_own_sends import _row, _view
+from test_yakgrid_llm_regional_routing import _Target, node, srv  # noqa: F401
+from test_yakgrid_router import _Rows, router  # noqa: F401
+from test_yakgrid_router_own_sends import _row, _view
 import fleet_route
 from own_sends import OwnSends
 from unit_queue import QueueReceipt, Queues
@@ -54,7 +54,7 @@ def test_disconnect_withdraws_ticket_before_slot_opens(via, srv, node, router, m
     monkeypatch.setattr(router, "ROUTES", _Rows())
     monkeypatch.setattr(router, "_PRINCIPALS", None)
     monkeypatch.setattr(router, "OWN", OwnSends())
-    body = {"model": "require:class=llm", "harmony_max_wait_s": 300,
+    body = {"model": "require:class=llm", "yakgrid_max_wait_s": 300,
             "max_tokens": 5, "messages": [{"role": "user", "content": "hello"}]}
 
     async def exercise(base):
@@ -67,11 +67,11 @@ def test_disconnect_withdraws_ticket_before_slot_opens(via, srv, node, router, m
         _, writer = await asyncio.open_connection("127.0.0.1", int(base.rsplit(":", 1)[1]))
         question = {"type": "choice", "instructions": "Choose a next action",
                     "criteria": {"a": "inspect build", "b": "inspect logs"}}
-        classifier = {"model": body["model"], "harmony_max_wait_s": 300,
+        classifier = {"model": body["model"], "yakgrid_max_wait_s": 300,
                       "state": {"turn": "Build completed"}, "questions": {"chips": question}}
         path = "classifier" if classification else "chat/completions"
         wire = json.dumps(classifier if classification else body).encode()
-        headers = {"x-harmony-routed": "test;expect=warm;v=1"} if via == "direct" else {}
+        headers = {"x-yakgrid-routed": "test;expect=warm;v=1"} if via == "direct" else {}
         h = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
         writer.write((f"POST /v1/{path} HTTP/1.1\r\nHost: localhost\r\n"
                       "Content-Type: application/json\r\nX-Request-ID: left\r\n"
@@ -132,7 +132,7 @@ def test_disconnect_withdraws_ticket_before_slot_opens(via, srv, node, router, m
                 monkeypatch.setattr(srv, "FLEET_URL", "http://fleet.invalid:8801")
                 monkeypatch.setattr(srv, "_fleet_view", lambda url: view)
                 monkeypatch.setattr(srv, "_view_with_self", lambda v: v)
-                body["harmony_prefer"] = [{"metric": "llm.decode_tok_s", "direction": "max"}]
+                body["yakgrid_prefer"] = [{"metric": "llm.decode_tok_s", "direction": "max"}]
                 async with _listener(srv.app) as peer:
                     return await exercise(peer)
             if not routed:

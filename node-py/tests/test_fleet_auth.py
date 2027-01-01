@@ -230,8 +230,8 @@ def test_resolve_owner_is_pure_and_needs_no_framework():
 
 # -- the engine principal: relays any owner, and says so ----------------------
 #
-# harmony-llm, polytts and polyasr admit under the owner their CALLER asserted
-# (`X-Harmony-Owner`), and their callers are every application on the fleet. No
+# yakgrid-llm, polytts and polyasr admit under the owner their CALLER asserted
+# (`X-YakGrid-Owner`), and their callers are every application on the fleet. No
 # prefix bounds that set. The plan's principal table therefore writes the
 # engines as delegating with an empty prefix — and an empty prefix is exactly
 # what a typo looks like, so the loader refuses it and the wildcard `*` is the
@@ -246,7 +246,7 @@ def test_an_empty_delegate_prefix_is_refused_and_names_the_wildcard():
     refusal stays — but it now tells the operator what to write instead."""
     lines = []
     got = load_principals(
-        '{"%s": {"name": "harmony-llm@host", "delegate_prefix": ""}}' % TOK_ENGINE,
+        '{"%s": {"name": "yakgrid-llm@host", "delegate_prefix": ""}}' % TOK_ENGINE,
         log=lines.append)
     assert got == {}
     assert any("could act as anyone" in l and '"*"' in l for l in lines)
@@ -255,7 +255,7 @@ def test_an_empty_delegate_prefix_is_refused_and_names_the_wildcard():
 def test_the_wildcard_prefix_loads_relays_any_owner_and_is_loud():
     lines = []
     table = load_principals(
-        '{"%s": {"name": "harmony-llm@host", "delegate_prefix": "*"}}' % TOK_ENGINE,
+        '{"%s": {"name": "yakgrid-llm@host", "delegate_prefix": "*"}}' % TOK_ENGINE,
         log=lines.append)
     who = table[TOK_ENGINE]
     assert who.delegates and who.delegate_prefix == RELAY_ANY

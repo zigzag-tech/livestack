@@ -15,28 +15,28 @@ from websockets.asyncio.server import serve  # noqa: E402
 from websockets.asyncio.client import connect  # noqa: E402
 from websockets.exceptions import ConnectionClosed  # noqa: E402
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
-from harmony_router_servers import router_servers, run_client  # noqa: E402, F401
+from yakgrid_router_servers import router_servers, run_client  # noqa: E402, F401
 
 
 @pytest.fixture(scope="module")
 def router():
     import os
-    prev = os.environ.get("HARMONY_ROUTER_ID")
-    os.environ["HARMONY_ROUTER_ID"] = "test-stream-guard-router"
+    prev = os.environ.get("YAKGRID_ROUTER_ID")
+    os.environ["YAKGRID_ROUTER_ID"] = "test-stream-guard-router"
     try:
-        spec = importlib.util.spec_from_file_location("harmony_router_stream_guard_under_test", HERE / "router.py")
+        spec = importlib.util.spec_from_file_location("yakgrid_router_stream_guard_under_test", HERE / "router.py")
         module = importlib.util.module_from_spec(spec)
-        sys.modules["harmony_router_stream_guard_under_test"] = module
+        sys.modules["yakgrid_router_stream_guard_under_test"] = module
         spec.loader.exec_module(module)
         yield module
     finally:
         if prev is None:
-            os.environ.pop("HARMONY_ROUTER_ID", None)
+            os.environ.pop("YAKGRID_ROUTER_ID", None)
         else:
-            os.environ["HARMONY_ROUTER_ID"] = prev
+            os.environ["YAKGRID_ROUTER_ID"] = prev
 
 
 class FakeNode:
@@ -341,11 +341,11 @@ def test_cooldown_endpoint_validates_stores_and_peer_fanout(router, monkeypatch)
     async def go():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=router.app),
                                      base_url="http://router.test") as c:
-            r = await c.post("/harmony/speech-cooldown", json={
+            r = await c.post("/yakgrid/speech-cooldown", json={
                 "target": "http://node-cool:8766", "session_id": "s-cool", "ttl_s": 30,
             })
             assert r.status_code == 200, r.text
-            bad = await c.post("/harmony/speech-cooldown", json={"target": "not-a-url"})
+            bad = await c.post("/yakgrid/speech-cooldown", json={"target": "not-a-url"})
             assert bad.status_code == 400
         router.report_target_failure("http://node-stall:8766", "s-cool-2")
         await asyncio.sleep(0.05)
@@ -354,7 +354,7 @@ def test_cooldown_endpoint_validates_stores_and_peer_fanout(router, monkeypatch)
     assert "http://node-cool:8766" in router._TARGET_COOLDOWNS
     assert "http://node-cool:8766" in router._SESSION_FAILURES["s-cool"]
     assert "http://node-stall:8766" in router._TARGET_COOLDOWNS
-    assert posts and posts[0][0] == "http://peer-na:8189/harmony/speech-cooldown"
+    assert posts and posts[0][0] == "http://peer-na:8189/yakgrid/speech-cooldown"
     assert posts[0][1]["target"] == "http://node-stall:8766"
 
 

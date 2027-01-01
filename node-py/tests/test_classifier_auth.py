@@ -25,7 +25,7 @@ PRINCIPALS = load_principals(
 
 def _server_source():
     import pathlib
-    here = pathlib.Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+    here = pathlib.Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
     return here.read_text()
 
 

@@ -1,4 +1,4 @@
-"""safe_restart.py restarts harmony-llm only when the node says nothing is in flight.
+"""safe_restart.py restarts yakgrid-llm only when the node says nothing is in flight.
 
 2026-12-02: restarts judged idle from the journal cut a live story run (a critic call
 503'd on one node; another refused connections for 100 s). The node's own counters are
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-HL = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
-spec = importlib.util.spec_from_file_location("harmony_llm_safe_restart", HL / "safe_restart.py")
+HL = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
+spec = importlib.util.spec_from_file_location("yakgrid_llm_safe_restart", HL / "safe_restart.py")
 sr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sr)
 
@@ -54,7 +54,7 @@ def node():
             self.wfile.write(raw)
 
         def do_POST(self):
-            if self.path != "/harmony/drain" or not hasattr(state, "store"):
+            if self.path != "/yakgrid/drain" or not hasattr(state, "store"):
                 return self.send_error(404)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             record = state.store.start(body["scope"], body["target"], ["inkling_mini"],
@@ -64,7 +64,7 @@ def node():
             self.wfile.write(json.dumps(record).encode())
 
         def do_DELETE(self):
-            if not self.path.startswith("/harmony/drain/") or not hasattr(state, "store"):
+            if not self.path.startswith("/yakgrid/drain/") or not hasattr(state, "store"):
                 return self.send_error(404)
             ident, outcome = self.path.split("/")[-1].split("?outcome=")
             state.store.update(ident, state=outcome)
@@ -163,16 +163,16 @@ def test_the_real_server_publishes_the_fields_the_guard_reads(tmp_path, monkeypa
     units = tmp_path / "units.json"
     units.write_text(json.dumps([{"name": "inkling_mini", "model": "m", "port": 8192,
                                   "footprint_gb": 22, "attributes": {"class": "llm"}}]))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units),
-                       "HARMONY_UNIT_COSTS_FILE": str(tmp_path / "c.jsonl"),
-                       "HARMONY_LLM_WARM_ON_START": "0"})
-    s = importlib.util.spec_from_file_location("harmony_llm_server_sr", HL / "server.py")
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units),
+                       "YAKGRID_UNIT_COSTS_FILE": str(tmp_path / "c.jsonl"),
+                       "YAKGRID_LLM_WARM_ON_START": "0"})
+    s = importlib.util.spec_from_file_location("yakgrid_llm_server_sr", HL / "server.py")
     m = importlib.util.module_from_spec(s)
-    sys.modules["harmony_llm_server_sr"] = m
+    sys.modules["yakgrid_llm_server_sr"] = m
     try:
         s.loader.exec_module(m)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     from fastapi.testclient import TestClient
     with TestClient(m.app) as c:
         load = c.get("/livestack/capability").json()["load"]
@@ -209,13 +209,13 @@ def test_a_fenced_restart_drains_the_node_at_its_broker_and_closes_the_drain(nod
     monkeypatch.setattr(sr.urllib.request, "urlopen", urlopen)
     fence = ["--fence", "http://broker", "--node-url", "http://n:8188/livestack"]
     assert _run(node, tmp_path, *fence) == (0, True)
-    assert calls == [("POST", "/harmony/drain", "node", "http://n:8188/livestack"),
-                     ("DELETE", "http://broker/harmony/drain/n1?outcome=done")]
+    assert calls == [("POST", "/yakgrid/drain", "node", "http://n:8188/livestack"),
+                     ("DELETE", "http://broker/yakgrid/drain/n1?outcome=done")]
     calls.clear()
     (tmp_path / "restarted").unlink()
     node.facade_in_flight = 1                      # busy: refused, and the fence is lifted
     assert _run(node, tmp_path, *fence) == (3, False)
-    assert calls[-1] == ("DELETE", "http://broker/harmony/drain/n1?outcome=cancelled")
+    assert calls[-1] == ("DELETE", "http://broker/yakgrid/drain/n1?outcome=cancelled")
 
 
 def test_the_broker_can_carry_out_the_whole_restart(monkeypatch):
@@ -233,27 +233,27 @@ def test_the_broker_can_carry_out_the_whole_restart(monkeypatch):
     assert sr.main(["--broker-acts", "http://b", "--node-url", "http://n:1/livestack", "--poll-s", "0"]) == 2
 
 
-def test_harmony_llm_reports_its_unit_rows_as_its_launch_recipe(tmp_path):
+def test_yakgrid_llm_reports_its_unit_rows_as_its_launch_recipe(tmp_path):
     """openspec 3.5: a host's llm-units.json can be generated from what the node reports."""
     import os
     units = tmp_path / "units.json"
     rows = [{"name": "inkling_mini", "model": "m", "port": 8192, "footprint_gb": 22,
              "attributes": {"class": "llm"}}]
     units.write_text(json.dumps(rows))
-    os.environ.update({"HARMONY_LLM_UNITS_FILE": str(units),
-                       "HARMONY_UNIT_COSTS_FILE": str(tmp_path / "c.jsonl"),
-                       "HARMONY_LLM_WARM_ON_START": "0"})
-    s = importlib.util.spec_from_file_location("harmony_llm_server_launch", HL / "server.py")
+    os.environ.update({"YAKGRID_LLM_UNITS_FILE": str(units),
+                       "YAKGRID_UNIT_COSTS_FILE": str(tmp_path / "c.jsonl"),
+                       "YAKGRID_LLM_WARM_ON_START": "0"})
+    s = importlib.util.spec_from_file_location("yakgrid_llm_server_launch", HL / "server.py")
     m = importlib.util.module_from_spec(s)
-    sys.modules["harmony_llm_server_launch"] = m
+    sys.modules["yakgrid_llm_server_launch"] = m
     try:
         s.loader.exec_module(m)
     except Exception as e:
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     from fastapi.testclient import TestClient
     with TestClient(m.app) as c:
         launch = c.get("/livestack/residence").json()["launch"]
-    assert launch["kind"] == "harmony-llm" and launch["units"] == rows
+    assert launch["kind"] == "yakgrid-llm" and launch["units"] == rows
 
 
 # Real HTTP activity and a real restart command. Only the host service graph
@@ -274,9 +274,9 @@ def linked(node, monkeypatch, tmp_path):
         if base == "http://broker":
             if path == "/peers":
                 return {"peers": [{"peer": node.base + "/livestack"}]}
-            if path == "/harmony/drain/owned-drain":
+            if path == "/yakgrid/drain/owned-drain":
                 return {"state": "drained", "drain_id": "owned-drain"}
-            if path == "/harmony/admissions":
+            if path == "/yakgrid/admissions":
                 return {"in_progress": 0, "drains": []}
             raise AssertionError(path)
         if case.down_after and case.marker.exists():
@@ -326,7 +326,7 @@ def test_refused_broker_handover_closes_only_its_own_drain(linked, what):
     linked.fail = what == "failed_command"
     assert linked.run() == (3 if what == "activity" else 2)
     assert not linked.marker.exists()
-    assert linked.events == ["drain", "http://broker/harmony/drain/owned-drain?outcome=cancelled"]
+    assert linked.events == ["drain", "http://broker/yakgrid/drain/owned-drain?outcome=cancelled"]
 
 
 def test_dependent_ownership_and_post_restart_health_are_verified(linked, monkeypatch):
@@ -373,7 +373,7 @@ def test_existing_node_drain_is_not_our_restart(node, tmp_path, monkeypatch, fla
     original = sr.urllib.request.urlopen
 
     def open_at_broker(_url, path, body, _timeout):
-        assert path == "/harmony/drain"
+        assert path == "/yakgrid/drain"
         posted.append(body)
         return store.open_matching(body["scope"], body["target"])
 
@@ -403,7 +403,7 @@ def test_drain_timeout_recovers_only_our_exact_node_and_reason(monkeypatch):
         raise TimeoutError()
 
     def recover(base, path, timeout):
-        if path == "/harmony/admissions":
+        if path == "/yakgrid/admissions":
             return {"drains": ["other", "looks-like-us", "ours"]}
         rec = {**opened, "drain_id": path.rsplit("/", 1)[1]}
         if rec["drain_id"] == "other":
@@ -498,7 +498,7 @@ def reload_node(node, tmp_path):
     def response(path):
         if path == "/livestack/residence":
             return node.residence
-        if path == "/harmony/capacity":
+        if path == "/yakgrid/capacity":
             node.capacity_reads += 1
             if node.store.records and hasattr(node, "during"):
                 node.during()

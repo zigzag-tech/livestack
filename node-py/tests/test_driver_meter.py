@@ -1,5 +1,5 @@
 """A CPU control process that speaks for a card reads it through the driver, never opening a
-CUDA context there (the harmony-llm driver meter, a hand patch on zz-whitby and zz-leaky since
+CUDA context there (the yakgrid-llm driver meter, a hand patch on zz-whitby and zz-leaky since
 2026-10-19)."""
 import builtins
 import hashlib

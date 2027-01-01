@@ -1309,7 +1309,7 @@ class WorkloadWorker:
     def _attempt_env(self, assignment, root, output, objects, attempt, source_path=None,
                      environment_prepared=None):
         """The handler's environment. Ownership metadata travels with the job:
-        HARMONY_OWNER is the end user's owner string (labels.owner) when the
+        YAKGRID_OWNER is the end user's owner string (labels.owner) when the
         submitter named one, else the submitting principal itself."""
         # Region package sources first (region_mirrors.py), the worker's own environment overrides them.
         env = region_environment(self.config)
@@ -1319,16 +1319,16 @@ class WorkloadWorker:
         spec = assignment['spec']
         owner = (spec.get('labels') or {}).get('owner') or assignment['owner']
         env.update(HOME=str(root/'home'), TMPDIR=str(root/'tmp'),
-                   HARMONY_INPUT=str(source_path or root/'source'), HARMONY_OUTPUT=str(output),
-                   HARMONY_INPUT_OBJECTS=str(objects),
-                   HARMONY_REQUEST=str(root/'request.json'), HARMONY_ATTEMPT=attempt,
-                   HARMONY_OWNER=owner, HARMONY_INPUT_DIGEST=spec['input_digest'])
+                   YAKGRID_INPUT=str(source_path or root/'source'), YAKGRID_OUTPUT=str(output),
+                   YAKGRID_INPUT_OBJECTS=str(objects),
+                   YAKGRID_REQUEST=str(root/'request.json'), YAKGRID_ATTEMPT=attempt,
+                   YAKGRID_OWNER=owner, YAKGRID_INPUT_DIGEST=spec['input_digest'])
         environment = assignment.get('environment')
         if environment is not None:
-            env.update(HARMONY_ENV_HANDLE=environment['handle'],
-                       HARMONY_ENV_GENERATION=str(environment['generation']),
-                       HARMONY_ENV_PROFILE=environment['profile'],
-                       HARMONY_PHASE_TIMINGS=str(output/'environment-timings.json'))
+            env.update(YAKGRID_ENV_HANDLE=environment['handle'],
+                       YAKGRID_ENV_GENERATION=str(environment['generation']),
+                       YAKGRID_ENV_PROFILE=environment['profile'],
+                       YAKGRID_PHASE_TIMINGS=str(output/'environment-timings.json'))
             if environment.get('purpose') == 'task_e2e':
                 # Retained source is integrity-checked after the handler exits.
                 # Python's default bytecode cache would create undeclared files
@@ -1340,33 +1340,33 @@ class WorkloadWorker:
             encoded_components = json.dumps(components, separators=(',', ':'))
             if len(encoded_components.encode()) > 16 * 1024:
                 raise WorkloadError('task environment cache component handoff exceeds16KiB', 413)
-            env['HARMONY_ENV_CACHE_COMPONENTS'] = encoded_components
+            env['YAKGRID_ENV_CACHE_COMPONENTS'] = encoded_components
         if self.windows:
             # Windows tools read TEMP/TMP, not TMPDIR. The job's name lets a
             # handler find its attempt job (IsProcessInJob proves membership).
-            env.update(TEMP=str(root/'tmp'), TMP=str(root/'tmp'), HARMONY_JOB_OBJECT=self.executor.unit(attempt))
+            env.update(TEMP=str(root/'tmp'), TMP=str(root/'tmp'), YAKGRID_JOB_OBJECT=self.executor.unit(attempt))
         compilation = assignment.get('compilation')
         if compilation is not None:
             if (type(self.config.get('compilation_launch_contract')) is not int or
                     self.config['compilation_launch_contract'] != 1 or
                     type(compilation.get('version')) is not int or compilation['version'] != 1):
                 raise WorkloadError('compilation_launch_contract_unsupported', 403)
-            env.update(HARMONY_WORKER=assignment['worker'], HARMONY_BOOT=assignment['boot'],
-                       HARMONY_JOB=assignment['job_id'], HARMONY_FENCE=str(assignment['fence']),
-                       HARMONY_PHYSICAL_HOST=compilation['host'],
-                       HARMONY_POLICY_REVISION=compilation['policy_revision'])
+            env.update(YAKGRID_WORKER=assignment['worker'], YAKGRID_BOOT=assignment['boot'],
+                       YAKGRID_JOB=assignment['job_id'], YAKGRID_FENCE=str(assignment['fence']),
+                       YAKGRID_PHYSICAL_HOST=compilation['host'],
+                       YAKGRID_POLICY_REVISION=compilation['policy_revision'])
         if spec.get('execution_provider') is not None:
             # The signed credential returned from the OIDC bootstrap is scoped
-            # to one remote workflow and one queued Harmony job. The compiler
+            # to one remote workflow and one queued YakGrid job. The compiler
             # guard revalidates the current attempt/fence through the authority
             # before each native compile launch.
-            env.update(HARMONY_EXECUTION_PROVIDER=spec['execution_provider'],
-                       HARMONY_AUTHORITY=self.config['authority'],
-                       HARMONY_REMOTE_TOKEN=self.config['token'])
+            env.update(YAKGRID_EXECUTION_PROVIDER=spec['execution_provider'],
+                       YAKGRID_AUTHORITY=self.config['authority'],
+                       YAKGRID_REMOTE_TOKEN=self.config['token'])
         if self.config.get('fleet_url'):
-            env['HARMONY_FLEET_URL'] = self.config['fleet_url']
+            env['YAKGRID_FLEET_URL'] = self.config['fleet_url']
         if self.config.get('fleet_token'):
-            env['HARMONY_FLEET_TOKEN'] = self.config['fleet_token']
+            env['YAKGRID_FLEET_TOKEN'] = self.config['fleet_token']
         return env
 
     def _executor_identity_options(self, assignment):
@@ -1378,7 +1378,7 @@ class WorkloadWorker:
 
     def _release_fleet_leases(self, output, *, status=None, wall_s=None):
         """Release fleet residency leases the handler recorded in
-        $HARMONY_OUTPUT/leases.json, even after a crash. A dead fleet broker
+        $YAKGRID_OUTPUT/leases.json, even after a crash. A dead fleet broker
         must not wedge attempt cleanup: leases expire by TTL, so failures are
         logged and swallowed. `status`/`wall_s` report how the workload went,
         when this process watched it run."""

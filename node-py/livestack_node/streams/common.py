@@ -1,4 +1,4 @@
-"""Shared helpers for the Harmony stream producers (services-own-their-streams).
+"""Shared helpers for the YakGrid stream producers (services-own-their-streams).
 
 Standard library only, and no import of the parent `livestack_node` package: benchday's isolated lane
 copies this directory into a container and runs it against the real daemon, so every module here uses

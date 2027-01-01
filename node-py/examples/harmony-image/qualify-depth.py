@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Request one depth-guided image through the production Harmony image ingress.
+"""Request one depth-guided image through the production YakGrid image ingress.
 
 This is a client only. It never starts a broker, worker or gateway: depth units
-run as Harmony-managed units registered with the host broker, so Harmony can see
+run as YakGrid-managed units registered with the host broker, so YakGrid can see
 their memory, drain other tenants through exclusive-device leases and restore
 them afterwards. (An earlier `up` lifecycle started its own unregistered hostd,
-worker and gateway; production Harmony could not see that GPU memory, and
+worker and gateway; production YakGrid could not see that GPU memory, and
 polytts/polyasr/LLM tenants were refused for 15+ minutes. Do not bring it back.)
 
     qualify-depth.py --request req.json [--guide depth.png] --out out.png
@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 INGRESS = "http://100.64.215.1:8211"
-TOKEN_FILE = "/home/ubuntu/harmony-image/worker.token"
+TOKEN_FILE = "/home/ubuntu/yakgrid-image/worker.token"
 
 
 class QualificationError(RuntimeError):
@@ -53,14 +53,14 @@ def verify(request: dict, response: dict) -> bytes:
         raise QualificationError("PNG dimensions do not match the request")
     if extrema[0] == extrema[1]:
         raise QualificationError("PNG is blank")
-    harmony = response.get("harmony")
-    if not isinstance(harmony, dict):
-        raise QualificationError("response has no harmony evidence")
-    requires = request["harmony_requires"]
+    yakgrid = response.get("yakgrid")
+    if not isinstance(yakgrid, dict):
+        raise QualificationError("response has no yakgrid evidence")
+    requires = request["yakgrid_requires"]
     for key in ("model", "revision", "quantization"):
-        if harmony.get(key) != requires[key]:
-            raise QualificationError(f"harmony evidence {key} does not match the request")
-    depth = harmony.get("depth_guide")
+        if yakgrid.get(key) != requires[key]:
+            raise QualificationError(f"yakgrid evidence {key} does not match the request")
+    depth = yakgrid.get("depth_guide")
     expected = {
         "image_sha256": request["control_image"]["sha256"],
         "conditioning_scale": request["controlnet_conditioning_scale"],
@@ -71,15 +71,15 @@ def verify(request: dict, response: dict) -> bytes:
     if not isinstance(depth, dict) or any(depth.get(k) != v for k, v in expected.items()):
         raise QualificationError("depth-guide evidence does not match the request")
     for name in ("fleet_grant", "local_grant"):
-        grant = harmony.get(name)
+        grant = yakgrid.get(name)
         if not isinstance(grant, dict) or grant.get("granted") is not True or grant.get("degraded"):
-            raise QualificationError(f"{name} was not a concrete Harmony grant")
-    leases = harmony.get("device_leases")
-    grants = harmony.get("device_grants")
+            raise QualificationError(f"{name} was not a concrete YakGrid grant")
+    leases = yakgrid.get("device_leases")
+    grants = yakgrid.get("device_grants")
     if (not isinstance(leases, list) or not leases or not isinstance(grants, list)
             or [g.get("lease_id") for g in grants] != [l.get("lease_id") for l in leases]
             or any(g.get("state") != "exclusive" for g in grants)):
-        raise QualificationError("depth units must run under Harmony exclusive-device leases")
+        raise QualificationError("depth units must run under YakGrid exclusive-device leases")
     return png
 
 
@@ -117,7 +117,7 @@ def main(argv=None) -> int:
     receipt = {"request": {k: v for k, v in request.items() if k != "control_image"},
                "control_image_sha256": request["control_image"]["sha256"],
                "ingress": args.ingress, "output": str(args.out),
-               "output_sha256": hashlib.sha256(png).hexdigest(), "harmony": response["harmony"]}
+               "output_sha256": hashlib.sha256(png).hexdigest(), "yakgrid": response["yakgrid"]}
     receipt_path = args.out.with_suffix(".receipt.json")
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(receipt_path)

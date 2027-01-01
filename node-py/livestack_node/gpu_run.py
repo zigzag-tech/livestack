@@ -1,10 +1,10 @@
-"""Run a program on a GPU that Harmony chooses from a stated need.
+"""Run a program on a GPU that YakGrid chooses from a stated need.
 
     python -m livestack_node.gpu_run --owner histo-shapes --vram-gib 22 --ram-gib 16 \\
         --disk-gib 50 --path '~/histo/.cache/unified/r11' --max-seconds 36000 \\
         --workdir '~/histo' -- .venv-serve/bin/python -u training/...
 
-There is no flag for a host or a card. The broker ranks the fleet (`POST /harmony/gpu/plan`),
+There is no flag for a host or a card. The broker ranks the fleet (`POST /yakgrid/gpu/plan`),
 the program starts on the chosen host under `fenced_exclusive_run` (same lease, heartbeat,
 drain and warm fence), and if that card is taken first the fleet is asked again until
 `--wait-seconds`. `--plan` prints the ranking and runs nothing.
@@ -46,11 +46,11 @@ def plan(brokers, owner, need):
         except OSError as error:      # down, or (404) a build from before this endpoint
             silent.append(f'{broker}: {error}')
     raise ValueError('no broker answered; name one with --broker, or install the fleet list '
-                     '(xc-setup scripts/harmony-fleet-brokers-sync.sh). ' + '; '.join(silent))
+                     '(xc-setup scripts/yakgrid-fleet-brokers-sync.sh). ' + '; '.join(silent))
 
 
 def _plan(broker, owner, need):
-    request = urllib.request.Request(broker.rstrip('/') + '/harmony/gpu/plan',
+    request = urllib.request.Request(broker.rstrip('/') + '/yakgrid/gpu/plan',
         data=json.dumps({'owner': owner, 'need': need}).encode(),
         headers={'content-type': 'application/json'}, method='POST')
     try:
@@ -97,8 +97,8 @@ def _argv(address, script):
 
 def attempt(choice, broker, **job):
     """(started, status) of one try on one card."""
-    unit = 'harmony-gpu-' + uuid.uuid4().hex[:12]
-    marker = 'harmony-gpu-started-' + unit
+    unit = 'yakgrid-gpu-' + uuid.uuid4().hex[:12]
+    marker = 'yakgrid-gpu-started-' + unit
     address = _address(choice, broker)
     return supervise(_argv(address, remote_script(choice, unit, marker=marker, **job)), marker,
                      _argv(address, f'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {unit}'))
@@ -136,7 +136,7 @@ def supervise(argv, marker, stop_argv, stdin=None):
 def here(command, host, address):
     """A caller's own command, on this machine, told which host was chosen."""
     return subprocess.run(['/bin/sh', '-c', command],
-                          env={**os.environ, 'HARMONY_HOST': host, 'HARMONY_ADDRESS': address}).returncode
+                          env={**os.environ, 'YAKGRID_HOST': host, 'YAKGRID_ADDRESS': address}).returncode
 
 
 def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=here, planner=plan, attempter=attempt,
@@ -152,7 +152,7 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
                 f"{r['device']}: {r['why_not']}" for r in answer['ranked']))
         choice = next((r for r in fitting if r['device'] not in tried), None)
         if choice is not None:
-            print(f"Harmony chose {choice['device']}" + (f", evicting {', '.join(choice['evicts'])}"
+            print(f"YakGrid chose {choice['device']}" + (f", evicting {', '.join(choice['evicts'])}"
                   if choice['evicts'] else ''), file=sys.stderr, flush=True)
             tried.add(choice['device'])
             at = (choice.get('host'), _address(choice, broker)) if before or after else ()
@@ -178,8 +178,8 @@ def run(brokers, owner, need, *, wait_seconds, before=None, after=None, here=her
 
 def default_brokers():
     from .host_run import FLEET_FILE, brokers
-    if os.environ.get('HARMONY_GPU_BROKER'):
-        return [os.environ['HARMONY_GPU_BROKER']]
+    if os.environ.get('YAKGRID_GPU_BROKER'):
+        return [os.environ['YAKGRID_GPU_BROKER']]
     try:
         listed = list(brokers(os.environ.get('LIVESTACK_FLEET_BROKERS_FILE', FLEET_FILE)).values())
     except FileNotFoundError:
@@ -202,7 +202,7 @@ def main():
     parser.add_argument('--wait-seconds', type=float, default=7200)
     parser.add_argument('--broker', help="ask this one only; default: this machine's, then the fleet list")
     parser.add_argument('--before', metavar='CMD', help='run here once a card is chosen and before it is leased '
-                        '(HARMONY_HOST, HARMONY_ADDRESS): copy code, build its environment')
+                        '(YAKGRID_HOST, YAKGRID_ADDRESS): copy code, build its environment')
     parser.add_argument('--after', metavar='CMD', help='run here when the program has ended, passed or not: fetch its results')
     parser.add_argument('--plan', action='store_true', help='print the ranking; run nothing')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -222,7 +222,7 @@ def main():
         status = run(brokers, args.owner, need, wait_seconds=args.wait_seconds, before=args.before, after=args.after,
                      workdir=args.workdir, max_seconds=args.max_seconds, command=command)
     except (OSError, ValueError) as exc:
-        print(f'Harmony GPU run failed: {exc}', file=sys.stderr)
+        print(f'YakGrid GPU run failed: {exc}', file=sys.stderr)
         status = REFUSED
     raise SystemExit(status)
 

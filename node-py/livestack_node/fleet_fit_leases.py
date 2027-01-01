@@ -54,7 +54,7 @@ def read_lease_states(host, base, *, timeout_s):
         client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         connection = client(url.hostname, url.port, timeout=timeout_s)
         try:
-            connection.request("GET", "/harmony/device-leases")
+            connection.request("GET", "/yakgrid/device-leases")
             with connection.getresponse() as response:
                 if response.status != 200:
                     return None

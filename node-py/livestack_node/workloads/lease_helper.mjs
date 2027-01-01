@@ -4,7 +4,7 @@
 //   import { reportProgress } from '.../livestack_node/workloads/lease_helper.mjs';
 //   reportProgress('run', { done: 37, total: 120, unit: 'assertions' });
 //
-// Writes $HARMONY_OUTPUT/progress.json atomically; the worker forwards it to the authority on its
+// Writes $YAKGRID_OUTPUT/progress.json atomically; the worker forwards it to the authority on its
 // next heartbeat and the authority stamps all times. At most one write per second: faster calls keep
 // only the latest, written when the second is up and again on process exit. `message` is for humans:
 // never put credentials, tokens or URLs with secrets in it. done/total/unit/message need an authority
@@ -63,7 +63,7 @@ export function writeProgress(value) {
 }
 
 function write(value) {
-  const target = path.join(process.env.HARMONY_OUTPUT, 'progress.json');
+  const target = path.join(process.env.YAKGRID_OUTPUT, 'progress.json');
   const temporary = `${target}.tmp`;
   writeFileSync(temporary, JSON.stringify(value));
   renameSync(temporary, target);
@@ -80,7 +80,7 @@ export function flushProgress() {
 
 export function reportProgress(phase, fields = {}) {
   const value = validateProgress(phase, fields);
-  if (!process.env.HARMONY_OUTPUT) throw new Error('HARMONY_OUTPUT is not set');
+  if (!process.env.YAKGRID_OUTPUT) throw new Error('YAKGRID_OUTPUT is not set');
   const wait = PROGRESS_MIN_INTERVAL_MS - (Date.now() - state.last);
   if (wait <= 0 && !state.timer) {
     write(value);

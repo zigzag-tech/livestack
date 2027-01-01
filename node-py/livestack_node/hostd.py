@@ -1,8 +1,8 @@
-"""hostd.py — the Harmony broker: a minimal host-broker HTTP daemon.
+"""hostd.py — the YakGrid broker: a minimal host-broker HTTP daemon.
 
-Harmony is Livestack's GPU-residency arbitration layer — priority-preemptive,
+YakGrid is Livestack's GPU-residency arbitration layer — priority-preemptive,
 lease-based — that lets live (ASR/TTS), interactive (chipgen), and batch
-(meeting-digest) workloads share one host's GPU in harmony instead of fighting.
+(meeting-digest) workloads share one host's GPU in yakgrid instead of fighting.
 
 Wraps a HostBroker + RestPeers for the model-server nodes sharing one host's GPU
 and exposes the planner over HTTP so any consumer can ask for admission before it
@@ -309,7 +309,7 @@ def build_app(broker: HostBroker):
     from .ui import page as ui_page
     from .observer_startup import StartupInventory
     startup_inventory = StartupInventory(observer=getattr(broker, "dispatch", None) is False)
-    app = FastAPI(title="Livestack Harmony broker")
+    app = FastAPI(title="Livestack YakGrid broker")
     # One journal line per mutating request and per auth refusal, with source
     # address and principal name — the evidence the R.3 inventory gate reads
     # ("zero 401s from an address not in the inventory"). Reads stay silent;
@@ -372,9 +372,9 @@ def build_app(broker: HostBroker):
     from . import fleet_mcp
     fleet_mcp.mount(app, lambda: broker.fleet_view(), lease_peers=lambda: broker.link_peers)
 
-    # ---- DRAIN (openspec harmony-fleet-units-measured-footprints-drain, capability
-    # harmony-drain-restart, scope "broker"). A restart used to drop every admission
-    # waiting inside this process: a Gettysburg FLUX painting's round 3 got "Harmony
+    # ---- DRAIN (openspec yakgrid-fleet-units-measured-footprints-drain, capability
+    # yakgrid-drain-restart, scope "broker"). A restart used to drop every admission
+    # waiting inside this process: a Gettysburg FLUX painting's round 3 got "YakGrid
     # admission unavailable" on 2026-12-02. A drain fences NEW admissions (they are
     # refused with `retry_after_s`, and callers ask again within their budget), lets the
     # ones in progress finish, and reports `drained` when none is left; only then may
@@ -391,7 +391,7 @@ def build_app(broker: HostBroker):
         if closed.get("handoff") and getattr(broker, "reservations", None) is not None:
             # A broker that drained and restarted itself left its in-flight ledger here.
             n = _drain_actions.load_handoff(broker.reservations, closed["handoff"], time.monotonic())
-            print(f"[harmony] drain {closed['drain_id']}: {n} ledger entries handed over", flush=True)
+            print(f"[yakgrid] drain {closed['drain_id']}: {n} ledger entries handed over", flush=True)
         _drains.notify("drain-ended", closed, closed["notified"] + closed["refused_owners"])
     drain_runner = _drain_actions.Runner()
     drain_workers = {}
@@ -424,7 +424,7 @@ def build_app(broker: HostBroker):
         def update(**kw):
             out = drain_store.update(rec["drain_id"], **kw)
             if kw.get("state") not in (None,) + _drains.OPEN:
-                print(f"[harmony] drain {rec['drain_id']} {kw['state']}"
+                print(f"[yakgrid] drain {rec['drain_id']} {kw['state']}"
                       + (f": {kw.get('why')}" if kw.get("why") else ""), flush=True)
                 _drains.notify("drain-ended", out, out["notified"] + out["refused_owners"])
             return out
@@ -457,7 +457,7 @@ def build_app(broker: HostBroker):
                         drain_workers[rec["drain_id"]] = t
                         t.start()
             except Exception as e:
-                print(f"[harmony] drain driver: {type(e).__name__}: {e}", flush=True)
+                print(f"[yakgrid] drain driver: {type(e).__name__}: {e}", flush=True)
 
     _threading.Thread(target=_drive_drains, daemon=True, name="drain-driver").start()
 
@@ -544,7 +544,7 @@ def build_app(broker: HostBroker):
 
         async def __call__(self, scope, receive, send):
             path = scope.get("path", "") if scope.get("type") == "http" else ""
-            if not path.startswith(("/harmony/weights/file", "/harmony/weights/path-file")):
+            if not path.startswith(("/yakgrid/weights/file", "/yakgrid/weights/path-file")):
                 return await self.inner(scope, receive, send)
             with transfers_lock:
                 transfers["n"] += 1
@@ -581,7 +581,7 @@ def build_app(broker: HostBroker):
             rec = drain_store.fence_for("")
             if rec is not None and rec["scope"] == "broker":
                 request = HTTPRequest(scope)
-                response = _fenced(rec, request.headers.get("x-harmony-owner"))
+                response = _fenced(rec, request.headers.get("x-yakgrid-owner"))
                 return await response(scope, receive, send)
             with admissions_lock:
                 admissions["in_progress"] += 1
@@ -593,14 +593,14 @@ def build_app(broker: HostBroker):
 
     app.add_middleware(_CountAdmissions)
 
-    @app.get("/harmony/admissions")
+    @app.get("/yakgrid/admissions")
     async def admissions_view():
         """Admissions this broker is handling right now (waiting for room included)."""
         open_ = [r["drain_id"] for r in drain_store.records.values() if r["state"] in _drains.OPEN]
         return {"in_progress": admissions["in_progress"], "draining": open_[0] if open_ else None,
                 "drains": open_, "transfers": transfers["n"]}
 
-    @app.post("/harmony/drain")
+    @app.post("/yakgrid/drain")
     async def drain_start(payload: dict = Body(default={})):
         """Fence new admissions for a scope until those in progress finish (`drained`).
         {scope: broker|unit|node, target, reason, deadline_s, owner}. Durable: see drains.py."""
@@ -678,20 +678,20 @@ def build_app(broker: HostBroker):
                                 **extra)
         owners = sorted({o for _, o in _in_scope(rec) if o})
         rec = drain_store.update(rec["drain_id"], notified=owners)
-        print(f"[harmony] drain {rec['drain_id']} {scope} {target or ''} "
+        print(f"[yakgrid] drain {rec['drain_id']} {scope} {target or ''} "
               f"({rec['reason'] or 'no reason given'}): fencing new admissions"
               + (f" for {kinds}" if kinds else ""), flush=True)
         _drains.notify("drain-started", rec, owners)
         return _drain_state(rec)
 
-    @app.get("/harmony/drain/{drain_id}")
+    @app.get("/yakgrid/drain/{drain_id}")
     async def drain_status(drain_id: str):
         rec = drain_store.records.get(drain_id)
         if rec is None:
             raise HTTPException(404, "unknown drain")
         return _drain_state(rec)
 
-    @app.delete("/harmony/drain/{drain_id}")
+    @app.delete("/yakgrid/drain/{drain_id}")
     async def drain_close(drain_id: str, outcome: str = "cancelled"):
         """Close a drain: `outcome=done` once its requester has acted, else `cancelled`.
         Owners told it started (and those refused during it) are told it ended. The drain
@@ -714,7 +714,7 @@ def build_app(broker: HostBroker):
         # Unit and node drains fence by kind, which only the body names (the broker scope
         # is fenced before the body is read, in `_CountAdmissions`).
         kind = payload.get("kind") or ""
-        owner = payload.get("owner") or http_request.headers.get("x-harmony-owner")
+        owner = payload.get("owner") or http_request.headers.get("x-yakgrid-owner")
         # Every answer names the request it answers, so a refusal can be traced through
         # the broker's journal and decisions (2026-12-04: a FLUX painting was refused with
         # nothing to look up).
@@ -796,21 +796,21 @@ def build_app(broker: HostBroker):
                       selector=payload.get("selector") or {},
                       requires=requires,
                       # Set only when a fronting engine vouched for `owner`
-                      # via its inbound X-Harmony-Owner header; the Grant
+                      # via its inbound X-YakGrid-Owner header; the Grant
                       # record carries it so the ledger can tell an asserted
                       # owner from the engine's own identity. Never trusted
                       # from an anonymous caller to LIFT an owner — it only
                       # annotates whichever owner the credential path resolved.
                       owner_asserted=bool(payload.get("owner_asserted")))
-        # How long the caller can wait, by any of the names Harmony accepts elsewhere
-        # (a facade reads `harmony_wait_s` and the `X-Harmony-Wait-S` header): the
-        # largest wins. 2026-12-04: histo's ASR admits sent `harmony_wait_s` 900 and the
+        # How long the caller can wait, by any of the names YakGrid accepts elsewhere
+        # (a facade reads `yakgrid_wait_s` and the `X-YakGrid-Wait-S` header): the
+        # largest wins. 2026-12-04: histo's ASR admits sent `yakgrid_wait_s` 900 and the
         # header, this read only `wait_s`, and every one was planned once and refused at
         # once, so the waiter-fairness rule never weighed them against flash_next.
         wait_s = 0.0
         for name, raw in (("wait_s", payload.get("wait_s")),
-                          ("harmony_wait_s", payload.get("harmony_wait_s")),
-                          ("X-Harmony-Wait-S", http_request.headers.get("x-harmony-wait-s"))):
+                          ("yakgrid_wait_s", payload.get("yakgrid_wait_s")),
+                          ("X-YakGrid-Wait-S", http_request.headers.get("x-yakgrid-wait-s"))):
             if raw is None or raw == "":
                 continue
             try:
@@ -903,7 +903,7 @@ def build_app(broker: HostBroker):
                     # A request that can wait is not answered by a fault in one planning
                     # pass: it stays in line and is planned again (the wait loop below), and
                     # only a fault that outlasts its window is its answer. 2026-12-04 on
-                    # xc-tower-ubuntu: making room for a FLUX painting (harmony_wait_s 3600)
+                    # xc-tower-ubuntu: making room for a FLUX painting (yakgrid_wait_s 3600)
                     # evicted inkling_mini while it was serving, the evict timed out after
                     # 60 s, and the painting was answered "degraded" and refused at once.
                     print(f"[hostbroker] admit {req.id} kind={kind or None}: planning raised "
@@ -927,7 +927,7 @@ def build_app(broker: HostBroker):
                 # DRAIN, DON'T KILL (host_ledger.py): a model load that does not
                 # fit the host's RAM is written to the ledger as WAITING, so task
                 # placement admits no new attempt here until it does. The caller
-                # keeps asking (harmony-llm retries a host-memory defer), and each
+                # keeps asking (yakgrid-llm retries a host-memory defer), and each
                 # ask refreshes the entry; when it stops, the entry lapses.
                 from .planner import _unit_satisfies
                 units = getattr(broker, "_last_units", {}) or {}
@@ -948,7 +948,7 @@ def build_app(broker: HostBroker):
                 try:
                     lease_id = broker.hosted_checkout(dev, served_kind or kind, req.owner)
                 except Exception as e:
-                    print(f"[harmony] hosted checkout failed dev={dev}: {e}", flush=True)
+                    print(f"[yakgrid] hosted checkout failed dev={dev}: {e}", flush=True)
             return {"granted": dev is not None, "device_id": dev, "plan": p.summary(),
                     # WHICH unit satisfied it. A caller that asked for "an llm >= 20B"
                     # has no other way to know what it got, and it needs the name to
@@ -1020,7 +1020,7 @@ def build_app(broker: HostBroker):
                         # A request still waiting for room is not work in progress: a drain that
                         # began meanwhile tells it to ask again (callers do, within their budget)
                         # rather than holding every admission on the host for its whole wait.
-                        # 2026-12-03: a FLUX painting waiting with harmony_wait_s 3600 would have
+                        # 2026-12-03: a FLUX painting waiting with yakgrid_wait_s 3600 would have
                         # kept xc-tower-ubuntu's broker drain fencing for an hour.
                         return _fence_answer(fence)
                     time.sleep(min(ADMIT_WAIT_POLL_S, max(0.0, deadline - time.monotonic())))
@@ -1152,7 +1152,7 @@ def build_app(broker: HostBroker):
                 "peers": broker.membership_snapshot(),
                 "links": {k: round(v, 1) for k, v in broker.link_ms.items()}}
 
-    @app.get("/harmony/device-leases")
+    @app.get("/yakgrid/device-leases")
     async def device_leases_view():
         """The active exclusive device leases, and nothing else: what a node asks to know
         whether its card is held. Async and one SQLite read, so it answers even when every
@@ -1174,7 +1174,7 @@ def build_app(broker: HostBroker):
                 queue_depth_complete=queue_depth_complete,
             )
         except Exception as e:
-            print(f"[harmony] status counter projection failed: {type(e).__name__}: {e}",
+            print(f"[yakgrid] status counter projection failed: {type(e).__name__}: {e}",
                   flush=True)
             counters = {"error": "counter_projection_failed",
                         "queue_depth_complete": False}
@@ -1254,7 +1254,7 @@ def build_app(broker: HostBroker):
         from .weights import mark_kept, repo_dir
         models, roots = _served_here()
         return mark_kept([repo_dir(m) for m in sorted(models)] + sorted(roots),
-                         f"Harmony: weights of a unit served on {broker.host_id}; do not reap "
+                         f"YakGrid: weights of a unit served on {broker.host_id}; do not reap "
                          f"(livestack weights.mark_kept)")
 
     def _keep_loop():
@@ -1262,13 +1262,13 @@ def build_app(broker: HostBroker):
             try:
                 marked = _keep_served_weights()
                 if marked:
-                    print(f"[harmony] marked served weights kept: {marked}", flush=True)
+                    print(f"[yakgrid] marked served weights kept: {marked}", flush=True)
                 if WEIGHT_FETCH == "on":
                     healed = _heal_missing()
                     if healed:
-                        print(f"[harmony] missing served weights: {healed}", flush=True)
+                        print(f"[yakgrid] missing served weights: {healed}", flush=True)
             except Exception as e:
-                print(f"[harmony] keep-marking served weights failed: {e}", flush=True)
+                print(f"[yakgrid] keep-marking served weights failed: {e}", flush=True)
             time.sleep(KEEP_WEIGHTS_EVERY_S)
 
 
@@ -1310,7 +1310,7 @@ def build_app(broker: HostBroker):
             raise HTTPException(400, "root or unit_id is required")
         return root
 
-    @app.get("/harmony/weights/path-file")
+    @app.get("/yakgrid/weights/path-file")
     def weights_path_file(root: Optional[str] = None, path: str = "", unit_id: Optional[str] = None):
         by_unit = unit_id is not None
         root = _root_param(root, unit_id)
@@ -1323,7 +1323,7 @@ def build_app(broker: HostBroker):
         except FileNotFoundError as e:
             raise HTTPException(404, str(e))
 
-    @app.get("/harmony/weights/manifest")
+    @app.get("/yakgrid/weights/manifest")
     def weights_manifest(model: Optional[str] = None, revision: Optional[str] = None,
                          root: Optional[str] = None, unit_id: Optional[str] = None):
         """What this host has of a model's weights (serving side of a fetch): a cached
@@ -1347,7 +1347,7 @@ def build_app(broker: HostBroker):
             raise HTTPException(404, "this host has no cached snapshot of that model")
         return m
 
-    @app.get("/harmony/weights/file")
+    @app.get("/yakgrid/weights/file")
     def weights_file(model: str, revision: str, path: str):
         _weights_on()
         from fastapi.responses import FileResponse
@@ -1366,7 +1366,7 @@ def build_app(broker: HostBroker):
     # expired on the gated LocateAnything-3B; zz-tower0's still read it).
     stage_jobs = FetchJobs()
 
-    @app.post("/harmony/weights/stage")
+    @app.post("/yakgrid/weights/stage")
     def stage_weights(payload: dict = Body(...)):
         _weights_on()
         from .weights import manifest
@@ -1382,14 +1382,14 @@ def build_app(broker: HostBroker):
             return {"path": path}
         return stage_jobs.start(f"{model}@{revision or 'main'}", run, 0)
 
-    @app.get("/harmony/weights/stage")
+    @app.get("/yakgrid/weights/stage")
     def stage_state(model: str, revision: Optional[str] = None):
         job = stage_jobs.jobs.get(f"{model}@{revision or 'main'}")
         if job is None:
             raise HTTPException(404, "nothing staged for that model here")
         return job
 
-    @app.delete("/harmony/weights/stage")
+    @app.delete("/yakgrid/weights/stage")
     def stage_drop(model: str, revision: Optional[str] = None):
         _weights_on()
         import shutil as _sh
@@ -1425,7 +1425,7 @@ def build_app(broker: HostBroker):
                 peer = heal_pending.pop(uid, None)
                 if peer and job and job.get("state") == "done":
                     try:
-                        _delete_json(f"{peer}/harmony/weights/stage?model={urllib.parse.quote(model)}"
+                        _delete_json(f"{peer}/yakgrid/weights/stage?model={urllib.parse.quote(model)}"
                                      + (f"&revision={revision}" if revision else ""))
                     except Exception:
                         pass
@@ -1436,7 +1436,7 @@ def build_app(broker: HostBroker):
             source = None
             for base in bases:
                 try:
-                    _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=30)
+                    _http_json(f"{base}/yakgrid/weights/manifest?{q}", timeout=30)
                     source = base
                     break
                 except Exception:
@@ -1452,7 +1452,7 @@ def build_app(broker: HostBroker):
                 continue                      # a peer is staging it; fetch once it has it
             for base in bases:
                 try:
-                    _post_json(f"{base}/harmony/weights/stage",
+                    _post_json(f"{base}/yakgrid/weights/stage",
                                {"model": model, "revision": revision}, timeout=30)
                     heal_pending[uid] = base
                     started.append((model, base, "staging"))
@@ -1465,7 +1465,7 @@ def build_app(broker: HostBroker):
     if getattr(broker, "catalog", None) is not None and KEEP_WEIGHTS_EVERY_S > 0:
         _threading.Thread(target=_keep_loop, daemon=True, name="keep-served-weights").start()
 
-    @app.post("/harmony/units/{unit_id}/fetch")
+    @app.post("/yakgrid/units/{unit_id}/fetch")
     def fetch_weights(unit_id: str, payload: dict = Body(...)):
         """Fetch a catalog unit's weights to THIS host from host ``from`` (a linked host's
         name or a broker URL), verified blob by blob (fleet placement increment 5). Refused
@@ -1509,7 +1509,7 @@ def build_app(broker: HostBroker):
             model, revision = spec[1], spec[2]
             q = f"model={urllib.parse.quote(model)}" + (f"&revision={revision}" if revision else "")
         try:
-            m = _http_json(f"{base}/harmony/weights/manifest?{q}", timeout=600)
+            m = _http_json(f"{base}/yakgrid/weights/manifest?{q}", timeout=600)
         except Exception as e:
             raise HTTPException(502, f"source has no manifest: {e}"[:300])
         if spec[0] == "path":
@@ -1557,14 +1557,14 @@ def build_app(broker: HostBroker):
         job = fetch_jobs.start(unit_id, run, need)
         return {"started": True, "weights": what, "evicted": evicted, **job}
 
-    @app.get("/harmony/units/{unit_id}/fetch")
+    @app.get("/yakgrid/units/{unit_id}/fetch")
     def fetch_state(unit_id: str):
         job = fetch_jobs.jobs.get(unit_id)
         if job is None:
             raise HTTPException(404, "no fetch for that unit since this broker started")
         return job
 
-    @app.post("/harmony/units/{unit_id}/place")
+    @app.post("/yakgrid/units/{unit_id}/place")
     def place_here(unit_id: str, payload: dict = Body(default={})):
         """A PLACEMENT INTENT for this host (fleet placement increment 4): make catalog unit
         ``unit_id`` resident here, decided by this host's own planner. Refused, with the
@@ -1598,10 +1598,10 @@ def build_app(broker: HostBroker):
                 "devices": list(grant.devices or (grant.device_id,)),
                 "loaded": any(ld.kind == here[0] for ld in p.of(Load))}
 
-    @app.post("/harmony/placement/place")
+    @app.post("/yakgrid/placement/place")
     def place_in_fleet(payload: dict = Body(...)):
         """Place a catalog unit in the fleet (fleet placement increment 4): rank the hosts
-        (`/harmony/placement`), send the intent to the best, and on its refusal to the next.
+        (`/yakgrid/placement`), send the intent to the best, and on its refusal to the next.
         Acts only with LIVESTACK_FLEET_PLACEMENT=on; otherwise it reports the ranking and
         places nothing."""
         unit_id = str(payload.get("unit_id") or "")
@@ -1623,7 +1623,7 @@ def build_app(broker: HostBroker):
                 body = {"from": source}
                 try:
                     answer = (_start_fetch(unit_id, body) if host == broker.host_id
-                              else _post_json(f"{bases[host]}/harmony/units/{unit_id}/fetch", body))
+                              else _post_json(f"{bases[host]}/yakgrid/units/{unit_id}/fetch", body))
                     tried.append({"placed": False, "host": host, "fetching_from": source,
                                   "fetch": answer})
                 except Exception as e:
@@ -1633,7 +1633,7 @@ def build_app(broker: HostBroker):
             body = {"owner": payload.get("owner"), "wait_s": payload.get("wait_s")}
             try:
                 answer = (place_here(unit_id, body) if bases.get(host, "") is None and host == broker.host_id
-                          else _post_json(f"{bases[host]}/harmony/units/{unit_id}/place", body))
+                          else _post_json(f"{bases[host]}/yakgrid/units/{unit_id}/place", body))
             except Exception as e:
                 gap = _fleet_gap(host, e)
                 answer = {"placed": False, "host": host, "gap": gap["gap"],
@@ -1660,7 +1660,7 @@ def build_app(broker: HostBroker):
             print(f"[fleet] view gap: {host} {gap['gap']}: {gap['error']}", flush=True)
         return gap
 
-    @app.get("/harmony/placement")
+    @app.get("/yakgrid/placement")
     def placement_dry_run(unit_id: str):
         """DRY RUN (fleet placement increment 3): where catalog unit ``unit_id`` could be placed
         in the fleet, ranked, with why each host can or cannot take it. Nothing is placed."""
@@ -1700,7 +1700,7 @@ def build_app(broker: HostBroker):
                         "present": present})
         return out
 
-    @app.get("/harmony/capacity")
+    @app.get("/yakgrid/capacity")
     def capacity(scope: str = "host"):
         """What each host could take (READ-ONLY; fleet placement increment 2): cards with the
         ledger's placed/held/foreign/free, host RAM, engines, residents. `scope=fleet` adds
@@ -1713,12 +1713,12 @@ def build_app(broker: HostBroker):
         for entry in broker.link_peers:
             named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
             try:
-                adverts.append(_http_json(base.rstrip("/") + "/harmony/capacity", timeout=5))
+                adverts.append(_http_json(base.rstrip("/") + "/yakgrid/capacity", timeout=5))
             except Exception as e:
                 unreachable.append(_fleet_gap(named or base, e))
         return {"scope": "fleet", "adverts": adverts, "unreachable": unreachable}
 
-    @app.post("/harmony/gpu/facts")
+    @app.post("/yakgrid/gpu/facts")
     def gpu_facts(payload: dict = Body(...)):
         """This host's OS, architecture, CPUs, free disk, and whether the asked paths exist."""
         from .gpu_need import host_facts, validate
@@ -1728,7 +1728,7 @@ def build_app(broker: HostBroker):
             raise HTTPException(400, str(e))
         return {"host": broker.host_id, **host_facts(paths)}
 
-    @app.post("/harmony/gpu/plan")
+    @app.post("/yakgrid/gpu/plan")
     def gpu_plan(payload: dict = Body(...)):
         """Which card should a raw GPU job take? (READ-ONLY.) The caller states a need
         (`gpu_need.NEED_KEYS`) and its owner, never a host; every card comes back with a
@@ -1749,7 +1749,7 @@ def build_app(broker: HostBroker):
             named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
             base = base.rstrip("/")
             try:
-                got = _post_json(base + "/harmony/gpu/facts", {"paths": need["paths"]})
+                got = _post_json(base + "/yakgrid/gpu/facts", {"paths": need["paths"]})
                 facts[got["host"]], bases[got["host"]] = got, base
             except Exception as e:
                 gaps.append(_fleet_gap(named or base, e))
@@ -1762,7 +1762,7 @@ def build_app(broker: HostBroker):
               else "no card fits now"), flush=True)
         return {"need": need, "owner": owner, "chosen": best, "ranked": ranked, "unreachable": gaps}
 
-    @app.post("/harmony/units")
+    @app.post("/yakgrid/units")
     def declare_unit(payload: dict = Body(...), authorization: str = Header(None)):
         """Declare a unit (openspec 3.1): {names, attributes (with class), engine,
         engine_rev, footprint, max_devices, launch, requires_host}. Listed at once, served by
@@ -1774,7 +1774,7 @@ def build_app(broker: HostBroker):
         except ValueError as e:
             raise HTTPException(400, str(e))
 
-    @app.delete("/harmony/units/{unit_id}")
+    @app.delete("/yakgrid/units/{unit_id}")
     def retire_unit(unit_id: str, node: str = ""):
         """Retire a unit from this host's catalog (stop the node serving it first). 2026-12-04:
         the Real-ESRGAN upscaler on xc-tower-ubuntu had no callers and was retired; without
@@ -1790,7 +1790,7 @@ def build_app(broker: HostBroker):
             raise HTTPException(404, f"no unit {unit_id} in this catalog")
         return {"retired": unit_id}
 
-    @app.get("/harmony/units")
+    @app.get("/yakgrid/units")
     def unit_catalog(scope: str = "host"):
         """The unit catalog (READ-ONLY; fleet placement increment 1): every unit by what it
         IS (`unit_catalog.identity_of`), where it is served and its largest footprint seen.
@@ -1803,7 +1803,7 @@ def build_app(broker: HostBroker):
         for entry in broker.link_peers:
             named, base = (entry.split("=", 1) if "=" in entry else (None, entry))
             try:
-                doc = _http_json(base.rstrip("/") + "/harmony/units", timeout=5)
+                doc = _http_json(base.rstrip("/") + "/yakgrid/units", timeout=5)
                 catalogs.append(doc.get("units") or [])
                 hosts.append(doc.get("host") or named or base)
             except Exception as e:
@@ -1811,7 +1811,7 @@ def build_app(broker: HostBroker):
         return {"scope": "fleet", "hosts": hosts, "unreachable": unreachable,
                 "units": merge(catalogs)}
 
-    @app.get("/harmony/ledger")
+    @app.get("/yakgrid/ledger")
     def reservation_ledger():
         """The reservation ledger (`reservations.py`): loads still arriving and what
         they reserve, evictions not yet released, the foreign tenant on each card,
@@ -2156,7 +2156,7 @@ def build_app(broker: HostBroker):
                     target["target_id"], kind, request["owner"],
                     decision_id=decision_id if pointer else None)
             except Exception as e:
-                print(f"[harmony] fleet lease checkout failed: {e}", flush=True)
+                print(f"[yakgrid] fleet lease checkout failed: {e}", flush=True)
         if pointer is not None:
             broker.emit_admit(result, request, lease_id, policy=pointer)
         else:
@@ -2377,7 +2377,7 @@ def build_app(broker: HostBroker):
                 "resident": [(p.kind, p.device_id) for p in world.placements]}
 
     # Proactive reconcile loop: re-snapshot + re-plan with NO pending request every
-    # `interval` seconds, so Harmony reacts to the live situation BETWEEN admissions
+    # `interval` seconds, so YakGrid reacts to the live situation BETWEEN admissions
     # — re-asserts the HARD_PIN floor, restores debounced SOFT_PINs once pressure
     # settles, and (since the snapshot now carries measured free) sheds idle units
     # when real VRAM drops below budget. Daemon thread: stops with the process.
@@ -2441,11 +2441,11 @@ def build_app(broker: HostBroker):
                     p = broker.plan_and_apply([], state["last_evicted_at"])
                     _track(p)
                     if p.of(Evict) or p.of(Load):
-                        print(f"[harmony] reconcile: {p.summary()}", flush=True)
+                        print(f"[yakgrid] reconcile: {p.summary()}", flush=True)
                 except Exception as e:  # a peer down etc. — keep looping
-                    print(f"[harmony] reconcile error: {e}", flush=True)
+                    print(f"[yakgrid] reconcile error: {e}", flush=True)
 
-        threading.Thread(target=_reconcile_loop, name="harmony-reconcile",
+        threading.Thread(target=_reconcile_loop, name="yakgrid-reconcile",
                          daemon=True).start()
 
     return app
@@ -2699,7 +2699,7 @@ def main():
         try:
             return int(raw)
         except ValueError:
-            print(f"[harmony] {name}={raw!r} is not a number — NO CEILING is in "
+            print(f"[yakgrid] {name}={raw!r} is not a number — NO CEILING is in "
                   f"force; GET /fleet reports the effective quota", flush=True)
             return None
 
@@ -2713,7 +2713,7 @@ def main():
                 raise ValueError("not an object")
             return {str(k): int(v) for k, v in got.items()}
         except Exception as e:
-            print(f"[harmony] {name}={raw!r} is not a JSON object of "
+            print(f"[yakgrid] {name}={raw!r} is not a JSON object of "
                   f"account->int ({e}) — per-account OVERRIDES are ignored; the "
                   f"fleet-wide ceiling still applies. NOTE systemd strips double "
                   f"quotes: write Environment='{name}={{\"acct\": 3}}'",
@@ -2732,19 +2732,19 @@ def main():
         # Auth off is a STATE, not an absence — said out loud at startup and
         # reported by GET /fleet, because the day tokens flip on nobody should
         # have to diff journals to notice.
-        print("[harmony] fleet auth is OFF — no principal source configured "
+        print("[yakgrid] fleet auth is OFF — no principal source configured "
               "(LIVESTACK_FLEET_TOKENS_FILE or LIVESTACK_FLEET_TOKENS); "
               "`owner` comes from the request body", flush=True)
         if fleet_policy.max_concurrent_per_account is not None:
             # The one combination that is quietly useless: a ceiling counted
             # against an owner any caller can choose. Said loudly rather than
             # left to be discovered by whoever eventually reads the ledger.
-            print("[harmony] WARNING account quota is set but fleet auth is "
+            print("[yakgrid] WARNING account quota is set but fleet auth is "
                   "OFF — `owner` comes from the request body, so the quota is "
                   "advisory and any caller can spend any account's capacity",
                   flush=True)
     elif fleet_principals:
-        print(f"[harmony] /admit and /fleet/admit require a bearer token; "
+        print(f"[yakgrid] /admit and /fleet/admit require a bearer token; "
               f"{len(fleet_principals)} principal(s): "
               + ", ".join(sorted(
                   f"{p.name}"
@@ -2756,11 +2756,11 @@ def main():
         # A source was configured but yielded nothing (refused file, malformed
         # JSON, every entry rejected). Failing closed, per load_principals'
         # own promise — this is an alarm state, not "auth off".
-        print("[harmony] fleet auth is ON but the principal table is EMPTY "
+        print("[yakgrid] fleet auth is ON but the principal table is EMPTY "
               "— every caller gets 401 until the token source is fixed. A "
               "broker that cannot identify anyone must refuse everyone, not "
               "admit anyone", flush=True)
-    print(f"[harmony] account quota: "
+    print(f"[yakgrid] account quota: "
           f"{fleet_policy.max_concurrent_per_account or 'NO CEILING'}"
           f"{f' (overrides: {dict(fleet_policy.account_quotas)})' if fleet_policy.account_quotas else ''}"
           f", fair-share penalty {fleet_policy.fair_share_penalty_s:.0f}s",
@@ -2782,7 +2782,7 @@ def main():
         broker.roster.seed(url.rstrip("/"), guessed=True)
     broker.host_id = host_id
     # Every broker keeps a catalog: a host broker observes its nodes into it; the fleet
-    # broker holds units declared to it (`POST /harmony/units`).
+    # broker holds units declared to it (`POST /yakgrid/units`).
     from .unit_catalog import UnitCatalog, default_path
     broker.catalog = UnitCatalog(default_path(host_id if dispatch else f"fleet-{host_id}"))
     if dispatch:
@@ -2800,7 +2800,7 @@ def main():
     if dispatch and sys.platform.startswith("linux"):
         from .host_ledger import HostLedger
         broker.host_ledger = HostLedger()
-        print(f"[harmony] host-RAM ledger: {broker.host_ledger.path}", flush=True)
+        print(f"[yakgrid] host-RAM ledger: {broker.host_ledger.path}", flush=True)
     broker.link_peers = link_peers
     broker.snapshot_store = snapshot_store
     broker.fleet_policy = fleet_policy
@@ -2891,16 +2891,16 @@ def main():
 
     import uvicorn
     role = "host broker" if dispatch else "fleet broker (observe-only)"
-    print(f"[harmony] {role} on :{port} as {host_id} over {len(broker.peers)} "
+    print(f"[yakgrid] {role} on :{port} as {host_id} over {len(broker.peers)} "
           f"seeded peers and {len(link_peers)} link peers "
           f"(nodes self-register at POST /peers; GET /peers shows membership; "
           f"GET /fleet shows the fleet)", flush=True)
     if ledger is not None:
-        print(f"[harmony] decision ledger -> {ledger.path} "
+        print(f"[yakgrid] decision ledger -> {ledger.path} "
               f"({ledger.max_bytes // (1024 * 1024)} MiB x {ledger.max_files}"
               + (f", {ledger.max_age_s / 86400:.0f}d" if ledger.max_age_s
                  else ", age window disabled") + ")", flush=True)
-    # Native stream producers (services-own-their-streams). A no-op unless HARMONY_STREAMS=1.
+    # Native stream producers (services-own-their-streams). A no-op unless YAKGRID_STREAMS=1.
     from .hostd_streams import start_for_hostd, stop_streams_runtime
     from .identity_facts import IdentitySnapshotPublisher, valid_identity
     authority_id = os.environ.get("LIVESTACK_IDENTITY_AUTHORITY_ID", "").strip()

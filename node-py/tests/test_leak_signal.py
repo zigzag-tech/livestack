@@ -1,6 +1,6 @@
 """The signal that was missing during the 2026-08-04 dictation outage.
 
-A TTS node reported every unit `resident: false` — Harmony had evicted them —
+A TTS node reported every unit `resident: false` — YakGrid had evicted them —
 while its process still held 14.7 GB in PyTorch's caching allocator. Declared
 state said "nothing resident", the driver said "full", and the planner had no
 lever: you cannot evict what is already evicted. ASR on the same card then failed

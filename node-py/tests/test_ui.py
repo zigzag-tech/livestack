@@ -16,7 +16,7 @@ def test_the_broker_serves_the_map_at_the_root():
     r = _client().get("/")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/html")
-    assert "HARMONY" in r.text
+    assert "YAKGRID" in r.text
 
 
 def test_the_page_is_self_contained():

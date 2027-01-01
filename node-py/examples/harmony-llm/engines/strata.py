@@ -52,10 +52,10 @@ from . import Engine, LineCapture, terminate_and_wait
 DEFAULT_MAX_CONCURRENT = 1
 
 # Flags that hand the LIFECYCLE back to the engine: it would unload on idle,
-# start unloaded, or run a command before a reload — all decisions Harmony owns
+# start unloaded, or run a command before a reload — all decisions YakGrid owns
 # (residency is the planner's). Refused at launch rather than silently dropped,
 # because a deployment that asked for one needs to be told it did not get it.
-OWNED_BY_HARMONY = ("--idle-unload", "--lazy", "--before-load")
+OWNED_BY_YAKGRID = ("--idle-unload", "--lazy", "--before-load")
 
 
 def _argv_tokens(spec: dict) -> "list[str]":
@@ -81,7 +81,7 @@ class StrataEngine(Engine):
 
     def root(self, spec: dict) -> str:
         return (str(spec.get("strata_root") or "").strip()
-                or os.environ.get("HARMONY_STRATA_ROOT", "").strip()
+                or os.environ.get("YAKGRID_STRATA_ROOT", "").strip()
                 or os.path.expanduser("~/strata/strata"))
 
     def config_path(self, spec: dict) -> str:
@@ -92,7 +92,7 @@ class StrataEngine(Engine):
         explicit = str(spec.get("strata_config") or "").strip()
         if explicit:
             return explicit
-        env = os.environ.get("HARMONY_STRATA_CONFIG", "").strip()
+        env = os.environ.get("YAKGRID_STRATA_CONFIG", "").strip()
         if env:
             return env
         root = self.root(spec)
@@ -111,12 +111,12 @@ class StrataEngine(Engine):
     def argv(self, spec: dict, budget: "Mapping[str, float] | None" = None,
              total_bytes: Optional[float] = None) -> "list[str]":
         toks = _argv_tokens(spec)
-        bad = [f for f in OWNED_BY_HARMONY
+        bad = [f for f in OWNED_BY_YAKGRID
                if any(t == f or t.startswith(f + "=") for t in toks)]
         if bad:
             raise ValueError(
                 f"unit {spec.get('name')!r}: {', '.join(bad)} hand the lifecycle "
-                f"back to the engine; Harmony owns residency (design §0). "
+                f"back to the engine; YakGrid owns residency (design §0). "
                 f"Remove them from extra_args.")
         return [
             self._python(spec),
@@ -130,7 +130,7 @@ class StrataEngine(Engine):
     # -- what VRAM it may take -------------------------------------------------
     def _sized_config(self, spec: dict, budget: "Mapping[str, float] | None",
                       toks: "list[str]") -> str:
-        """The run config with the engine held to the VRAM Harmony reserved.
+        """The run config with the engine held to the VRAM YakGrid reserved.
 
         SIZE TO THE GRANT, like the vLLM adapter: the target is the planner's
         `vram_bytes` grant capped at the declared `footprint_gb` (a grant is
@@ -155,10 +155,10 @@ class StrataEngine(Engine):
                 cfg = json.load(fh)
         except (OSError, ValueError):
             return base               # the server's own error names the file
-        # ONE batch-slot count: the unit's `max_concurrent` is what Harmony
+        # ONE batch-slot count: the unit's `max_concurrent` is what YakGrid
         # admits, so it is also the engine's `parallel` — a setup config that
-        # says otherwise would make the engine queue what Harmony let through
-        # (or idle slots Harmony never fills).
+        # says otherwise would make the engine queue what YakGrid let through
+        # (or idle slots YakGrid never fills).
         slots = self.launch_attributes(spec)["max_concurrent"]
         resized = cfg.get("parallel", 1) != slots
         cfg["parallel"] = slots
@@ -199,10 +199,10 @@ class StrataEngine(Engine):
             cfg["args"] = out + ["--expert-cache", "auto",
                                  "--vram-reserve-mib", str(reserve_mib)]
         path = os.path.join(os.path.dirname(base) or ".",
-                            f"harmony-{spec['name']}.strata.json")
+                            f"yakgrid-{spec['name']}.strata.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=1)
-        print(f"[harmony-llm] {spec['name']}: "
+        print(f"[yakgrid-llm] {spec['name']}: "
               f"{'planner granted ' + format(granted / (1 << 30), '.1f') + ' GiB, ' if granted else ''}"
               f"footprint {float(spec.get('footprint_gb') or 0):.1f} GiB, "
               + (f"{free / (1 << 30):.1f} GiB free -> --vram-reserve-mib {reserve_mib}, "

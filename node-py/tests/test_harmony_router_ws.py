@@ -1,6 +1,6 @@
 """Streaming ASR through the router (/ws/transcribe): placement before the
 session is committed, replay of the client's audio on failover, and native
-streaming as a preference (openspec harmony-speech-routing). Real sockets."""
+streaming as a preference (openspec yakgrid-speech-routing). Real sockets."""
 import asyncio
 import importlib.util
 import json
@@ -18,18 +18,18 @@ from websockets.asyncio.server import serve  # noqa: E402
 from websockets.exceptions import ConnectionClosed  # noqa: E402
 from websockets.asyncio.client import connect  # noqa: E402
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 sys.path.insert(0, str(HERE))
 import fleet_route  # noqa: E402
-from harmony_router_servers import router_servers, run_client  # noqa: E402, F401
+from yakgrid_router_servers import router_servers, run_client  # noqa: E402, F401
 
 
 @pytest.fixture(scope="module")
 def router():
-    os.environ.setdefault("HARMONY_ROUTER_ID", "test-router")
-    spec = importlib.util.spec_from_file_location("harmony_router_ws_under_test", HERE / "router.py")
+    os.environ.setdefault("YAKGRID_ROUTER_ID", "test-router")
+    spec = importlib.util.spec_from_file_location("yakgrid_router_ws_under_test", HERE / "router.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_router_ws_under_test"] = module
+    sys.modules["yakgrid_router_ws_under_test"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -65,7 +65,7 @@ class FakeNode:
                                                       "expectedMs": 15000, "engine": "ENGINE-ID-7f3a"}))
                         continue
                     if self.mode == "busy":
-                        await ws.send(json.dumps({"type": "error", "error": "Harmony did not grant this device: held by image"}))
+                        await ws.send(json.dumps({"type": "error", "error": "YakGrid did not grant this device: held by image"}))
                         await ws.close(code=1013, reason="busy")
                         return
                 elif isinstance(m, bytes) and self.mode == "ack_then_refuse":
@@ -74,13 +74,13 @@ class FakeNode:
                     # and it closes 1013. Seen 2026-12-03/04 on zz-tower0.
                     await ws.send(json.dumps({"type": "ack", "protocol": 1, "sessionId": "s", "ackSeq": 0}))
                     await asyncio.sleep(0.1)
-                    await ws.close(code=1013, reason="Harmony inference unavailable; retry")
+                    await ws.close(code=1013, reason="YakGrid inference unavailable; retry")
                     return
                 elif isinstance(m, bytes) and self.mode == "final_then_1013":
                     await ws.send(json.dumps({"type": "final", "sessionId": "s", "stopId": "x", "text": "t",
                                               "recognizedThroughSeq": 0}))
                     await ws.send(json.dumps({"type": "done", "sessionId": "s", "stopId": "x"}))
-                    await ws.close(code=1013, reason="Harmony inference unavailable: ConnectionClosedError")
+                    await ws.close(code=1013, reason="YakGrid inference unavailable: ConnectionClosedError")
                     return
                 elif isinstance(m, bytes) and self.mode == "errlate":
                     await ws.send(json.dumps({"type": "partial", "text": "x"}))
@@ -290,8 +290,8 @@ def test_the_decision_log_holds_features_and_outcomes_never_audio_transcript_or_
     are exercised too. Checked on the real bounded log file, not a fake."""
     from livestack_node import placement
     from livestack_node.demand_log import demand_log_from_env
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_AGE_DAYS", "1")
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_AGE_DAYS", "1")
     log = demand_log_from_env("placement")
     placement.set_decision_log(log)
     routes = demand_log_from_env("routes")
@@ -430,8 +430,8 @@ def test_a_refused_session_leaves_its_real_cause_in_the_route_log_keyed_by_the_r
     JsonlLedger, the hub's join source for asr_outcomes.cause) holds the cause
     under that SAME id. Positive: the refused session. Control: a served one."""
     from livestack_node.demand_log import demand_log_from_env
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_DIR", str(tmp_path))
-    monkeypatch.setenv("HARMONY_DEMAND_LOG_AGE_DAYS", "1")
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("YAKGRID_DEMAND_LOG_AGE_DAYS", "1")
     routes = demand_log_from_env("routes")
     monkeypatch.setattr(router, "ROUTES", routes)
     url, _ = world(("busy", {"in_flight": 0}), ("busy", {"in_flight": 1}))

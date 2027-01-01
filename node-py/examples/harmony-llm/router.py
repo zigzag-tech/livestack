@@ -11,8 +11,8 @@ What it is not, by construction:
 * **Not a fleet node.** It never calls `attach()`, announces, or registers, so
   the fleet view never lists it and it can never be ranked as a target.
 * **Not a credential holder.** It forwards the caller's `Authorization` /
-  `X-Harmony-Owner` headers unchanged and attaches no fleet token, even when
-  HARMONY_LLM_FLEET_TOKEN is set in its environment. (It may READ the principal
+  `X-YakGrid-Owner` headers unchanged and attaches no fleet token, even when
+  YAKGRID_LLM_FLEET_TOKEN is set in its environment. (It may READ the principal
   table to resolve a caller's region allowance; it is not a bearer of it.)
 * **Not an authority.** It routes on a TTL'd view; the target validates
   (`409 route_stale`), and the router retries once (`fleet_route.send_routed`).
@@ -20,8 +20,8 @@ What it is not, by construction:
 The request language is parsed by `request_language`, the same code the facade
 runs, so a clause cannot mean one thing here and another at the target.
 
-Run: `python router.py` (HARMONY_LLM_FLEET_URL required; LIVESTACK_NODE_REGION
-names the vantage; HARMONY_ROUTER_HOST/PORT default 127.0.0.1:8188).
+Run: `python router.py` (YAKGRID_LLM_FLEET_URL required; LIVESTACK_NODE_REGION
+names the vantage; YAKGRID_ROUTER_HOST/PORT default 127.0.0.1:8188).
 """
 from __future__ import annotations
 
@@ -65,8 +65,8 @@ from livestack_node.client import satisfies as inventory_satisfies  # noqa: E402
 from livestack_node.preferences import (PreferenceError, parse_preference_list)  # noqa: E402
 from livestack_node.requirements import split_key  # noqa: E402
 
-ROUTER_ID = os.environ.get("HARMONY_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
-FLEET_URL = os.environ.get("HARMONY_LLM_FLEET_URL", "").strip()
+ROUTER_ID = os.environ.get("YAKGRID_ROUTER_ID", "").strip() or f"router-{socket.gethostname()}"
+FLEET_URL = os.environ.get("YAKGRID_LLM_FLEET_URL", "").strip()
 # A comma list names fallbacks, in order: the first source with a usable view serves.
 # One source was a single point of failure: 2026-12-04 the cn speech router's only
 # fleet broker hit EMFILE and every dictation was refused for two hours.
@@ -78,7 +78,7 @@ ACTIVE_FLEET_URL = (_fleet_urls() or [""])[0]
 _fleet_state = {"active": None, "lost": ()}
 
 
-VIEW_STICK_MAX_S = float(os.environ.get("HARMONY_ROUTER_VIEW_STICK_MAX_S", "30") or 30)
+VIEW_STICK_MAX_S = float(os.environ.get("YAKGRID_ROUTER_VIEW_STICK_MAX_S", "30") or 30)
 
 
 def _active_view():
@@ -116,31 +116,31 @@ def _active_view():
         ACTIVE_FLEET_URL = chosen
     return chosen, view
 REGION = os.environ.get("LIVESTACK_NODE_REGION", "").strip().lower()
-BIND_HOST = os.environ.get("HARMONY_ROUTER_HOST", "127.0.0.1")
-PORT = int(os.environ.get("HARMONY_ROUTER_PORT", "8188"))
+BIND_HOST = os.environ.get("YAKGRID_ROUTER_HOST", "127.0.0.1")
+PORT = int(os.environ.get("YAKGRID_ROUTER_PORT", "8188"))
 # No node of this process is ever a target: a base URL no ranked row can equal.
 SELF_BASE = f"router://{ROUTER_ID}"
 OWN = OwnSends()        # what this router has running where (own_sends.py)
 ROUTES = demand_log_from_env(f"{ROUTER_ID}-routes", log=fr.log_line)
 
-app = FastAPI(title="harmony-router", version="1.0.0")
+app = FastAPI(title="yakgrid-router", version="1.0.0")
 # Refresh the fleet view off the request path (see fleet_route.start_refresher); 0 turns it off.
 # On by default: a slow federated `/fleet` otherwise blocks the loop and, cold, refuses requests.
-VIEW_REFRESH_S = float(os.environ.get("HARMONY_ROUTER_VIEW_REFRESH_S", "5") or 0)
+VIEW_REFRESH_S = float(os.environ.get("YAKGRID_ROUTER_VIEW_REFRESH_S", "5") or 0)
 
 # --- the client-facing error contract (benchday-nodes A.6) ----------------------
 # Whatever answers a phone, directly or through a relay, must not name the fleet:
-# no engine id, host, device-busy reason, attempt list, `Server` or `X-Harmony-*`.
+# no engine id, host, device-busy reason, attempt list, `Server` or `X-YakGrid-*`.
 # Speech endpoints (/v1/audio/transcriptions, /ws/transcribe) are ALWAYS public;
-# HARMONY_ROUTER_PUBLIC_ERRORS=1 makes every path public (the speech router sets
+# YAKGRID_ROUTER_PUBLIC_ERRORS=1 makes every path public (the speech router sets
 # it; the loopback LLM router leaves it off because its callers are operators).
 # The detail is not lost: it goes, with the request id, to the router's own log
 # (`router_public_error`) and to the route/decision records.
-PUBLIC_ALL = os.environ.get("HARMONY_ROUTER_PUBLIC_ERRORS", "").strip().lower() in ("1", "true", "yes")
+PUBLIC_ALL = os.environ.get("YAKGRID_ROUTER_PUBLIC_ERRORS", "").strip().lower() in ("1", "true", "yes")
 PUBLIC_VOCAB = {"unauthorized": 401, "rate_limited": 429, "too_large": 413,
                 "bad_request": 400, "unavailable": 503}
 # Response headers a client may receive from an upstream answer. Everything else
-# (server, x-harmony-*, via, x-powered-by, ...) is dropped.
+# (server, x-yakgrid-*, via, x-powered-by, ...) is dropped.
 PUBLIC_HEADER_ALLOW = frozenset({"content-type", "content-encoding", "cache-control"})
 PUBLIC_RETRY_DEFAULT_S = 30
 _REQUEST_ID_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -247,7 +247,7 @@ async def _unhandled_error(request: Request, exc: Exception):
 # node's uvicorn does (timeout_keep_alive 5 s, counted from its side, which is a
 # one-way delay ahead of ours): reusing one the node has just closed fails the
 # request instead of saving a handshake.
-UPSTREAM_KEEPALIVE_S = float(os.environ.get("HARMONY_ROUTER_KEEPALIVE_S", "3"))
+UPSTREAM_KEEPALIVE_S = float(os.environ.get("YAKGRID_ROUTER_KEEPALIVE_S", "3"))
 _upstream_client: "tuple | None" = None   # (loop, httpx.AsyncClient)
 # Hop-by-hop headers describe one connection (RFC 9110 7.6.1); a node's
 # `connection: close` relayed to the caller would end ITS keep-alive too.
@@ -302,7 +302,7 @@ async def _start_view_refresher():
     urls = _fleet_urls()
     if VIEW_REFRESH_S <= 0 or not urls:
         return
-    timeout = float(os.environ.get("HARMONY_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S)))
+    timeout = float(os.environ.get("YAKGRID_ROUTER_VIEW_TIMEOUT_S", str(fr.FLEET_FETCH_TIMEOUT_S)))
     loop, available = asyncio.get_running_loop(), asyncio.Event()
     _initial_view = available, time.monotonic() + min(timeout, 3.0)
 
@@ -322,7 +322,7 @@ async def _start_view_refresher():
 
 
 def _revision() -> str:
-    env = os.environ.get("HARMONY_ROUTER_REV", "").strip()
+    env = os.environ.get("YAKGRID_ROUTER_REV", "").strip()
     if env:
         return env
     try:
@@ -341,7 +341,7 @@ _PRINCIPALS = principals_from_env(log=fr.log_line)
 # 503 + the ranking's reason when no eligible node exists. A relay probes its
 # upstream's /health to decide whether the target is up; a router that said `ok`
 # with nothing behind it would advertise a dead door.
-HEALTH_KIND = os.environ.get("HARMONY_ROUTER_HEALTH_KIND", "").strip()
+HEALTH_KIND = os.environ.get("YAKGRID_ROUTER_HEALTH_KIND", "").strip()
 
 
 def _unit_kind_for_kind(kind):
@@ -434,12 +434,12 @@ def _embed_owner(request: Request) -> "str | None":
     if p is None:
         return None
     try:
-        return resolve_owner(p, request.headers.get("x-harmony-owner"))
+        return resolve_owner(p, request.headers.get("x-yakgrid-owner"))
     except AuthError as e:
-        raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
+        raise HTTPException(status_code=e.status, detail=f"yakgrid: {e.detail}")
 
 
-MIN_DECODE_TOK_S = float(os.environ.get("HARMONY_ROUTER_MIN_DECODE_TOK_S", "0") or 0)
+MIN_DECODE_TOK_S = float(os.environ.get("YAKGRID_ROUTER_MIN_DECODE_TOK_S", "0") or 0)
 
 
 def _plan(path: str, body):
@@ -455,9 +455,9 @@ def _plan(path: str, body):
     if parsed:
         requirement = requirement_from(parsed)
         try:
-            prefer = parse_preference_list(parsed.get("harmony_prefer"))
+            prefer = parse_preference_list(parsed.get("yakgrid_prefer"))
         except PreferenceError as e:
-            raise HTTPException(status_code=400, detail=f"harmony: {e}")
+            raise HTTPException(status_code=400, detail=f"yakgrid: {e}")
     derived = derived_requirements(path, parsed)
     if path == "classifier":
         model = str(parsed.get("model") or "").strip()
@@ -467,28 +467,28 @@ def _plan(path: str, body):
     requirement = {**(requirement or {}), **derived} if (requirement or derived) else None
     kind = "embed" if (derived or {}).get("class") == "embed" else "llm"
     # A caller that states no floor gets the operator's. Background work has time.
-    if (kind == "llm" and MIN_DECODE_TOK_S > 0 and parsed.get("harmony_urgency") != "background"
+    if (kind == "llm" and MIN_DECODE_TOK_S > 0 and parsed.get("yakgrid_urgency") != "background"
             and not any(split_key(k)[0] == "decode_tok_s" for k in requirement or {})):
         requirement = {**(requirement or {"class": "llm"}), "decode_tok_s>=": MIN_DECODE_TOK_S}
     return requirement, prefer, kind
 
 
 def _regions(request: Request, body):
-    asked = body.get("harmony_regions") if isinstance(body, dict) else None
+    asked = body.get("yakgrid_regions") if isinstance(body, dict) else None
     try:
         return effective_regions(_principal(request), asked)
     except AuthError as e:
-        raise HTTPException(status_code=e.status, detail=f"harmony: {e.detail}")
+        raise HTTPException(status_code=e.status, detail=f"yakgrid: {e.detail}")
 
 
 def _view():
     if not FLEET_URL:
-        raise HTTPException(status_code=503, detail="harmony-router: HARMONY_LLM_FLEET_URL is not set")
+        raise HTTPException(status_code=503, detail="yakgrid-router: YAKGRID_LLM_FLEET_URL is not set")
     _src, view = _active_view()
     if view is None:
         raise HTTPException(
             status_code=503,
-            detail=f"harmony-router: no fleet view from {', '.join(_fleet_urls())} (unreachable, and the last "
+            detail=f"yakgrid-router: no fleet view from {', '.join(_fleet_urls())} (unreachable, and the last "
                    f"good view is older than {fr.STALE_MAX_S:.0f}s)")
     return view
 
@@ -516,7 +516,7 @@ def _expected_tokens(body, path="chat/completions"):
 
 
 def _explicit_wait(kind, body):
-    if kind == "llm" and isinstance(body, dict) and "harmony_max_wait_s" in body:
+    if kind == "llm" and isinstance(body, dict) and "yakgrid_max_wait_s" in body:
         try:
             return wait_budget(body)
         except ValueError as exc:
@@ -527,8 +527,8 @@ def _explicit_wait(kind, body):
 # Bound work on the router before expanding a prompt. The engine queue
 # independently applies its text byte limit to the rendered chat.
 _CLASSIFIER_PREVIEW_BYTES = 16 * 1024
-_SIMPLE_FIELDS = frozenset({"model", "state", "questions", "harmony_urgency", "harmony_max_wait_s",
-                            "harmony_prefer", "harmony_requires", "harmony_regions"})
+_SIMPLE_FIELDS = frozenset({"model", "state", "questions", "yakgrid_urgency", "yakgrid_max_wait_s",
+                            "yakgrid_prefer", "yakgrid_requires", "yakgrid_regions"})
 
 
 def _short_classifier(body, wire_bytes):
@@ -578,7 +578,7 @@ def _request_view(kind, body, path="chat/completions", *, wire_bytes=0):
     return OWN.correct(view)
 
 
-@app.post("/harmony/route")
+@app.post("/yakgrid/route")
 async def route_explain(request: Request):
     """DRY RUN: where this chat request would be sent, and why. Sends nothing."""
     if PUBLIC_ALL:      # it names engines and hosts: operator-only, never on a public router
@@ -586,7 +586,7 @@ async def route_explain(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="harmony: body must be JSON")
+        raise HTTPException(status_code=400, detail="yakgrid: body must be JSON")
     requirement, prefer, kind = _plan("chat/completions", body)
     regions, source = _regions(request, body)
     await _wait_for_initial_view()
@@ -605,7 +605,7 @@ async def route_explain(request: Request):
 # person opens the app / fetches the ASR manifest. The router asks the likely
 # provider(s) to be ready by doing what a real session does: opening a short
 # /ws/transcribe session on them (a `start` frame), which is request-driven
-# admission -- Harmony's planner grants it, warms the provider, and the idle policy
+# admission -- YakGrid's planner grants it, warms the provider, and the idle policy
 # alone decides when it is released again. Nothing is pinned or preloaded, the
 # router holds no fleet credential (the caller's own bearer / query is forwarded, as
 # for a real session), and it never calls a node's control surface.
@@ -617,12 +617,12 @@ async def route_explain(request: Request):
 # provider stays warm for exactly its normal idle window and no longer.
 # Answer: always 202 {"status":"accepted"} for an authenticated caller, whatever
 # was or was not started (a probe learns nothing about the fleet).
-PREWARM_TARGETS = max(1, min(2, int(os.environ.get("HARMONY_ROUTER_PREWARM_TARGETS", "1") or 1)))
-PREWARM_MAX_S = float(os.environ.get("HARMONY_ROUTER_PREWARM_MAX_S", "60"))
-PREWARM_SETTLE_S = float(os.environ.get("HARMONY_ROUTER_PREWARM_SETTLE_S", "2.5"))
+PREWARM_TARGETS = max(1, min(2, int(os.environ.get("YAKGRID_ROUTER_PREWARM_TARGETS", "1") or 1)))
+PREWARM_MAX_S = float(os.environ.get("YAKGRID_ROUTER_PREWARM_MAX_S", "60"))
+PREWARM_SETTLE_S = float(os.environ.get("YAKGRID_ROUTER_PREWARM_SETTLE_S", "2.5"))
 # A provider asked within this window (or still being asked) is not asked again.
-PREWARM_COOLDOWN_S = float(os.environ.get("HARMONY_ROUTER_PREWARM_COOLDOWN_S", "30"))
-PREWARM_MAX_INFLIGHT = int(os.environ.get("HARMONY_ROUTER_PREWARM_MAX_INFLIGHT", "4"))
+PREWARM_COOLDOWN_S = float(os.environ.get("YAKGRID_ROUTER_PREWARM_COOLDOWN_S", "30"))
+PREWARM_MAX_INFLIGHT = int(os.environ.get("YAKGRID_ROUTER_PREWARM_MAX_INFLIGHT", "4"))
 _prewarm_last: "dict[str, float]" = {}      # target -> when it was last asked (bounded: see _prewarm_gate)
 _prewarm_inflight: set = set()
 _prewarm_tasks: set = set()
@@ -708,9 +708,9 @@ async def audio_warm(request: Request):
     # the credential is forwarded to the node exactly as for a real session.
     if _PRINCIPALS:
         if _principal(request) is None:
-            raise HTTPException(status_code=401, detail="harmony: warm hint needs a known principal")
+            raise HTTPException(status_code=401, detail="yakgrid: warm hint needs a known principal")
     elif not (request.headers.get("authorization") or request.url.query):
-        raise HTTPException(status_code=401, detail="harmony: warm hint needs a credential")
+        raise HTTPException(status_code=401, detail="yakgrid: warm hint needs a credential")
     regions, _src = _regions(request, None)
     await _wait_for_initial_view()
     view = _view()
@@ -777,7 +777,7 @@ async def models(request: Request):
     units = _model_units(_view())
     bases = sorted({b for rows in units.values() for b, _ in rows})
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() in {"authorization", "x-harmony-owner", "x-request-id"}}
+               if k.lower() in {"authorization", "x-yakgrid-owner", "x-request-id"}}
 
     async def listed(base):
         try:
@@ -793,9 +793,9 @@ async def models(request: Request):
     data = []
     for kind in sorted(units):
         attrs = units[kind][0][1]
-        entry = dict(published.get(kind) or {"id": kind, "object": "model", "owned_by": "harmony",
+        entry = dict(published.get(kind) or {"id": kind, "object": "model", "owned_by": "yakgrid",
                                               "architecture": _derived_architecture(attrs)})
-        entry["harmony"] = {"attributes": attrs}
+        entry["yakgrid"] = {"attributes": attrs}
         data.append(entry)
     return {"object": "list", "data": data}
 
@@ -808,7 +808,7 @@ async def proxy(path: str, request: Request):
     # target untouched, the route record is attributed to that caller, and no
     # response, body or identity is kept after the request.
     ctx = {"t0": time.time(), "request_id": _request_id(request.headers.get("x-request-id")),
-           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner"))}
+           "owner_ns": owner_namespace(request.headers.get("x-yakgrid-owner"))}
     request.state.request_id = ctx["request_id"]
     try:
         ctx["principal"] = _request_log.principal_label(
@@ -831,14 +831,14 @@ async def proxy(path: str, request: Request):
 # (`adapter.jemm`) the ranking can match against each node's units.
 # Speech endpoints the router places across hosts under /v1: path -> the fleet
 # node KIND that serves it. Streaming ASR is `/ws/transcribe` and TTS is `/tts`
-# (below); none is under /v1 (design: openspec change harmony-speech-routing). `align` is polyasr's forced alignment (each word of
+# (below); none is under /v1 (design: openspec change yakgrid-speech-routing). `align` is polyasr's forced alignment (each word of
 # the audio with its start and end, POST /v1/align, served by every polyasr backend):
 # a caller that needs word timings states it by the endpoint, as transcription does.
 SPEECH_PATHS = {"audio/transcriptions": "polyasr", "align": "polyasr"}
 # TTS is mounted at `/tts` and `/tts/{path}` (not under `/v1`) on polytts nodes.
 # `voice_id` is matched against each node's `inventory["voice"]` list (not unit
 # attributes) before ranking, so a node that cannot say it has the voice is
-# never a candidate (openspec change harmony-speech-routing, task 3.2).
+# never a candidate (openspec change yakgrid-speech-routing, task 3.2).
 TTS_MOUNT = "/tts"
 TTS_KIND = "polytts"
 
@@ -861,7 +861,7 @@ def _tts_view(view: dict, voice_id: str) -> dict:
 @app.post(TTS_MOUNT + "/{path:path}")
 async def tts_proxy(request: Request, path: str = ""):
     ctx = {"t0": time.time(), "request_id": _request_id(request.headers.get("x-request-id")),
-           "owner_ns": owner_namespace(request.headers.get("x-harmony-owner"))}
+           "owner_ns": owner_namespace(request.headers.get("x-yakgrid-owner"))}
     request.state.request_id = ctx["request_id"]
     try:
         ctx["principal"] = _request_log.principal_label(
@@ -879,7 +879,7 @@ async def tts_proxy(request: Request, path: str = ""):
 # speaks first and places onto the `asr_first_speaker` unit: either a dedicated
 # first-speaker node or a co-unit polyasr node carrying that unit row. It never
 # falls back to an ordinary `asr` unit, which would write everybody it hears.
-DICTATION_KIND = os.environ.get("HARMONY_ROUTER_DICTATION_KIND", "").strip() or "polyasr"
+DICTATION_KIND = os.environ.get("YAKGRID_ROUTER_DICTATION_KIND", "").strip() or "polyasr"
 
 
 def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
@@ -890,7 +890,7 @@ def _choose_dictation(view: dict, exclude=(), prefer=None, **kw):
 
 # Optional operator override of the placement attempt policy for speech (the
 # policy itself comes from the ranker, clamped: placement.clamp_attempt_policy).
-SPEECH_ATTEMPTS = int(os.environ.get("HARMONY_ROUTER_SPEECH_ATTEMPTS", "0"))
+SPEECH_ATTEMPTS = int(os.environ.get("YAKGRID_ROUTER_SPEECH_ATTEMPTS", "0"))
 ROUTABLE = {"chat/completions", "completions", "embeddings", "classifier", *SPEECH_PATHS}
 
 
@@ -936,7 +936,7 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
     to step around a dead one instead of stating the need here. The order is this
     router's own measured distance (fleet_embed.NetDistance), not the broker's.
 
-    HARMONY_EMBED_SEED_PEERS adds this router's own unregistered seed nodes (read
+    YAKGRID_EMBED_SEED_PEERS adds this router's own unregistered seed nodes (read
     from their own `/livestack` endpoints, never from a shared broker); when any
     seed is live the fleet view is optional, so a private loopback embedder still
     serves while the fleet broker is unreachable. Node `scope` grants are enforced
@@ -956,22 +956,22 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
         nodes = EMBED_DISTANCE.order(pick_embed_all(requirement or {"class": "embed"}, merged, owner=owner))
         _measure_embed_nodes(nodes)
     except AmbiguousEmbedder as e:
-        raise HTTPException(status_code=400, detail=f"harmony: {e}")
+        raise HTTPException(status_code=400, detail=f"yakgrid: {e}")
     if not nodes:
         raise HTTPException(status_code=503,
-                            detail=f"harmony-router: no embed node meets {requirement}")
+                            detail=f"yakgrid-router: no embed node meets {requirement}")
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     headers["x-request-id"] = ctx["request_id"]
-    timeout = httpx.Timeout(float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    timeout = httpx.Timeout(float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")))
     failures = []
     for node in nodes:
         ctx["fleet_route"] = {"decision": "forward", "chosen": node["base"], "kind": "embed",
                               "model": node["model"], "request_id": ctx["request_id"],
                               "trigger": "router", "contract_version": fr.ROUTE_CONTRACT}
         out = {**(body if isinstance(body, dict) else {}), "model": node["model"]}
-        out.pop("harmony_requires", None)
-        out.pop("harmony_regions", None)
+        out.pop("yakgrid_requires", None)
+        out.pop("yakgrid_regions", None)
         started = time.monotonic()
         try:
             resp = await fr.post_embedding(request, _upstream(), f"{node['base']}/v1/embeddings",
@@ -999,18 +999,18 @@ async def _route_embeddings(request: Request, raw: bytes, body, requirement, ctx
 
 
 def header_wait_s(raw) -> float:
-    """The caller's `X-Harmony-Wait-S`, forwarded to the node it lands on, which queues within
+    """The caller's `X-YakGrid-Wait-S`, forwarded to the node it lands on, which queues within
     it: the router waits for it too. A multipart upload (transcription, alignment) has no JSON
-    body to carry `harmony_max_wait_s`, so before this the router cut a speech request at its
+    body to carry `yakgrid_max_wait_s`, so before this the router cut a speech request at its
     default 300 s budget plus margin while the node was still honouring the caller's wait."""
     if raw is None or raw == "":
         return 0.0
     try:
         value = float(raw)
     except (TypeError, ValueError):
-        raise ValueError("X-Harmony-Wait-S must be a number of seconds") from None
+        raise ValueError("X-YakGrid-Wait-S must be a number of seconds") from None
     if not math.isfinite(value) or not 0 <= value <= 3600:
-        raise ValueError("X-Harmony-Wait-S must be from 0 to 3600")
+        raise ValueError("X-YakGrid-Wait-S must be from 0 to 3600")
     return value
 
 
@@ -1019,7 +1019,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     if not is_tts and path not in ROUTABLE:
         raise HTTPException(
             status_code=404,
-            detail=f"harmony-router routes {', '.join(sorted(ROUTABLE))}; /v1/{path} is served "
+            detail=f"yakgrid-router routes {', '.join(sorted(ROUTABLE))}; /v1/{path} is served "
                    f"by specific nodes, so call one directly")
     body = None
     if raw:
@@ -1028,7 +1028,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
         except Exception:
             body = None
     try:
-        budget = max(wait_budget(body), header_wait_s(request.headers.get("x-harmony-wait-s")))
+        budget = max(wait_budget(body), header_wait_s(request.headers.get("x-yakgrid-wait-s")))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     requirement, prefer, kind = (None, [], TTS_KIND) if is_tts else _plan(path, body)
@@ -1058,7 +1058,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
     _record(ctx, ACTIVE_FLEET_URL, rec, "router", source)
     if not target:
         raise HTTPException(status_code=503,
-                            detail=f"harmony-router: no {kind} target"
+                            detail=f"yakgrid-router: no {kind} target"
                                    + (f" in {'/'.join(regions)}" if regions else "")
                                    + f": {rec.get('reason')}")
     attempts: list = []
@@ -1078,12 +1078,12 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
                if k.lower() not in {"host", "content-length", fr.ROUTED_HEADER}}
     params = dict(request.query_params)
     if path == "audio/transcriptions" and _dictation_unit():
-        headers["x-harmony-unit"] = _dictation_unit()
+        headers["x-yakgrid-unit"] = _dictation_unit()
         params["unit"] = _dictation_unit()
-    if speech and SPEECH_ADMIT_WAIT_S and "x-harmony-wait-s" not in headers:
-        headers["x-harmony-wait-s"] = SPEECH_ADMIT_WAIT_S
-    timeout_s = (float(os.environ.get("HARMONY_ROUTER_SPEECH_TIMEOUT_S", "300")) if speech
-                 else budget + float(os.environ.get("HARMONY_LLM_PROXY_TIMEOUT", "300")))
+    if speech and SPEECH_ADMIT_WAIT_S and "x-yakgrid-wait-s" not in headers:
+        headers["x-yakgrid-wait-s"] = SPEECH_ADMIT_WAIT_S
+    timeout_s = (float(os.environ.get("YAKGRID_ROUTER_SPEECH_TIMEOUT_S", "300")) if speech
+                 else budget + float(os.environ.get("YAKGRID_LLM_PROXY_TIMEOUT", "300")))
     timeout = httpx.Timeout(timeout_s)
     own = OWN.begin(target, tokens or fr.DEFAULT_EXPECTED_TOKENS, timeout_s, single_classifier=single,
                     warm_view=view if single and rec.get("expect") == "warm" else None, attempts=attempts)
@@ -1158,7 +1158,7 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
 
 
 # --- streaming ASR: /ws/transcribe ---------------------------------------------
-# One declarative request (the socket's `start`), placed by Harmony. The router
+# One declarative request (the socket's `start`), placed by YakGrid. The router
 # opens the upstream socket on the best ranked polyasr node and relays frames.
 # A node answers `started` at once and admits (or refuses: error frame + close
 # 1013) AFTER that, so "refused" is only knowable for a short while: the session
@@ -1170,10 +1170,10 @@ async def _route(path: str, request: Request, raw: bytes, ctx: dict, mount: str 
 # a drop belongs to the client's own resume protocol (recognizedThroughSeq), not
 # to placement: the router closes the client with the upstream's code.
 WS_PATH = "/ws/transcribe"
-WS_REPLAY_MAX_BYTES = int(os.environ.get("HARMONY_ROUTER_WS_REPLAY_MAX_BYTES", str(4 * 1024 * 1024)))
+WS_REPLAY_MAX_BYTES = int(os.environ.get("YAKGRID_ROUTER_WS_REPLAY_MAX_BYTES", str(4 * 1024 * 1024)))
 # Native streaming is a PREFERENCE (owner decision 2026-11-04): a synthetic-stream
 # engine (the Mac) stays eligible and wins on distance when it is the only/nearest.
-# Interactive speech placement orders by Harmony proximity/load ranker only: no
+# Interactive speech placement orders by YakGrid proximity/load ranker only: no
 # unconditional asr.streaming=native preference (a slower native implementation
 # must not beat a closer/faster synthetic one within a distance band).
 WS_DEFAULT_PREFER: list = []
@@ -1182,25 +1182,25 @@ WS_DEFAULT_PREFER: list = []
 # heartbeats and `started`/`resumed`/decode progress all reset `last_signal_at`, so
 # a healthy cold model load is not cut off by the silence budget; the cold ceiling
 # only bounds an endless warming stream.
-SPEECH_COLD_ADMISSION_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_COLD_ADMISSION_TIMEOUT_S", "45"))
-SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
+SPEECH_COLD_ADMISSION_TIMEOUT_S = float(os.environ.get("YAKGRID_SPEECH_COLD_ADMISSION_TIMEOUT_S", "45"))
+SPEECH_PRE_PARTIAL_TIMEOUT_S = float(os.environ.get("YAKGRID_SPEECH_PRE_PARTIAL_TIMEOUT_S", "5"))
 SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S = max(0.1, float(os.environ.get(
-    "HARMONY_SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S", "20") or 20))
+    "YAKGRID_SPEECH_PRE_COLD_PARTIAL_TIMEOUT_S", "20") or 20))
 # With partials already shown the client's own coverage deadline is 20s: allow slow
 # seals up to 12s. With NO partial seen the client gives up at 5s, so bail at 4s first.
-SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_STOP_FINAL_TIMEOUT_S", "12"))
-SPEECH_NO_PARTIAL_STOP_TIMEOUT_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", "4"))
+SPEECH_STOP_FINAL_TIMEOUT_S = float(os.environ.get("YAKGRID_SPEECH_STOP_FINAL_TIMEOUT_S", "12"))
+SPEECH_NO_PARTIAL_STOP_TIMEOUT_S = float(os.environ.get("YAKGRID_SPEECH_NO_PARTIAL_STOP_TIMEOUT_S", "4"))
 # Upper bound on non-warming time after attach with audio sent and still no partial,
 # even if ack/decodedSeq advances (prevents silent decode backlog from stalling forever).
-SPEECH_NO_PARTIAL_MAX_S = float(os.environ.get("HARMONY_SPEECH_NO_PARTIAL_MAX_S", "15"))
+SPEECH_NO_PARTIAL_MAX_S = float(os.environ.get("YAKGRID_SPEECH_NO_PARTIAL_MAX_S", "15"))
 # Per-placement broker admission budget forwarded to the process-node facade.
-SPEECH_ADMIT_WAIT_S = os.environ.get("HARMONY_SPEECH_ADMIT_WAIT_S", "6").strip()
+SPEECH_ADMIT_WAIT_S = os.environ.get("YAKGRID_SPEECH_ADMIT_WAIT_S", "6").strip()
 # Cross-socket failed-target memory (local router + explicit peer speech routers).
-TARGET_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_TARGET_COOLDOWN_S", "45"))
-SESSION_COOLDOWN_TTL_S = float(os.environ.get("HARMONY_SPEECH_SESSION_COOLDOWN_S", "90"))
+TARGET_COOLDOWN_TTL_S = float(os.environ.get("YAKGRID_SPEECH_TARGET_COOLDOWN_S", "45"))
+SESSION_COOLDOWN_TTL_S = float(os.environ.get("YAKGRID_SPEECH_SESSION_COOLDOWN_S", "90"))
 PEER_COOLDOWN_URLS = [u.strip().rstrip("/") for u in
-                      os.environ.get("HARMONY_SPEECH_PEER_COOLDOWNS", "").split(",") if u.strip()]
-PEER_COOLDOWN_TOKEN = os.environ.get("HARMONY_SPEECH_COOLDOWN_TOKEN", "").strip()
+                      os.environ.get("YAKGRID_SPEECH_PEER_COOLDOWNS", "").split(",") if u.strip()]
+PEER_COOLDOWN_TOKEN = os.environ.get("YAKGRID_SPEECH_COOLDOWN_TOKEN", "").strip()
 
 _TARGET_COOLDOWNS: dict = {}          # target base url -> wall-clock expiry
 _SESSION_FAILURES: dict = {}          # logical sessionId -> {target: expiry}
@@ -1252,7 +1252,7 @@ async def _post_cooldown_peer(url: str, payload: dict) -> None:
 
 def report_target_failure(target: str, session_id=None, ttl_s=None, session_ttl_s=None) -> None:
     """Record a stalled/failed engine target locally (cross-socket and by logical
-    session) and fan out to configured peer Harmony speech routers so a failover
+    session) and fan out to configured peer YakGrid speech routers so a failover
     through another region's router does not immediately re-pick it."""
     ttl = TARGET_COOLDOWN_TTL_S if ttl_s is None else float(ttl_s)
     sttl = SESSION_COOLDOWN_TTL_S if session_ttl_s is None else float(session_ttl_s)
@@ -1272,12 +1272,12 @@ def report_target_failure(target: str, session_id=None, ttl_s=None, session_ttl_
                "ttl_s": max(1.0, min(float(ttl), 120.0)),
                "session_ttl_s": max(1.0, min(float(sttl), 300.0))}
     for base in PEER_COOLDOWN_URLS:
-        task = asyncio.create_task(_post_cooldown_peer(f"{base}/harmony/speech-cooldown", payload))
+        task = asyncio.create_task(_post_cooldown_peer(f"{base}/yakgrid/speech-cooldown", payload))
         _cooldown_tasks.add(task)
         task.add_done_callback(_cooldown_tasks.discard)
 
 
-@app.post("/harmony/speech-cooldown")
+@app.post("/yakgrid/speech-cooldown")
 async def speech_cooldown(request: Request):
     if PEER_COOLDOWN_TOKEN and request.headers.get("authorization", "") != f"Bearer {PEER_COOLDOWN_TOKEN}":
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -1339,11 +1339,11 @@ def _upstream_ws_connect(url: str, query: str, unit: "str | None" = None):
     if SPEECH_ADMIT_WAIT_S:
         try:
             val = max(0.0, min(float(SPEECH_ADMIT_WAIT_S), 3600.0))
-            headers["X-Harmony-Wait-S"] = str(int(val) if val == int(val) else val)
+            headers["X-YakGrid-Wait-S"] = str(int(val) if val == int(val) else val)
         except ValueError:
             pass
     if unit:
-        headers["X-Harmony-Unit"] = unit
+        headers["X-YakGrid-Unit"] = unit
         pairs = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if k != "unit"]
         pairs.append(("unit", unit))
         query = urlencode(pairs)
@@ -1530,7 +1530,7 @@ async def ws_transcribe(ws: WebSocket):
     await ws.accept()
     t0 = time.time()
     ctx = {"t0": t0, "request_id": _request_id(ws.headers.get("x-request-id")),
-           "owner_ns": owner_namespace(ws.headers.get("x-harmony-owner"))}
+           "owner_ns": owner_namespace(ws.headers.get("x-yakgrid-owner"))}
     inbox: asyncio.Queue = asyncio.Queue()
 
     async def client_reader():
@@ -1938,12 +1938,12 @@ async def ws_transcribe(ws: WebSocket):
 
 
 def bind_hosts(value: str) -> list[str]:
-    """`HARMONY_ROUTER_HOST` is one address or a comma list (loopback for a same-host relay plus
+    """`YAKGRID_ROUTER_HOST` is one address or a comma list (loopback for a same-host relay plus
     the tailnet address for a relay on another host). Name each address: a wildcard would also
     answer on a public interface, and the router holds no credential."""
     hosts = list(dict.fromkeys(h.strip() for h in value.split(",") if h.strip()))
     if not hosts:
-        raise ValueError("HARMONY_ROUTER_HOST names no address")
+        raise ValueError("YAKGRID_ROUTER_HOST names no address")
     return hosts
 
 
@@ -1966,7 +1966,7 @@ def bind_sockets(hosts: list[str], port: int) -> list[socket.socket]:
 # uvicorn waits for every keep-alive client to hang up: zz-tower2's router sat in
 # "Waiting for connections to close" refusing new work for minutes after a restart on
 # 2026-12-04 (17:00 CST) and cut histo's v28 run. The unit's TimeoutStopSec sits just above.
-GRACEFUL_S = float(os.environ.get("HARMONY_ROUTER_GRACEFUL_S", "15"))
+GRACEFUL_S = float(os.environ.get("YAKGRID_ROUTER_GRACEFUL_S", "15"))
 
 
 def server_config(host=None):
@@ -1977,7 +1977,7 @@ def server_config(host=None):
 
 if __name__ == "__main__":
     import uvicorn
-    fr.log_line(f"[harmony-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
+    fr.log_line(f"[yakgrid-router] {ROUTER_ID} rev={REVISION} region={REGION or '-'} "
           f"fleet={FLEET_URL or '(unset)'} on {BIND_HOST}:{PORT}")
     _hosts = bind_hosts(BIND_HOST)
     _archive = requester_listener.managed(_hosts, PUBLIC_ALL, REVISION)

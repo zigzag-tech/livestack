@@ -9,8 +9,8 @@ import pytest
 
 from livestack_node import drains
 import fleet_route
-from test_harmony_llm_regional_routing import _Target, _client, _node, _view, node, srv  # noqa: F401
-from test_harmony_reader_disconnect import _listener, _until
+from test_yakgrid_llm_regional_routing import _Target, _client, _node, _view, node, srv  # noqa: F401
+from test_yakgrid_reader_disconnect import _listener, _until
 from unit_queue import Queues
 
 
@@ -34,9 +34,9 @@ def test_drain_fences_new_resident_calls_preserving_old_tickets(routed, srv, nod
             def call(rid, budget=5):
                 headers = {"x-request-id": rid}
                 if routed:
-                    headers["x-harmony-routed"] = "test;expect=warm;v=1"
+                    headers["x-yakgrid-routed"] = "test;expect=warm;v=1"
                 return client.post(base + "/v1/chat/completions", headers=headers,
-                                   json={"model": "require:class=llm", "harmony_max_wait_s": budget,
+                                   json={"model": "require:class=llm", "yakgrid_max_wait_s": budget,
                                          "messages": [{"role": "user", "content": "hello"}]})
 
             held = queues.acquire(name, 1, service_s=1)
@@ -110,7 +110,7 @@ def test_bad_snapshot_defers_without_calling_the_engine(bad, srv, node, tmp_path
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app),
                                      base_url="http://node") as client:
             response = await client.post("/v1/chat/completions",
-                                         headers={"x-harmony-routed": "test;expect=warm;v=1"},
+                                         headers={"x-yakgrid-routed": "test;expect=warm;v=1"},
                                          json={"model": "require:class=llm",
                                                "messages": [{"role": "user", "content": "hello"}]})
         assert response.status_code == 503
@@ -161,7 +161,7 @@ def test_a_unit_stepping_aside_hands_its_callers_to_the_warm_copy(routed, srv, n
     assert srv._UNITS[name].extra_report()["fenced"] is True
     with _client(srv) as c:
         r = c.post("/v1/chat/completions",
-                   headers={"x-harmony-routed": "lappy;expect=warm;v=1"} if routed else {},
+                   headers={"x-yakgrid-routed": "lappy;expect=warm;v=1"} if routed else {},
                    json={"model": "require:class=llm", "messages": [{"role": "user", "content": "x"}]})
     if routed:          # the router that sent it picks the copy that is staying
         assert r.status_code == 409

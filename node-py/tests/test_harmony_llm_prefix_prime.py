@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm"
+ROOT = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm"
 
 
 @pytest.fixture(scope="module")
@@ -26,15 +26,15 @@ def srv(tmp_path_factory):
         {"name": "blocky", "model": "m/27b", "port": 8189, "footprint_gb": 21, "max_model_len": "24576",
          "attributes": {"class": "llm"}}]))
     os.environ.update({
-        "HARMONY_LLM_UNITS_FILE": str(units), "HARMONY_DEMAND_LOG_DIR": str(root / "demand"),
-        "HARMONY_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"), "HARMONY_LLM_WARM_ON_START": "0"})
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_prime", ROOT / "server.py")
+        "YAKGRID_LLM_UNITS_FILE": str(units), "YAKGRID_DEMAND_LOG_DIR": str(root / "demand"),
+        "YAKGRID_UNIT_COSTS_FILE": str(root / "unit-costs.jsonl"), "YAKGRID_LLM_WARM_ON_START": "0"})
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_prime", ROOT / "server.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_prime"] = module
+    sys.modules["yakgrid_llm_server_prime"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # shared_py/vLLM absent in this venv
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     return module
 
 
@@ -86,7 +86,7 @@ STABLE = "rules 规则 🙂 " * 300
 def _ask(srv, tail, unit="cpp", **extra):
     from fastapi.testclient import TestClient
     body = {"model": unit, "max_tokens": 9, "messages": [{"role": "user", "content": STABLE + tail}],
-            "harmony_prefix": {"chars": len(STABLE)}, **extra}
+            "yakgrid_prefix": {"chars": len(STABLE)}, **extra}
     return TestClient(srv.app).post("/v1/chat/completions", json=body)
 
 
@@ -95,7 +95,7 @@ def test_the_stable_part_is_read_once_and_reused_by_every_later_prompt(srv, engi
         assert _ask(srv, tail).status_code == 200
     assert [b["max_tokens"] for b in engine.seen] == [1, 9, 9, 9]
     assert engine.seen[0]["messages"][0]["content"] == STABLE
-    assert all("harmony_prefix" not in b for b in engine.seen)            # ours, not the engine's
+    assert all("yakgrid_prefix" not in b for b in engine.seen)            # ours, not the engine's
     assert [r["prefix_state"] for r in engine.rows] == ["primed", "held", "held"]
     assert [r["cached_tokens"] for r in engine.rows] == [len(STABLE)] * 3
     assert engine.rows[0]["computed_tokens"] == len("one " * 200)
@@ -138,19 +138,19 @@ def test_a_restarted_engine_holds_nothing(srv, engine, monkeypatch):
 def test_an_engine_that_reuses_by_block_is_never_primed(srv, engine):
     assert _ask(srv, "one " * 200, unit="blocky").status_code == 200
     assert [b["max_tokens"] for b in engine.seen] == [9]
-    assert "harmony_prefix" not in engine.seen[0]
+    assert "yakgrid_prefix" not in engine.seen[0]
 
 
 def test_nothing_is_primed_without_a_mark_or_for_a_short_one(srv, engine):
-    _ask(srv, "one", harmony_prefix=None)
-    _ask(srv, "one", harmony_prefix={"chars": 50})
-    _ask(srv, "one", harmony_prefix={"chars": 10 ** 9})
+    _ask(srv, "one", yakgrid_prefix=None)
+    _ask(srv, "one", yakgrid_prefix={"chars": 50})
+    _ask(srv, "one", yakgrid_prefix={"chars": 10 ** 9})
     assert [b["max_tokens"] for b in engine.seen] == [9, 9, 9]
 
 
 @pytest.mark.parametrize("mark", ["x", {}, {"chars": -1}, {"chars": True}, {"chars": 3000, "message": "0"}])
 def test_a_malformed_mark_is_a_400(srv, engine, mark):
-    assert _ask(srv, "one", harmony_prefix=mark).status_code == 400
+    assert _ask(srv, "one", yakgrid_prefix=mark).status_code == 400
     assert engine.seen == []
 
 

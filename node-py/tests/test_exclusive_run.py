@@ -44,7 +44,7 @@ def test_wait_seconds_also_waits_in_line(monkeypatch):
 def test_failed_child_releases_and_receives_lease_environment(monkeypatch):
     calls = []
     grant(monkeypatch, lambda path, body: (calls.append(path) or {'ok': True}))
-    code = 'import os;assert os.environ["HARMONY_DEVICE_LEASE_ID"]=="owned-lease";raise SystemExit(7)'
+    code = 'import os;assert os.environ["YAKGRID_DEVICE_LEASE_ID"]=="owned-lease";raise SystemExit(7)'
     assert execute([sys.executable, '-c', code]) == 7
     assert calls[0].endswith('/heartbeat') and calls[-1].endswith('/release')
 

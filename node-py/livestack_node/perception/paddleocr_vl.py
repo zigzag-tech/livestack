@@ -95,10 +95,10 @@ class PaddleOcrVlRuntime:
         messages=[{"role":"user","content":[{"type":"image","image":image},{"type":"text","text":prompt}]}]
         inputs=self._processor.apply_chat_template(messages,add_generation_prompt=True,tokenize=True,return_dict=True,return_tensors="pt").to(self._model.device); started=time.perf_counter()
         from transformers import StoppingCriteria, StoppingCriteriaList
-        class HarmonyStop(StoppingCriteria):
+        class YakGridStop(StoppingCriteria):
             def __call__(self, input_ids, scores, **kwargs):
                 return bool(control and control.cancelled())
-        stopping = StoppingCriteriaList([HarmonyStop()]) if control is not None else None
+        stopping = StoppingCriteriaList([YakGridStop()]) if control is not None else None
         with torch.inference_mode():
             output=self._model.generate(**inputs,max_new_tokens=max_tokens,do_sample=False,
                                         stopping_criteria=stopping)

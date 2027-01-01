@@ -3,7 +3,7 @@
 The case this exists for: one 3090 holds one 27B, and two callers need it --
 the typed-decision classifier on the base weights, and chip generation on a
 LoRA. vLLM serves both from one engine when started with --enable-lora; the
-adapter is chosen per request by the model name. So Harmony must (1) start the
+adapter is chosen per request by the model name. So YakGrid must (1) start the
 engine with the flags derived from the adapters actually present, (2) publish
 one attribute per adapter so `adapter=<name>` selects that unit, and (3) send
 the adapter's name as `model`, or the caller silently gets the base weights.
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+HERE = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
 
 
 @pytest.fixture(scope="module")
@@ -32,14 +32,14 @@ def srv(tmp_path_factory):
         {"name": "llm_small", "model": "cyankiwi/Qwen3.5-4B-AWQ-4bit", "port": 8201,
          "footprint_gb": 7, "attributes": {"class": "llm", "params_b": 4, "family": "qwen"}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_adapters", HERE)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_adapters", HERE)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_adapters"] = module
+    sys.modules["yakgrid_llm_server_adapters"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # vLLM/torch absent in CI
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     module._good_path = str(good)
     return module
 

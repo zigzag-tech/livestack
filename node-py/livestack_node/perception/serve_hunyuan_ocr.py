@@ -1,4 +1,4 @@
-"""Managed Harmony worker for HunyuanOCR-1.5 text recognition."""
+"""Managed YakGrid worker for HunyuanOCR-1.5 text recognition."""
 from __future__ import annotations
 
 import os
@@ -16,10 +16,10 @@ from .service import PerceptionService, build_app
 
 
 def create_app():
-    host_id = os.environ.get("HARMONY_PERCEPTION_HOST_ID", "node-a-hunyuan-ocr")
-    port = int(os.environ.get("HARMONY_PERCEPTION_PORT", "8202"))
-    broker = os.environ.get("HARMONY_PERCEPTION_BROKER", "http://127.0.0.1:8799").rstrip("/")
-    broker_token = os.environ.get("HARMONY_PERCEPTION_BROKER_TOKEN") or None
+    host_id = os.environ.get("YAKGRID_PERCEPTION_HOST_ID", "node-a-hunyuan-ocr")
+    port = int(os.environ.get("YAKGRID_PERCEPTION_PORT", "8202"))
+    broker = os.environ.get("YAKGRID_PERCEPTION_BROKER", "http://127.0.0.1:8799").rstrip("/")
+    broker_token = os.environ.get("YAKGRID_PERCEPTION_BROKER_TOKEN") or None
     snapshot = os.environ.get("HUNYUAN_OCR_SNAPSHOT")
     if not snapshot:
         raise RuntimeError("HUNYUAN_OCR_SNAPSHOT is required")
@@ -50,11 +50,11 @@ def create_app():
         }, reload_cost=50.0,
     )}
     principals = principals_from_env(
-        file_var="HARMONY_PERCEPTION_TOKENS_FILE",
-        inline_var="HARMONY_PERCEPTION_TOKENS",
+        file_var="YAKGRID_PERCEPTION_TOKENS_FILE",
+        inline_var="YAKGRID_PERCEPTION_TOKENS",
         log=lambda message: print(message, flush=True))
     if not principals:
-        raise RuntimeError("Harmony perception ingress requires a configured principal")
+        raise RuntimeError("YakGrid perception ingress requires a configured principal")
 
     def admit(*, request, owner, realm):
         required = request.get("requirements", {})
@@ -70,7 +70,7 @@ def create_app():
             broker_token)
         if not result.get("granted"):
             raise PerceptionContractError(
-                "unavailable", result.get("reason", "Harmony refused capacity"), 503,
+                "unavailable", result.get("reason", "YakGrid refused capacity"), 503,
                 retryable=True)
         return {"backend": "cuda", "device": result.get("device_id") or "cuda:0",
                 "queue_ms": 0, "lease_id": result.get("lease_id")}
@@ -86,9 +86,9 @@ def create_app():
         principals=principals, backends={"cuda": adapter}, admit=admit))
     manager, coordinator = attach(
         app, host_id=host_id, kind="perception", units=units,
-        idle_seconds=int(os.environ.get("HARMONY_PERCEPTION_IDLE_SECONDS", "900")),
+        idle_seconds=int(os.environ.get("YAKGRID_PERCEPTION_IDLE_SECONDS", "900")),
         coload=True, gpu_call=lambda fn: fn(), port=port, in_flight=busy,
-        device_id=os.environ.get("HARMONY_PERCEPTION_DEVICE_ID") or None)
+        device_id=os.environ.get("YAKGRID_PERCEPTION_DEVICE_ID") or None)
     holder["manager"] = manager
     app.state.perception_manager = manager
     app.state.perception_coordinator = coordinator
@@ -98,7 +98,7 @@ def create_app():
 def main():
     import uvicorn
     uvicorn.run(create_app(), host=os.environ.get("LIVESTACK_LISTEN_HOST", "0.0.0.0"),
-                port=int(os.environ.get("HARMONY_PERCEPTION_PORT", "8202")), workers=1)
+                port=int(os.environ.get("YAKGRID_PERCEPTION_PORT", "8202")), workers=1)
 
 
 if __name__ == "__main__":

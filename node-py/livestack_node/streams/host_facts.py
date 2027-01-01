@@ -1,13 +1,13 @@
-"""`harmony.host/1`: the digest and modification time of the host's unit declarations.
+"""`yakgrid.host/1`: the digest and modification time of the host's unit declarations.
 
-design D3: an operator who hand-edits `/etc/harmony/llm-units.json` and restarts a unit is working
-around Harmony. This contract makes that edit observable: the digest changes, `changed_ms` says when,
-and a trigger rule can ask whether any `harmony.request/1` or reviewed deployment explains it.
+design D3: an operator who hand-edits `/etc/yakgrid/llm-units.json` and restarts a unit is working
+around YakGrid. This contract makes that edit observable: the digest changes, `changed_ms` says when,
+and a trigger rule can ask whether any `yakgrid.request/1` or reviewed deployment explains it.
 
 Which files: hostd itself reads units from the LIVESTACK_UNITS env, but the unit DECLARATIONS the host's
-nodes load are files (harmony-llm reads `HARMONY_LLM_UNITS_FILE`, `/etc/harmony/llm-units*.json`). The
-patterns come from `HARMONY_UNITS_GLOBS` (os.pathsep-separated globs); the default is
-`/etc/harmony/*units*.json`. Backups such as `llm-units.json.bak-2026...` do not end in `.json` and so
+nodes load are files (yakgrid-llm reads `YAKGRID_LLM_UNITS_FILE`, `/etc/yakgrid/llm-units*.json`). The
+patterns come from `YAKGRID_UNITS_GLOBS` (os.pathsep-separated globs); the default is
+`/etc/yakgrid/*units*.json`. Backups such as `llm-units.json.bak-2026...` do not end in `.json` and so
 are not declarations.
 
 Digest: SHA-256 over, for each matching file in sorted-path order, a framed record of its basename and
@@ -31,7 +31,7 @@ from typing import Any, Awaitable, Callable, List, Optional, Sequence
 
 from .common import bounded, canonical, optional, sha256_digest, Clock
 
-DEFAULT_GLOBS = ("/etc/harmony/*units*.json",)
+DEFAULT_GLOBS = ("/etc/yakgrid/*units*.json",)
 STATE_MAX_BYTES = 1024
 MAX_FILES = 64
 MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -55,7 +55,7 @@ class Scan:
 
 def globs_from_env(env: Optional[dict] = None) -> Sequence[str]:
     env = os.environ if env is None else env
-    raw = env.get("HARMONY_UNITS_GLOBS", "").strip()
+    raw = env.get("YAKGRID_UNITS_GLOBS", "").strip()
     return tuple(p for p in raw.split(os.pathsep) if p) if raw else DEFAULT_GLOBS
 
 
@@ -110,7 +110,7 @@ PublishFn = Callable[..., Awaitable[Any]]
 
 
 class HostFacts:
-    """Decides when `harmony.host/1` is published: on a digest change, and on a heartbeat."""
+    """Decides when `yakgrid.host/1` is published: on a digest change, and on a heartbeat."""
 
     def __init__(self, host: str, declarations: UnitDeclarations, state_path: str, publish: PublishFn,
                  clock: Optional[Clock] = None, heartbeat_s: float = HEARTBEAT_S,

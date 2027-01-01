@@ -29,7 +29,7 @@ WORKLOAD_AUTHORITY = "workload-a"
 NOW_MS = 1_800_000_000_000
 
 
-def relations(count, *, namespace="harmony:node", host_id="host-a", id_pad=0):
+def relations(count, *, namespace="yakgrid:node", host_id="host-a", id_pad=0):
     return [{"resource_namespace": namespace,
              "resource_id": f"node-{index}-" + "x" * id_pad,
              "host_id": host_id,
@@ -47,7 +47,7 @@ def snapshot(items, authority_id=FLEET_AUTHORITY):
 def pack_fleet(cut):
     return pack_identity_cut(cut, contract=FLEET_IDENTITY_FACTS,
                              authority_id=FLEET_AUTHORITY,
-                             resource_namespace="harmony:node")
+                             resource_namespace="yakgrid:node")
 
 
 class IdentityCutPackingTests(unittest.TestCase):
@@ -100,7 +100,7 @@ class IdentityCutPackingTests(unittest.TestCase):
         base = [f"node-{index}-" for index in range(count)]
 
         def make_with_host_length(length, extra=0):
-            items = [{"resource_namespace": "harmony:node", "resource_id": name,
+            items = [{"resource_namespace": "yakgrid:node", "resource_id": name,
                       "host_id": "h" * (length + (index < extra)),
                       "observed_at_ms": NOW_MS - 100, "ttl_ms": 60_000}
                      for index, name in enumerate(base)]
@@ -135,7 +135,7 @@ class IdentityCutPackingTests(unittest.TestCase):
             pack_fleet(over)
 
     def test_multibyte_identifiers_are_measured_as_utf8_bytes(self):
-        cut = snapshot([{"resource_namespace": "harmony:node",
+        cut = snapshot([{"resource_namespace": "yakgrid:node",
                          "resource_id": "é" * 110, "host_id": "🧡" * 55,
                          "observed_at_ms": NOW_MS - 100, "ttl_ms": 60_000}])
         pages = pack_fleet(cut)
@@ -154,11 +154,11 @@ class IdentityCutPackingTests(unittest.TestCase):
         previous = pack_identity_cut(
             publisher.snapshot(relations(1000), now_ms=NOW_MS),
             contract=FLEET_IDENTITY_FACTS, authority_id=FLEET_AUTHORITY,
-            resource_namespace="harmony:node")
+            resource_namespace="yakgrid:node")
         current = pack_identity_cut(
             publisher.snapshot(relations(1), now_ms=NOW_MS + 1),
             contract=FLEET_IDENTITY_FACTS, authority_id=FLEET_AUTHORITY,
-            resource_namespace="harmony:node")
+            resource_namespace="yakgrid:node")
         self.assertGreater(len(previous), 1)
         self.assertEqual([page["page_index"] for page in current], [0])
         self.assertEqual(current[0]["page_count"], 1)
@@ -187,7 +187,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         cut["facts"] = [dict(cut["facts"][0], authority={"kind": "livestack", "id": "wrong"})]
         runtime = StreamsRuntime(None, lambda _message: None, "h1")
         runtime.attach(identity_reader=lambda: cut, identity_contract=FLEET_IDENTITY_FACTS,
-                       identity_authority_id=FLEET_AUTHORITY, identity_namespace="harmony:node")
+                       identity_authority_id=FLEET_AUTHORITY, identity_namespace="yakgrid:node")
 
         async def publish(*args):
             sent.append(args)
@@ -203,7 +203,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.attach(identity_reader=lambda: snapshot(relations(120)),
                        identity_contract=FLEET_IDENTITY_FACTS,
                        identity_authority_id=FLEET_AUTHORITY,
-                       identity_namespace="harmony:node")
+                       identity_namespace="yakgrid:node")
 
         async def publish(contract, subject, status, body):
             sent.append((contract, subject, status, body))
@@ -222,7 +222,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.attach(identity_reader=lambda: snapshot(relations(1)),
                        identity_contract=FLEET_IDENTITY_FACTS,
                        identity_authority_id=FLEET_AUTHORITY,
-                       identity_namespace="harmony:node")
+                       identity_namespace="yakgrid:node")
 
         async def publish(*_args):
             return {"shadowed": True}
@@ -283,7 +283,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.attach(identity_reader=lambda: fleet_identity_cut(broker, publisher),
                        identity_contract=FLEET_IDENTITY_FACTS,
                        identity_authority_id=FLEET_AUTHORITY,
-                       identity_namespace="harmony:node")
+                       identity_namespace="yakgrid:node")
         runtime.start()
         try:
             self.assertTrue(await fake.settle(lambda: fake.publishes), logs)
@@ -291,7 +291,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
             [publication] = fake.publishes
             self.assertEqual(publication["subject"], {"page": "0"})
             self.assertEqual(publication["body"]["facts"][0]["subject"]["from"],
-                             "harmony:node:node-0-")
+                             "yakgrid:node:node-0-")
             self.assertEqual((broker.views, broker.planned), (1, 0))
         finally:
             await runtime.stop()
@@ -306,7 +306,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.attach(identity_reader=lambda: snapshot(relations(1)),
                        identity_contract=FLEET_IDENTITY_FACTS,
                        identity_authority_id=FLEET_AUTHORITY,
-                       identity_namespace="harmony:node")
+                       identity_namespace="yakgrid:node")
         runtime.start()
         try:
             self.assertTrue(await fake.settle(lambda: fake.publishes), logs)
@@ -453,8 +453,8 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         runtimes = []
         logs = []
-        with patch.dict(os.environ, {"HARMONY_STREAMS": "1",
-                                     "HARMONY_STREAMS_DIR": self.temp.name}):
+        with patch.dict(os.environ, {"YAKGRID_STREAMS": "1",
+                                     "YAKGRID_STREAMS_DIR": self.temp.name}):
             with patch.object(hostd_streams, "_run_in_thread",
                               side_effect=lambda runtime, _log: runtimes.append(runtime)):
                 publisher = IdentitySnapshotPublisher("livestack", FLEET_AUTHORITY)
@@ -488,7 +488,7 @@ class IdentityRuntimeTests(unittest.IsolatedAsyncioTestCase):
         configured_register, configured_serve = configured.contracts()
         unconfigured_register, _unconfigured_serve = unconfigured.contracts()
         self.assertEqual(configured_register, [WORKLOAD_IDENTITY_FACTS])
-        self.assertEqual(sorted(configured_serve), ["harmony.workload/1"])
+        self.assertEqual(sorted(configured_serve), ["yakgrid.workload/1"])
         self.assertEqual(unconfigured_register, [])
         self.assertTrue(any("identity_authority_not_configured" in line for line in logs))
         for runtime in runtimes:

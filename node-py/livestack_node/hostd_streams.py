@@ -1,17 +1,17 @@
-"""hostd / workload-authority wiring for the native stream producers. OFF unless HARMONY_STREAMS=1.
+"""hostd / workload-authority wiring for the native stream producers. OFF unless YAKGRID_STREAMS=1.
 
-    HARMONY_STREAMS=1           enable (anything else, or unset: this module does nothing at all)
-    HARMONY_STREAMS_SOCKET      override the daemon's ingress socket (default: the SDK's own lookup,
+    YAKGRID_STREAMS=1           enable (anything else, or unset: this module does nothing at all)
+    YAKGRID_STREAMS_SOCKET      override the daemon's ingress socket (default: the SDK's own lookup,
                                 $XDG_STATE_HOME/benchday-daemon/streams-ingress.sock)
-    HARMONY_STREAMS_DIR         where the bounded state files live (default ~/.cache/livestack/streams-<host>)
-    HARMONY_UNITS_GLOBS         unit declaration globs (os.pathsep-separated; default /etc/harmony/*units*.json)
+    YAKGRID_STREAMS_DIR         where the bounded state files live (default ~/.cache/livestack/streams-<host>)
+    YAKGRID_UNITS_GLOBS         unit declaration globs (os.pathsep-separated; default /etc/yakgrid/*units*.json)
 
 What each process publishes (see openspec services-own-their-streams):
 
-* every hostd:            harmony.host/1 (unit-declaration digest), harmony.request/1 (host scope)
-* the fleet broker only   harmony.fleet/2 and configured
-                           harmony.fleet-rank/1                (LIVESTACK_DISPATCH=observe)
-* the workload authority  harmony.jobs/1 and harmony.workload/1  (livestack_node.workloads.service)
+* every hostd:            yakgrid.host/1 (unit-declaration digest), yakgrid.request/1 (host scope)
+* the fleet broker only   yakgrid.fleet/2 and configured
+                           yakgrid.fleet-rank/1                (LIVESTACK_DISPATCH=observe)
+* the workload authority  yakgrid.jobs/1 and yakgrid.workload/1  (livestack_node.workloads.service)
 
 The planner is the existing one: candidates are chosen by `planner._unit_satisfies` and the
 `candidate_kinds` ordering key; this module adds no decision logic.
@@ -36,11 +36,11 @@ from .streams.workload_authority import IntentLedger, StoreBackend, WorkloadAuth
 
 
 def enabled(env: Optional[dict] = None) -> bool:
-    return (os.environ if env is None else env).get("HARMONY_STREAMS", "").strip() == "1"
+    return (os.environ if env is None else env).get("YAKGRID_STREAMS", "").strip() == "1"
 
 
 def _state_dir(host: str) -> str:
-    return os.environ.get("HARMONY_STREAMS_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "livestack",
+    return os.environ.get("YAKGRID_STREAMS_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "livestack",
                                                                  f"streams-{host}")
 
 
@@ -92,7 +92,7 @@ def _run_in_thread(runtime: StreamsRuntime, log: Callable[[str], None]) -> None:
                 log(f"streams: shutdown failed: {error!r}")
             finally:
                 loop.close()
-    thread = threading.Thread(target=main, name="harmony-streams", daemon=True)
+    thread = threading.Thread(target=main, name="yakgrid-streams", daemon=True)
     runtime._thread = thread
     thread.start()
 
@@ -119,7 +119,7 @@ def start_for_hostd(broker: Any, host_id: str, observe: bool, log: Callable[[str
     state = _state_dir(host_id)
     rank_pairs = fleet_rank_stream.parse_pairs(os.environ.get("BENCHDAY_FLEET_RANK_PAIRS", ""), log) if observe else []
     rank_every_s = fleet_rank_stream.interval_seconds(os.environ.get("BENCHDAY_FLEET_RANK_SECONDS"), log)
-    runtime = StreamsRuntime(os.environ.get("HARMONY_STREAMS_SOCKET") or None, log, host_id,
+    runtime = StreamsRuntime(os.environ.get("YAKGRID_STREAMS_SOCKET") or None, log, host_id,
                              fleet_rank_s=rank_every_s)
     facts = HostFacts(host_id, UnitDeclarations(globs_from_env()), os.path.join(state, "host_facts.json"),
                       runtime.host_publisher(), log=log)
@@ -135,7 +135,7 @@ def start_for_hostd(broker: Any, host_id: str, observe: bool, log: Callable[[str
         return fleet, {"host_id": broker.host_id, "membership": broker.membership_snapshot(), "peers": []}
 
     request = RequestAuthority(request_ledger(os.path.join(state, "requests.sqlite")), host_id, broker_units(broker),
-                               runtime.intent_publisher("harmony.request/1"), f"harmony-{'fleet' if observe else 'host'}:{host_id}",
+                               runtime.intent_publisher("yakgrid.request/1"), f"yakgrid-{'fleet' if observe else 'host'}:{host_id}",
                                candidates=planner_candidates, log=log)
     identity_reader = None
     if observe:
@@ -156,11 +156,11 @@ def start_for_hostd(broker: Any, host_id: str, observe: bool, log: Callable[[str
         identity_reader=identity_reader,
         identity_contract=FLEET_IDENTITY_FACTS if identity_reader is not None else None,
         identity_authority_id=(identity_publisher.authority_id if identity_reader is not None else None),
-        identity_namespace="harmony:node" if identity_reader is not None else None,
+        identity_namespace="yakgrid:node" if identity_reader is not None else None,
         request=request,
     )
     _run_in_thread(runtime, log)
-    log(f"streams: HARMONY_STREAMS=1; {'fleet broker' if observe else 'host broker'} producers starting (state {state})")
+    log(f"streams: YAKGRID_STREAMS=1; {'fleet broker' if observe else 'host broker'} producers starting (state {state})")
     return runtime
 
 
@@ -209,12 +209,12 @@ def start_for_workload_authority(store: Any, host_id: str, state_dir: str,
     resolver or blob store refuses submissions by name; input objects are never admitted unchecked."""
     if not enabled():
         return None
-    runtime = StreamsRuntime(os.environ.get("HARMONY_STREAMS_SOCKET") or None, log, host_id)
+    runtime = StreamsRuntime(os.environ.get("YAKGRID_STREAMS_SOCKET") or None, log, host_id)
     authority = WorkloadAuthority(IntentLedger(os.path.join(state_dir, "streams", "intents.sqlite")),
                                   StoreBackend(store, resolve_spec or _workload_spec_resolver(blobs), public_base_url,
                                               blobs),
-                                  runtime.intent_publisher("harmony.workload/1"),
-                                  f"harmony-workload:{host_id}", log=log)
+                                  runtime.intent_publisher("yakgrid.workload/1"),
+                                  f"yakgrid-workload:{host_id}", log=log)
 
     def jobs_reader() -> List[dict]:
         return authority.backend.recent_jobs(MAX_JOB_SUBJECTS)
@@ -235,5 +235,5 @@ def start_for_workload_authority(store: Any, host_id: str, state_dir: str,
         workload=authority,
     )
     _run_in_thread(runtime, log)
-    log("streams: HARMONY_STREAMS=1; workload authority producers starting")
+    log("streams: YAKGRID_STREAMS=1; workload authority producers starting")
     return runtime

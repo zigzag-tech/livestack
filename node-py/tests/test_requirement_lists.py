@@ -2,7 +2,7 @@
 
 The request language has spelled membership that way since the requirement
 grammar existed (`require:class=llm,context_len=[131072,]` is the very shape
-the harmony-engine-units scenarios use), and neither the planner's
+the yakgrid-engine-units scenarios use), and neither the planner's
 `_unit_satisfies` nor the node's `_local_satisfies` implemented it: a list was
 matched with `==`, so the clause satisfied NOTHING and the request came back
 "no unit satisfies". The two matchers must agree about what a clause means —
@@ -34,20 +34,20 @@ def test_the_node_matcher_agrees_with_the_planner(tmp_path):
     import os
     import sys
     from pathlib import Path
-    here = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+    here = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
     units = tmp_path / "units.json"
     units.write_text(json.dumps([{"name": "u", "model": "m/u", "port": 8189,
                                   "footprint_gb": 1, "attributes": {}}]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    os.environ.pop("HARMONY_LLM_UNITS", None)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_lists", here)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    os.environ.pop("YAKGRID_LLM_UNITS", None)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_lists", here)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_lists"] = module
+    sys.modules["yakgrid_llm_server_lists"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:                      # shared_py absent in some venvs
         import pytest
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     module.SPECS["u"] = {"name": "u", "attributes": {"class": "llm",
                                                      "context_len": 131072}}
     try:
@@ -61,7 +61,7 @@ def test_the_node_matcher_agrees_with_the_planner(tmp_path):
 
 
 def test_the_legacy_alias_local_is_a_named_choice(tmp_path):
-    """`model: "local"` NAMES the default unit (harmony-engine-units scenario:
+    """`model: "local"` NAMES the default unit (yakgrid-engine-units scenario:
     "Named local still reaches the 27B ... never by flash_next") — it is not
     "no opinion", or a resident flash_next answers for the 27B through the
     reuse shortcut with nothing in the exchange saying so. Absent a `default`
@@ -71,7 +71,7 @@ def test_the_legacy_alias_local_is_a_named_choice(tmp_path):
     import os
     import sys
     from pathlib import Path
-    here = Path(__file__).resolve().parents[1] / "examples" / "harmony-llm" / "server.py"
+    here = Path(__file__).resolve().parents[1] / "examples" / "yakgrid-llm" / "server.py"
     units = tmp_path / "units.json"
     units.write_text(json.dumps([
         {"name": "llm_title", "model": "m/27b", "port": 8189, "footprint_gb": 21,
@@ -79,16 +79,16 @@ def test_the_legacy_alias_local_is_a_named_choice(tmp_path):
         {"name": "flash_next", "model": "m/125b", "port": 8191, "footprint_gb": 22,
          "engine": "strata", "attributes": {"class": "llm", "context_len": 131072}},
     ]))
-    os.environ["HARMONY_LLM_UNITS_FILE"] = str(units)
-    os.environ.pop("HARMONY_LLM_UNITS", None)
-    spec = importlib.util.spec_from_file_location("harmony_llm_server_local", here)
+    os.environ["YAKGRID_LLM_UNITS_FILE"] = str(units)
+    os.environ.pop("YAKGRID_LLM_UNITS", None)
+    spec = importlib.util.spec_from_file_location("yakgrid_llm_server_local", here)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["harmony_llm_server_local"] = module
+    sys.modules["yakgrid_llm_server_local"] = module
     try:
         spec.loader.exec_module(module)
     except Exception as e:
         import pytest
-        pytest.skip(f"harmony-llm server not importable here: {e}")
+        pytest.skip(f"yakgrid-llm server not importable here: {e}")
     try:
         # TWO answers, both needed: `_named_unit` stays strict ("does this name
         # a UNIT?" — no opinion must be TELLABLE), and the ROUTING treats the

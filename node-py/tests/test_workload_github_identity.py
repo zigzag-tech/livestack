@@ -29,20 +29,20 @@ def verifier():
            'n': b64(numbers.n.to_bytes((numbers.n.bit_length()+7)//8, 'big')),
            'e': b64(numbers.e.to_bytes((numbers.e.bit_length()+7)//8, 'big'))}
     config = dict(repository='settinghead/benchday', repository_id='12345',
-                  workflow_ref='settinghead/benchday/.github/workflows/release-ios-harmony.yml@refs/heads/main',
+                  workflow_ref='settinghead/benchday/.github/workflows/release-ios-yakgrid.yml@refs/heads/main',
                   workflow_id=77, workflow_sha=['a'*40], event_name='workflow_dispatch',
-                  job_name='Build and upload iOS', audience='harmony',
-                  correlation_prefix='Harmony iOS release ', actor_ids=['42'])
+                  job_name='Build and upload iOS', audience='yakgrid',
+                  correlation_prefix='YakGrid iOS release ', actor_ids=['42'])
     verifier = GitHubIdentityVerifier(config, clock=lambda: 1000)
     run_id = '999'
     verifier._json_request = lambda url, token=None: (
         {'keys': [jwk]} if url == JWKS_URL else
         {'id': 999, 'workflow_id': 77, 'run_attempt': 1, 'event': 'workflow_dispatch',
          'status': 'in_progress', 'head_sha': 'a'*40,
-         'display_title': 'Harmony iOS release '+'c'*32, 'actor': {'id': 42}}
+         'display_title': 'YakGrid iOS release '+'c'*32, 'actor': {'id': 42}}
         if '/actions/runs/999' in url and '/jobs?' not in url else
         {'jobs': [{'id': 321, 'name': 'Build and upload iOS', 'status': 'in_progress', 'conclusion': None}]})
-    claims = dict(iss='https://token.actions.githubusercontent.com', aud='harmony', iat=990, nbf=990, exp=1050,
+    claims = dict(iss='https://token.actions.githubusercontent.com', aud='yakgrid', iat=990, nbf=990, exp=1050,
                   repository='settinghead/benchday', repository_id=12345,
                   workflow_ref=config['workflow_ref'], workflow_sha='a'*40, event_name='workflow_dispatch',
                   run_id=run_id, run_attempt=1, actor_id=42, sha='a'*40)

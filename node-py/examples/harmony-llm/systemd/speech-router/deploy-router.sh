@@ -1,19 +1,19 @@
 #!/bin/bash
 # Deploy router CODE <rev> (a livestack commit that exists in $ROUTER_SRC_REPO): releases/<rev8>/node-py,
-# repoint `current`, set HARMONY_ROUTER_REV + HARMONY_ROUTER_PUBLIC_ERRORS + PYTHONUNBUFFERED in the env file (backup
+# repoint `current`, set YAKGRID_ROUTER_REV + YAKGRID_ROUTER_PUBLIC_ERRORS + PYTHONUNBUFFERED in the env file (backup
 # env.bak.<ts>, mode 600), wait for a quiet relay, restart the user unit, verify /health reports the rev.
 # apply.sh / rollback.sh only touch the relay target; they never move router code.
 # DRY_RUN=1 does everything except the quiet check, the restart and the health probe (use it with
 # ROUTER_BASE / ROUTER_ENV pointed at a throwaway directory). Prints no value from the env file.
 set -euo pipefail
 rev_in=${1:?usage: deploy-router.sh <livestack-rev>}
-B=${ROUTER_BASE:-$HOME/.local/share/harmony-speech-router}
-ENVF=${ROUTER_ENV:-$HOME/.config/harmony-speech-router/env}
+B=${ROUTER_BASE:-$HOME/.local/share/yakgrid-speech-router}
+ENVF=${ROUTER_ENV:-$HOME/.config/yakgrid-speech-router/env}
 SRC=${ROUTER_SRC_REPO:-$HOME/livestack}
-UNIT=${ROUTER_UNIT:-harmony-speech-router.service}
+UNIT=${ROUTER_UNIT:-yakgrid-speech-router.service}
 SYSTEM_SCOPE=${SYSTEM_SCOPE:-0}
 if [ -z "${ROUTER_PORT:-}" ] && [ -f "$ENVF" ]; then
-  ROUTER_PORT=$(sed -n 's/^HARMONY_ROUTER_PORT=//p' "$ENVF" | tail -n 1 | tr -d '\r' | sed 's/^"//; s/"$//')
+  ROUTER_PORT=$(sed -n 's/^YAKGRID_ROUTER_PORT=//p' "$ENVF" | tail -n 1 | tr -d '\r' | sed 's/^"//; s/"$//')
 fi
 PORT=${ROUTER_PORT:-8189}
 DRY=${DRY_RUN:-0}
@@ -29,7 +29,7 @@ fi
 ts=$(date -u +%Y%m%dT%H%M%S.%NZ); cp -p "$ENVF" "$ENVF.bak.$ts"; chmod 600 "$ENVF" "$ENVF.bak.$ts"
 echo "env backup: $ENVF.bak.$ts"
 setvar() { if grep -q "^$1=" "$ENVF"; then sed -i "s|^$1=.*|$1=$2|" "$ENVF"; else echo "$1=$2" >> "$ENVF"; fi; }
-setvar HARMONY_ROUTER_REV "$rev"; setvar HARMONY_ROUTER_PUBLIC_ERRORS 1; setvar PYTHONUNBUFFERED 1
+setvar YAKGRID_ROUTER_REV "$rev"; setvar YAKGRID_ROUTER_PUBLIC_ERRORS 1; setvar PYTHONUNBUFFERED 1
 ln -sfn "$R" "$B/current.new" && mv -T "$B/current.new" "$B/current"; echo "current -> releases/$rev"
 if [ "$DRY" = 1 ]; then echo "dry run: no quiet check, restart or health probe"; exit 0; fi
 if [ -x "$B/relay-quiet.sh" ]; then

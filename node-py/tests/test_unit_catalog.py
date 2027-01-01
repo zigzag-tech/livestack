@@ -70,8 +70,8 @@ def test_the_endpoint_lists_this_host_and_merges_linked_hosts(monkeypatch):
         raise OSError("connection refused")
     monkeypatch.setattr(hostd, "_http_json", fake)
     c = TestClient(hostd.build_app(b))
-    assert [r["names"] for r in c.get("/harmony/units").json()["units"]] == [["inkling_mini"]]
-    fleet = c.get("/harmony/units?scope=fleet").json()
+    assert [r["names"] for r in c.get("/yakgrid/units").json()["units"]] == [["inkling_mini"]]
+    fleet = c.get("/yakgrid/units?scope=fleet").json()
     assert fleet["hosts"] == ["whitby", "leaky"] and fleet["unreachable"][0]["host"] == "down"
     assert [r["names"] for r in fleet["units"]] == [["inkling", "inkling_mini"]]
 
@@ -114,12 +114,12 @@ def test_the_endpoint_and_the_importer_declare_units(tmp_path, monkeypatch):
                      {"kind": "bare", "footprint": {"vram_bytes": 1}}]}
     decls = declaration_from_config(cfg)
     assert [d["names"] for d in decls] == [["flux"]] and decls[0]["launch"]["worker_port"] == 28217
-    r = c.post("/harmony/units", json=decls[0]).json()
-    assert r["names"] == ["flux"] and c.get("/harmony/units").json()["units"][0]["unit_id"] == r["unit_id"]
-    assert c.post("/harmony/units", json={"names": ["x"], "attributes": {}}).status_code == 400
+    r = c.post("/yakgrid/units", json=decls[0]).json()
+    assert r["names"] == ["flux"] and c.get("/yakgrid/units").json()["units"][0]["unit_id"] == r["unit_id"]
+    assert c.post("/yakgrid/units", json={"names": ["x"], "attributes": {}}).status_code == 400
 
 
-def test_a_harmony_llm_unit_file_round_trips_through_the_catalog():
+def test_a_yakgrid_llm_unit_file_round_trips_through_the_catalog():
     """openspec 3.5: llm-units.json is declared once and generated back identically."""
     from livestack_node.catalog_node import host_files
     from livestack_node.unit_catalog import UnitCatalog, declarations_from_llm_units
@@ -193,7 +193,7 @@ def test_a_redeclared_recipe_regenerates_while_the_node_still_reports_the_old_on
     assert host_files(cat.view(), "x")["node-8227.json"]["device_candidates"] == "auto"
 
 
-def test_a_second_harmony_llm_node_on_a_host_gets_its_own_unit_file():
+def test_a_second_yakgrid_llm_node_on_a_host_gets_its_own_unit_file():
     from livestack_node.catalog_node import host_files
     from livestack_node.unit_catalog import UnitCatalog, declarations_from_llm_units
     a = [{"name": "flash_next", "model": "m", "port": 8191, "footprint_gb": 22, "attributes": {"class": "llm"}}]
@@ -225,13 +225,13 @@ def test_a_retired_unit_leaves_the_catalog_and_its_unit_file_is_not_generated(tm
            "units": [{"kind": "up", "footprint": {"vram_bytes": 6e8},
                       "attributes": {"class": "imagegen", "task": "upscale"}}]}
     decl = {**declaration_from_config(cfg)[0], "host": "xc", "node": "http://xc:8218/livestack"}
-    uid = c.post("/harmony/units", json=decl).json()["unit_id"]
+    uid = c.post("/yakgrid/units", json=decl).json()["unit_id"]
     assert host_files(b.catalog.view(), "xc")
-    assert c.delete(f"/harmony/units/{uid}").json() == {"retired": uid}
-    assert c.get("/harmony/units").json()["units"] == []
+    assert c.delete(f"/yakgrid/units/{uid}").json() == {"retired": uid}
+    assert c.get("/yakgrid/units").json()["units"] == []
     assert not host_files(b.catalog.view(), "xc")
     assert UnitCatalog(tmp_path / "catalog.json").rows == {}         # persisted
-    assert c.delete(f"/harmony/units/{uid}").status_code == 404
+    assert c.delete(f"/yakgrid/units/{uid}").status_code == 404
 
 
 def test_generation_refuses_a_unit_declared_exclusive_on_one_node_and_not_another():
@@ -296,10 +296,10 @@ def test_one_node_leaves_a_unit_and_the_others_keep_serving_it(tmp_path):
     c = TestClient(hostd.build_app(b))
     live, trial = "http://xc:8188/livestack", "http://xc:8192/livestack"
     for node, args in ((live, "--live"), (trial, "--trial")):
-        uid = c.post("/harmony/units", json={"names": ["q"], "attributes": {"class": "llm", "model": "q"},
+        uid = c.post("/yakgrid/units", json={"names": ["q"], "attributes": {"class": "llm", "model": "q"},
                                              "host": "xc", "node": node, "launch": {"args": args}}).json()["unit_id"]
-    assert c.delete(f"/harmony/units/{uid}", params={"node": "http://xc:9/livestack"}).status_code == 404
-    assert c.delete(f"/harmony/units/{uid}", params={"node": trial}).json() == {"retired": uid, "node": trial}
+    assert c.delete(f"/yakgrid/units/{uid}", params={"node": "http://xc:9/livestack"}).status_code == 404
+    assert c.delete(f"/yakgrid/units/{uid}", params={"node": trial}).json() == {"retired": uid, "node": trial}
     row = UnitCatalog(tmp_path / "catalog.json").rows[uid]             # persisted
     assert [v["node"] for v in row["served_by"].values()] == [live]
     assert row["declared"]["launch"] == {"args": "--live"}             # the recipe of a node that is left

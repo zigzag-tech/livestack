@@ -43,7 +43,7 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
     if not command or heartbeat_seconds <= 0 or heartbeat_seconds >= 60:
         raise ValueError('a command and heartbeat interval under60seconds required')
     request_id = 'exclusive-run-' + uuid.uuid4().hex
-    print(f'Waiting for Harmony to drain {device_id}', file=sys.stderr, flush=True)
+    print(f'Waiting for YakGrid to drain {device_id}', file=sys.stderr, flush=True)
     child = None
     lease = root = None
     pending = False
@@ -76,8 +76,8 @@ def run(command, *, device_id, owner, broker, min_free_bytes,
         beat, acknowledged_deadline = renew(_post, root + '/heartbeat', None, cancelled=lambda: bool(stopped))
         if beat.get('ok') is not True:
             raise LeaseLost('initial lease heartbeat refused')
-        env = os.environ | {'HARMONY_DEVICE_LEASE_ID': lease, 'HARMONY_DEVICE_ID': device_id,
-            'HARMONY_LEASE_OWNER': owner, 'HARMONY_BROKER_URL': authority}
+        env = os.environ | {'YAKGRID_DEVICE_LEASE_ID': lease, 'YAKGRID_DEVICE_ID': device_id,
+            'YAKGRID_LEASE_OWNER': owner, 'YAKGRID_BROKER_URL': authority}
         child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(9,) if _has_fd9() else ())
         started = time.monotonic()
         print(json.dumps({'state': 'exclusive', 'device_id': device_id, 'lease_id': lease,
@@ -142,7 +142,7 @@ def main():
             min_free_bytes=int(args.min_free_gib * 2**30), wait_seconds=args.wait_seconds,
             max_seconds=args.max_seconds)
     except (LeaseLost, OSError, ValueError) as exc:
-        print(f'Harmony exclusive run failed: {exc}', file=sys.stderr)
+        print(f'YakGrid exclusive run failed: {exc}', file=sys.stderr)
         status = 75
     raise SystemExit(status)
 

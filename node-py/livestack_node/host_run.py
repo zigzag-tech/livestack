@@ -1,4 +1,4 @@
-"""Run a program on a machine that Harmony chooses from a stated need of RAM and cores.
+"""Run a program on a machine that YakGrid chooses from a stated need of RAM and cores.
 
     python -m livestack_node.host_run --owner histo-films --ram-gib 24 --cpus 8 \\
         --path '~/films/repo' --max-seconds 7200 --workdir '~/films/repo' -- node build.mjs
@@ -71,7 +71,7 @@ def plan(need, fleet, ask=_json):
     reports = {}
     for host, base in fleet.items():
         try:
-            reports[host] = (ask(base + '/harmony/capacity'), ask(base + '/harmony/gpu/facts', {'paths': need['paths']}))
+            reports[host] = (ask(base + '/yakgrid/capacity'), ask(base + '/yakgrid/gpu/facts', {'paths': need['paths']}))
         except (OSError, ValueError) as e:
             reports[host] = f'its broker did not answer: {e}'
     return rank_hosts(need, reports)
@@ -93,8 +93,8 @@ def attempt(choice, base, *, reach_back=(), **job):
     """(started, status) of one try on one host."""
     key = uuid.uuid4().hex
     # The name workload attempts use, so every reader measures this one's memory the same way (hostview.ATTEMPT_UNIT).
-    unit = f"harmony-work-{hashlib.sha256(b'host-run').hexdigest()[:16]}-{key}"
-    marker = 'harmony-host-started-' + key
+    unit = f"yakgrid-work-{hashlib.sha256(b'host-run').hexdigest()[:16]}-{key}"
+    marker = 'yakgrid-host-started-' + key
     address = urllib.request.urlparse(base).hostname
     argv = _argv(address, remote_script(choice, unit, key, marker, **job))
     if argv[0] == 'ssh':
@@ -112,7 +112,7 @@ def run(need, fleet, *, before=None, after=None, here=_here, wait_seconds, plann
     while True:
         ranked = planner(need, fleet)
         for choice in (r for r in ranked if r['fits']):
-            print(f"Harmony chose {choice['host']}", file=sys.stderr, flush=True)
+            print(f"YakGrid chose {choice['host']}", file=sys.stderr, flush=True)
             if before and here(before, choice['host'], fleet[choice['host']]):
                 choice['why_not'] = 'the --before command failed'
                 continue
@@ -142,7 +142,7 @@ def main():
     p.add_argument('--max-seconds', type=float, help='required to run')
     p.add_argument('--wait-seconds', type=float, default=7200)
     p.add_argument('--fleet', default=os.environ.get('LIVESTACK_FLEET_BROKERS_FILE', FLEET_FILE))
-    p.add_argument('--before', metavar='CMD', help='run here once a host is chosen (HARMONY_HOST, HARMONY_ADDRESS): bring it up to date')
+    p.add_argument('--before', metavar='CMD', help='run here once a host is chosen (YAKGRID_HOST, YAKGRID_ADDRESS): bring it up to date')
     p.add_argument('--after', metavar='CMD', help='run here when the program has ended, passed or not: fetch its results')
     p.add_argument('--reach-back', type=int, action='append', default=[], metavar='PORT',
                    help="a port on this machine's 127.0.0.1 the job reaches at the same address; repeatable")
@@ -163,7 +163,7 @@ def main():
                      max_seconds=a.max_seconds, command=command, reach_back=a.reach_back,
                      before=a.before, after=a.after)
     except (OSError, ValueError) as e:
-        print(f'Harmony host run failed: {e}', file=sys.stderr)
+        print(f'YakGrid host run failed: {e}', file=sys.stderr)
         status = REFUSED
     raise SystemExit(status)
 

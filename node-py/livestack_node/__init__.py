@@ -1,6 +1,6 @@
-"""livestack-node — Harmony's per-process node kit AND executor.
+"""livestack-node — YakGrid's per-process node kit AND executor.
 
-Everything is managed via livestack Harmony now: this one package owns both the
+Everything is managed via livestack YakGrid now: this one package owns both the
 per-process **executor** (``ModelManager``/``ManagedUnit``/``ResidencyPolicy``, the
 ``Coordinator`` seam, the backend freeing callbacks — formerly the separate
 ``polycore`` package, now retired into here) and the cross-process node kit:

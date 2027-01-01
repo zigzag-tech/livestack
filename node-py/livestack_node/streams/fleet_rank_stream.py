@@ -1,4 +1,4 @@
-"""Bounded per-vantage fleet rankings for the native Harmony stream producer."""
+"""Bounded per-vantage fleet rankings for the native YakGrid stream producer."""
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Sequence, Tuple
 from .. import fleet_rank
 from ..preferences import parse_preference_list
 
-CONTRACT = "harmony.fleet.rank/1"
+CONTRACT = "yakgrid.fleet.rank/1"
 MAX_PAIRS = 32
 MAX_TARGETS = 64
 MAX_BODY_BYTES = 28 * 1024  # leave room for the partial envelope under the 32 KiB contract cap

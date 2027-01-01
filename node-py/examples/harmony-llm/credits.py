@@ -1,4 +1,4 @@
-"""Shared Harmony chat policy. Admit a local model only after checking credits."""
+"""Shared YakGrid chat policy. Admit a local model only after checking credits."""
 import asyncio
 import hmac
 import json
@@ -30,7 +30,7 @@ ENDPOINTS = {LUNA: "https://api.openai.com/v1/responses",
 # Anthropic's OpenAI compatibility layer ignores reasoning_effort. Haiku defaults to medium.
 PROFILES = {LUNA: {"aa_index": 24, "context_len": 1_050_000, "tools": True},
             HAIKU: {"aa_index": 22, "context_len": 1_000_000, "tools": True}}
-LOG = logging.getLogger("harmony.credits")
+LOG = logging.getLogger("yakgrid.credits")
 
 
 class Policy(BaseModel):
@@ -50,7 +50,7 @@ def candidates(body):
         return
     implied = derived_requirements("chat/completions", body)
     if (body.get("n", 1) != 1 or any(body.get(k) for k in (
-            "grammar", "json_schema", "structured_outputs", "logprobs", "harmony_regions",
+            "grammar", "json_schema", "structured_outputs", "logprobs", "yakgrid_regions",
             "stop", "logit_bias", "web_search_options", "audio", "functions"))):
         return
     # The credit estimate covers text and client-defined function calls only.
@@ -119,14 +119,14 @@ def events(reply):
 async def local_chat(client, request, raw, wait):
     # The shared-policy bearer and provider keys never cross this boundary.
     headers = {k: v for k, v in request.headers.items()
-               if k in {"x-harmony-owner", "x-request-id", "x-harmony-wait-s"}}
+               if k in {"x-yakgrid-owner", "x-request-id", "x-yakgrid-wait-s"}}
     headers["content-type"] = "application/json"
     req = client.build_request("POST", ROUTER, headers=headers, content=raw, timeout=wait + 310)
     try:
         upstream = await fr.while_connected(request, client.send(req, stream=True), fr.discard_response)
     except httpx.HTTPError as exc:
-        LOG.error("local Harmony router: %s", type(exc).__name__)
-        raise HTTPException(502, "Harmony router unavailable") from None
+        LOG.error("local YakGrid router: %s", type(exc).__name__)
+        raise HTTPException(502, "YakGrid router unavailable") from None
 
     async def relay():
         try:
@@ -136,8 +136,8 @@ async def local_chat(client, request, raw, wait):
             await upstream.aclose()
 
     kept = {k: v for k, v in upstream.headers.items()
-            if k.startswith("x-harmony-") or k in {"content-type", "retry-after", "x-request-id"}}
-    kept["x-harmony-route"] = "local"
+            if k.startswith("x-yakgrid-") or k in {"content-type", "retry-after", "x-request-id"}}
+    kept["x-yakgrid-route"] = "local"
     return StreamingResponse(relay(), status_code=upstream.status_code, headers=kept)
 
 
@@ -158,11 +158,11 @@ def read_policy(root):
         return tokens, {LUNA: policy.openai_cents, HAIKU: policy.anthropic_cents}
     except (OSError, ValueError):
         # Validation errors can contain the entire policy, including credentials.
-        raise RuntimeError("invalid Harmony credit policy") from None
+        raise RuntimeError("invalid YakGrid credit policy") from None
 
 
 def create_app(directory=None):
-    root = directory or Path.home() / ".config/harmony-credits"
+    root = directory or Path.home() / ".config/yakgrid-credits"
     read_policy(root)
     keys = {LUNA: (root / "openai-key").read_text().strip(),
             HAIKU: (root / "claude-key").read_text().strip()}
@@ -182,13 +182,13 @@ def create_app(directory=None):
         try:
             tokens, limits = read_policy(root)
         except RuntimeError:
-            raise HTTPException(503, "invalid Harmony credit policy") from None
+            raise HTTPException(503, "invalid YakGrid credit policy") from None
         auth = request.headers.get("authorization", "").encode()
         if not any(hmac.compare_digest(auth, ("Bearer " + t).encode()) for t in tokens):
-            raise HTTPException(401, "Harmony client credential required")
+            raise HTTPException(401, "YakGrid client credential required")
         return limits
 
-    @app.get("/harmony/credits")
+    @app.get("/yakgrid/credits")
     async def credits(request: Request):
         limits = authenticate(request)
         providers = ledger.status(limits)
@@ -197,7 +197,7 @@ def create_app(directory=None):
             state["effort"] = "max" if model == LUNA else "medium"
             state["cooldown_seconds"] = max(0, math.ceil(cooldown.get(model, 0) - time.monotonic()))
             state["minimum_reservation_usd"] = reservation(model, 1) / (100 * CENT)
-        return JSONResponse({"source": "harmony_ledger", "providers": providers},
+        return JSONResponse({"source": "yakgrid_ledger", "providers": providers},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/chat/completions")
@@ -206,7 +206,7 @@ def create_app(directory=None):
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > 4 * 1024 * 1024:
-                raise HTTPException(413, "Harmony request too large")
+                raise HTTPException(413, "YakGrid request too large")
             raw.extend(chunk)
         try:
             body = json.loads(raw)
@@ -267,7 +267,7 @@ def create_app(directory=None):
                     LOG.warning("incomplete response from %s output=%d limit=%d",
                                 model, reply["usage"]["completion_tokens"], limit)
                     continue
-                headers = {"x-harmony-route": "credit", "x-harmony-model": model}
+                headers = {"x-yakgrid-route": "credit", "x-yakgrid-model": model}
                 if body.get("stream"):
                     return StreamingResponse(list(events(reply)), media_type="text/event-stream", headers=headers)
                 return JSONResponse(reply, headers=headers)

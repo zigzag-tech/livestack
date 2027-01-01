@@ -50,7 +50,7 @@ DEFAULT_MAX_CONCURRENT = 1
 # `post_sampling_probs` does not change them). At 20 the pane-status labels came
 # back 2 of 6 on Inkling 2 Mini, which Simple Jev refuses; at 1000 all six were
 # there (lowest -20.6), at ~80 ms (llama-server has no top-20 cap). Measured on
-# node-h, 2026-11-23 (xc-setup docs/inkling-2-mini-harmony.md).
+# node-h, 2026-11-23 (xc-setup docs/inkling-2-mini-yakgrid.md).
 CHOICE_TOP_LOGPROBS = 1000
 
 

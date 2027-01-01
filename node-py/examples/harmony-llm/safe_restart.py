@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restart harmony-llm only when nothing is in flight. The only sanctioned way to restart it.
+"""Restart yakgrid-llm only when nothing is in flight. The only sanctioned way to restart it.
 
 2026-12-02: two restarts judged "idle" from the journal (no `POST /v1` lines in 90 s)
 cut a live story run: a critic call on one node got a 503, and another node refused
@@ -20,13 +20,13 @@ Busy is refused. Unreadable is refused too (never "probably idle"). Idle must ho
 `--quiet-s` of consecutive checks before the restart, which narrows (does not close) the
 race with a request arriving in between. `--wait-s` waits, bounded, for idle.
 
-`--broker URL` restarts the HOST BROKER (livestack-hostd) instead, through Harmony's drain:
+`--broker URL` restarts the HOST BROKER (livestack-hostd) instead, through YakGrid's drain:
 First establish the local services systemd will stop with this broker and wait for
 those facades to be idle. Verify them again after draining and after restarting.
-`POST /harmony/drain` fences new admissions (callers are told to ask again), the
+`POST /yakgrid/drain` fences new admissions (callers are told to ask again), the
 admissions already waiting inside the broker finish, and only a `drained` broker is
 restarted. A broker that predates the drain endpoint is waited on until
-`GET /harmony/admissions` reads 0 in progress. A restart that dropped waiting admissions
+`GET /yakgrid/admissions` reads 0 in progress. A restart that dropped waiting admissions
 cut a FLUX painting on 2026-12-02.
 
 `--fence BROKER --node-url URL` also fences the node at its host broker while waiting (a
@@ -177,7 +177,7 @@ def reload_pressure(base, broker=None):
     broker = broker or "http://127.0.0.1:8799"
     if urllib.parse.urlsplit(broker).hostname not in ("localhost", "127.0.0.1", "::1"):
         raise RuntimeError("check reload capacity through the local broker")
-    advert = _get(broker, "/harmony/capacity", 5.0)
+    advert = _get(broker, "/yakgrid/capacity", 5.0)
     if not 0 <= time.monotonic() - _amount(advert.get("as_of"), "capacity timestamp") < 30:
         raise RuntimeError("stale or future broker capacity")
     host, device = residence["host_id"], residence["device_id"]
@@ -201,7 +201,7 @@ def reload_pressure(base, broker=None):
 
 
 def _reload_gate(a, *, final=False):
-    if a.unit not in ("harmony-llm", "harmony-llm.service"):
+    if a.unit not in ("yakgrid-llm", "yakgrid-llm.service"):
         return 0
     try:
         pressure = reload_pressure(a.base, a.fence)
@@ -242,7 +242,7 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
                 and rec.get("scope") == body["scope"] and rec.get("target") == body.get("target"))
 
     try:
-        rec = _post(broker, "/harmony/drain", body, timeout)
+        rec = _post(broker, "/yakgrid/drain", body, timeout)
     except urllib.error.HTTPError:
         raise
     except (OSError, ValueError) as first:
@@ -251,8 +251,8 @@ def open_drain(broker: str, body: dict, timeout: float = 30.0) -> dict:
         end = time.monotonic() + 120.0
         while time.monotonic() < end:
             try:
-                for drain_id in _get(broker, "/harmony/admissions", timeout).get("drains") or []:
-                    rec = _get(broker, f"/harmony/drain/{drain_id}", timeout)
+                for drain_id in _get(broker, "/yakgrid/admissions", timeout).get("drains") or []:
+                    rec = _get(broker, f"/yakgrid/drain/{drain_id}", timeout)
                     if ours(rec) and rec["drain_id"] == drain_id:
                         return rec
             except (OSError, ValueError):
@@ -280,7 +280,7 @@ def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tup
         while True:
             try:
                 if rec is not None:
-                    rec = _get(broker, f"/harmony/drain/{rec['drain_id']}", 10.0)
+                    rec = _get(broker, f"/yakgrid/drain/{rec['drain_id']}", 10.0)
                     if rec["state"] == "drained":
                         drained = rec["drain_id"]
                         rec = None               # it is the restart's now; do not cancel it
@@ -289,7 +289,7 @@ def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tup
                         return False, f"drain {rec['drain_id']} ended {rec['state']}"
                     busy = rec.get("in_progress")
                 else:
-                    busy = int(_get(broker, "/harmony/admissions", 10.0).get("in_progress") or 0) \
+                    busy = int(_get(broker, "/yakgrid/admissions", 10.0).get("in_progress") or 0) \
                         if _has_admissions(broker) else None
                     if busy == 0:
                         return True, ""
@@ -309,7 +309,7 @@ def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tup
         # fence: a drain this client opened must never outlive it.
         if rec is not None and rec.get("state") in ("fencing", "drained"):
             try:
-                req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{rec['drain_id']}",
+                req = urllib.request.Request(f"{broker.rstrip('/')}/yakgrid/drain/{rec['drain_id']}",
                                              method="DELETE")
                 urllib.request.urlopen(req, timeout=30).read()
             except Exception as e:
@@ -319,7 +319,7 @@ def drain_broker(broker: str, wait_s: float, poll_s: float, reason: str) -> "tup
 
 def _has_admissions(broker: str) -> bool:
     try:
-        _get(broker, "/harmony/admissions", 5.0)
+        _get(broker, "/yakgrid/admissions", 5.0)
         return True
     except Exception:
         return False
@@ -328,7 +328,7 @@ def _has_admissions(broker: str) -> bool:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", default="http://127.0.0.1:8188", help="the node's own address")
-    ap.add_argument("--unit", default="harmony-llm", help="systemd unit to restart")
+    ap.add_argument("--unit", default="yakgrid-llm", help="systemd unit to restart")
     ap.add_argument("--wait-s", type=float, default=0.0,
                     help=f"wait up to this long for idle (max {MAX_WAIT_S:g}); 0 = refuse at once")
     ap.add_argument("--quiet-s", type=float, default=10.0,
@@ -340,7 +340,7 @@ def main(argv=None) -> int:
     ap.add_argument("--ready-timeout-s", type=float, default=240.0)
     ap.add_argument("--broker", default=None,
                     help="restart the host broker at this URL (e.g. http://127.0.0.1:8799) "
-                         "through its drain, instead of harmony-llm")
+                         "through its drain, instead of yakgrid-llm")
     ap.add_argument("--fence", default=None, metavar="BROKER",
                     help="while waiting, fence new admissions for this node at its host broker "
                          "(a node drain, e.g. http://127.0.0.1:8799); needs --node-url")
@@ -386,7 +386,7 @@ def main(argv=None) -> int:
         if drain is not None:
             try:
                 req = urllib.request.Request(
-                    f"{a.fence.rstrip('/')}/harmony/drain/{drain['drain_id']}?outcome={outcome}",
+                    f"{a.fence.rstrip('/')}/yakgrid/drain/{drain['drain_id']}?outcome={outcome}",
                     method="DELETE")
                 urllib.request.urlopen(req, timeout=30).read()
                 print(f"safe-restart: fence lifted ({outcome})", flush=True)
@@ -467,7 +467,7 @@ def restart_by_broker(a) -> int:
     last = None
     while time.monotonic() < end:
         try:
-            rec = _get(a.broker_acts, f"/harmony/drain/{rec['drain_id']}", 30.0)
+            rec = _get(a.broker_acts, f"/yakgrid/drain/{rec['drain_id']}", 30.0)
         except (OSError, ValueError):
             time.sleep(a.poll_s)
             continue
@@ -578,7 +578,7 @@ def _dependent_activity(deps):
 
 
 def _cancel_broker_drain(broker, drain):
-    req = urllib.request.Request(f"{broker.rstrip('/')}/harmony/drain/{drain}?outcome=cancelled",
+    req = urllib.request.Request(f"{broker.rstrip('/')}/yakgrid/drain/{drain}?outcome=cancelled",
                                  method="DELETE")
     urllib.request.urlopen(req, timeout=10).read()
 
@@ -615,7 +615,7 @@ def restart_broker(a) -> int:
     try:
         deps = _idle_dependencies(a, deadline)
         if a.check:
-            n = _get(a.broker, "/harmony/admissions", 10.0)
+            n = _get(a.broker, "/yakgrid/admissions", 10.0)
             print(f"safe-restart: broker admissions {n}")
             return 0
         ok, why = drain_broker(a.broker, max(0.0, deadline - time.monotonic()), a.poll_s, "safe-restart")
@@ -631,7 +631,7 @@ def restart_broker(a) -> int:
             if busy:
                 raise BlockingIOError("; ".join(busy))
             if why:
-                state = _get(a.broker, f"/harmony/drain/{why}", 5)
+                state = _get(a.broker, f"/yakgrid/drain/{why}", 5)
                 if state["state"] != "drained" or state["drain_id"] != why:
                     raise RuntimeError("broker drain is no longer held")
             cmd = shlex.split(a.restart_cmd) if a.restart_cmd else [
@@ -655,7 +655,7 @@ def restart_broker(a) -> int:
     error = "no readiness sample"
     while time.monotonic() < deadline:
         try:
-            status = _get(a.broker, "/harmony/admissions", 3.0)
+            status = _get(a.broker, "/yakgrid/admissions", 3.0)
             if why and why in status["drains"]:
                 raise RuntimeError("broker drain still held")
             current = _dependencies(a.broker)

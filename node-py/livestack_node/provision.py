@@ -6,7 +6,7 @@ provider-agnostic (rsync in, remote-exec, rsync out). RunPod, Aliyun ECI,
 Lambda, Vast, … are each *one* Provisioner; a training / eval / batch job is
 *one* workload that runs on any of them.
 
-Where this sits in Harmony: :mod:`fleet_scheduler` decides **which** target to
+Where this sits in YakGrid: :mod:`fleet_scheduler` decides **which** target to
 run on (rank by cost / speed / locality, burst to cloud when local is busy); a
 Provisioner does **how** — ``acquire`` an instance for a chosen ``Offer`` and
 ``release`` it. :func:`leased` supplies the one invariant that makes renting

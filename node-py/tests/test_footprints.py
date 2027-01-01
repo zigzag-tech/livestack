@@ -1,4 +1,4 @@
-"""The measured-footprint store (openspec harmony-fleet-units-measured-footprints-drain 1.1):
+"""The measured-footprint store (openspec yakgrid-fleet-units-measured-footprints-drain 1.1):
 one sample per load, keyed by unit and card layout; a figure grows at once on a larger
 sample and comes down only after `window` smaller ones; the file is bounded."""
 import json

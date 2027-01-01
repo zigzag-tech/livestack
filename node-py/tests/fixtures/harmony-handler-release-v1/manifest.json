@@ -1,5 +1,5 @@
 {
-  "format": "harmony-handler-package.v1",
+  "format": "yakgrid-handler-package.v1",
   "handler_id": "benchday.fixture.e2e",
   "release_version": "1.0.0",
   "execution_contract": 1,

@@ -75,7 +75,7 @@ async def test_http_without_wait_header_uses_node_admit_wait_s_and_zero_is_expli
         r = await c.post("/v1/audio/transcriptions", content=b"{}")
         assert r.status_code == 503
         r2 = await c.post("/v1/audio/transcriptions", content=b"{}",
-                          headers={"x-harmony-wait-s": "0"})
+                          headers={"x-yakgrid-wait-s": "0"})
         assert r2.status_code == 503
     assert len(payloads) >= 2
     assert payloads[0].get("wait_s") == 20, f"absent header lost node default: {payloads}"
@@ -94,7 +94,7 @@ async def test_ws_start_forwards_caller_admission_budget_header(monkeypatch):
     monkeypatch.setattr(n, "begin", fake_begin)
     app = create_app(n)
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/transcribe", headers={"x-harmony-wait-s": "6"}) as ws:
+        with client.websocket_connect("/ws/transcribe", headers={"x-yakgrid-wait-s": "6"}) as ws:
             ws.send_text(json.dumps({"type": "start", "protocol": 1, "sessionId": "s-budget"}))
             for _ in range(5):
                 m = ws.receive_json()

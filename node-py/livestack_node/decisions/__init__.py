@@ -1,4 +1,4 @@
-"""Typed-decision Harmony service (Benchday Laya contract).
+"""Typed-decision YakGrid service (Benchday Laya contract).
 
 The placement-ledger schema at ``livestack_node/decision.schema.json`` is a
 different artifact. This package is the request/result API for

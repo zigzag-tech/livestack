@@ -1,4 +1,4 @@
-"""Durable drain records for the host broker (openspec harmony-drain-restart).
+"""Durable drain records for the host broker (openspec yakgrid-drain-restart).
 
 A drain fences new admissions for a SCOPE, lets the ones in progress finish, and reports
 `drained`; whoever asked then acts (restarts the broker or a node) and closes it. Scopes:
@@ -242,7 +242,7 @@ class Yields:
             rec = self.store.start("unit", kind, [kind], reason, YIELD_LEASE_S, self.owner,
                                    waiter=self.request_id)
             self.held[kind] = rec["drain_id"]
-            print(f"[harmony] drain {rec['drain_id']} unit {kind}: yields to {reason} "
+            print(f"[yakgrid] drain {rec['drain_id']} unit {kind}: yields to {reason} "
                   f"({self.request_id})", flush=True)
 
     def close(self, outcome: str) -> None:
@@ -253,7 +253,7 @@ class Yields:
 
     def _end(self, drain_id: str, state: str) -> None:
         self.store.update(drain_id, state=state)
-        print(f"[harmony] drain {drain_id} {state} ({self.request_id})", flush=True)
+        print(f"[yakgrid] drain {drain_id} {state} ({self.request_id})", flush=True)
 
 
 def notify(event: str, drain: dict, owners: Iterable[str]) -> None:
@@ -263,7 +263,7 @@ def notify(event: str, drain: dict, owners: Iterable[str]) -> None:
     broker only logs. Never blocks the drain: the command runs detached."""
     owners = sorted({o for o in owners if o})
     doc = {"event": event, "drain": drain, "owners": owners}
-    print(f"[harmony] drain {drain['drain_id']} {event}: owners {owners or 'none'}", flush=True)
+    print(f"[yakgrid] drain {drain['drain_id']} {event}: owners {owners or 'none'}", flush=True)
     cmd = os.environ.get("LIVESTACK_DRAIN_NOTIFY_CMD")
     if not cmd or not owners:
         return
@@ -274,4 +274,4 @@ def notify(event: str, drain: dict, owners: Iterable[str]) -> None:
         p.stdin.write(json.dumps(doc).encode())
         p.stdin.close()
     except OSError as e:
-        print(f"[harmony] drain notify failed: {e}", flush=True)
+        print(f"[yakgrid] drain notify failed: {e}", flush=True)

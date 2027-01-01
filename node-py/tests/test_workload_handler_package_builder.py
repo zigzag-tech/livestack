@@ -14,7 +14,7 @@ from livestack_node.workloads.handler_package_builder import build_bundle, build
 from livestack_node.workloads.handler_release import validate_manifest
 from livestack_node.workloads.model import WorkloadError
 
-FIXTURE = Path(__file__).parent/'fixtures'/'harmony-handler-release-v1'
+FIXTURE = Path(__file__).parent/'fixtures'/'yakgrid-handler-release-v1'
 FIXTURE_DIGEST = '0c86a76fb84316c50bf284c4e7b53b3ff9767febc631c777d2c6799e1658f93b'
 FIELDS = dict(handler_id='benchday.fixture.e2e', release_version='1.0.0', runtime_id='node22',
               entrypoint='handler.mjs', payload_schema='benchday.test-train.request.v1',

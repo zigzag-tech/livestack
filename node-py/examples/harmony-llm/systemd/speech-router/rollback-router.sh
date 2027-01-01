@@ -1,22 +1,22 @@
 #!/bin/bash
 # Roll router CODE back. With no argument: restore the newest env.bak.<ts> (which names the previous
-# HARMONY_ROUTER_REV) and point `current` at that release. With <rev>: point `current` at releases/<rev>
-# and set only HARMONY_ROUTER_REV. Quiet check, restart, verify /health. Does not touch the relay target
+# YAKGRID_ROUTER_REV) and point `current` at that release. With <rev>: point `current` at releases/<rev>
+# and set only YAKGRID_ROUTER_REV. Quiet check, restart, verify /health. Does not touch the relay target
 # (rollback.sh does that). DRY_RUN=1 skips the quiet check, restart and health probe.
 set -euo pipefail
-B=${ROUTER_BASE:-$HOME/.local/share/harmony-speech-router}
-ENVF=${ROUTER_ENV:-$HOME/.config/harmony-speech-router/env}
-UNIT=${ROUTER_UNIT:-harmony-speech-router.service}
+B=${ROUTER_BASE:-$HOME/.local/share/yakgrid-speech-router}
+ENVF=${ROUTER_ENV:-$HOME/.config/yakgrid-speech-router/env}
+UNIT=${ROUTER_UNIT:-yakgrid-speech-router.service}
 PORT=${ROUTER_PORT:-8189}
 DRY=${DRY_RUN:-0}
 ts=$(date -u +%Y%m%dT%H%M%S.%NZ)
 if [ -n "${1:-}" ]; then
   rev=$1; [ -d "$B/releases/$rev" ] || { echo "no release $rev"; exit 1; }
   cp -p "$ENVF" "$ENVF.bak.$ts"; chmod 600 "$ENVF.bak.$ts"
-  if grep -q '^HARMONY_ROUTER_REV=' "$ENVF"; then sed -i "s|^HARMONY_ROUTER_REV=.*|HARMONY_ROUTER_REV=$rev|" "$ENVF"; else echo "HARMONY_ROUTER_REV=$rev" >> "$ENVF"; fi
+  if grep -q '^YAKGRID_ROUTER_REV=' "$ENVF"; then sed -i "s|^YAKGRID_ROUTER_REV=.*|YAKGRID_ROUTER_REV=$rev|" "$ENVF"; else echo "YAKGRID_ROUTER_REV=$rev" >> "$ENVF"; fi
 else
   bak=$(ls -1 "$ENVF".bak.* 2>/dev/null | sort | tail -1); [ -n "$bak" ] || { echo "no env backup"; exit 1; }
-  rev=$(sed -n 's/^HARMONY_ROUTER_REV=//p' "$bak"); [ -d "$B/releases/$rev" ] || { echo "backup names rev '$rev', no such release"; exit 1; }
+  rev=$(sed -n 's/^YAKGRID_ROUTER_REV=//p' "$bak"); [ -d "$B/releases/$rev" ] || { echo "backup names rev '$rev', no such release"; exit 1; }
   cp -p "$ENVF" "$ENVF.bak.$ts"; cp -p "$bak" "$ENVF"; echo "env restored from $bak"
 fi
 chmod 600 "$ENVF"

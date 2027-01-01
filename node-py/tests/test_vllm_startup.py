@@ -68,7 +68,7 @@ def test_composition_hash_ignores_adapter_order_and_tracks_every_field():
         assert composition_hash(other) != composition_hash(a), change
 
 
-def test_key_from_launch_reads_the_flags_harmony_passes():
+def test_key_from_launch_reads_the_flags_yakgrid_passes():
     args = ["--max-num-seqs", "32", "--kv-cache-dtype", "fp8", "--max-model-len", "24576"]
     k = key_from_launch("q27", args, {"jemm": 16, "chips": 16}, "0.28.0")
     assert k.kv_dtype == "fp8" and k.max_model_len == 24576 and k.max_num_seqs == 32
