@@ -268,6 +268,24 @@ def test_the_supervisor_is_an_area_of_the_regrind(tmp_path, capsys):
     traffic.Near.cases = json.load(gzip.open(tmp_path / "near.gz", "rt")); assert trial.run(traffic.Near(1))["n_jobs"]
 
 
+def test_other_words_keep_the_meaning_and_answers_translate_both_ways():
+    from supervisor_lab.vary import vary
+    t = ("Last visit: 5m ago.\nC1: 24GB, 3.0 free\nC2: 8GB, 8.0 free\nM1 speech 6GB loads in 20s, stays 15m: on C1, busy; asked 1 in 5m, 2 in 30m\n"
+         "M2 llm 20GB loads in 9s, stays 60s: not loaded; asked 0 in 5m, 0 in 30m\nWaiting for M2: 1, oldest 5s\nJ12 M1 single: running, about 3s left\n"
+         "R4: keep M1, 7m left\n5m ago: you said keep M1 20\nNote: C2 is reserved for other work, in 5m\nNote: demo, keep speech fast, in 9m")
+    seen = set()
+    for i in range(200):
+        v, to, back = vary(t, random.Random(i)); seen.add(v)
+        for l in ("none", "keep M2 20m", "load M2 C2", "cancel J12 2m; reserve speech 6 20m", "lift R4"):
+            assert back(to(l)) == l and C.parse(to(l)) is not None
+        m = to("M1")
+        assert f"{m} speech 6GB" in v and f": keep {m}, 7m left" in v and f"you said keep {m} 20" in v and "24GB, 3.0 free" in v
+        assert to("C2") in next(l for l in v.split("\n") if l.endswith(", in 5m") and l.startswith("Note"))
+    assert len(seen) > 190 and {vary(t, random.Random(i))[1]("M1") for i in range(200)} >= {f"M{i}" for i in range(1, 21)}
+    _, _, back = vary(t, random.Random(1))
+    assert C.apply(worlds.make(3), back("keep M19 20m; keep M18 20m; keep M17 20m"))      # an invented label stays invalid
+
+
 def test_trivial_and_hopeless_worlds_are_not_taught():
     from supervisor_lab.dataset import worth
     assert not worth(dict(cost=1, n_refused=0, n_jobs=9)) and not worth(dict(cost=1e5, n_refused=400, n_jobs=900))

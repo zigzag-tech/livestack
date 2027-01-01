@@ -20,11 +20,18 @@ import torch
 from . import commands, teacher
 from .dataset import unpack
 from .model import batch, load, logp, write
+from .vary import vary
 
 
 def rows(path):
     with gzip.open(path, "rt") as f:
         return [json.loads(l) for l in f]
+
+
+def told(x, r):
+    """This example in other words (vary.py), new each time it is drawn. `back`: an answer in the world's own labels."""
+    t, to, back = vary(x["text"], r)
+    return dict(x, text=t, best=to(x["best"]), scores={to(l): v for l, v in x["scores"].items()}, back=back)
 
 
 def target(x, r, temp=20.0):
@@ -85,7 +92,7 @@ def main():
     for step in range(first, a.steps):
         for g in opt.param_groups:
             g["lr"] = lr * min(1, (step + 1) / 50) * (1 - step / a.steps)
-        xs = r.sample(data, min(a.bs, len(data))); total = 0.0; say = ""; todo = []
+        xs = [told(x, r) for x in r.sample(data, min(a.bs, len(data)))]; total = 0.0; say = ""; todo = []
         if a.stage == "sft":
             groups = [[(x["text"], target(x, r))] for x in xs]
         else:
@@ -96,7 +103,7 @@ def main():
                 known.append({l: math.tanh(v / 100) for l, v in x["scores"].items()} | {"none": 0.0})
                 groups.append([(x["text"], l) for l in dict.fromkeys([*mine, *known[-1]])])
             ask = [(i, l) for i, g in enumerate(groups) for _, l in g if l not in known[i]]
-            for (i, l), v in zip(ask, pool.map(reward, [(xs[i]["state"], l, a.seed * 10_000 + step) for i, l in ask], 1)):
+            for (i, l), v in zip(ask, pool.map(reward, [(xs[i]["state"], xs[i]["back"](l), a.seed * 10_000 + step) for i, l in ask], 1)):
                 known[i][l] = v
             R = [known[i][l] for i in range(len(xs)) for l in lines[i * a.n:(i + 1) * a.n]]
             say = f" reward {sum(R) / len(R):.3f}"

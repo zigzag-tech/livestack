@@ -6,12 +6,14 @@ worlds the model was not trained on (300,000 and up by convention)."""
 import argparse
 import collections
 import json
+import random
 import statistics as st
 from multiprocessing import Pool
 
 from . import commands, teacher
 from .dataset import unpack
 from .train import rows
+from .vary import vary
 
 
 def value(a):
@@ -25,11 +27,18 @@ def value(a):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("model"); p.add_argument("data"); p.add_argument("--out")
     p.add_argument("--futures", type=int, default=16); p.add_argument("--procs", type=int, default=16)
+    p.add_argument("--plain", action="store_true", help="labels and order as generated")
     a = p.parse_args()
     from .model import load, write
-    data = rows(a.data); tok, m = load(a.model); m.eval(); said = []
+    data = rows(a.data); r = random.Random(7); back = [str] * len(data)
+    if not a.plain:                                 # labels, order and wording it cannot have learned by heart
+        new = [vary(x["text"], r) for x in data]; back = [b for _, _, b in new]
+        for x, (t, _, _) in zip(data, new):
+            x["text"] = t
+    tok, m = load(a.model); m.eval(); said = []
     for i in range(0, len(data), 64):
         said += write(tok, m, [x["text"] for x in data[i:i + 64]])
+    said = [b(l) for b, l in zip(back, said)]
     with Pool(a.procs) as pool:
         v = pool.map(value, [(x["state"], [l, x["best"]], a.futures) for x, l in zip(data, said)], chunksize=4)
     by = collections.defaultdict(list)
