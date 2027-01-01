@@ -501,3 +501,28 @@ def test_an_exclusive_request_may_name_no_kind(tmp_path, monkeypatch):
                                       json={"ttl_seconds": 120})).json() == {"ok": True}
             assert (await client.post("/lease/" + answer["lease_id"] + "/release")).json() == {"ok": True}
     asyncio.run(exercise())
+
+
+def test_drain_evicts_the_node_that_holds_a_unit_two_nodes_offer(tmp_path, monkeypatch):
+    # zz-tower0, 2027-01-01: polyasr and its first-speaker service both offer
+    # `asr_first_speaker`. The eviction went to the one without it, freed nothing and was
+    # repeated until the lease timed out. The card also has a meter, which has no `reclaim`.
+    from livestack_node.hostbroker import LocalDeviceMeterPeer
+
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    idle = _Peer("http://polyasr", "asr_first_speaker", resident=False)
+    holder = _Peer("http://first-speaker", "asr_first_speaker")
+    idle.siblings = (holder,)
+    meter = LocalDeviceMeterPeer.__new__(LocalDeviceMeterPeer)
+    meter.base, meter.host_id, meter.device_id = "local-meter://gpu0", "node_d", "gpu0"
+    meter._read = lambda key: {"vram_bytes": 24_000 - (4_000 if holder._resident and key == "free" else 0)}
+    broker = _broker([idle, holder, meter], lambda: 1000.0)
+    app = build_app(broker)
+
+    async def exercise():
+        async with _client(app) as client:
+            return (await client.post("/admit", json={**_exclusive_body("whole-card"), "kind": ""})).json()
+
+    grant = asyncio.run(exercise())
+    assert ("evict", "asr_first_speaker") in holder.calls and idle.calls.count(("evict", "asr_first_speaker")) == 0
+    assert grant["granted"] is True, grant

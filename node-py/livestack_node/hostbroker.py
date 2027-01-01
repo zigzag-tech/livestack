@@ -324,6 +324,9 @@ class Peer:
     def warm(self, kind: str) -> None: ...              # pragma: no cover
     def evict(self, kind: str) -> None: ...             # pragma: no cover
 
+    def reclaim(self) -> None:
+        """Hand back cached device memory. A peer with no process of its own has none."""
+
 
 class LocalDeviceMeterPeer(Peer):
     """A broker-local meter for a device with no model-server facade: a CUDA index, or the
@@ -1821,18 +1824,26 @@ class HostBroker:
         return dict(self._demand)
 
     # -- dispatch -------------------------------------------------------------
-    def _peer_for(self, kind: str, device_id: str) -> Optional[Peer]:
+    def _peer_for(self, kind: str, device_id: str, holding: bool = False) -> Optional[Peer]:
+        """The peer that offers `kind` on this card. Two may (polyasr and its first-speaker
+        service both offer `asr_first_speaker`), so an eviction asks for the one `holding` it:
+        sent to the other, it answers 200, frees nothing and is sent again until the lease
+        times out (zz-tower0, 2027-01-01)."""
+        offers = None
         for p in self.peers:
             try:
                 if ((p.device_id == device_id
                      or device_id in (getattr(p, "device_candidates", None) or ()))
                         and kind in p.units()):
-                    return p
+                    if not holding or any(pl.kind == kind and pl.device_id == device_id
+                                          for pl in p.placements()):
+                        return p
+                    offers = offers or p
             except Exception:
                 # A down/erroring peer must not break dispatch of an action bound for
                 # a healthy peer sharing the same device — skip it.
                 continue
-        return None
+        return offers
 
     def _in_flight_placements(self, known: List[Placement], now: float,
                               units: Mapping[str, Unit],
@@ -2153,7 +2164,7 @@ class HostBroker:
         if victims:
             try:
                 for placement, why in victims:
-                    peer = self._peer_for(placement.kind, device_id)
+                    peer = self._peer_for(placement.kind, device_id, holding=True)
                     if peer is None:
                         return self._exclusive_block(record, [{"type": "peer_unavailable", "kind": placement.kind}])
                     self._log(f"[hostbroker] lease-drain evict {placement.kind}@{device_id}: {why['reason']}")
@@ -2782,7 +2793,7 @@ class HostBroker:
                 # warm or evict units on that machine.
                 self._record_request_grants(p, requested_ids)
                 return p
-            evicts = [(ev, self._peer_for(ev.kind, ev.device_id)) for ev in p.of(Evict)]
+            evicts = [(ev, self._peer_for(ev.kind, ev.device_id, holding=True)) for ev in p.of(Evict)]
             loads = [(ld, self._peer_for(ld.kind, ld.device_id)) for ld in p.of(Load)]
             from .planner import _World, _device_dims
             ledger_view = _World(world)
