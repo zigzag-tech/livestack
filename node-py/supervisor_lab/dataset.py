@@ -78,11 +78,16 @@ if __name__ == "__main__":
     p.add_argument("--start", type=int, default=TRAIN_FROM); p.add_argument("--procs", type=int, default=12)
     p.add_argument("--model", help="let this model drive")
     p.add_argument("--traffic", help="file of recorded stretches: worlds are mixed from these")
+    p.add_argument("--near", help="file of failures (flywheel.py failures): worlds are cousins of these")
     a = p.parse_args()
     assert a.start >= 10_000, "worlds below 10,000 are the test set"
     ws = range(a.start, a.start + a.worlds)
     if a.traffic:
         traffic.Mix.read(a.traffic); ws = [traffic.Mix(i) for i in ws]
+    if a.near:
+        with gzip.open(a.near, "rt") as f:
+            traffic.Near.cases = json.load(f)
+        ws = [traffic.Near(i) for i in range(a.start, a.start + a.worlds)]
     with get_context("fork").Pool(a.procs) as pool, gzip.open(a.out, "wt") as f:
         for rows in driven(a.model, ws, pool) if a.model else pool.imap_unordered(one, ws):
             for x in rows:

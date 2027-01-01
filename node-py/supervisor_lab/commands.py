@@ -102,6 +102,11 @@ def refuse(sim: Sim, c: Tuple[str, ...]) -> str:
     return ""
 
 
+def refuse_all(sim: Sim, line: str) -> bool:
+    """True when nothing in this line would take effect."""
+    return len(apply(sim.fork(), line)) >= max(1, line.count(";") + 1)
+
+
 def apply(sim: Sim, line: str) -> List[str]:
     """Apply a line; returns the reasons for whatever was rejected."""
     try:

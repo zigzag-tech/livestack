@@ -238,6 +238,37 @@ def test_mixed_worlds_are_new_repeatable_and_run(monkeypatch):
     assert len({x["cost"] for x in a}) == 12 and all(x["n_jobs"] for x in a)
 
 
+def test_cousins_of_a_failure_keep_its_models_and_differ():
+    from supervisor_lab import traffic
+    units = {"voxcpm": (7, 30, 20, 1), "qwen4_35b": (20, 10, 110, 3)}
+    rs = [[100.0 * i, ("voxcpm", "qwen4_35b")[i % 2], 3.0, "", ""] for i in range(140)]
+    traffic.Near.cases = [[{"a": 24.0}, units, rs, 7200.0]]
+    a = [trial.run(traffic.Near(i)) for i in range(6)]
+    assert a == [trial.run(traffic.Near(i)) for i in range(6)] and len({x["cost"] for x in a}) == 6
+    assert {p.cls for p in traffic.Near(1)().specs.values()} == {"tts", "llm"}
+
+
+def test_the_flywheel_keeps_test_windows_closed_and_holds_back_harm(tmp_path, monkeypatch):
+    import gzip, json
+    from supervisor_lab import flywheel as F
+    monkeypatch.setattr(F, "D", tmp_path); (tmp_path / "traffic").mkdir()
+    units = {"voxcpm": (7, 30, 20, 1), "qwen4_35b": (20, 10, 110, 3)}
+    (tmp_path / "hosts.json").write_text(json.dumps({"h": dict(ssh="", start=0, cards={"a": 24.0}, units=units)}))
+    with gzip.open(tmp_path / "traffic/h.jsonl.gz", "wt") as f:
+        for i in range(300):
+            f.write(json.dumps([100.0 * i, ("voxcpm", "qwen4_35b")[i % 2], 3.0, "", ""]) + "\n")
+    (tmp_path / "sides.json").write_text(json.dumps({"h 7200": "learn", "h 14400": "test"}))
+    F.run("none"); F.run("teacher")
+    assert set(F.results("none")) == {"h 7200", "h 14400"}
+    with pytest.raises(SystemExit, match="spoil"):
+        F.explain("teacher", "h", 14400)
+    F.explain("teacher", "h", 7200)
+    good = dict(n=60, saves=8.0, lo=3.0, hi=12.0, better=9, worse=0)
+    assert F.verdict({"all": good, "h": good}) == []
+    assert F.verdict({"all": good, "h": dict(good, saves=-9.0)}) and F.verdict({"all": dict(good, lo=-1.0)})
+    assert F.verdict({"all": dict(good, worse=5)}) and F.verdict({"all": dict(good, n=5)})
+
+
 def test_a_retried_request_is_counted_once(tmp_path, monkeypatch, capsys):
     import json
     from supervisor_lab import extract

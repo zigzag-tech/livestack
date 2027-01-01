@@ -161,6 +161,33 @@ class Mix:
         return s
 
 
+class Near:
+    """Cousins of one recorded stretch, usually one where a supervisor did harm: the same models and card,
+    with callers, sizes, loads and timing moved a little. `cases`: [[cards, units, requests, t0], ...], the worst first."""
+    cases = []                                      # set once per process, before use
+
+    def __init__(self, seed):
+        self.seed = seed
+
+    def __call__(self, idle="today"):
+        r = random.Random(self.seed)
+        rank = [1 / (i + 3) for i in range(len(self.cases))]           # the worst more often, the rest too
+        cards, units, rs, t0 = r.choices(self.cases, rank)[0]
+        cards = {c: round(g * r.uniform(.9, 1.15), 1) for c, g in cards.items()}
+        top = max(cards.values())
+        units = {u: (round(min(top - .1, g * r.uniform(.85, 1.15)), 1), l * r.uniform(.6, 1.6), p, c)
+                 for u, (g, l, p, c) in units.items()}
+        move = {u: (r.uniform(-900, 900), 2 ** r.uniform(-1, 1)) for u in units}        # later or earlier, busier or not
+        out = []
+        for t, u, secs, a, b in rs:
+            d, busy = move[u] if t >= t0 else (0, 1)    # its history stays as it was
+            if t >= t0:                             # round and round the two hours, never into the past
+                t = t0 + (t - t0 + d + r.uniform(-20, 20)) % 7200
+            for _ in range(int(busy) + (r.random() < busy % 1)):
+                out.append([t, u, secs and secs * r.uniform(.8, 1.25), a, b])
+        return make(sorted(out, key=lambda x: x[0]), cards, units, t0, idle=idle)
+
+
 def sources(rs, starts, hours=2.0):
     """Cut each model's requests out of these stretches, for Mix."""
     out = collections.defaultdict(list)
