@@ -1,7 +1,7 @@
 """Make training examples: what the supervisor would read, and what each candidate line would save.
 
     python -m supervisor_lab.dataset OUT.jsonl.gz --worlds 400 --procs 12
-Visits come at random gaps (10 s to 30 min). One visit in four applies a random valid line instead
+Visits come at a rhythm that differs from world to world (trial.visits, "varied"). One visit in four applies a random valid line instead
 of the best, so the examples include the messes a mediocre supervisor makes. With --model, the model
 drives and the teacher only marks: examples from the situations the model gets itself into. `state` is the pickled
 world, for scoring the model's own lines later (rl.py); load only files this script wrote."""
@@ -11,9 +11,9 @@ import gzip
 import json
 import pickle
 import random
-from multiprocessing import Pool
+from multiprocessing import get_context
 
-from . import commands, teacher, trial
+from . import commands, teacher, traffic, trial
 from .observe import text
 
 TRAIN_FROM = 100_000                                # below 10,000 is reserved for testing
@@ -37,8 +37,10 @@ def example(s, last, seed, r, said=None):
     return best, x if said is None else dict(x, said=said)
 
 
-def one(seed):
+def one(world):
+    seed = getattr(world, "seed", world)
     out, r = [], random.Random(seed + 9)
+    idle = "today" if world is not seed else r.choice(("today", "breakeven"))     # recorded traffic: today's rule
 
     def decide(s, last):
         best, x = example(s, last, seed, r)
@@ -46,7 +48,7 @@ def one(seed):
             out.append(x)
         return r.choice(commands.options(s)) if r.random() < .25 else best
 
-    trial.run(seed, decide, "random", idle=r.choice(("today", "breakeven")))
+    trial.run(world, decide, "varied", idle=idle)
     return out
 
 
@@ -67,7 +69,7 @@ def driven(name, seeds, pool):
             ls = [l for k in range(0, len(vs), 32) for l in write(tok, m, [text(s, last) for s, last in vs[k:k + 32]])]
             out.extend(pool.map(mark, [(pickle.dumps(s), last, s.seed, l) for (s, last), l in zip(vs, ls)], 1))
             return ls
-        trial.run_many(ws, decide, "random", idle=idle)
+        trial.run_many(ws, decide, "varied", idle=idle)
         yield [x for x in out if x]
 
 
@@ -75,10 +77,13 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("out"); p.add_argument("--worlds", type=int, default=400)
     p.add_argument("--start", type=int, default=TRAIN_FROM); p.add_argument("--procs", type=int, default=12)
     p.add_argument("--model", help="let this model drive")
+    p.add_argument("--traffic", help="file of recorded stretches: worlds are mixed from these")
     a = p.parse_args()
     assert a.start >= 10_000, "worlds below 10,000 are the test set"
-    with Pool(a.procs) as pool, gzip.open(a.out, "wt") as f:
-        ws = range(a.start, a.start + a.worlds)
+    ws = range(a.start, a.start + a.worlds)
+    if a.traffic:
+        traffic.Mix.read(a.traffic); ws = [traffic.Mix(i) for i in ws]
+    with get_context("fork").Pool(a.procs) as pool, gzip.open(a.out, "wt") as f:
         for rows in driven(a.model, ws, pool) if a.model else pool.imap_unordered(one, ws):
             for x in rows:
                 f.write(json.dumps(x) + "\n")

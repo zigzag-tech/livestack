@@ -207,6 +207,26 @@ def test_a_long_hold_pays_for_the_work_it_leaves_waiting():
     assert sc["keep M1 60m"][0] < sc["keep M1 20m"][0] - 100
 
 
+def test_a_hold_gives_way_to_a_single_request_after_a_minute():
+    s = Sim([Spec("M1", "llm", 20, 10, 110, .3, 3, 20, 10), Spec("M2", "image", 20, 10, 115, .1, 1, 20, 10)], {"C1": 24.0})
+    s.add(Job("J1", "M1", 0.0, 1, 3.0, 3.0, .3, 60.0)); s.run(40.0)
+    assert C.apply(s, "keep M1 20m") == []
+    s.add(Job("J2", "M2", 41.0, 1, 30.0, 30.0, .1, None))
+    s.run(95.0); assert s.jobs["J2"].state == "waiting" and not any(r.spec.kind == "M2" for r in s.res.values())
+    s.run(170.0); assert "J2" not in s.jobs or s.jobs["J2"].state == "running"
+
+
+def test_varied_visits_have_a_different_rhythm_in_every_world():
+    from statistics import median
+    def gaps(seed, every):
+        ts = []
+        trial.run(seed, lambda s, last: ts.append(s.now) or "none", every)
+        return [b - a for a, b in zip(ts, ts[1:])]
+    g = [gaps(i, "varied") for i in range(12)]
+    m = [median(x) for x in g if x]
+    assert min(m) < 120 and max(m) > 600 and g[3] == gaps(3, "varied")
+
+
 def test_mixed_worlds_are_new_repeatable_and_run(monkeypatch):
     from supervisor_lab import traffic
     monkeypatch.setattr(traffic.Mix, "units", {"asr": (6, 20, 10, 1), "voxcpm": (7, 30, 20, 1),

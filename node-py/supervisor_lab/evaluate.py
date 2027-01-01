@@ -13,7 +13,7 @@ from .observe import text
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("model"); p.add_argument("--worlds", type=int, default=40)
-    p.add_argument("--start", type=int, default=0); p.add_argument("--every", nargs="*", default=["300", "1800", "random"])
+    p.add_argument("--start", type=int, default=0); p.add_argument("--every", nargs="*", default=["varied"])
     p.add_argument("--idle", nargs="*", default=["today", "breakeven"])
     p.add_argument("--out"); a = p.parse_args()
     assert a.start + a.worlds <= 10_000, "these are training worlds"
@@ -29,7 +29,7 @@ def main():
                 for (s, _), l in zip(vs, ls):
                     n["lines"] += 1; n["silent"] += l == "none"; n["bad"] += bool(commands.apply(s.fork(), l))
                 return ls
-            got = [x["cost"] for x in trial.run_many(ws, decide, e if e == "random" else float(e), idle=idle)]
+            got = [x["cost"] for x in trial.run_many(ws, decide, e if e in ("random", "varied") else float(e), idle=idle)]
             d = [b - g for b, g in zip(base, got)]
             r = dict(idle=idle, every=e, none=st.mean(base), model=st.mean(got), saved=st.mean(d) / st.mean(base),
                      se=st.stdev(d) / len(d) ** .5 / st.mean(base), better=sum(x > 5 for x in d),

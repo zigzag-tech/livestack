@@ -11,7 +11,8 @@
     lift    R1              end an earlier constraint
 
 `keep` and `reserve` hold off bulk work and equal or less important callers. They never block a person
-waiting for something more important, so no line can turn speech away to hold room for a chat model.
+waiting for something more important, so no line can turn speech away to hold room for a chat model. Any hold that is not for speech gives
+way to a single request that has waited a minute: a wrong guess costs a minute, not the whole hold.
 
 Every command is checked here before it changes anything; an invalid one does nothing.
 A held job always comes back by itself: that promise is the simulator's (YakGrid's), not the model's.

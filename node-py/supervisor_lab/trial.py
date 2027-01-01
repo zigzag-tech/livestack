@@ -10,15 +10,21 @@ def visits(seed, every=60.0, hours=2.0, **kw):
     """Generator: yields (world, last visit) at each visit and takes the answer; returns the result.
 
     `seed`: a number, or an object that builds a world when called and has its own .seed.
-    `every`: seconds, "random" for gaps from 10 s to 30 min, or None for never."""
+    `every`: seconds, "random" for gaps from 10 s to 30 min, "varied" for a
+    rhythm of its own in every world (steady or erratic, busy or rare) with absences of up to an hour, or
+    None for never. Train and judge on "varied": a fixed interval teaches a habit, not judgement."""
     if callable(seed):
         s, r = seed(**kw), random.Random(seed.seed + 5)
     else:
         s, r = worlds.make(seed, hours, **kw), random.Random(seed + 5)
     s.seed = getattr(seed, "seed", seed)            # for labelling examples; nothing else may read it
     last, t = None, 0.0
+    lo, hi = sorted(10 * 180 ** r.random() for _ in "ab") if every == "varied" else (10.0, 1800.0)
     while every and t < s.end:
-        t += every if every != "random" else 10 * 180 ** r.random()
+        if every == "varied" and r.random() < .05:
+            t += r.uniform(600, 3600)               # nobody there for a while
+        else:
+            t += lo * (hi / lo) ** r.random() if every in ("random", "varied") else every
         s.run(min(t, s.end))
         if s.jobs or s.res:                         # otherwise there is nothing to decide
             commands.apply(s, (yield s, last))

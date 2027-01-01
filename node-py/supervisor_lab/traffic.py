@@ -105,6 +105,12 @@ class Mix:
     def __init__(self, seed):
         self.seed = seed
 
+    @classmethod
+    def read(cls_, path):
+        with gzip.open(path, "rt") as f:
+            d = json.load(f)
+        cls_.sources, cls_.units = d["sources"], d["units"]
+
     def __call__(self, idle="today"):
         r, H = random.Random(self.seed), 7200.0
         cards = {c: r.choice(CARDS) for c in "ab"[:r.choice((1, 1, 1, 2))]}

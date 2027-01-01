@@ -20,6 +20,7 @@ from livestack_node.planner import (Device, Evict, Grant, Load, Placement, Plann
 
 GB = 1e9
 REFUSE, RENT = 200.0, 0.6 / 3600
+HOLD_S = 60.0                      # a hold delays one person's request at most this long, whatever it was for
 RETRY_S = 10.0                     # a deferred caller asks again
 IDLE_S = {"speech": 900.0}         # today's idle timers; everything else 60 s
 
@@ -339,13 +340,17 @@ class Sim:
             prio[x.cls] = min(x.priority, prio.get(x.cls, x.priority))
         def binds(j, p):
             return j.items > 1 or self.specs[j.kind].priority >= p
+        def spent(j, cls):
+            return j.items == 1 and cls != "speech" and self.now - j.since >= HOLD_S
         by = {}
         for j in sorted(live, key=lambda j: self.specs[j.kind].priority):
             cls = self.specs[j.kind].cls
             rs = tuple(c.id for c in self.cons.values()
-                       if c.verb == "reserve" and c.target != cls and binds(j, prio.get(c.target, 0)))
+                       if c.verb == "reserve" and c.target != cls and binds(j, prio.get(c.target, 0))
+                       and not spent(j, c.target))
             ks = tuple(c.target for c in self.cons.values()
-                       if c.verb == "keep" and binds(j, self.specs[c.target].priority))
+                       if c.verb == "keep" and binds(j, self.specs[c.target].priority)
+                       and not spent(j, self.specs[c.target].cls))
             by.setdefault((rs, ks), []).append(j)
         card = max(self.cards, key=self.cards.get)
         groups = []
