@@ -101,9 +101,19 @@ refuse the field. The result's `yakgrid.reference_images.image_sha256` lists the
 ingress refuses a result that does not match. Without a depth guide the request must pin `model`, like any
 unguided FLUX.2 request.
 
-The pipeline scales a reference above 1 MP to 1 MP and adds one token per 16x16 pixels, up to 4096, to every
-step. A 1024x1024 output is 4096 tokens itself, so two full-size references roughly triple the work. Measure a unit's peak
-memory before raising its `max_reference_images`; on a split unit the second card's `margin_gib` must grow too.
+The pipeline scales a reference above 1 MP to 1 MP and adds one token per 16×16 pixels to every step.
+For requests with references the gateway and worker derive `max_image_tokens>=` from the output plus
+all reference images. Count a partial patch as a whole patch and cap each reference at 4096 tokens.
+The depth guide conditions the output patches and adds no separate image. For a 576×1024 output
+and one 432×768 reference, ask for `"max_reference_images>=": 1` and `"max_image_tokens>=": 3600`.
+Omitting or understating these values cannot lower the calculated need.
+
+Set `max_image_tokens` beside `max_reference_images` in the worker config and in the process node's
+unit attributes. A 4096-token worker accepts this portrait and refuses the same output with a full-size
+576×1024 reference (4608 tokens). Without a specific limit the worker advertises its largest output
+and 4096 tokens per allowed reference. Measure peak memory before raising either limit. On a split
+unit leave room for the extra attention workspace in the second card's `margin_gib`. Requests without
+references are unchanged.
 
 **One card smaller than the model.** The INT8 transformer, controller and VAE hold about 34 GiB. With
 `"offload": {"strategy": "granted", "card_gib": 13, "primary_margin_gib": 5, "host_ram_gib": 32}` on a node granted

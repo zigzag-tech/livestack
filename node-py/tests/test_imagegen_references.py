@@ -18,6 +18,7 @@ from test_imagegen_worker import (_attach_runtime, _capture_attach, _depth_confi
                                   _legacy_config, _nonblank, _runtime_metrics)
 
 NEED = "max_reference_images>="
+TOKENS = "max_image_tokens>="
 
 
 def _picture(color=(200, 40, 40), size=(320, 256), format="PNG"):
@@ -42,13 +43,31 @@ def test_references_beside_a_depth_guide_are_kept_and_become_a_need():
 
 def test_references_do_not_need_a_depth_guide():
     out = validate_request({"prompt": "the same mug, on a beach", "reference_images": [_picture()]})
-    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1, TOKENS: 4096 + 320}
+
+
+def test_reference_allowance_counts_the_output_and_every_reference_before_routing():
+    body = {"prompt": "use the same buildings", "width": 576, "height": 1024,
+            "reference_images": [_picture(size=(432, 768)), _picture(size=(2048, 2048))]}
+    need = validate_request(body)["yakgrid_requires"]
+    assert need[TOKENS] == 2304 + 1296 + 4096
+    for stated in (1, 9000):
+        req = validate_request({**body, "yakgrid_requires": {TOKENS: stated}})
+        assert req["yakgrid_requires"][TOKENS] == max(need[TOKENS], stated)
+        assert validate_request(req) == req
+    with pytest.raises(ValueError, match="max_image_tokens"):
+        validate_request({**body, "yakgrid_requires": {TOKENS: True}})
 
 
 def test_a_request_without_references_gains_nothing():
     for body in (_guided_request(), _inpaint_request(), {"prompt": "a mug"}):
         out = validate_request(body)
-        assert "reference_images" not in out and NEED not in out["yakgrid_requires"]
+        assert "reference_images" not in out and NEED not in out["yakgrid_requires"] and TOKENS not in out["yakgrid_requires"]
+
+
+def test_partial_reference_patches_use_whole_slots():
+    out = validate_request({"prompt": "x", "reference_images": [_picture(size=(65, 97))]})
+    assert out["yakgrid_requires"][TOKENS] == 4096 + 5 * 7
 
 
 def test_a_caller_may_ask_for_a_larger_unit_but_not_a_smaller_one():
@@ -107,8 +126,9 @@ def test_tasks_that_cannot_use_references_refuse_them_by_name():
 
 def test_only_a_unit_sized_for_that_many_references_satisfies_the_need():
     need = validate_request({"prompt": "x", "reference_images": [_picture()] * 2})["yakgrid_requires"]
-    unit = {"class": "imagegen", "task": ["text_to_image", "inpaint"]}
+    unit = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "max_image_tokens": 4096 + 640}
     assert satisfies({**unit, "max_reference_images": 2}, need)
+    assert not satisfies({**unit, "max_reference_images": 2, "max_image_tokens": 4096}, need)
     assert not satisfies({**unit, "max_reference_images": 1}, need)
     assert not satisfies(unit, need)
 
@@ -118,7 +138,7 @@ def test_only_a_unit_sized_for_that_many_references_satisfies_the_need():
 def _reference_call(calls, evidence):
     body = _guided_body()
     body["reference_images"] = [_picture(), _picture((0, 200, 0))]
-    need = {**body["yakgrid_requires"], NEED: 2}
+    need = {**body["yakgrid_requires"], NEED: 2, TOKENS: body["width"] * body["height"] // 256 + 640}
     result = _guided_result(body)
     if evidence is not None:
         result["yakgrid"]["reference_images"] = evidence(body)
@@ -130,6 +150,7 @@ def _reference_call(calls, evidence):
             attributes = answer["hosts"]["tower"]["nodes"][0]["units"][0]["attributes"]
             attributes.pop(NEED)
             attributes["max_reference_images"] = 2
+            attributes["max_image_tokens"] = attributes.pop(TOKENS)
         return answer
     return body, call
 
@@ -145,6 +166,7 @@ def test_the_gateway_admits_by_the_need_and_forwards_the_pictures(setup):  # noq
     response = _post(setup[0], call, body)
     assert response.status_code == 200, response.text
     assert calls[0][3]["requires"][NEED] == 2
+    assert calls[0][3]["requires"][TOKENS] == 1936
     assert calls[-1][3]["reference_images"] == body["reference_images"]
 
 
@@ -184,6 +206,14 @@ def test_a_unit_says_how_many_references_it_is_sized_for(tmp_path, monkeypatch):
     captured = _capture_attach(monkeypatch)
     worker.create_app(_flux_config(tmp_path, max_reference_images=2))
     assert captured["units"]["flux_2_dev_depth_int8"].attributes["max_reference_images"] == 2
+    assert captured["units"]["flux_2_dev_depth_int8"].attributes["max_image_tokens"] == 3 * 4096
+
+
+@pytest.mark.parametrize("value", [0, True, "4096", None])
+def test_invalid_reference_token_capacity_stops_the_worker(tmp_path, monkeypatch, value):
+    _capture_attach(monkeypatch)
+    with pytest.raises(ValueError, match="max_image_tokens"):
+        worker.create_app(_flux_config(tmp_path, max_reference_images=1, max_image_tokens=value))
 
 
 def test_flux2_dev_is_not_labelled_apache(tmp_path, monkeypatch):
@@ -196,6 +226,13 @@ def test_an_unconfigured_unit_advertises_no_references(tmp_path, monkeypatch):
     captured = _capture_attach(monkeypatch)
     worker.create_app(_flux_config(tmp_path))
     assert "max_reference_images" not in captured["units"]["flux_2_dev_depth_int8"].attributes
+    assert "max_image_tokens" not in captured["units"]["flux_2_dev_depth_int8"].attributes
+
+
+def test_token_limit_requires_reference_support(tmp_path, monkeypatch):
+    _capture_attach(monkeypatch)
+    with pytest.raises(ValueError, match="requires max_reference_images"):
+        worker.create_app(_flux_config(tmp_path, max_image_tokens=4096))
 
 
 @pytest.mark.parametrize("value", [0, 5, True, "2", None])
@@ -226,6 +263,8 @@ class _Runtime:
 @pytest.mark.parametrize("configured,sent,status,message", [
     ({}, 1, 422, "this worker cannot use reference_images"),
     ({"max_reference_images": 1}, 2, 422, "at most 1 reference_images, not 2"),
+    ({"max_reference_images": 1, "max_image_tokens": 575}, 1, 422, "576 image tokens"),
+    ({"max_reference_images": 1, "max_image_tokens": 576}, 1, 200, None),
     ({"max_reference_images": 2}, 2, 200, None),
     ({}, 0, 200, None),
 ])

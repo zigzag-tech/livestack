@@ -28,7 +28,9 @@ MAX_REFERENCE_IMAGES = 4
 MAX_REFERENCE_TOTAL_BYTES = 16 * 1024 * 1024
 MIN_REFERENCE_SIDE, MAX_REFERENCE_SIDE = 64, 4096
 MAX_REFERENCE_ASPECT = 8
+MAX_REFERENCE_TOKENS = (1024 // 16) ** 2
 _REFERENCE_NEED = "max_reference_images>="
+_TOKEN_NEED = "max_image_tokens>="
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _GUIDED_REQUIREMENTS = (
@@ -85,12 +87,13 @@ def _validate_png(image_field, width: int, height: int, name: str = "control_ima
         raise ValueError(f"{name} dimensions must equal the requested width and height")
 
 
-def _validate_references(body: dict, req: dict) -> dict:
-    """Check `reference_images` and return the requirement they imply: a unit sized for that many."""
+def _validate_references(body: dict, req: dict, dimensions: dict) -> dict:
+    """FLUX.2 runs the output and all references through the transformer together."""
     references = body["reference_images"]
     if not isinstance(references, list) or not 1 <= len(references) <= MAX_REFERENCE_IMAGES:
         raise ValueError(f"reference_images must be a list of 1 to {MAX_REFERENCE_IMAGES} PNG objects")
     encoded_bytes = 0
+    tokens = dimensions["width"] * dimensions["height"] // 256
     for index, field in enumerate(references):
         name = f"reference_images[{index}]"
         width, height = _decode_png(field, name)
@@ -98,13 +101,18 @@ def _validate_references(body: dict, req: dict) -> dict:
             raise ValueError(f"{name} sides must be between {MIN_REFERENCE_SIDE} and {MAX_REFERENCE_SIDE} pixels")
         if max(width, height) > MAX_REFERENCE_ASPECT * min(width, height):
             raise ValueError(f"{name} aspect ratio must be at most {MAX_REFERENCE_ASPECT}:1")
+        # Charge even a partial 16x16 patch, up to the pipeline's 1 MP resize.
+        tokens += min(MAX_REFERENCE_TOKENS, ((width + 15) // 16) * ((height + 15) // 16))
         encoded_bytes += len(field["b64_json"])
     if encoded_bytes > 4 * ((MAX_REFERENCE_TOTAL_BYTES + 2) // 3):
         raise ValueError(f"reference_images exceed the {MAX_REFERENCE_TOTAL_BYTES // (1024 * 1024)} MiB total decoded limit")
-    asked = req.get(_REFERENCE_NEED, 0)
-    if type(asked) is not int or asked < 0:
-        raise ValueError(f"yakgrid_requires.{_REFERENCE_NEED} must be a nonnegative integer")
-    return {_REFERENCE_NEED: max(asked, len(references))}
+    needs = {_REFERENCE_NEED: len(references), _TOKEN_NEED: tokens}
+    for key, minimum in needs.items():
+        asked = req.get(key, 0)
+        if type(asked) is not int or asked < 0:
+            raise ValueError(f"yakgrid_requires.{key} must be a nonnegative integer")
+        needs[key] = max(asked, minimum)
+    return needs
 
 
 def _validate_guided_requirements(req: dict) -> None:
@@ -221,7 +229,7 @@ def validate_request(body: dict) -> dict:
         _validate_guided_requirements(req)
         _validate_png(body["control_image"], dimensions["width"], dimensions["height"])
 
-    references_need = _validate_references(body, req) if "reference_images" in body else {}
+    references_need = _validate_references(body, req, dimensions) if "reference_images" in body else {}
 
     out = dict(body)
     out.update(dimensions)

@@ -20,7 +20,7 @@ from livestack_node import attach, counting
 from livestack_node.client import admit
 from livestack_node.manager import ManagedUnit, ResidencyPolicy
 
-from .contract import MAX_REFERENCE_IMAGES, satisfies, validate_request
+from .contract import MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOKENS, satisfies, validate_request
 from .runtime import (GenerationCancelled, CONTROLNET_CLASSES, FLUX2_IMAGE_MODEL, QWEN_IMAGE_MODEL,
                       SDXL_IMAGE_MODEL, DepthConfigurationError, ImageRuntime,
                       placement, validate_controlnet_quantization, validate_depth_variant,
@@ -236,6 +236,13 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         if type(max_references) is not int or not 1 <= max_references <= MAX_REFERENCE_IMAGES:
             raise ValueError(f"max_reference_images must be an integer from 1 to {MAX_REFERENCE_IMAGES}")
         attrs["max_reference_images"] = max_references
+        # A split can fit a portrait plus a small reference even when two full images won't fit.
+        capacity = config.get("max_image_tokens", (max_dimension // 16) ** 2 + max_references * MAX_REFERENCE_TOKENS)
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("max_image_tokens must be a positive integer")
+        attrs["max_image_tokens"] = capacity
+    elif "max_image_tokens" in config:
+        raise ValueError("max_image_tokens requires max_reference_images")
     unit_name = config["unit"]
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-gpu")
     holder, busy = {}, counting()
@@ -345,6 +352,9 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         if references > max_references:
             raise HTTPException(422, f"this worker takes at most {max_references} reference_images, not {references}"
                                 if max_references else "this worker cannot use reference_images")
+        if references and (tokens := request["yakgrid_requires"]["max_image_tokens>="]) > attrs["max_image_tokens"]:
+            raise HTTPException(422, f"output and references require {tokens} image tokens, "
+                                    f"worker limit is {attrs['max_image_tokens']}")
         if not satisfies(attrs, request["yakgrid_requires"]):
             raise HTTPException(422, "worker does not satisfy the model requirements")
         if not upscale and max(request["width"], request["height"]) > max_dimension:
