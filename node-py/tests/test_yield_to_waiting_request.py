@@ -45,8 +45,17 @@ def test_a_busy_unit_in_the_way_is_asked_to_yield_then_evicted_once_idle(kind, c
     assert [g.kind for g in done.of(Grant)] == [kind]
 
 
-def test_the_unit_is_asked_only_when_its_callers_have_a_warm_copy():
-    assert asked(plan(world(can_yield=False))) == []
+def test_a_unit_with_no_warm_copy_elsewhere_is_asked_after_a_minute():
+    assert asked(plan(world(can_yield=False, waited=50.0))) == []
+    assert asked(plan(world(can_yield=False, waited=61.0))) == ["llm"]
+
+
+@pytest.mark.parametrize("priority,stands_aside", [(105, ["llm"]), (115, [])])
+def test_with_one_copy_the_declared_rank_decides(priority, stands_aside):
+    # zz-dragon 2027-01-01: video at 115 waited 360 s behind the LLM at 110 and was refused.
+    units = {**UNITS, "video": Unit("video", {"vram_bytes": 21.0}, priority=priority)}
+    w = world("video", waited=300.0, budget=60.0, units=units, cards=CARDS[:1], can_yield=False)
+    assert asked(plan(w)) == stands_aside
 
 
 def test_protection_holds_against_yielding_as_it_does_against_eviction():

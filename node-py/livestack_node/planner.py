@@ -524,6 +524,9 @@ class PlannerPolicy:
     # for at most this long after it loaded: one swap per batch, not one per
     # request (`_protected`).
     batch_window_s: float = 300.0
+    # How long a request waits before a busy unit it outranks must step aside even though
+    # no other host holds that unit warm (`_yields_for`).
+    yield_alone_after_s: float = 60.0
 
 
 # --- the planner ------------------------------------------------------------
@@ -538,6 +541,7 @@ class _World:
         self.req_since: Optional[float] = None
         # Planning what a request could have if units that can yield did (`_yields_for`).
         self.yielding = False
+        self.yield_alone = False
         self.devices = {d.id: d for d in w.devices}
         # device_id -> {kind: Placement}
         self.resident: Dict[str, Dict[str, Placement]] = {d.id: {} for d in w.devices}
@@ -1188,7 +1192,7 @@ def _evictable(world: _World, device_id: str, requester_prio: int, pol: PlannerP
             continue                            # equal importance and still wanted
         if _protected(world, p, u, pol, requester_kind):          # anti-thrash
             continue
-        if p.busy and not (pol.allow_busy_preemption or (world.yielding and p.can_yield)):
+        if p.busy and not (pol.allow_busy_preemption or (world.yielding and (p.can_yield or world.yield_alone))):
             continue
         cands.append(p)
     cands.sort(key=lambda p: (p.busy, -units[p.kind].priority,
@@ -1205,7 +1209,10 @@ def _yields_for(world: _World, req: Request, kinds: List[str], pol: PlannerPolic
     (xc-tower-ubuntu 2026-12-24, a FLUX request waited 25 min for three attempts).
     The answer is to stop the stream, not to interrupt it. A unit is asked when
 
-    * its callers have somewhere to go (`Placement.can_yield`);
+    * its callers have somewhere to go (`Placement.can_yield`), or the request has waited
+      `yield_alone_after_s`. With one copy in the fleet the first never holds, and rank
+      then meant nothing (zz-dragon 2027-01-01, zz-whitby down: a video waited its whole
+      360 s behind qwen4_35b and was refused). The unit's callers are told to ask again;
     * the request outranks it by DECLARED priority. Waiting raises a request's claim on
       idle room; it never entitles it to stop more important work (dictation);
     * its protection against this request has run out (`_protection`: its floor, and at
@@ -1215,6 +1222,7 @@ def _yields_for(world: _World, req: Request, kinds: List[str], pol: PlannerPolic
     if not req.wait_budget_s:
         return []
     world.yielding = True
+    world.yield_alone = world.w.now - req.created_at >= pol.yield_alone_after_s
     try:
         for kind in kinds:
             u = world.w.units[kind]
@@ -1227,7 +1235,7 @@ def _yields_for(world: _World, req: Request, kinds: List[str], pol: PlannerPolic
             if opt is None:
                 continue
             # An idle victim is held too, or it is busy again when the last one finishes.
-            victims = {v.kind: v for v in opt.victims if v.can_yield}
+            victims = {v.kind: v for v in opt.victims if v.can_yield or world.yield_alone}
             return [Yield(req.id, v.kind, v.device_id, f"{kind}, which is waiting for its room")
                     for v in victims.values()]
     finally:

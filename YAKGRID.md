@@ -599,7 +599,9 @@ request it is for:
   would do, the broker holds a unit drain for the waiting request: new calls go to the copy
   another host holds warm, admitted ones finish, and the idle unit is evicted. Only a unit
   that is less important by *declared* priority is asked (waiting never entitles an image
-  job to stop dictation), and only when its node reports `can_yield`. The drain names the
+  job to stop dictation), and only when its node reports `can_yield` or the request has waited
+  a minute (`yield_alone_after_s`): with a single copy in the fleet its callers are told to ask
+  again, or declared priority would mean nothing. The drain names the
   request as `waiter`, closes with it, lapses in 30 s once the planner stops asking, and
   lasts five minutes at most. A copy under a drain is `fenced` in the fleet view, and does not
   count as another host's warm copy. Whole-device claims keep their own rules. xc-tower-ubuntu 2026-12-24: FLUX waited 25 min for an idle instant of
