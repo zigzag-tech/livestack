@@ -19,6 +19,10 @@ from .observe import text
 TRAIN_FROM = 100_000                                # below 10,000 is reserved for testing
 
 
+def unpack(state):
+    return pickle.loads(gzip.decompress(base64.b64decode(state)))
+
+
 def example(s, last, seed, r, said=None):
     """(the teacher's line, the example or None). `said`: the model's line, marked along with the rest."""
     best, sc = teacher.choose(s, 5, 1200, int(s.now) + 1, first=1, keep=6, also=said)

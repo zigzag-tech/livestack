@@ -126,6 +126,19 @@ def test_a_driving_models_line_is_always_marked():
         assert x["said"] == said and said in x["scores"] and x["scores"]["none"] == 0
 
 
+def test_the_text_says_which_idle_rule_is_in_force_and_old_examples_can_be_reworded():
+    import json
+    from supervisor_lab import dataset, retext
+    said = []
+    for idle in ("today", "breakeven"):
+        s = worlds.make(3, idle=idle); s.run(2400)
+        x = dataset.example(s, 2000, 3, random.Random(0), "none")[1] or dataset.example(s, 2000, 3, random.Random(1), "none")[1]
+        said.append([l.split(", stays ")[1].split(":")[0] for l in x["text"].split("\n") if ", stays " in l])
+        again = json.loads(retext.one(json.dumps(dict(x, text=x["text"].split("\n")[0] + "\nold"))))
+        assert again == x
+    assert said[0] != said[1]
+
+
 def small(*jobs):
     s = Sim([Spec("M1", "speech", 5, 3, 10, 1, 4, 5, 3), Spec("M2", "llm", 7.5, 5, 110, .3, 2, 7.5, 5),
              Spec("M3", "image", 7, 5, 30, .1, 1, 7, 5), Spec("M4", "embed", 2, 2, 130, .3, 4, 2, 2)], {"C1": 8.3})

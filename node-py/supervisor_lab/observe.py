@@ -22,7 +22,7 @@ def text(sim: Sim, last_visit: float | None = None) -> str:
         out.append(l)
     for k, s in sim.specs.items():
         rs = [r for r in sim.res.values() if r.spec.kind == k]
-        l = f"{k} {s.cls} {sim.known_gb[k]:.0f}GB loads in {_t(sim.known_load[k])}: "
+        l = f"{k} {s.cls} {sim.known_gb[k]:.0f}GB loads in {_t(sim.known_load[k])}, stays {_t(sim.idle_s(k))}: "
         if not rs:
             l += "not loaded"
         for r in rs:

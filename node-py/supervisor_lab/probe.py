@@ -10,7 +10,8 @@ import statistics as st
 from multiprocessing import Pool
 
 from . import commands, teacher
-from .train import rows, unpack
+from .dataset import unpack
+from .train import rows
 
 
 def value(a):

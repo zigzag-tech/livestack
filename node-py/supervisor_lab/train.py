@@ -7,17 +7,16 @@ not taught as mistakes. Stage 2 scores each sampled line in imagined futures (ne
 the reward is the saving against `none`, squashed; an invalid line gets -1. It raises the expected
 reward WITHIN the set of candidate lines. Plain REINFORCE collapsed into gibberish after 400 steps."""
 import argparse
-import base64
 import gzip
 import json
 import math
-import pickle
 import random
 from multiprocessing import Pool
 
 import torch
 
 from . import commands, teacher
+from .dataset import unpack
 from .model import batch, load, logp, write
 
 
@@ -31,10 +30,6 @@ def target(x, r, temp=20.0):
     top = max(x["scores"][l] for l in ls)
     w = [math.exp((x["scores"][l] - top) / temp) for l in ls]
     return x["best"] if x["best"] == "none" else r.choices(ls, w)[0]
-
-
-def unpack(state):
-    return pickle.loads(gzip.decompress(base64.b64decode(state)))
 
 
 def reward(a):

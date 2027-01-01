@@ -189,7 +189,7 @@ class Sim:
         if r and r.gen == a[1]:
             r.loading, r.last = False, self.now
             self.known_load[r.spec.kind] = r.ready_at - r.at
-            self.push(self.now + self._idle_s(r) + .01, "idle", (a[0], r.gen))
+            self.push(self.now + self.idle_s(r.spec.kind) + .01, "idle", (a[0], r.gen))
 
     def _on_done(self, a):
         j = self.jobs.get(a[0])
@@ -209,7 +209,7 @@ class Sim:
         if r.leave and not r.running:
             self._evict(r, "stepped aside")
         else:
-            self.push(self.now + self._idle_s(r) + .01, "idle", ((r.spec.kind, r.dev), r.gen))
+            self.push(self.now + self.idle_s(r.spec.kind) + .01, "idle", ((r.spec.kind, r.dev), r.gen))
 
     def _on_idle(self, a):
         r = self.res.get(a[0])
@@ -217,7 +217,7 @@ class Sim:
             c = self._keep(r.spec.kind)
             if c:
                 self.push(c.until + .01, "idle", a)
-            elif self.now - r.last >= self._idle_s(r):
+            elif self.now - r.last >= self.idle_s(r.spec.kind):
                 self._evict(r, "idle")
 
     def _on_foreign(self, a):
@@ -236,12 +236,14 @@ class Sim:
         self._plan()
 
     # ---- workers -------------------------------------------------------------------------
-    def _idle_s(self, r):
-        base = IDLE_S.get(r.spec.cls, 60.0)
+    def idle_s(self, kind):
+        """How long this model stays loaded after its last use."""
+        spec = self.specs[kind]
+        base = IDLE_S.get(spec.cls, 60.0)
         if self.idle == "breakeven":
-            l = self.known_load[r.spec.kind]
-            hurt = REFUSE if r.spec.cls == "speech" and l > 20 else l
-            return max(base, hurt * r.spec.weight / (RENT * self.known_gb[r.spec.kind]))
+            l = self.known_load[kind]
+            hurt = REFUSE if spec.cls == "speech" and l > 20 else l
+            return max(base, hurt * spec.weight / (RENT * self.known_gb[kind]))
         return base
 
     def _keep(self, kind):
