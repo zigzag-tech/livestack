@@ -71,6 +71,73 @@ def test_drain_fences_new_resident_calls_preserving_old_tickets(scope, routed, s
     asyncio.run(exercise())
 
 
+def _classification():
+    return {"model": "require:class=llm", "state": {"turn": "The build is ready."},
+            "questions": {"next": {"type": "choice", "instructions": "Choose a check",
+                                   "criteria": {"a": "inspect build", "b": "inspect logs"}}}}
+
+
+def test_classifier_reports_only_single_question_pre_admission_drain(srv, node, tmp_path, monkeypatch):
+    """Use the actual classifier -> chat HTTP hop, ledger and admission check."""
+    monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
+    ledger = drains.DrainStore()
+    name = "llm_title"
+    monkeypatch.setattr(type(srv.manager), "resident", property(lambda self: {name}))
+    monkeypatch.setattr(srv, "_vllm_up", lambda timeout=2.0, name="": True)
+    monkeypatch.setattr(srv, "_SHARED_CLIENT", None)
+    drain = ledger.start("unit", name, [name], "private operator note", 90, None)
+
+    async def exercise():
+        async with _listener(srv.app) as base, httpx.AsyncClient(timeout=8) as client:
+            monkeypatch.setattr(srv, "NODE_PORT", int(base.rsplit(":", 1)[1]))
+            try:
+                body = _classification()
+                for batch in (False, True):
+                    if batch:
+                        body["questions"]["more"] = body["questions"]["next"]
+                    response = await client.post(base + "/v1/classifier", json=body)
+                    assert response.status_code == 429 and response.headers["retry-after"] == "5"
+                    row = node["demand"][-1]
+                    assert row["drain_id"] == drain["drain_id"] and row["queue_ms"] is None
+                    assert node["admit"] == node["ensure"] == 0
+                    expected = "upstream rate limit" if batch else {"error": "draining", "retry_after_s": 5}
+                    assert response.json() == {"detail": expected}
+            finally:
+                if srv._SHARED_CLIENT is not None:
+                    await srv._SHARED_CLIENT.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_classifier_rejects_ambiguous_drain_evidence(srv, node, monkeypatch):
+    # The real ledger cannot emit these broken or contradictory wire responses.
+    detail = {"error": "draining", "drain_id": "a123456789ab", "reason": "private", "retry_after_s": 5}
+    body = json.dumps({"detail": detail})
+    replies = [
+        (json.dumps({"detail": {**detail, "drain_id": "unknown"}}), "5"),
+        (json.dumps({"detail": {**detail, "retry_after_s": 5.0}}), "5"),
+        (json.dumps({"detail": {**detail, "reason": ""}}), "5"),
+        (json.dumps({"detail": {**detail, "other": "quota"}}), "5"),
+        (json.dumps({"detail": detail, "error": "quota"}), "5"),
+        (body.replace('"error":', '"error": "quota", "error":'), "5"),
+        (body, "6"), (body, None),
+    ]
+    class LocalChat:
+        async def post(self, url, **kwargs):
+            headers = {"Retry-After": retry} if retry else {}
+            return httpx.Response(429, text=raw, headers=headers)
+
+    async def shared():
+        return LocalChat()
+
+    monkeypatch.setattr(srv, "_shared_client", shared)
+    with _client(srv) as client:
+        for raw, retry in replies:
+            response = client.post("/v1/classifier", json=_classification())
+            assert response.status_code == 429
+            assert response.json() == {"detail": "upstream rate limit"}
+
+
 def test_scope_deadline_and_rename_preserve_authority(tmp_path, monkeypatch):
     # Controlling the clock tests expiry on an unchanged inode deterministically.
     monkeypatch.setenv("LIVESTACK_LEDGER_DIR", str(tmp_path))
