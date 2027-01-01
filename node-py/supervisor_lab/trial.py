@@ -9,9 +9,13 @@ from . import commands, worlds
 def visits(seed, every=60.0, hours=2.0, **kw):
     """Generator: yields (world, last visit) at each visit and takes the answer; returns the result.
 
+    `seed`: a number, or an object that builds a world when called and has its own .seed.
     `every`: seconds, "random" for gaps from 10 s to 30 min, or None for never."""
-    s, r = worlds.make(seed, hours, **kw), random.Random(seed + 5)
-    s.seed = seed                                   # for labelling examples; nothing else may read it
+    if callable(seed):
+        s, r = seed(**kw), random.Random(seed.seed + 5)
+    else:
+        s, r = worlds.make(seed, hours, **kw), random.Random(seed + 5)
+    s.seed = getattr(seed, "seed", seed)            # for labelling examples; nothing else may read it
     last, t = None, 0.0
     while every and t < s.end:
         t += every if every != "random" else 10 * 180 ** r.random()
@@ -20,7 +24,7 @@ def visits(seed, every=60.0, hours=2.0, **kw):
             commands.apply(s, (yield s, last))
         last = t
     s.run(s.end)
-    return dict(seed=seed, cost=s.total(), parts=dict(s.cost), **{"n_" + k: v for k, v in s.n.items()})
+    return dict(seed=s.seed, cost=s.total(), parts=dict(s.cost), **{"n_" + k: v for k, v in s.n.items()})
 
 
 def run_many(seeds, decide=None, every=60.0, **kw):

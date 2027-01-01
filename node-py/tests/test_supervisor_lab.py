@@ -169,3 +169,31 @@ def test_a_reservation_for_speech_holds_off_everyone_else():
     s = small(("M2", 100, 1), ("M1", 120, 1))
     C.apply(s, "reserve speech 5 5m"); s.run(140)
     assert ("M2", "C1") not in s.res and s.n["refused"] == 0
+
+
+def test_recorded_requests_become_a_world():
+    from supervisor_lab import traffic
+    units = {"asr": (6, 20, 10, 1), "voxcpm": (7, 30, 20, 1), "qwen4_35b": (20, 10, 110, 3)}
+    rs = [[1000 + 4 * i, "voxcpm", 3.0, "served", "node"] for i in range(10)]           # one caller's list
+    rs += [[1500, "voxcpm", None, "deferred", "node"], [1100, "asr", 2.0, "served", "node"],
+           [1200, "qwen4_35b", 9.0, "ok", "chat"], [100, "qwen4_35b", 5.0, "ok", "chat"]]
+    s = traffic.make(sorted(rs), {"a": 24.0}, units, 900.0)
+    s.run(s.end)
+    assert s.n["jobs"] == 4 and s.total() > 0            # 10 in one job, 1 alone, 1 speech, 1 chat
+    assert s.item_est["M2"] == 5.0                       # known beforehand, not read from the future
+
+
+def test_a_retried_request_is_counted_once(tmp_path, monkeypatch, capsys):
+    import json
+    from supervisor_lab import extract
+    d = tmp_path / ".cache/livestack/demand"; d.mkdir(parents=True); monkeypatch.setenv("HOME", str(tmp_path))
+    w = lambda p, rows: p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    w(d.parent / "decisions-h.jsonl", [
+        dict(ts=5, decision="defer", reason="no room: align needs {'vram_bytes': 1}", request=dict(request_id="a")),
+        dict(ts=6, decision="grant", kind="align", request=dict(request_id="a")),
+        dict(ts=7, decision="grant", kind="asr", request=dict(request_id="b"))])
+    w(d / "node-h-1.jsonl", [dict(ts=7, unit="asr", held_s=2.0, outcome="served", purpose="real", admit_id="b")])
+    w(d / "h.jsonl", [dict(ts=20, unit="qwen4_35b", elapsed_ms=8000, queue_ms=3000, outcome="ok")])
+    extract.main("h")
+    assert [json.loads(l) for l in capsys.readouterr().out.splitlines()] == [
+        [5, "align", None, "granted", "broker"], [7, "asr", 2.0, "served", "node"], [12.0, "qwen4_35b", 5.0, "ok", "chat"]]
