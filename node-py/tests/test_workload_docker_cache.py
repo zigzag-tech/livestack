@@ -434,3 +434,35 @@ def test_native_frontend_is_told_how_long_the_bookkeeping_may_take(tmp_path):
     off.mkdir()
     Session(None, off).announce()
     assert list(off.iterdir()) == []
+
+
+def _prune_with_totals(monkeypatch, totals, max_bytes):
+    """Run prune() against a scripted `docker system df`; the arithmetic is ours, dockerd's behaviour is covered above."""
+    calls, totals = [], iter(totals)
+    def fake(argv, **_):
+        calls.append(argv[1:])
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    monkeypatch.setattr(docker_cache.subprocess, 'run', fake)
+    monkeypatch.setattr(docker_cache, '_docker_bytes', lambda env: next(totals))
+    return docker_cache.prune({}, max_bytes), calls
+
+
+def test_prune_trims_the_total_before_the_root_outgrows_its_bound(monkeypatch):
+    gib = 1024**3
+    # zz-dragon-e2e-1, 2027-01-01: dockerd said 39.3 GB (under the 40 GiB bound), the disk 44.1 GB, and the root was wiped.
+    report, calls = _prune_with_totals(monkeypatch, [39_318_000_000, 36_000_000_000, 31_000_000_000], 40*gib)
+    assert calls[-2] == ['image', 'prune', '-a', '-f']
+    keep = int(calls[-1][-1])
+    assert calls[-1][:-1] == ['builder', 'prune', '-f', '--keep-storage']
+    assert keep == int(28*gib) - (36_000_000_000 - 30*gib)
+    assert report['docker_bytes'] == 39_318_000_000 and report['docker_bytes_trimmed'] == 31_000_000_000
+    # Images alone were enough: the builder cache is left as it is.
+    _, calls = _prune_with_totals(monkeypatch, [39_318_000_000, 30_000_000_000], 40*gib)
+    assert calls[-1] == ['image', 'prune', '-a', '-f']
+    # Never empties the builder cache, whatever the excess.
+    _, calls = _prune_with_totals(monkeypatch, [90*gib, 90*gib, 50*gib], 40*gib)
+    assert int(calls[-1][-1]) == 12*gib
+    # A root with room, or a size nobody could read, is not trimmed further.
+    for total in (22_000_000_000, None):
+        report, calls = _prune_with_totals(monkeypatch, [total], 40*gib)
+        assert 'image_all' not in report and calls[-1][0] == 'builder' and int(calls[-1][-1]) == 28*gib
