@@ -2071,6 +2071,25 @@ def _decision_heads() -> "dict[str, str]":
     return {name: path for spec in SPECS.values() for name, path in (spec.get("decision_heads") or {}).items()}
 
 
+def _unique_429_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous admission response")
+    return fields
+
+
+def _chat_drain(data, retry) -> bool:
+    """Match the local serving fence, never a quota or a mixed diagnosis."""
+    if retry != {"Retry-After": "5"} or not isinstance(data, dict) or set(data) != {"detail"}:
+        return False
+    d = data["detail"]
+    return (isinstance(d, dict) and set(d) == {"error", "drain_id", "retry_after_s", "reason"}
+            and d["error"] == "draining"
+            and type(d["retry_after_s"]) is int and d["retry_after_s"] == 5
+            and isinstance(d["drain_id"], str) and re.fullmatch(r"[0-9a-f]{12}", d["drain_id"]) is not None
+            and isinstance(d["reason"], str) and 0 < len(d["reason"]) <= 256)
+
+
 @app.post("/v1/classifier")
 async def classifier(request: Request):
     """Simple Jev v1 scoring through this node's normal resident-model route."""
@@ -2151,10 +2170,16 @@ async def classifier(request: Request):
             text = response.text
             retry = {"Retry-After": response.headers["Retry-After"]} if "Retry-After" in response.headers else None
             try:
-                data = json.loads(text) if len(text) <= 1000 else None
+                data = json.loads(text, object_pairs_hook=_unique_429_fields) if len(text) <= 1000 else None
             except (ValueError, RecursionError):
                 data = None
             detail = data.get("detail") if isinstance(data, dict) else None
+            # Only an unstarted single question can yield the whole request.
+            # Operator notes and ledger IDs stay on the chat side of this hop.
+            if (not hosts and isinstance(questions, dict) and len(questions) == 1
+                    and _chat_drain(data, retry)):
+                raise HTTPException(status_code=429, headers=retry,
+                                    detail={"error": "draining", "retry_after_s": 5})
             if isinstance(detail, dict) and detail.get("error") in (
                     "queue_full", "wait_budget_exceeded", "queue_deadline_exceeded"):
                 fields = ("error", "unit", "estimated_wait_s", "estimated_service_s",
