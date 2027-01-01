@@ -106,6 +106,7 @@ class Sim:
         self.notes: List[tuple] = []               # (time said, text, structured event)
         self.evicted: Dict[str, float] = {}
         self.arrivals: List[tuple] = []            # (t, kind)
+        self.past: Optional[List[tuple]] = None    # (t, kind, items) seen so far, from before 0 on, if recorded
         self.log: List[tuple] = []
         self.cost = dict(wait=0.0, refused=0.0, rent=0.0, redo=0.0)
         self.n = dict(jobs=0, refused=0, loads=0, evicts=0, crashes=0, commands=0, plans=0)
@@ -138,6 +139,7 @@ class Sim:
             setattr(f, a, dict(getattr(self, a)))
         for a in ("notes", "arrivals", "log"):
             setattr(f, a, list(getattr(self, a)))
+        f.past = None if self.past is None else list(self.past)
         # A queued arrival carries its Job object: a fork must not start the original's job.
         f.q = [(t, i, w, copy.copy(x) if w == "arrive" else x) for t, i, w, x in self.q]
         return f
@@ -172,6 +174,8 @@ class Sim:
         j.state, j.since = "waiting", self.now
         self.n["jobs"] += 1
         self.arrivals.append((self.now, j.kind))
+        if self.past is not None:
+            self.past.append((self.now, j.kind, j.items))
         if j.patience:
             self.push(self.now + j.patience, "impatient", (j.id, j.gen))
 

@@ -183,6 +183,41 @@ def test_recorded_requests_become_a_world():
     assert s.item_est["M2"] == 5.0                       # known beforehand, not read from the future
 
 
+def test_imagined_callers_look_like_the_recorded_past_and_never_like_the_hidden_future():
+    from supervisor_lab import traffic
+    units = {"flux": (18, 20, 30, 1), "qwen4_35b": (20, 10, 110, 3)}
+    rs = [[300.0 * i, "flux", 60.0, "served", "node"] for i in range(40)]                 # one picture at a time
+    future = [[12000.0 + 200 + i, "qwen4_35b", 9.0, "ok", "chat"] for i in range(50)]
+    s = traffic.make(sorted(rs + future), {"a": 24.0}, units, 11000.0)
+    s.run(900.0)
+    new = [x for f in range(20) for _, _, w, x in worlds.imagine(s, f, 1200.0).q if w == "arrive"]
+    assert new and {j.kind for j in new} == {"M1"} and {j.items for j in new} == {1}
+    assert 2 <= len(new) / 20 <= 6                       # one per five minutes, for twenty minutes
+
+
+def test_a_long_hold_pays_for_the_work_it_leaves_waiting():
+    s = Sim([Spec("M1", "llm", 20, 20, 110, .3, 3, 20, 20), Spec("M2", "image", 20, 20, 30, .1, 1, 20, 20)], {"C1": 24.0})
+    s.end, s.item_est, s.long, s.ids_j, s.past = 7200.0, {"M1": 3.0, "M2": 60.0}, 1.0, 0, []
+    s.add(Job("J1", "M1", 0.0, 1, 3.0, 3.0, .3, 60.0))
+    s.run(40.0)
+    for i in range(5):
+        s.add(Job(f"J{i + 2}", "M2", 41.0, 2, 60.0, 60.0, .1, None))
+    s.run(42.0)
+    sc = teacher.score(s, ["none", "keep M1 20m", "keep M1 60m"], 2)
+    assert sc["keep M1 60m"][0] < sc["keep M1 20m"][0] - 100
+
+
+def test_mixed_worlds_are_new_repeatable_and_run(monkeypatch):
+    from supervisor_lab import traffic
+    monkeypatch.setattr(traffic.Mix, "units", {"asr": (6, 20, 10, 1), "voxcpm": (7, 30, 20, 1),
+                                               "flux": (18, 20, 30, 1), "qwen4_35b": (20, 10, 110, 3)})
+    monkeypatch.setattr(traffic.Mix, "sources", {u: [[(60.0 * i, 3.0) for i in range(n)] for n in (5, 50)]
+                                                 for u in traffic.Mix.units})
+    a = [trial.run(traffic.Mix(i)) for i in range(12)]
+    assert a == [trial.run(traffic.Mix(i)) for i in range(12)]
+    assert len({x["cost"] for x in a}) == 12 and all(x["n_jobs"] for x in a)
+
+
 def test_a_retried_request_is_counted_once(tmp_path, monkeypatch, capsys):
     import json
     from supervisor_lab import extract

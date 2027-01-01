@@ -24,6 +24,7 @@ from typing import List, Tuple
 from .sim import Constraint, Sim
 
 MINUTES = (2, 5, 10, 20, 60)
+HOLDS = (5, 20)                     # what the teacher tries; an hour outlives everything it can foresee
 CLASSES = ("speech", "llm", "tts", "image", "embed")
 GRAMMAR = r'''root ::= "none" | cmd ("; " cmd)? ("; " cmd)?
 cmd ::= "keep " m " " t | "load " m " " c | "drop " m | "reserve " cls " " n " " t | "pause " (j | m | cls | "bulk") " " t | ("yield " | "cancel ") j " " t | "lift " r
@@ -151,7 +152,7 @@ def options(sim: Sim) -> List[str]:
     single = []
     for r in sim.res.values():
         if not r.loading:
-            single += [f"keep {r.spec.kind} {m}m" for m in (10, 60)]
+            single += [f"keep {r.spec.kind} {m}m" for m in HOLDS]
             if not r.running:
                 single.append(f"drop {r.spec.kind}")
     loaded = {r.spec.kind for r in sim.res.values()}
@@ -159,7 +160,7 @@ def options(sim: Sim) -> List[str]:
         if k not in loaded:
             single += [f"load {k} {c}" for c in sim.cards]
     for s in {s.cls: s for s in sim.specs.values() if s.cls in ("speech", "llm")}.values():
-        single += [f"reserve {s.cls} {int(sim.known_gb[s.kind] + .999)} {m}m" for m in (10, 60)]
+        single += [f"reserve {s.cls} {int(sim.known_gb[s.kind] + .999)} {m}m" for m in HOLDS]
     stops = []
     for j in sim.jobs.values():
         if j.state == "running":

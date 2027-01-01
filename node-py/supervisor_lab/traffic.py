@@ -12,7 +12,7 @@ import random
 import statistics as st
 
 from .sim import Job, Sim, Spec
-from .worlds import CLASS
+from .worlds import CLASS, session, trouble
 
 CLS = dict(asr="speech", asr_first_speaker="speech", align="tts", diarize="tts", voxcpm="tts", qwen="tts",
            embed_embeddinggemma_2="embed", embed_multi="embed")
@@ -70,19 +70,90 @@ def make(rs, cards, units, t0, hours=2.0, idle="today", gap=30.0):
         c = CLASS[cls(u)]
         s.add(Job(f"J{s.ids_j}", names[u], t - t0, len(secs), est[u], max(.1, st.mean(secs)), c[3],
                   None if len(secs) > 1 else c[6], safe=r.random() < .9))
-    run = {}
-    for t, u, secs, _, _ in mine:
-        secs = secs or est[u]
-        if cls(u) not in BULK:
-            add(u, t, [secs])
-            continue
-        b = run.get(u)
-        if b and t <= b[1] + gap:
-            b[1] = max(b[1], t + secs); b[2].append(secs)
-        else:
-            if b:
-                add(u, b[0], b[2])
-            run[u] = [t, t + secs, [secs]]
-    for u, b in run.items():
-        add(u, b[0], b[2])
+    for u, t, secs in jobs(mine, est, gap):
+        add(u, t, secs)
+    day = [x for x in rs if t0 - 86400 <= x[0] < t0 and x[1] in names]
+    s.past = sorted((t - t0, names[u], len(secs)) for u, t, secs in jobs(day, est, gap))
     return s
+
+
+def jobs(rs, est, gap):
+    """(model, start, [seconds of each item]): a run of close requests for bulk work is one job."""
+    out, run = [], {}
+    for t, u, secs, _, _ in rs:
+        secs = secs or est[u]
+        b = run.get(u)
+        if cls(u) in BULK and b and t <= b[1] + gap:
+            b[1] = max(b[1], t + secs); b[2].append(secs)
+            continue
+        run[u] = [t, t + secs, [secs]]
+        out.append((u, t, run[u][2]))
+    return out
+
+
+CARDS = (8.3, 16.0, 23.8, 25.3, 32.0, 33.8)
+T0 = 1_000_000.0
+
+
+class Mix:
+    """Endless new worlds cut from recorded traffic: each model's callers come from a real two-hour stretch,
+    but which models meet, on what card, how busy, and what goes wrong is drawn anew.
+
+    sources: {model: [[(seconds into the stretch, seconds it ran or None)], ...]}; units as in `make`."""
+    sources, units = {}, {}                         # set once per process, before use
+
+    def __init__(self, seed):
+        self.seed = seed
+
+    def __call__(self, idle="today"):
+        r, H = random.Random(self.seed), 7200.0
+        cards = {c: r.choice(CARDS) for c in "ab"[:r.choice((1, 1, 1, 2))]}
+        fit = sorted(u for u in self.sources if self.units[u][0] * 1.15 < max(cards.values()))
+        kinds = collections.defaultdict(list)
+        for u in fit:
+            kinds[cls(u)].append(u)
+        big = [u for u in fit if cls(u) in ("llm", "image")]
+        mine = {r.choice(big)} if big else set()    # without a large model there is little to decide
+        while len(mine) < min(len(fit), r.choice((2, 3, 3, 4, 5))):
+            mine.add(r.choice(kinds[r.choice(sorted(kinds))]))
+        hit = {x for x in ("memory", "slow_load", "long_items", "foreign", "lease", "shift") if r.random() < .15}
+        rs, units = [], {}
+        for u in sorted(mine):
+            gb, ld, prio, conc = self.units[u]
+            units[u] = (round(gb * r.uniform(.85, 1.15), 1), round(ld * r.uniform(.6, 1.6), 1), prio, conc)
+            busy = r.choice((.3, .6, 1, 1, 1, 2, 3))
+            slow = r.uniform(1.5, 4) if "long_items" in hit and r.random() < .5 else r.uniform(.8, 1.25)
+            for k in range(-4, 1):                  # eight hours of history, then the world itself
+                b = busy * r.choice((.2, 4)) if k == 0 and "shift" in hit and r.random() < .6 else busy
+                for _ in range(max(1, round(b))):
+                    src, roll = r.choice(self.sources[u]), r.uniform(0, H)
+                    p = min(1.0, b, 800 / len(src))
+                    for t, secs in src:
+                        if r.random() < p:
+                            rs.append([T0 + k * H + (t + roll) % H, u, secs and secs * (slow if k == 0 else 1),
+                                       "", ""])
+        s = make(sorted(rs, key=lambda x: x[0]), cards, units, T0, idle=idle)
+        for sp in s.specs.values():
+            sp.true_gb = min(max(cards.values()), sp.gb * (r.uniform(1.1, 1.6) if "memory" in hit and r.random() < .5
+                                                            else r.uniform(.85, 1)))
+            sp.true_load_s = sp.load_s * (r.uniform(1.5, 4) if "slow_load" in hit and r.random() < .5
+                                          else r.uniform(.8, 1.25))
+            sp.grow_s = r.choice((0, 60, 600))
+            if sp.cls == "speech" and r.random() < .4:
+                t = r.uniform(0, H)
+                session(s, r, sp.kind, t, min(H, t + r.expovariate(1 / 600)), 1)
+        trouble(s, r, hit)
+        return s
+
+
+def sources(rs, starts, hours=2.0):
+    """Cut each model's requests out of these stretches, for Mix."""
+    out = collections.defaultdict(list)
+    for a in starts:
+        g = collections.defaultdict(list)
+        for t, u, secs, _, _ in rs:
+            if a <= t < a + hours * 3600:
+                g[u].append((t - a, secs))
+        for u, v in g.items():
+            out[u].append(v)
+    return out

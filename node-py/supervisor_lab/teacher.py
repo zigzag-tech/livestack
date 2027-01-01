@@ -8,6 +8,9 @@ from .sim import Sim
 from .worlds import imagine
 
 
+DRAIN = 1800.0       # seconds without new callers after `ahead`: work left waiting there is not free
+
+
 def score(sim: Sim, lines, futures=6, ahead=1200.0, seed=0):
     """{line: (mean saving against doing nothing, standard error)}, same futures for every line."""
     rows = {l: [] for l in lines}
@@ -19,7 +22,7 @@ def score(sim: Sim, lines, futures=6, ahead=1200.0, seed=0):
             if l != "none" and commands.apply(x, l):
                 rows[l].append(0.0)                 # refused in this future: it changes nothing
                 continue
-            x.run(sim.now + ahead)
+            x.run(sim.now + ahead + DRAIN)
             c = x.total() + .5 * x.n["loads"]       # a nudge against pointless churn
             if l == "none":
                 base = c
@@ -32,7 +35,7 @@ def score(sim: Sim, lines, futures=6, ahead=1200.0, seed=0):
     return out
 
 
-def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.0, also=None):
+def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.0, also=None, z=1.0):
     """A quick look at everything, more futures for the promising few, fresh ones for the winner.
 
     `also`: a line to score carefully whatever the quick look says, such as a student's answer."""
@@ -44,11 +47,12 @@ def choose(sim: Sim, futures=6, ahead=1200.0, seed=0, first=2, keep=6, margin=5.
     if also in a and also not in ["none", *top]:
         top.append(also)
     b = score(sim, ["none"] + top, futures, ahead, seed + 7)
-    best = max(top, key=lambda l: b[l][0] - b[l][1])
-    if b[best][0] - b[best][1] > margin:            # the winner of a contest is partly lucky: ask again
+    sure = lambda x: x[0] - z * x[1]
+    best = max(top, key=lambda l: sure(b[l]))
+    if sure(b[best]) > margin:            # the winner of a contest is partly lucky: ask again
         c = score(sim, [best], 2 * futures, ahead, seed + 13)[best]
         b[best] = c
-        if c[0] - c[1] > margin:
+        if sure(c) > margin:
             return best, b
     # Only the careful scores: the quick look is one or two futures, and its best lines are mostly lucky.
     return "none", b

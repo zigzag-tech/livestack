@@ -5,6 +5,7 @@ Sizes, load times and priorities span what the fleet reported on 2026-12-31 (uni
 hosts); traffic shapes and surprise rates are guesses to be replaced by measured ones."""
 from __future__ import annotations
 
+import bisect
 import random
 
 from .sim import Job, Sim, Spec
@@ -43,6 +44,18 @@ def make(seed: int, hours: float = 2.0, surprises=SURPRISES, learn=True, idle="t
     s.long = 3.0 if "long_items" in hit else 1.0
     arrive(s, r, 0.0, s.end, {p.kind: r.uniform(.3, 1.6) for p in specs},
            shift=r.uniform(.2, .8) * s.end if "shift" in hit else None)
+    trouble(s, r, hit)
+    if r.random() < .2:                             # someone says what is coming
+        t = r.uniform(.2, .8) * s.end
+        say(s, max(0, t - r.uniform(120, 1200)), r.choice(("demo", "a live meeting", "interviews")) +
+            ", keep speech fast", "speech", r.uniform(600, 1800), t)
+        session(s, r, next(p.kind for p in specs if p.cls == "speech"), t, t + 1200, 1.0)
+    return s
+
+
+def trouble(s, r, hit):
+    """Another program takes memory; someone reserves a card."""
+    cards = s.cards
     if "foreign" in hit:
         t, c = r.uniform(.1, .7) * s.end, r.choice(list(cards))
         s.push(t, "foreign", (c, r.uniform(.1, .5) * cards[c]))
@@ -52,12 +65,6 @@ def make(seed: int, hours: float = 2.0, surprises=SURPRISES, learn=True, idle="t
         s.push(t, "lease", (c, t + d))
         if r.random() < .7:
             say(s, max(0, t - r.uniform(300, 1200)), f"{c} is reserved for other work", "lease", (c, t + d), t)
-    if r.random() < .2:                             # someone says what is coming
-        t = r.uniform(.2, .8) * s.end
-        say(s, max(0, t - r.uniform(120, 1200)), r.choice(("demo", "a live meeting", "interviews")) +
-            ", keep speech fast", "speech", r.uniform(600, 1800), t)
-        session(s, r, next(p.kind for p in specs if p.cls == "speech"), t, t + 1200, 1.0)
-    return s
 
 
 def say(s, at, text, what, arg, when):
@@ -149,7 +156,9 @@ def imagine(s: Sim, seed: int, ahead: float) -> Sim:
     heapq.heapify(f.q)
     f.long = 1.0
     ids, f.ids_j = f.ids_j, 100000
-    for k, sp in f.specs.items():
+    if f.past is not None:
+        replay(f, r, ahead)
+    for k, sp in f.specs.items() if f.past is None else ():
         recent = [t for t, c in f.arrivals if c == k and t > now - 1800]
         if sp.cls == "speech":
             last = max((t for t in recent), default=None)
@@ -171,6 +180,29 @@ def imagine(s: Sim, seed: int, ahead: float) -> Sim:
                 t += r.expovariate(per)
     f.ids_j = ids
     return f
+
+
+def replay(f, r, ahead, block=300.0):
+    """Future callers drawn from the recorded past: five-minute pieces, mostly of the last half hour.
+
+    Keeps real job sizes and bursts, and each model on its own, so unseen combinations appear too."""
+    now, by = f.now, {k: [] for k in f.specs}
+    for t, k, n in f.past:
+        by[k].append((t, n))
+    first = min((t for t, _, _ in f.past), default=now)
+    for k, seen in by.items():
+        ts, t = [t for t, _ in seen], now
+        while t < now + ahead:
+            lo = now - 1800 if r.random() < .7 else first
+            a = r.uniform(max(first, lo), max(first, now - block))
+            for u, n in seen[bisect.bisect_left(ts, a):bisect.bisect_left(ts, a + block)]:
+                if t + u - a < now + ahead:
+                    _job(f, r, k, t + u - a, n)
+            t += block
+        talks = sum(b - a > 600 for a, b in zip([-1e9] + ts, ts)) + .5      # separate times someone spoke
+        t = now + r.expovariate(talks / max(3600.0, now - first))
+        if f.specs[k].cls == "speech" and t < now + ahead:      # a quiet half hour is no promise of silence
+            session(f, r, k, t, min(now + ahead, t + r.expovariate(1 / 420)), 1)
 
 
 def growing_from(x, now):
