@@ -155,7 +155,8 @@ class InputTransfer:
             detail['degraded_path'] = path[:32]
         return detail
 
-    def put(self, source, *, assignment=None):
+    def put(self, source, *, assignment=None, progress=None):
+        """Upload one object; `progress()` is called after each chunk the authority acknowledges."""
         source = Path(source)
         size = source.stat().st_size
         if size > self.max_bytes:
@@ -164,6 +165,7 @@ class InputTransfer:
 
         def attempt(route, ctx):
             ctx['headers'] = self.headers(assignment)
+            ctx['progress'] = progress
             return route.upload(source, digest, size, ctx)
         return self._run('put', size, attempt)
 

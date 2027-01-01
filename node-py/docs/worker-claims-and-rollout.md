@@ -335,6 +335,13 @@ a fault. Control connections now enable TCP keepalive (30 s idle, 10 s interval,
 peer that vanished without a FIN fails the next call within about a minute; every call already
 had a socket timeout.
 
+**A moving upload is not a stall (2027-01-01).** `handoff` had one 1800 s deadline for the whole
+result. A 1987 MB image result from zz-dragon moves at 1.2 to 1.8 MB/s (one 8 MiB chunk at a time
+over a 260 ms path), so it needs about 20 to 29 minutes: job `cce4373c` was killed mid-upload after
+30 minutes and rebuilt elsewhere, and job `42de7edb` took 31 minutes end to end. Every chunk the
+authority acknowledges now renews the `handoff` deadline, so it bounds silence, not size. An upload
+that stops moving still exits 70.
+
 **Why not systemd `WatchdogSec`.** Workers also run on macOS and Windows, and the units carry no
 `Type=notify`. The in-process watchdog covers all three; it cannot save a process wedged in
 native code holding the GIL, which is rare here and still caught by the authority's OFFLINE
