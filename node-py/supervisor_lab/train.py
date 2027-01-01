@@ -10,7 +10,9 @@ import argparse
 import gzip
 import json
 import math
+import os
 import random
+import time
 from multiprocessing import Pool
 
 import torch
@@ -45,12 +47,31 @@ def reward(a):
         return -1.0
 
 
+def keep(path, step, m, opt, r):
+    """Everything needed to go on as if never stopped; replaced in one move, so a kill cannot spoil it."""
+    torch.save(dict(step=step, model=m.state_dict(), opt=opt.state_dict(), r=r.getstate(), rng=torch.get_rng_state(),
+                    cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []), path + ".part")
+    os.replace(path + ".part", path)
+
+
+def resume(path, m, opt, r):
+    """The step to go on from."""
+    if not os.path.exists(path):
+        return 0
+    c = torch.load(path, map_location="cpu", weights_only=False)        # written by keep(), never from elsewhere
+    m.load_state_dict(c["model"]); opt.load_state_dict(c["opt"]); r.setstate(c["r"]); torch.set_rng_state(c["rng"])
+    if c["cuda"]:
+        torch.cuda.set_rng_state_all(c["cuda"])
+    return c["step"]
+
+
 def main():
     p = argparse.ArgumentParser(); p.add_argument("stage", choices=("sft", "rl")); p.add_argument("data"); p.add_argument("out")
     p.add_argument("--model", default="LiquidAI/LFM2.5-350M"); p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--bs", type=int, default=8); p.add_argument("--lr", type=float); p.add_argument("--n", type=int, default=6)
     p.add_argument("--procs", type=int, default=8); p.add_argument("--seed", type=int, default=0)
     p.add_argument("--anchor", type=float, default=.1); p.add_argument("--slice", type=int, default=4)
+    p.add_argument("--save-s", type=float, default=120)
     a = p.parse_args(); r = random.Random(a.seed); torch.manual_seed(a.seed)
     data = rows(a.data)
     assert min(x["seed"] for x in data) >= 10_000, "test worlds in the training data"
@@ -58,7 +79,10 @@ def main():
     lr = a.lr or (5e-5 if a.stage == "sft" else 1e-5)
     opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=.01, foreach=False)
     pool = Pool(a.procs) if a.stage == "rl" else None
-    for step in range(a.steps):
+    ckpt = a.out + ".ckpt"; first = resume(ckpt, m, opt, r); saved = time.time()
+    if first:
+        print(f"resumed at step {first}", flush=True)
+    for step in range(first, a.steps):
         for g in opt.param_groups:
             g["lr"] = lr * min(1, (step + 1) / 50) * (1 - step / a.steps)
         xs = r.sample(data, min(a.bs, len(data))); total = 0.0; say = ""; todo = []
@@ -99,7 +123,11 @@ def main():
             print(f"step {step} loss {total:.4f}{say}", flush=True)
         if a.stage == "rl" and step % 300 == 299:
             m.save_pretrained(f"{a.out}-{step + 1}"); tok.save_pretrained(f"{a.out}-{step + 1}")
+        if time.time() - saved > a.save_s:          # it may be stopped at any moment (give_way.py)
+            keep(ckpt, step + 1, m, opt, r); saved = time.time()
     m.save_pretrained(a.out); tok.save_pretrained(a.out)
+    if os.path.exists(ckpt):
+        os.remove(ckpt)
 
 
 if __name__ == "__main__":

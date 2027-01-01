@@ -17,7 +17,7 @@ Here is only what belongs to this subject. Setup: top of `area.py`.
   3. `dataset OUT`: invented worlds, for what has not happened yet.
 
   14k to 34k examples helped a little; 61k of the same kind did not.
-- **Retrain:** `train.py` stage `sft`, then stage `rl`; compare steps with `probe.py`. Only on an idle card: a YakGrid
-  reservation is not pushed out for live work, so a training job can turn callers away.
+- **Retrain:** `train.py` stage `sft`, then stage `rl`; compare steps with `probe.py`. Through `on_card.sh` only: a YakGrid
+  reservation is not pushed out for live work, so the script stops training itself when someone needs the host.
 - **Validate:** after the gate, also `evaluate.py` on generated worlds no one has used.
 - **Go live:** not built. Shadow first, then one host with the mechanical limits on. Without the model, the mechanical rules carry on.
