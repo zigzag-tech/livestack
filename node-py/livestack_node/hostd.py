@@ -1161,7 +1161,10 @@ def build_app(broker: HostBroker):
                             # the caller asks another host instead of waiting for this one.
                             return {**out, "reason": f"out of service: {gone}", "defer_reason": f"out of service: {gone}"}
                     elif time.monotonic() >= deadline:
+                        # This waiter did not get to run. A planner denial at
+                        # the head keeps its own answer, even at the deadline.
                         return {"granted": False, "device_id": None, "plan": {},
+                                "queue_error": "queue_deadline_exceeded",
                                 "reason": ("still waiting behind earlier requests for the same requirement"
                                            " or for the device"),
                                 "defer_reason": None}
