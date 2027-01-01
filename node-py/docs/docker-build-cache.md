@@ -45,7 +45,9 @@ work natively for any app. Nothing app-specific is declared.
 
 Bound: `docker_cache.max_bytes` per namespace root. Enforcer: end of every attempt, dockerd still up
 (`docker_cache.prune`): remove containers, `volume prune`, `network prune`, `image prune` (dangling),
-`builder prune -f --keep-storage 0.7*max_bytes` (headroom for images and one attempt's growth); if `docker system df` still exceeds the bound, `image prune -a`.
+`builder prune -f --keep-storage 0.7*max_bytes` (headroom for images and one attempt's growth); if `docker system df` still exceeds 0.75*max_bytes, `image prune -a`,
+then a second `builder prune` that gives up the remaining excess (never below 0.3*max_bytes). The disk blocks run several GB above
+dockerd's total, and a root over the bound is discarded whole, so the prune aims below it.
 After dockerd stops the root is measured (allocated blocks, hard links once) and DISCARDED if over `max_bytes`
 or over `max_growth` x its cold size, default 3 (`discarded(size|growth|unmeasurable)`; a walk that cannot read a subtree fails closed). Measured on Benchday's image: cold root 22 GB, +7.5 GB per attempt before LRU pruning. Worst case on disk is therefore about
 one in-flight attempt beyond `max_bytes` per worker, plus a wipe window. No `until=` filter is used: it is image

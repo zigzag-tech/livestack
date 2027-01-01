@@ -425,6 +425,10 @@ class Session:
 
 
 KEEP_FRACTION = 0.7   # builder cache is pruned to this share of max_bytes; the rest is headroom for images and one attempt's growth
+# What dockerd may report after the prune. The root is discarded WHOLE when its disk blocks pass max_bytes, and they run up
+# to 7 GB above dockerd's own total on a 40 GiB bound (Benchday slots, 2026-12-31..2027-01-01), so the prune stops short.
+TOTAL_FRACTION = 0.75
+MIN_KEEP_FRACTION = 0.3   # never trim the builder cache below this: an emptied one costs what a discarded root costs
 
 
 def prune(env, max_bytes):
@@ -451,10 +455,17 @@ def prune(env, max_bytes):
     run('network', 'network', 'prune', '-f')
     run('image', 'image', 'prune', '-f')
     run('builder', 'builder', 'prune', '-f', '--keep-storage', str(int(max_bytes * KEEP_FRACTION)))
-    over = _docker_bytes(env)
-    report['docker_bytes'] = over
-    if over is not None and over > max_bytes:
+    total, target = _docker_bytes(env), int(max_bytes * TOTAL_FRACTION)
+    report['docker_bytes'] = total
+    if total is not None and total > target:
+        # Images first: they pin builder layers, which the second builder prune could not free otherwise.
         run('image_all', 'image', 'prune', '-a', '-f')
+        total = _docker_bytes(env)
+        if total is not None and total > target:
+            keep = max(int(max_bytes * KEEP_FRACTION) - (total - target), int(max_bytes * MIN_KEEP_FRACTION))
+            run('builder_total', 'builder', 'prune', '-f', '--keep-storage', str(keep))
+            total = _docker_bytes(env)
+        report['docker_bytes_trimmed'] = total
     report['steps'] = steps
     report['seconds'] = round(time.monotonic()-began, 2)
     return report
