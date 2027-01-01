@@ -5,7 +5,9 @@ After=network-online.target
 [Service]
 WorkingDirectory=%h/.local/share/yakgrid-credit-policy/node-py
 ExecStart=%h/.local/share/yakgrid-router/venv/bin/python -m uvicorn credits:create_app --factory --app-dir examples/yakgrid-llm --host 100.64.0.7 --port 8191 --limit-concurrency 16 --no-access-log
-Restart=on-failure
+# A SIGTERM exit is clean, so on-failure leaves the policy down and every client failing closed
+# (2027-01-01: a desktop logout ended it for two hours).
+Restart=always
 RestartSec=15
 UMask=0077
 NoNewPrivileges=true
