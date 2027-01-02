@@ -76,11 +76,13 @@ def _guided_call(body, calls, result=None, error=None, controlnet_quantization="
     attributes = dict(body["yakgrid_requires"])
     attributes.update(_generation_settings())
     attributes["controlnet_quantization"] = controlnet_quantization
+    attributes["max_dimension"] = 1024
+    need = {**body["yakgrid_requires"], "max_dimension>=": max(body["width"], body["height"])}
 
     def call(base, method, path, request=None, token=None, timeout=None, cancel=None):
         calls.append((base, method, path, request, token))
         if path == "/admit":
-            assert request["requires"] == body["yakgrid_requires"]
+            assert request["requires"] == need
             return {"granted": True, "device_id": "tower/gpu1",
                     "kind": "qwen_image_2512_depth_nf4"}
         if path == "/fleet":
@@ -115,7 +117,7 @@ def setup(tmp_path):
             assert body["requires"]["params_b>="] == 20
             return {"granted": True, "device_id": "tower/gpu1", "kind": "qwen"}
         if path == "/fleet":
-            return {"hosts": {"tower": {"nodes": [{"state": "fresh", "device_id": "tower/gpu1", "peer": "http://tower:8210/livestack", "units": [{"kind": "qwen", "attributes": {"class": "imagegen", "task": "text_to_image", "params_b": 20}}]}]}}}
+            return {"hosts": {"tower": {"nodes": [{"state": "fresh", "device_id": "tower/gpu1", "peer": "http://tower:8210/livestack", "units": [{"kind": "qwen", "attributes": {"class": "imagegen", "max_dimension": 1024, "task": "text_to_image", "params_b": 20}}]}]}}}
         assert base == "http://tower:8210"
         assert token == "worker-secret"
         return {"data": [{"b64_json": "png"}], "yakgrid": {"unit": "qwen", "device_id": "tower/gpu1"}}

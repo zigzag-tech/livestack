@@ -57,8 +57,8 @@ def _guided_request():
 
 def units():
     return {
-        "qwen_image_2512": Unit(kind="qwen_image_2512", footprint={}, attributes={"class": "imagegen", "task": "text_to_image", "params_b": 20}),
-        "z_image_turbo": Unit(kind="z_image_turbo", footprint={}, attributes={"class": "imagegen", "task": "text_to_image", "params_b": 6}),
+        "qwen_image_2512": Unit(kind="qwen_image_2512", footprint={}, attributes={"class": "imagegen", "task": "text_to_image", "params_b": 20, "max_dimension": 1024}),
+        "z_image_turbo": Unit(kind="z_image_turbo", footprint={}, attributes={"class": "imagegen", "task": "text_to_image", "params_b": 6, "max_dimension": 1024}),
     }
 
 
@@ -91,7 +91,7 @@ def test_qwen_native_wide_dimensions_are_accepted():
 def test_unguided_legacy_request_does_not_require_revision_or_depth_fields():
     request = validate_request({"prompt": "ordinary text to image"})
     assert request["yakgrid_requires"] == {
-        "class": "imagegen", "task": "text_to_image",
+        "class": "imagegen", "task": "text_to_image", "max_dimension>=": 1024,
     }
     assert "control_image" not in request
     assert "controlnet_conditioning_scale" not in request
@@ -108,7 +108,7 @@ def test_valid_depth_request_preserves_json_for_forwarding(scale):
     # JSON `1` (a JavaScript client's 1.0) must reach diffusers as a float: its SDXL ControlNet
     # pipeline raises TypeError on an int scale (node-a 2026-11-01 12:43:19).
     assert type(request["controlnet_conditioning_scale"]) is float
-    assert request["yakgrid_requires"] == body["yakgrid_requires"]
+    assert request["yakgrid_requires"] == {**body["yakgrid_requires"], "max_dimension>=": 768}
     assert (request["width"], request["height"], request["seed"]) == (768, 432, 1863)
     json.dumps(request, allow_nan=False)
 
@@ -258,7 +258,7 @@ def test_control_image_dimensions_must_equal_requested_output_dimensions():
 
 def test_guided_requirements_match_the_complete_advertised_identity():
     requirements = validate_request(_guided_request())["yakgrid_requires"]
-    attributes = dict(requirements)
+    attributes = {**requirements, "max_dimension": 1024}
     assert satisfies(attributes, requirements)
     for key in (
         "revision", "depth_guide", "controlnet_model", "controlnet_revision",
@@ -290,9 +290,10 @@ def test_an_image_and_a_mask_make_an_inpaint_request():
     """Inpainting is derived from what is sent, not declared: an init image and a mask make task=inpaint, which only a
     unit declaring `inpaint` serves."""
     out = validate_request(_inpaint_request())
-    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "inpaint", "inpaint": True}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "inpaint", "inpaint": True,
+                                       "max_dimension>=": max(out["width"], out["height"])}
     plain = validate_request({"prompt": "a scene"})
-    assert plain["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image"}
+    assert plain["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", "max_dimension>=": 1024}
 
 
 @pytest.mark.parametrize("drop", ["init_image", "mask_image"])
@@ -322,3 +323,16 @@ def test_an_inpaint_request_cannot_also_be_depth_guided():
     body = _inpaint_request(); body["yakgrid_requires"] = {"depth_guide": True}
     with pytest.raises(ValueError, match="cannot also be depth-guided"):
         validate_request(body)
+
+
+def test_a_request_is_placed_only_where_its_size_fits():
+    small, large = ({"class": "imagegen", "task": "text_to_image", "max_dimension": side} for side in (768, 1024))
+    need = validate_request({"prompt": "x", "width": 1024, "height": 576})["yakgrid_requires"]
+    assert satisfies(large, need) and not satisfies(small, need)
+    assert satisfies(small, validate_request({"prompt": "x", "width": 768, "height": 768})["yakgrid_requires"])
+    # A caller may ask for more room than the image needs, never for less.
+    for stated, side in ((1280, 1280), (256, 1024)):
+        assert validate_request({"prompt": "x", "yakgrid_requires": {"max_dimension>=": stated}})[
+            "yakgrid_requires"]["max_dimension>="] == side
+    with pytest.raises(ValueError, match="max_dimension"):
+        validate_request({"prompt": "x", "yakgrid_requires": {"max_dimension>=": "big"}})

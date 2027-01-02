@@ -43,7 +43,8 @@ def test_references_beside_a_depth_guide_are_kept_and_become_a_need():
 
 def test_references_do_not_need_a_depth_guide():
     out = validate_request({"prompt": "the same mug, on a beach", "reference_images": [_picture()]})
-    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1, TOKENS: 4096 + 320}
+    assert out["yakgrid_requires"] == {"class": "imagegen", "task": "text_to_image", NEED: 1, TOKENS: 4096 + 320,
+                                       "max_dimension>=": 1024}
 
 
 def test_reference_allowance_counts_the_output_and_every_reference_before_routing():
@@ -126,7 +127,8 @@ def test_tasks_that_cannot_use_references_refuse_them_by_name():
 
 def test_only_a_unit_sized_for_that_many_references_satisfies_the_need():
     need = validate_request({"prompt": "x", "reference_images": [_picture()] * 2})["yakgrid_requires"]
-    unit = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "max_image_tokens": 4096 + 640}
+    unit = {"class": "imagegen", "task": ["text_to_image", "inpaint"], "max_image_tokens": 4096 + 640,
+            "max_dimension": 1024}
     assert satisfies({**unit, "max_reference_images": 2}, need)
     assert not satisfies({**unit, "max_reference_images": 2, "max_image_tokens": 4096}, need)
     assert not satisfies({**unit, "max_reference_images": 1}, need)

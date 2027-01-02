@@ -355,10 +355,10 @@ def create_app(config: dict | None = None, runtime_factory=ImageRuntime):
         if references and (tokens := request["yakgrid_requires"]["max_image_tokens>="]) > attrs["max_image_tokens"]:
             raise HTTPException(422, f"output and references require {tokens} image tokens, "
                                     f"worker limit is {attrs['max_image_tokens']}")
-        if not satisfies(attrs, request["yakgrid_requires"]):
-            raise HTTPException(422, "worker does not satisfy the model requirements")
         if not upscale and max(request["width"], request["height"]) > max_dimension:
             raise HTTPException(422, f"this worker is qualified for dimensions up to {max_dimension}px")
+        if not satisfies(attrs, request["yakgrid_requires"]):
+            raise HTTPException(422, "worker does not satisfy the model requirements")
         # No lock on the GPU executor while admission may dispatch a warm to us.
         with request_lock, busy:
             if cancel.is_set():

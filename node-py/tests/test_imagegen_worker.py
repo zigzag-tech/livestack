@@ -642,7 +642,8 @@ def test_two_concurrent_guided_requests_are_serial_with_independent_receipts(
         yakgrid = response.json()["yakgrid"]
         assert yakgrid["prompt"] == body["prompt"]
         assert yakgrid["seed"] == body["seed"]
-        assert yakgrid["requirements"] == body["yakgrid_requires"]
+        assert yakgrid["requirements"] == {
+            **body["yakgrid_requires"], "max_dimension>=": max(body["width"], body["height"])}
         assert yakgrid["depth_guide"]["image_sha256"] == body["control_image"]["sha256"]
         assert (yakgrid["depth_guide"]["conditioning_scale"]
                 == body["controlnet_conditioning_scale"])
